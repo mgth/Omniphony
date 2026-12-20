@@ -389,11 +389,18 @@ The schema entry of a grouped option carries its group:
 `"group": {"key", "mode", "effect", "i18nKey"}` — enough for Studio to draw a
 generic group header or, for a `Staged` group, an Apply button.
 
-The room keeps its file representation: `config_fields::room` writes metres
-against the layout radius (`store_ratio` / `store_rear` / `store_lower`) and
+The room keeps its file representation: `config_fields::room::store` writes
+the whole room once, from `room_ratio`'s row (the rear and lower rows store
+nothing of their own), in metres against the layout radius, or in its ratio
+keys next to `room_scale_m` when a load would not read the metres back within
+the bounds (see `docs/persistence-policy.md`), and `config_fields::room`
 reads ratios back through `room::resolve`, the single reading shared by the
 renderer build, the live seed and the profile switch — so the dependent
-default (an absent rear follows the length) lives in one place.
+default (an absent rear follows the length) lives in one place. The scale
+those ratios play at is read once too, by `RenderConfig::room_scale` (half
+the width in metres, or `room_scale_m` next to a room kept in ratios), and
+every layout a section plays on is fitted to it
+(`RenderConfig::fit_layout_to_room`, `orender_engine::start_layout`).
 
 ### Command-line flags
 
@@ -411,7 +418,10 @@ on a blank `HostIo`): validated and bounded as an OSC write, refused with an
 error naming the flag, kept by `--save-config`. A room flag is pinned as its
 ratio key rather than stored in metres as a save does: the metres carry a
 width other than 1 in the layout radius, folded in only when the file is
-loaded again, and a launch reads the ratio keys.
+loaded again, and a launch reads the ratio keys. `--save-config` stores a
+room so edited at the scale the file's room had: in metres for a width of 1,
+in the ratio keys next to `room_scale_m` otherwise; without a room flag the
+room stays as the file stored it.
 
 ### Outside the registry: the command tables
 
