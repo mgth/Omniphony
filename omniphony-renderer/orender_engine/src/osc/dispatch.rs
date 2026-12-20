@@ -1632,7 +1632,15 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     // Each index makes an entry: one past the layout (a stale slider after
     // the layout shrank) is refused, and neither its gain nor its sequence
     // number is stored.
-    let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+    let (speakers, seed) = control.with_editable_layout(|layout| {
+        (
+            layout.speakers.len(),
+            layout
+                .speakers
+                .get(idx)
+                .map(renderer::live_params::speaker_live_seed),
+        )
+    });
     if idx >= speakers.min(MAX_SPEAKER_INDEX) {
         return ControlOutcome::invalid(format!(
             "speaker index {idx} out of range ({speakers} speakers)"
@@ -1640,8 +1648,14 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     realtime_seq.speaker_gain.insert(idx, seq);
     let trimmed = {
+        // Compared with the gain the snapshot shows for the speaker and a
+        // Save writes: its live one, else its layout's (a speaker without a
+        // live entry of its own).
         let mut live = control.live.write();
-        let params = live.speakers.entry(idx).or_default();
+        let params = live
+            .speakers
+            .entry(idx)
+            .or_insert_with(|| seed.unwrap_or_default());
         let trimmed = params.gain != value;
         params.gain = value;
         trimmed

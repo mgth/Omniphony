@@ -408,12 +408,12 @@ impl Service {
                 "expected a nonempty subset of physical outputs",
             );
         }
-        let mut indices = Vec::with_capacity(settings.len());
+        let mut indices: Vec<(u32, f32, f32)> = Vec::with_capacity(settings.len());
         for setting in settings {
             let Some(output) = snapshot.outputs.iter().find(|o| o.id == setting.output_id) else {
                 return error("unknown_output", "output is absent from this configuration");
             };
-            if indices.contains(&output.index)
+            if indices.iter().any(|(index, ..)| *index == output.index)
                 || !setting.gain_db.is_finite()
                 // The ceiling every gain path shares (+12.04 dB): above it
                 // the whole batch is refused, never applied in part.
@@ -426,16 +426,18 @@ impl Service {
                     "duplicate output or gain/delay outside limits",
                 );
             }
-            indices.push(output.index);
+            indices.push((output.index, output.gain_db, output.delay_ms));
         }
         let mut calibrated = false;
-        for (setting, index) in settings.iter().zip(indices) {
+        for (setting, (index, shown_gain_db, shown_delay_ms)) in settings.iter().zip(indices) {
+            // Compared with what the output plays, as the snapshot shows it
+            // (its live gain and delay, else its layout's): a gain read back
+            // in dB and sent again unchanged need not come back
+            // bit-identical.
+            calibrated |= (shown_gain_db - setting.gain_db).abs() > 1e-3
+                || shown_delay_ms != setting.delay_ms;
             let params = live.speakers.entry(index as usize).or_default();
             let gain = renderer::live_params::speaker_gain_linear(setting.gain_db);
-            // Compared as the snapshot shows it: a gain read back in dB
-            // and sent again unchanged need not come back bit-identical.
-            calibrated |= (gain_db(params.gain) - setting.gain_db).abs() > 1e-3
-                || params.delay_ms != setting.delay_ms;
             params.gain = gain;
             params.delay_ms = setting.delay_ms;
         }

@@ -2582,6 +2582,124 @@ osc_port: 9000
             }
         }
 
+        /// mgth/Omniphony#1088, review round 3: a speaker without a live
+        /// entry plays its layout's gain (here -6 dB on speaker 0, as a
+        /// speaker added with a gain, or kept over a layout that did not
+        /// load, has it): that gain sent again is no edit, compared with
+        /// the gain it plays and not with unity; another is one. Either way
+        /// its delay is kept, and a mute keeps both.
+        #[test]
+        fn a_gain_is_compared_with_the_one_playing() {
+            let minus_six = renderer::live_params::speaker_gain_linear(-6.0);
+            for (tag, sent, adopts) in [("same", minus_six, false), ("unity", 1.0, true)] {
+                let dir = TempDir::new(&format!("orender-stand-in-live-gain-path-{tag}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) = runtime_on(
+                    &format!("live-gain-{tag}"),
+                    linked(&link),
+                    Some(link.clone()),
+                );
+                let control = runtime.control();
+                control.with_editable_layout(|layout| {
+                    layout.speakers[0].gain_db = -6.0;
+                    layout.speakers[0].delay_ms = 2.0;
+                    layout.speakers[1].gain_db = -6.0;
+                    layout.speakers[1].delay_ms = 2.0;
+                });
+                control.live.write().speakers.clear();
+
+                send(
+                    &control,
+                    osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                    vec![OscType::Int(0), OscType::Float(sent), OscType::Int(1)],
+                );
+                assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+                send(
+                    &control,
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    vec![OscType::String(
+                        r#"{"speakerEdits":[{"id":1,"muted":true}]}"#.into(),
+                    )],
+                );
+                {
+                    let live = control.live.read();
+                    let zero = &live.speakers[&0];
+                    assert_eq!((zero.gain, zero.delay_ms), (sent, 2.0), "{tag}: speaker 0");
+                    let one = &live.speakers[&1];
+                    assert_eq!(
+                        (one.gain, one.delay_ms, one.muted),
+                        (minus_six, 2.0, true),
+                        "{tag}: a mute keeps the rest"
+                    );
+                }
+                save(&control);
+                let (saved_link, speakers) = layout_of(&path, "default");
+                // A speaker added with a gain plays it from the start, as a
+                // layout's speaker does: the live entry seeded with it.
+                send(
+                    &control,
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    vec![OscType::String(
+                        r#"{"addSpeaker":{"name":"extra","gainDb":-6.0}}"#.into(),
+                    )],
+                );
+                assert_eq!(
+                    control.live.read().speakers.get(&12).map(|p| p.gain),
+                    Some(minus_six),
+                    "{tag}: the added speaker's gain"
+                );
+                if adopts {
+                    assert_eq!((saved_link, speakers), (None, 12), "{tag}");
+                } else {
+                    assert_eq!((saved_link, speakers), (Some(link), 0), "{tag}");
+                }
+            }
+        }
+
+        /// A room resized on a stand-in is the user's size, which the
+        /// configured layout is fitted to once it loads, although the
+        /// stand-in is not saved: over a section that stores no room scale
+        /// a Save then writes the room at that size. Unresized, it writes
+        /// the room in ratios alone (see
+        /// `a_stored_room_scale_is_played_and_saved_back_on_every_layout`).
+        #[test]
+        fn a_room_resized_on_a_stand_in_is_saved_at_its_size() {
+            for (tag, addr, args) in [
+                (
+                    "layout radius",
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    vec![OscType::String(r#"{"radiusM":3.0}"#.into())],
+                ),
+                (
+                    "radius",
+                    osc_contract::CONTROL_LAYOUT_RADIUS_M,
+                    vec![OscType::Float(3.0)],
+                ),
+                ("none", "", vec![]),
+            ] {
+                let dir = TempDir::new("orender-stand-in-resized-path");
+                let link = missing(&dir, "room.yaml");
+                let section = RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    ..linked(&link)
+                };
+                let (_d, path, runtime) =
+                    runtime_on(&format!("resized-{tag}"), section, Some(link.clone()));
+                let control = runtime.control();
+                if !addr.is_empty() {
+                    send(&control, addr, args);
+                }
+                assert!(control.layout_substitute().is_some(), "{tag}: no edit");
+                save(&control);
+                let saved = Config::load(&path).unwrap().render.unwrap();
+                assert_eq!(saved.speaker_layout, Some(link.clone()), "{tag}");
+                // Width ratio 2 at a radius of 3 m: 12 m wide, a scale of 6.
+                let resized = !addr.is_empty();
+                assert_eq!(saved.room_width_m, resized.then_some(12.0), "{tag}");
+                assert_eq!(saved.room_scale(), resized.then_some(6.0), "{tag}");
+            }
+        }
+
         /// A profile switch, a reload and a resume settle the mark from the
         /// section they bring in: one with a layout that loads is the
         /// section's again; one without a layout keeps the layout playing,

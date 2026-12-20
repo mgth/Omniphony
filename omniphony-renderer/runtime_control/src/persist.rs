@@ -464,14 +464,17 @@ pub fn store_live_into_render(
     // load (`SubstituteLayout`): the configured one is written, as the
     // runtime found it, never the stand-in. The room above is written in
     // metres against the layout in use, as it plays, where the section
-    // stores a scale (the stand-in was fitted to it); a section that stores
-    // none keeps none, or the stand-in's radius would become the scale the
-    // configured layout is fitted to once it loads: its room goes in ratios
-    // alone, and that layout plays at its own radius, as it did.
+    // stores a scale (the stand-in was fitted to it) or the user resized the
+    // room meanwhile (that size is theirs: the configured layout is fitted
+    // to it once it loads); a section that stores none keeps none otherwise,
+    // or the stand-in's radius would become the scale the configured layout
+    // is fitted to: its room goes in ratios alone, and that layout plays at
+    // its own radius, as it did.
     if let Some(configured) = control.layout_substitute() {
+        let resized = control.stand_in_room_resized();
         render.speaker_layout = configured.link;
         render.current_layout = None;
-        if unscaled {
+        if unscaled && !resized {
             let live = control.live.read();
             renderer::config_fields::room::store_unscaled(
                 render,

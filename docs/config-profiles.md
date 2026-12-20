@@ -163,7 +163,10 @@ written. Where the section stores a room scale, the stand-in plays at it, the
 room goes in metres, and the linked layout is fitted to it when it loads
 (step 4 above), so a room resized on the stand-in carries over. A section
 that stores no scale keeps none: its room goes in ratio keys alone, and the
-linked layout plays at its own radius, not the stand-in's.
+linked layout plays at its own radius, not the stand-in's. A room the user
+resized while the stand-in played is theirs, though the stand-in is not: it
+goes in metres, and the linked layout is fitted to it once it loads. The
+Studio's room form, which edits the room in metres, resizes it this way.
 
 It ends when a configured layout loads (a switch to a profile with a layout of
 its own, the next start) or when the user makes the layout shown theirs:

@@ -1891,6 +1891,57 @@ mod stand_in_layout {
         assert!(control.layout_substitute().is_some(), "unchanged: no edit");
     }
 
+    /// mgth/Omniphony#1088, review round 3: an output without a live entry
+    /// (a speaker added, or kept over a layout that did not load) plays its
+    /// layout's gain and delay, and is compared with them: those values
+    /// sent back are no edit, another gain is one.
+    #[test]
+    fn a_calibration_is_compared_with_what_the_output_plays() {
+        for (tag, gain_db, delay_ms, adopts) in [
+            ("same", -6.0_f32, 2.0_f32, false),
+            ("gain", 0.0, 2.0, true),
+            ("delay", -6.0, 0.0, true),
+        ] {
+            let mut layout = renderer::speaker_layout::SpeakerLayout::preset("7.1.4").unwrap();
+            layout.speakers[0].gain_db = -6.0;
+            layout.speakers[0].delay_ms = 2.0;
+            let control = renderer::spatial_renderer::SpatialRenderer::new(
+                renderer::test_support::small_grid_spec(layout),
+            )
+            .unwrap()
+            .renderer_control();
+            control.set_layout_substitute(Some(SubstituteLayout {
+                link: Some("room.yaml".into()),
+                reason: "did not load".into(),
+            }));
+            control.live.write().speakers.remove(&0);
+            let mut service = Service::new(control.clone(), 42, None);
+            let (owner, _client) = peer();
+            let before = service.snapshot();
+            assert_eq!(
+                (before.outputs[0].gain_db, before.outputs[0].delay_ms),
+                (-6.0, 2.0),
+                "{tag}: the layout's values shown"
+            );
+            let reply = command(
+                &mut service,
+                &owner,
+                1,
+                Command::SetOutputs {
+                    expected_revision: before.revision.clone(),
+                    settings: vec![OutputSetting {
+                        output_id: before.outputs[0].id.clone(),
+                        gain_db,
+                        delay_ms,
+                    }],
+                },
+                Instant::now(),
+            );
+            assert!(matches!(reply, Reply::Snapshot { .. }), "{tag}: {reply:?}");
+            assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+        }
+    }
+
     #[test]
     fn applied_filters_make_the_layout_the_users() {
         let control = standing_in();

@@ -1262,17 +1262,23 @@ pub fn speaker_live_from_layout(
     let mut speakers = std::collections::HashMap::new();
     for (idx, spk) in layout.speakers.iter().enumerate() {
         if spk.delay_ms != 0.0 || spk.gain_db != 0.0 {
-            speakers.insert(
-                idx,
-                SpeakerLiveParams {
-                    delay_ms: spk.delay_ms.max(0.0),
-                    gain: speaker_gain_linear(spk.gain_db),
-                    ..Default::default()
-                },
-            );
+            speakers.insert(idx, speaker_live_seed(spk));
         }
     }
     speakers
+}
+
+/// The live params a layout's speaker seeds: its delay and output gain,
+/// unmuted. What the snapshot shows for a speaker without a live entry of
+/// its own, and what a Save writes for it; a live entry made for it starts
+/// from these, so that setting one of its params neither resets the others
+/// nor is compared with defaults the snapshot never showed.
+pub fn speaker_live_seed(speaker: &crate::speaker_layout::Speaker) -> SpeakerLiveParams {
+    SpeakerLiveParams {
+        delay_ms: speaker.delay_ms.max(0.0),
+        gain: speaker_gain_linear(speaker.gain_db),
+        ..Default::default()
+    }
 }
 
 /// Quietest output gain a layout stores, in dB: a speaker turned fully down
@@ -2342,6 +2348,9 @@ pub struct RendererControl {
     /// Set while the layout in use stands in for the configured one, which
     /// did not load ([`SubstituteLayout`]).
     layout_substitute: Mutex<Option<SubstituteLayout>>,
+    /// Set when the room was resized while the layout in use stood in for
+    /// the configured one ([`Self::note_room_resized`]).
+    stand_in_room_resized: AtomicBool,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2488,6 +2497,7 @@ impl RendererControl {
             profiles_info: Mutex::new(None),
             host_layout_unavailable: Mutex::new(None),
             layout_substitute: Mutex::new(None),
+            stand_in_room_resized: AtomicBool::new(false),
             grid: Default::default(),
         })
     }
@@ -2845,6 +2855,25 @@ impl RendererControl {
     /// loaded (a reload, a profile switch).
     pub fn set_layout_substitute(&self, substitute: Option<SubstituteLayout>) {
         *self.layout_substitute.lock() = substitute;
+        self.stand_in_room_resized.store(false, Ordering::Release);
+    }
+
+    /// The user resized the room (the layout radius): while a stand-in
+    /// plays, that size is theirs to keep although the stand-in is not
+    /// ([`Self::stand_in_room_resized`]).
+    pub fn note_room_resized(&self) {
+        if self.layout_substitute.lock().is_some() {
+            self.stand_in_room_resized.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether the user resized the room while the layout in use stands in
+    /// for the configured one: a save then writes the room at the size they
+    /// gave it, which the configured layout is fitted to once it loads,
+    /// rather than leaving a section without a room scale without one.
+    pub fn stand_in_room_resized(&self) -> bool {
+        self.layout_substitute.lock().is_some()
+            && self.stand_in_room_resized.load(Ordering::Acquire)
     }
 
     /// The configured layout the one in use stands in for, if it is a

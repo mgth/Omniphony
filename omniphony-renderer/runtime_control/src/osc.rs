@@ -1017,8 +1017,8 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         if let Some(radius_m) = patch.radius_m {
             let radius_m = radius_m.max(0.01);
             // The room's size, not the speakers: no edit of a stand-in
-            // layout's own (see below).
-            let _ = ctx.renderer.with_editable_layout(|layout| {
+            // layout's own (see below), but a size the user gave the room.
+            let resized = ctx.renderer.with_editable_layout(|layout| {
                 if (layout.radius_m - radius_m).abs() > f32::EPSILON {
                     layout.radius_m = radius_m;
                     true
@@ -1026,23 +1026,23 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
                     false
                 }
             });
+            if resized {
+                ctx.renderer.note_room_resized();
+            }
         }
 
         if let Some(add_speaker) = patch.add_speaker {
             let idx = ctx.renderer.editable_layout().speakers.len();
             let speaker = build_layout_speaker_from_patch(add_speaker, format!("spk-{idx}"));
-            let delay_ms = speaker.delay_ms;
+            // Seeded as a layout's speaker is (`speaker_live_from_layout`):
+            // its delay and gain are what it plays from the start.
+            let seeded = (speaker.delay_ms != 0.0 || speaker.gain_db != 0.0)
+                .then(|| renderer::live_params::speaker_live_seed(&speaker));
             ctx.renderer.with_editable_layout(|layout| {
                 layout.speakers.push(speaker);
             });
-            if delay_ms > 0.0 {
-                ctx.renderer
-                    .live
-                    .write()
-                    .speakers
-                    .entry(idx)
-                    .or_default()
-                    .delay_ms = delay_ms;
+            if let Some(seeded) = seeded {
+                ctx.renderer.live.write().speakers.insert(idx, seeded);
                 ctx.renderer.mark_speaker_params_dirty();
             }
             sync_output_filters(ctx);
@@ -1182,17 +1182,21 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     // one, else its layout's. The two can differ, as after a
                     // reload whose layout did not load, which keeps the live
                     // delays over the layout standing in.
-                    let layout_delay = ctx.renderer.with_editable_layout(|layout| {
+                    let seed = ctx.renderer.with_editable_layout(|layout| {
                         let speaker = layout.speakers.get_mut(speaker_patch.id)?;
-                        let before = speaker.delay_ms;
+                        let seed = renderer::live_params::speaker_live_seed(speaker);
                         speaker.delay_ms = delay_ms;
-                        Some(before)
+                        Some(seed)
                     });
                     let previous = {
                         let mut live = ctx.renderer.live.write();
-                        let entry = live.speakers.get(&speaker_patch.id).map(|p| p.delay_ms);
-                        live.speakers.entry(speaker_patch.id).or_default().delay_ms = delay_ms;
-                        entry.or(layout_delay)
+                        let params = live
+                            .speakers
+                            .entry(speaker_patch.id)
+                            .or_insert_with(|| seed.clone().unwrap_or_default());
+                        let previous = seed.is_some().then_some(params.delay_ms);
+                        params.delay_ms = delay_ms;
+                        previous
                     };
                     adopted |= previous.is_some_and(|previous| previous.max(0.0) != delay_ms);
                     ctx.renderer.mark_speaker_params_dirty();
@@ -1231,12 +1235,20 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                 // A mute is a listening gesture, not a setting: it is
                 // published, never saved (docs/persistence-policy.md).
                 if let Some(muted) = speaker_patch.muted {
+                    // A live entry made for the mute keeps the gain and
+                    // delay the speaker plays.
+                    let seed = ctx.renderer.with_editable_layout(|layout| {
+                        layout
+                            .speakers
+                            .get(speaker_patch.id)
+                            .map(renderer::live_params::speaker_live_seed)
+                    });
                     ctx.renderer
                         .live
                         .write()
                         .speakers
                         .entry(speaker_patch.id)
-                        .or_default()
+                        .or_insert_with(|| seed.unwrap_or_default())
                         .muted = muted;
                     ctx.renderer.mark_speaker_params_dirty();
                     effects.publish_only = true;
@@ -1741,8 +1753,16 @@ fn render_evaluation_mode_from_file(
 fn layout_radius_m(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     if let Some(v) = parse_f32_arg(msg.args.first()).map(|f| f.max(0.01)) {
-        ctx.renderer
-            .with_editable_layout(|layout| layout.radius_m = v);
+        let resized = ctx.renderer.with_editable_layout(|layout| {
+            let resized = layout.radius_m != v;
+            layout.radius_m = v;
+            resized
+        });
+        // The room's size: no edit of a stand-in layout's own, but a size
+        // the user gave the room (`config_layout`).
+        if resized {
+            ctx.renderer.note_room_resized();
+        }
         effects.mark_dirty = true;
         effects.log_message = Some(format!("OSC: layout radius_m → {}", v));
     }
