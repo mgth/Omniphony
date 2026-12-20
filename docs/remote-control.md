@@ -222,7 +222,8 @@ then. Revoking a client ends its relayed sessions too: the relay tells the
 engine on the port before the revocation is answered, and that engine drops
 what they sent and it has not handled yet, however busy it is; so does a
 relayed session that ended in the last 15 seconds, while the same engine
-holds the port. Re-pairing a name ends its sessions the same way, even
+holds the port (the last 16 of each client: a client that reconnects
+faster than that keeps only its latest 16 covered). Re-pairing a name ends its sessions the same way, even
 when the new client leaves before it is admitted. The relay
 answers what it refuses in the order the client sent it, after the engine's
 answers to what came before, as the engine would, and drops unanswered what
@@ -241,9 +242,14 @@ while a player plays. If the standby has gone meanwhile, the player's
 engine says so; its remote clients went with it, and the engines the player
 starts from then on decide afresh. A resume that finds the port still held
 (one sent early, or by another program) leaves the standby standing by,
-relaying, on the same resume port. A player whose engine predates contract
-revision 16 does not know the relay: it opens a listener of its own, which
-finds the authenticated port held, so remote control is off while it plays.
+relaying, on the same resume port, and the sessions relayed to the player
+go on. A player whose engine predates contract revision 16 does not read
+the relay port in the yield reply: it opens a listener of its own, which
+finds the authenticated port held, so pairing and revoking from its control
+port are off while it plays. From revision 15 on, it still takes the
+relayed sessions, so clients paired already keep control of it; an engine
+older than revision 15 does not, and remote control is off while it
+plays.
 
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
 revoking one also ends the connections it has open, and withdraws a code

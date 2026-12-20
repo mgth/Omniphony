@@ -118,7 +118,10 @@ pub(crate) fn forward_pairing(msg: &OscMessage, standby: u16) -> Result<Vec<u8>,
         match socket.recv(&mut buf) {
             Ok(len) => {
                 let reply = &buf[..len];
-                if let Ok((_, OscPacket::Message(answer))) = rosc::decoder::decode_udp(reply)
+                // Through the nesting guard, as every datagram from outside:
+                // whoever holds the standby's port once it stopped is
+                // answering here.
+                if let Ok((_, OscPacket::Message(answer))) = super::decode::decode_datagram(reply)
                     && answer.addr == osc_contract::PAIR_REPLY
                 {
                     return Ok(reply.to_vec());
@@ -169,6 +172,10 @@ mod tests {
     /// The forwarding slots are bounded, and given back.
     #[test]
     fn forwarding_slots_are_bounded() {
+        // The forwarding tests elsewhere take slots too.
+        let _serial = super::super::test_support::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let slots: Vec<_> = std::iter::from_fn(ForwardSlot::take).take(64).collect();
         assert!(slots.len() <= MAX_FORWARDS);
         drop(slots);
@@ -193,6 +200,37 @@ mod tests {
             started.elapsed()
         );
         assert!(error.contains("standing by"), "{error}");
+    }
+
+    /// Whatever answers on the standby's port answers through the nesting
+    /// guard: a reply nested deep enough to overflow the decoder's stack
+    /// (3,000 bundles, one datagram) is passed over, not decoded,
+    /// and the pairing reply after it is taken.
+    #[test]
+    fn a_deeply_nested_reply_is_passed_over_undecoded() {
+        let standby = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = standby.local_addr().unwrap().port();
+        let answering = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let (_, asker) = standby.recv_from(&mut buf).unwrap();
+            let deep = runtime_control::osc_contract::nesting::nested_bundles(3_000);
+            // macOS sends at most 9 KiB from a socket left as it is.
+            crate::osc::transport::ensure_send_buffer(&standby);
+            standby.send_to(&deep, asker).unwrap();
+            let reply = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                addr: osc_contract::PAIR_REPLY.into(),
+                args: vec![rosc::OscType::String("{\"ok\":true}".into())],
+            }))
+            .unwrap();
+            standby.send_to(&reply, asker).unwrap();
+        });
+        let msg = OscMessage {
+            addr: osc_contract::PAIR_LIST.into(),
+            args: vec![],
+        };
+        let reply = forward_pairing(&msg, port).unwrap();
+        assert!(reply.len() < 1024, "the pairing reply, not the nested one");
+        answering.join().unwrap();
     }
 
     /// Only the standby's own answer, and only a pairing reply, is taken.

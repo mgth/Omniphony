@@ -565,6 +565,11 @@ pub(crate) struct PairingDesk {
     /// Relayed sessions that ended lately: revoking their client still
     /// tells the engine they were relayed to ([`EndedRelay`]).
     ended_relays: EndedRelays,
+    /// Held through a whole [`PairingDesk::sweep`], until every connection
+    /// it took is revoked and every engine it took a session for is told: a
+    /// sweep that finds nothing left to take returns only once whichever
+    /// took it is done.
+    sweeping: Arc<std::sync::Mutex<()>>,
 }
 
 type Sessions = Arc<std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>>;
@@ -602,19 +607,6 @@ const ENDED_RELAY_KEPT: Duration = Duration::from_secs(15);
 /// never another client's.
 const ENDED_RELAYS_PER_NAME: usize = 16;
 
-/// End every open connection whose credential its client no longer holds
-/// (revoked, or paired again under its name), and tell the engine of every
-/// relayed session of it that ended lately. The session list is locked
-/// before the registry, here and wherever a connection joins it, so a
-/// connection is either in the list when a change sweeps it, or checked
-/// against the changed registry when it joins. The open sessions are read
-/// before the ended ones: a relayed session is recorded as ended before it
-/// leaves the open list, so it is seen in one or the other (or both: a
-/// second word is harmless).
-/// The connections are revoked once the session list is free again:
-/// revoking a relayed session tells the engine it is relayed to first,
-/// which may take a few seconds ([`super::relay::ENGINE_PATIENCE`]), and is
-/// done before the caller's answer goes out.
 #[cfg(test)]
 impl PairingDesk {
     /// The sessions open now.
@@ -632,67 +624,80 @@ impl PairingDesk {
     }
 }
 
-/// A [`sweep`] run when dropped: once a re-paired client has its answer
-/// (revoking a relayed session waits for the engine it is relayed to), or
-/// on any way out of its admission that fails.
-struct SweepOnDrop<'a> {
-    sessions: &'a std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
-    ended_relays: &'a std::sync::Mutex<Vec<EndedRelay>>,
-    auth: &'a RemoteAuth,
-}
+/// A [`PairingDesk::sweep`] run when dropped: once a re-paired client has
+/// its answer (revoking a relayed session waits for the engine it is
+/// relayed to), or on any way out of its admission that fails.
+struct SweepOnDrop<'a>(&'a PairingDesk);
 
 impl Drop for SweepOnDrop<'_> {
     fn drop(&mut self) {
-        sweep(self.sessions, self.ended_relays, self.auth);
+        self.0.sweep();
     }
 }
 
-fn sweep(
-    sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
-    ended_relays: &std::sync::Mutex<Vec<EndedRelay>>,
-    auth: &RemoteAuth,
-) {
-    let mut ended = Vec::new();
-    sessions
-        .lock()
-        .unwrap()
-        .retain(|(credential, peer)| match peer.upgrade() {
-            Some(peer) if !auth.is_current(credential) => {
-                log::info!(
-                    "remote control: a connection of '{}' ended, its pairing changed",
-                    credential.name
-                );
-                ended.push(peer);
+impl PairingDesk {
+    /// End every open connection whose credential its client no longer holds
+    /// (revoked, or paired again under its name), and tell the engine of every
+    /// relayed session of it that ended lately. The session list is locked
+    /// before the registry, here and wherever a connection joins it, so a
+    /// connection is either in the list when a change sweeps it, or checked
+    /// against the changed registry when it joins. The open sessions are read
+    /// before the ended ones: a relayed session is recorded as ended before it
+    /// leaves the open list, so it is seen in one or the other (or both: a
+    /// second word is harmless).
+    /// The connections are revoked once the session list is free again:
+    /// revoking a relayed session tells the engine it is relayed to first,
+    /// which may take a few seconds ([`super::relay::ENGINE_PATIENCE`]), and is
+    /// done before the caller's answer goes out.
+    /// Sweeps run one at a time, each to its end (`sweeping`): one that
+    /// finds a connection or a session already taken waits for the sweep
+    /// that took it, so a revocation is never answered before what it
+    /// ends is ended.
+    fn sweep(&self) {
+        let _one_at_a_time = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
+        let auth = &*self.auth;
+        let mut ended = Vec::new();
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|(credential, peer)| match peer.upgrade() {
+                Some(peer) if !auth.is_current(credential) => {
+                    log::info!(
+                        "remote control: a connection of '{}' ended, its pairing changed",
+                        credential.name
+                    );
+                    ended.push(peer);
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            });
+        let now = std::time::Instant::now();
+        let mut words = Vec::new();
+        self.ended_relays.lock().unwrap().retain(|e| {
+            if e.until <= now {
                 false
+            } else if !auth.is_current(&e.credential) {
+                words.push((e.target, e.session, e.instance));
+                false
+            } else {
+                true
             }
-            Some(_) => true,
-            None => false,
         });
-    let now = std::time::Instant::now();
-    let mut words = Vec::new();
-    ended_relays.lock().unwrap().retain(|e| {
-        if e.until <= now {
-            false
-        } else if !auth.is_current(&e.credential) {
-            words.push((e.target, e.session, e.instance));
-            false
-        } else {
-            true
-        }
-    });
-    // One thread each: several relayed sessions are told in parallel, not
-    // one after another. A thread that cannot be started revokes inline.
-    std::thread::scope(|scope| {
-        for peer in &ended {
-            on_its_own_thread(scope, Box::new(move || peer.revoke()));
-        }
-        for &(target, session, instance) in &words {
-            on_its_own_thread(
-                scope,
-                Box::new(move || relay::revoke_on_engine(target, session, instance)),
-            );
-        }
-    });
+        // One thread each: several relayed sessions are told in parallel, not
+        // one after another. A thread that cannot be started revokes inline.
+        std::thread::scope(|scope| {
+            for peer in &ended {
+                on_its_own_thread(scope, Box::new(move || peer.revoke()));
+            }
+            for &(target, session, instance) in &words {
+                on_its_own_thread(
+                    scope,
+                    Box::new(move || relay::revoke_on_engine(target, session, instance)),
+                );
+            }
+        });
+    }
 }
 
 /// Run `job` on a thread of `scope`, or here when none can be started.
@@ -724,7 +729,7 @@ impl PairingDesk {
     /// written) changes nothing and can be tried again.
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
         let known = self.auth.revoke(name)?;
-        sweep(&self.sessions, &self.ended_relays, &self.auth);
+        self.sweep();
         Ok(known)
     }
 }
@@ -761,6 +766,7 @@ impl RemoteListener {
                     port,
                     sessions: Sessions::default(),
                     ended_relays: EndedRelays::default(),
+                    sweeping: Arc::default(),
                 },
             })
         })();
@@ -905,8 +911,15 @@ impl RemoteFront {
     /// The engine stands by and another holds the control port, reached at
     /// `engine` on loopback: the clients admitted from now on are relayed
     /// to it. Kept until [`Self::serve_locally`] or [`Self::stop_and_join`].
+    /// Standing by again for the same address (a resume that found the
+    /// port still held) changes nothing: the port did not change hands, so
+    /// the sessions relayed to it go on and the ended ones are still kept.
     pub(crate) fn stand_by(&self, engine: SocketAddrV4) {
         self.standing_by.store(true, Ordering::SeqCst);
+        if matches!(self.route.lock().unwrap().0, Route::Relay(current) if current == engine) {
+            log::debug!("remote control: still standing by for the engine at {engine}");
+            return;
+        }
         log::info!("remote control: standing by; clients are relayed to the engine at {engine}");
         self.set_route(Route::Relay(engine));
     }
@@ -1019,14 +1032,7 @@ fn accept_remote(listener: TcpListener, front: &Arc<RemoteFront>) {
                     std::thread::Builder::new()
                         .name("osc-tls-rx".into())
                         .spawn(move || {
-                            let admitted = admit(
-                                &stream,
-                                addr,
-                                &front.tls,
-                                &front.desk.auth,
-                                &front.desk.sessions,
-                                &front.desk.ended_relays,
-                            );
+                            let admitted = admit(&stream, addr, &front.tls, &front.desk);
                             pending_in.fetch_sub(1, Ordering::SeqCst);
                             match admitted {
                                 Ok((reader, writer, role, credential)) => serve_remote(
@@ -1073,9 +1079,7 @@ fn admit(
     stream: &TcpStream,
     addr: SocketAddr,
     tls: &Arc<rustls::ServerConfig>,
-    auth: &RemoteAuth,
-    sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
-    ended_relays: &std::sync::Mutex<Vec<EndedRelay>>,
+    desk: &PairingDesk,
 ) -> Result<(tls::TlsReader, tls::TlsWriter, Role, Credential), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -1092,6 +1096,7 @@ fn admit(
         Some(OscType::String(secret)) => secret.as_str(),
         _ => "",
     };
+    let auth = &*desk.auth;
     let mut repaired = false;
     let admitted = match message.addr.as_str() {
         osc_contract::AUTH => auth.authenticate_credential(secret, addr.ip()),
@@ -1119,11 +1124,8 @@ fn admit(
     };
     // The name's earlier client is gone: its connections end however this
     // admission ends (below, or on the way out if this one fails).
-    let _sweep = repaired.then_some(SweepOnDrop {
-        sessions,
-        ended_relays,
-        auth,
-    });
+    // Built only then: a guard dropped at once would sweep on every login.
+    let _sweep = repaired.then(|| SweepOnDrop(desk));
     match admitted {
         Ok((role, credential)) => {
             write_packet(
