@@ -200,6 +200,32 @@ struct OutputWatch {
     seen_absent: bool,
     /// That retry was set up.
     retry_armed: bool,
+    /// Where an open would play at the last poll
+    /// (`controls::output_device_for`), once polled.
+    last_device: Option<Option<String>>,
+}
+
+impl OutputWatch {
+    /// Take in where an open would play now (`device`: the device's name,
+    /// `None` when there is none), and say whether there is a device. A
+    /// device other than at the last poll (the default endpoint changed
+    /// while none is named) counts as the old one gone and this one come:
+    /// it reopens the output even though the list never emptied, as a
+    /// default switched to an endpoint the output cannot open and back
+    /// would otherwise leave it silent.
+    fn observe(&mut self, device: Option<String>) -> bool {
+        let present = device.is_some();
+        if !present
+            || self
+                .last_device
+                .as_ref()
+                .is_some_and(|last| *last != device)
+        {
+            self.seen_absent = true;
+        }
+        self.last_device = Some(device);
+        present
+    }
 }
 
 /// What an epoch plays.
@@ -1140,6 +1166,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 next_poll: now,
                 seen_absent: false,
                 retry_armed: false,
+                last_device: None,
             });
             if reopen_failed && !watch.retry_armed {
                 watch.retry_armed = true;
@@ -1149,7 +1176,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             if now >= watch.next_poll {
                 watch.next_poll = now + OUTPUT_POLL;
                 let target = settings.output_target.as_deref();
-                let present = controls::output_device_present(target);
+                let present = watch.observe(controls::output_device_for(target));
                 if let Some(ep) = epoch.as_mut().filter(|ep| ep.holds_for_retry()) {
                     // What a paced source rendered waited for this retry:
                     // it plays on the device if it opens.
@@ -1164,14 +1191,11 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                         }
                     } else {
                         engine.recycle(ep.release_held());
-                        watch.seen_absent = true;
                     }
-                } else if !present {
-                    watch.seen_absent = true;
-                } else if watch.seen_absent {
+                } else if present && watch.seen_absent {
                     log::info!(
-                        "sync host: {} is there again, output reopened",
-                        target.unwrap_or("an output device")
+                        "sync host: {} is there, output reopened",
+                        target.unwrap_or("the default output device")
                     );
                     output_watch = None;
                     if let Some(mut ep) = epoch.take() {
@@ -3497,6 +3521,45 @@ mod tests {
         let mut decoded = Epoch::new(EpochKind::Stream, None);
         decoded.drop_unplayed(1024);
         assert_eq!(decoded.tap.offset(), 0.0);
+    }
+
+    fn watch() -> OutputWatch {
+        OutputWatch {
+            next_poll: Instant::now(),
+            seen_absent: false,
+            retry_armed: false,
+            last_device: None,
+        }
+    }
+
+    /// A named device that stays listed does not reopen the output; gone
+    /// and back, it does.
+    #[test]
+    fn a_named_device_reopens_the_output_once_seen_gone_and_back() {
+        let mut watch = watch();
+        let dac = || Some("dac".to_owned());
+        assert!(watch.observe(dac()));
+        assert!(watch.observe(dac()));
+        assert!(!watch.seen_absent, "there all along: it failed otherwise");
+        assert!(!watch.observe(None));
+        assert!(watch.observe(dac()));
+        assert!(watch.seen_absent);
+    }
+
+    /// With no device named, the default switched from an endpoint the
+    /// output can open to one it cannot (stereo for six channels), then
+    /// back, while both stay listed: the switch back reopens the output
+    /// (#1080, the remaining variant of the WASAPI recovery finding).
+    #[test]
+    fn a_default_endpoint_switched_back_reopens_the_output() {
+        let mut watch = watch();
+        // Lost on the stereo default: the reopen and its retry failed there.
+        assert!(watch.observe(Some("Speakers (stereo)".to_owned())));
+        assert!(watch.observe(Some("Speakers (stereo)".to_owned())));
+        assert!(!watch.seen_absent, "the same default: nothing to retry");
+        // The default goes back to the eight-channel endpoint.
+        assert!(watch.observe(Some("Speakers (7.1)".to_owned())));
+        assert!(watch.seen_absent, "another default reopens the output");
     }
 
     /// A source clock asked for where the input has only one changes

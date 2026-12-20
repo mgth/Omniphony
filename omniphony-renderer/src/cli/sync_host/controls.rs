@@ -104,14 +104,14 @@ fn output_devices() -> Vec<OutputDeviceOption> {
         .collect()
 }
 
-/// Whether an output opened for `target` would find its device, on the host
-/// the open would choose for it. (A unit test never asks the machine's audio
-/// system: nothing is there.)
-pub fn output_device_present(target: Option<&str>) -> bool {
+/// The device an output opened for `target` would play on, by name, on the
+/// host the open would choose for it; with none named, the default device.
+/// (A unit test never asks the machine's audio system: nothing is there.)
+pub fn output_device_for(target: Option<&str>) -> Option<String> {
     if cfg!(test) {
-        return false;
+        return None;
     }
-    audio_output::sync_output::output_device_present(target)
+    audio_output::sync_output::output_device_for(target)
 }
 
 impl Controls {
