@@ -2,7 +2,7 @@
 
 How `orender render` holds its output at a latency target. This is the
 summary of what runs; the design, its measurements and the slices it was
-built in are in [resampling-rework-plan.md](resampling-rework-plan.md).
+built in are in [resampling-rework-plan.md](archive/resampling-rework-plan.md).
 
 ## The contract
 
@@ -12,7 +12,8 @@ the same number for every source and every backend, and it includes the
 decoder's look-ahead and the render's own delay.
 
 A stream that cannot be played at the target (its decoder holds more audio
-than the target leaves room for) is played at the latency it needs instead:
+than the target leaves room for, or its arrivals jitter by more than the
+target allows) is played at the latency it needs instead:
 `/state/audio` says so (`latencyTargetHeldMs`), the Studio shows it under the
 target, and the configured value is left alone.
 
@@ -87,6 +88,34 @@ for its exact length, an overlap is trimmed, and what a decoder loses or makes
 up is found by an audit of what went in against what came out. The counts are
 published with the diagnostic metrics (`frames_lost`, `frames_filled`,
 `realigns`, `underruns`).
+
+## What it is held to
+
+The simulator's tests (`audio_sync/src/sim.rs`) run the loop against
+modelled sources and devices (bursty decoders, a writer paced like mpv,
+clock drift, pauses, frame losses) and hold it to the limits below. The
+latency and ratio limits are measured on settled samples only: callbacks
+after the scenario's warm-up (30 s by default, 120 s or more in some
+scenarios), outside each pause or loss and the settling time after it (30 s
+by default), outside the loop's starting and realigning phases, and playing
+no silence. Startup and recovery can exceed them. The lowest latency the
+pipeline sustains, which the target is compared with, is the highest floor
+the loop measured after the warm-up; the target's final value, the time of
+its last raise, the first sample and the realign and underrun counts are
+taken over the whole run.
+
+- a latency that varies less than 0.5 ms about its median at the 99th
+  percentile (1 ms for a `follow` source), and, where a scenario checks it,
+  the median at the target plus the delay the device does not report;
+- a ratio whose error against the true ratio of the clocks stays under 5 ppm
+  peak to peak per 10 s window on steady clocks (30 ppm for a `follow`
+  source, 15 ppm through an excursion of the graph's clock);
+- a first sample within a second of the start;
+- no more realigns than a scenario allows, none on steady clocks, and an
+  underrun only ever ending in a realign;
+- a target the pipeline sustains left as it is, and one it cannot sustain
+  raised: where a scenario checks it, to just above the lowest it can,
+  within 3 s of the start.
 
 ## Settings
 

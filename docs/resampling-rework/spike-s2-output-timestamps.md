@@ -1,6 +1,6 @@
 # Spike S2 — Output timestamps per backend
 
-Phase-0 spike of [the resampling rework plan](../resampling-rework-plan.md)
+Phase-0 spike of [the resampling rework plan](../archive/resampling-rework-plan.md)
 (§2.2 "Device delay", §2.3 "Feed-forward `r_ff`", §4 Phase 0 S2).
 
 The question: at each output callback the servo needs

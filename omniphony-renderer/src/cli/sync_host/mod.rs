@@ -1,5 +1,5 @@
 //! The render host: what `orender render` runs
-//! (`docs/resampling-rework-plan.md`).
+//! (`docs/latency-regulation.md`).
 //!
 //! ```text
 //! capture (pipe reader, PipeWire sink, file) ─► engine thread: IEC 61937 deframe
@@ -24,8 +24,8 @@
 //!
 //! With the OSC server on (`--osc`, or the config's `render.osc`), the host
 //! publishes the latency it holds, the latency it measures and the servo's
-//! quantities ([`telemetry`], plan §16), and takes its settings from its
-//! clients ([`controls`]).
+//! quantities ([`telemetry`], `docs/archive/resampling-rework-plan.md` §16),
+//! and takes its settings from its clients ([`controls`]).
 //!
 //! The output is PipeWire's on Linux and cpal's (ASIO or WASAPI, CoreAudio)
 //! on Windows and macOS, or a file; the input is a pipe (a FIFO, a named pipe
