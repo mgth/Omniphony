@@ -533,6 +533,54 @@ mod registry {
         }
     }
 
+    /// The registry rows folded into `declared_options!` at a nested path
+    /// (`@nested`): each fold adds its keys here.
+    const FOLDED_NESTED: &[&str] = &[
+        "reverb_enabled",
+        "reverb_level",
+        "reverb_rt60_s",
+        "reverb_predelay_ms",
+        "reverb_size",
+        "reverb_rt60_low_ratio",
+        "reverb_rt60_high_ratio",
+    ];
+
+    /// Each folded row alone, through the file: its sample, saved to a
+    /// config file and read back, seeds a fresh renderer to the same value.
+    /// One row at a time, so that no other row's value stands in for a lost
+    /// one. (Not every row can be checked alone: the evaluation grid's are
+    /// saved only while the grid is pinned.)
+    #[test]
+    fn each_folded_option_round_trips_through_the_saved_file() {
+        let base = temp_path("each-base-missing");
+        for key in FOLDED_NESTED {
+            let spec = options::LIVE_OPTIONS
+                .iter()
+                .find(|spec| spec.key == *key)
+                .unwrap_or_else(|| panic!("`{key}` is a registry row"));
+            let control = fixture_control();
+            let raw = sample_for(spec);
+            assert!(
+                (spec.set)(&mut control.live.write(), &raw, &env(&control)).is_some(),
+                "{}: sample value rejected",
+                spec.key
+            );
+            let out = temp_path(&format!("each-{}", spec.key));
+            save_live_config_to_path(&control, None, &base, &out).expect("save");
+            let config = Config::load_or_default(&out);
+            let _ = std::fs::remove_file(&out);
+            let render = config.render.unwrap_or_default();
+            let fresh = fixture_control();
+            options::seed_live_from_config(&mut fresh.live.write(), &render, &env(&fresh));
+            assert_eq!(
+                (spec.get_json)(&fresh.live.read()),
+                (spec.get_json)(&control.live.read()),
+                "{}: value lost through the saved file",
+                spec.key
+            );
+        }
+    }
+
     /// Every option: a real change lights the Save button, the same value
     /// again does not (docs/persistence-policy.md) — Studio re-sends values
     /// on reconnect, and a keepalive that dirtied the config once kept the
