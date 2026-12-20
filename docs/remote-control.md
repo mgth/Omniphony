@@ -260,9 +260,15 @@ go on. A player whose engine predates contract revision 16 does not read
 the relay port in the yield reply: it opens a listener of its own, which
 finds the authenticated port held, so pairing and revoking from its control
 port are off while it plays. From revision 15 on, it still takes the
-relayed sessions, so clients paired already keep control of it; an engine
-older than revision 15 does not, and remote control is off while it
-plays.
+relayed sessions, so clients paired already keep control of it, unless
+its `osc_bind` is a loopback address other than `127.0.0.1` while the
+standby's listens on every address; an engine older than revision 15 does
+not, and remote control is off while it plays. The two engines' `osc_bind`
+may differ (the service has a configuration of its own): a standby bound
+to every address relays to the loopback address the player's engine asked
+it from, which is the one that engine listens on. This is tested on Linux.
+Whether Windows refuses a player's loopback address beside a service bound
+to every address, which is what makes the player ask, is not yet checked.
 
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
 revoking one also ends the connections it has open, and withdraws a code

@@ -794,7 +794,7 @@ pub(crate) fn handle_control_message(
                     // tell the requester (mpv) about it, and enter standby: the
                     // render loop releases the RX port + audio output and idles
                     // until a `resume` arrives on that port (mpv exit).
-                    match crate::osc::prepare_standby_resume_port() {
+                    match crate::osc::prepare_standby_resume_port(src.loopback_v4()) {
                         Some(resume_port) => {
                             // The port this engine's authenticated listener
                             // keeps relaying on, when it has one: the
