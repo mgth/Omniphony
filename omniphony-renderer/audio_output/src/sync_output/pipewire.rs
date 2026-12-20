@@ -28,6 +28,7 @@ use pipewire as pw;
 
 use super::core::{DeviceTiming, OutputCore};
 use crate::pipewire::{channel_position_id, output_target_properties, to_pipewire_position};
+use crate::pipewire_registry::{ThreadLoopConnection, connect_thread_loop};
 
 /// What the stream is opened with.
 #[derive(Debug, Clone)]
@@ -124,16 +125,13 @@ fn run(
     (streaming, refusal): (&Arc<AtomicBool>, &Arc<std::sync::Mutex<Option<String>>>),
     ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
-    pw::init();
     // SAFETY: the thread loop is created, started and stopped on this thread
     // and outlives every object made from it below.
-    let main_loop = unsafe { pw::thread_loop::ThreadLoopRc::new(Some("pw-sync-output"), None) }
-        .map_err(|e| anyhow!("PipeWire thread loop: {e:?}"))?;
-    let context = pw::context::ContextRc::new(&main_loop, None)
-        .map_err(|e| anyhow!("PipeWire context: {e:?}"))?;
-    let pw_core = context
-        .connect_rc(None)
-        .map_err(|e| anyhow!("PipeWire connect: {e:?}"))?;
+    let ThreadLoopConnection {
+        mainloop: main_loop,
+        context: _context,
+        core: pw_core,
+    } = unsafe { connect_thread_loop("pw-sync-output") }?;
 
     let mut props = pw::properties::PropertiesBox::new();
     props.insert("node.name", config.node_name.as_str());
