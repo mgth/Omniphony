@@ -18,6 +18,7 @@ pub mod layout_io;
 pub mod mpv_config;
 pub mod mpv_overlay;
 pub mod orender;
+pub mod pairing_desk;
 pub mod profiles;
 pub mod remote;
 pub mod render;
@@ -151,6 +152,9 @@ pub struct SharedState {
     pub(crate) stats: Arc<crate::osc::OscStats>,
     /// How core work says it has something to show.
     pub(crate) waker: crate::osc::Waker,
+    /// Pairing another machine with the engine on this one: what the engine
+    /// last answered, and the code it gave while it lasts (never saved).
+    pub(crate) pairing_desk: pairing_desk::SharedDesk,
 }
 
 /// The model, readable and nothing more.
@@ -196,6 +200,7 @@ impl SharedState {
             paths,
             stats,
             waker,
+            pairing_desk: Default::default(),
         };
         // Before the listener sends anything: an engine that was paired is
         // never reached in the clear, whatever the registry held.
@@ -383,6 +388,7 @@ pub(crate) mod tests {
             paths: HostPaths::default(),
             stats: crate::osc::OscStats::new(),
             waker,
+            pairing_desk: Default::default(),
         };
         (state, rx)
     }

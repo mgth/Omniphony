@@ -196,6 +196,15 @@ impl Bench {
     /// As [`Bench::new`], with the config directory filled by `prepare`
     /// before the engine opens its listener.
     fn prepared(tag: &str, prepare: impl FnOnce(&std::path::Path)) -> Self {
+        Self::built(tag, true, prepare)
+    }
+
+    /// An engine whose config sets no `render.remote_control_port`.
+    fn without_listener(tag: &str) -> Self {
+        Self::built(tag, false, |_| {})
+    }
+
+    fn built(tag: &str, remote: bool, prepare: impl FnOnce(&std::path::Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("remote-tests-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -203,7 +212,7 @@ impl Bench {
         let control = fixture_control();
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(&control));
-        sender.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        sender.set_remote_control(remote.then(|| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
         sender.set_remote_control_dir(dir.clone());
         // Both transports: the local client connects over the stream one.
         let port = listen_on_both(
@@ -378,6 +387,11 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
 
     let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
     assert_eq!(reply["clients"][0]["name"], "tablet", "{reply}");
+    // A test is never the Windows service.
+    assert_eq!(reply["service"], false, "{reply}");
+    assert_eq!(reply["instance"], bench._sender.instance_epoch, "{reply}");
+    // A paired engine's answers say nothing of a listener that is off.
+    assert!(reply.get("listener").is_none(), "{reply}");
 
     // Revoking the client ends its connections and its token.
     let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet")]);
@@ -389,6 +403,132 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
         late.next().map(|m| m.addr),
         Some(osc_contract::AUTH_REFUSED.to_string())
     );
+    drop(bench);
+}
+
+/// A waiting code is taken back by naming it, and nothing else goes with
+/// it: not a code for the name made since, not a client paired under the
+/// name, and not one that used the code first.
+#[test]
+fn withdrawing_a_code_takes_back_that_code_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("withdraw");
+    let begin = |bench: &mut Bench, name: &str| {
+        let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s(name), s("viewer")]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let port = reply["port"].as_u64().unwrap() as u16;
+        let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
+        (
+            reply["code"].as_str().unwrap().to_string(),
+            port,
+            fingerprint,
+        )
+    };
+    let withdraw = |bench: &mut Bench, name: &str, code: &str| {
+        let reply = bench.ask(osc_contract::PAIR_WITHDRAW, vec![s(name), s(code)]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply
+    };
+    let names = |reply: &serde_json::Value| -> Vec<String> {
+        reply["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|client| client["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A code replaced by a newer one for the name is not waiting; the newer
+    // one is, and nothing else is.
+    let (first, port, fingerprint) = begin(&mut bench, "tablet");
+    let (second, ..) = begin(&mut bench, "tablet");
+    assert_eq!(withdraw(&mut bench, "tablet", &first)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "phone", &second)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "tablet", &second)["withdrawn"], true);
+    let mut late = tls_connect(port, &fingerprint);
+    late.send(osc_contract::PAIR, vec![s(&second)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string()),
+        "a withdrawn code pairs nobody"
+    );
+
+    // A code for a paired name, withdrawn: the client stays, connected.
+    let (mut phone, ..) = bench.pair("phone", "viewer");
+    let (again, ..) = begin(&mut bench, "phone");
+    let reply = withdraw(&mut bench, "phone", &again);
+    assert_eq!(reply["withdrawn"], true, "{reply}");
+    assert_eq!(names(&reply), ["phone"]);
+    assert!(refusals(&mut phone).is_empty(), "the phone is still in");
+
+    // A code used first: it no longer waits, and the client it paired stays.
+    let (used, ..) = begin(&mut bench, "laptop");
+    let mut laptop = tls_connect(port, &fingerprint);
+    laptop.send(osc_contract::PAIR, vec![s(&used)]);
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::PAIR_TOKEN.to_string())
+    );
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_OK.to_string())
+    );
+    let reply = withdraw(&mut bench, "laptop", &used);
+    assert_eq!(reply["withdrawn"], false, "{reply}");
+    assert!(names(&reply).contains(&"laptop".to_string()), "{reply}");
+    assert!(refusals(&mut laptop).is_empty(), "the laptop is still in");
+    drop(bench);
+}
+
+/// A request meant for another engine instance (one that took the control
+/// port after the one a client read) is refused and changes nothing; one
+/// meant for this instance, or naming none, is carried out.
+#[test]
+fn a_request_meant_for_another_instance_changes_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("instance");
+    let instance = bench._sender.instance_epoch;
+    let other = OscType::Int(instance.wrapping_add(1));
+    let (mut tablet, ..) = bench.pair("tablet", "viewer");
+    let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet"), other.clone()]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["instance"], instance, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_BEGIN,
+        vec![s("phone"), s("viewer"), other],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply.get("code").is_none(), "{reply}");
+    assert!(refusals(&mut tablet).is_empty(), "the tablet is still in");
+    // A code says whether it replaces a client paired under its name.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]);
+    assert_eq!(reply["replaces"], true, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_REVOKE,
+        vec![s("tablet"), OscType::Int(instance)],
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        tablet.is_disconnected(),
+        "revoked on the engine it was meant for"
+    );
+
+    // A withdrawal meant for another instance leaves the code waiting.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("phone"), s("viewer")]);
+    assert_eq!(reply["replaces"], false, "{reply}");
+    let code = reply["code"].as_str().unwrap().to_string();
+    let other = OscType::Int(instance.wrapping_add(1));
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other.clone()],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    // The instance is the last argument: an integer before it is not.
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other, OscType::Int(instance)],
+    );
+    assert_eq!(reply["withdrawn"], true, "the code still waited: {reply}");
     drop(bench);
 }
 
@@ -710,6 +850,8 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
     });
     let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
     assert_eq!(reply["ok"], false);
+    // The port is set: a client does not advise setting it.
+    assert_eq!(reply["listener"], "failed", "{reply}");
     let error = reply["error"].as_str().unwrap();
     assert!(
         error.contains("the authenticated listener is off")
@@ -736,6 +878,34 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
             & 0o777,
         0
     );
+    drop(bench);
+}
+
+/// An engine whose config asks for no listener says so in words a client
+/// can act on, and every answer names the engine's instance, refusals
+/// included: a client tells it from an engine that takes the port after it.
+#[test]
+fn a_pairing_request_says_the_listener_is_not_set_and_names_the_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::without_listener("unset");
+    let instance = bench._sender.instance_epoch;
+    for (addr, args) in [
+        (osc_contract::PAIR_LIST, vec![]),
+        (osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]),
+        (osc_contract::PAIR_REVOKE, vec![s("tablet")]),
+    ] {
+        let reply = bench.ask(addr, args);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["listener"], "unconfigured", "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("remote_control_port"),
+            "{reply}"
+        );
+        assert_eq!(reply["instance"], instance, "{reply}");
+    }
     drop(bench);
 }
 
