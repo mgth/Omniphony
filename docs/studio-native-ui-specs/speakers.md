@@ -331,7 +331,7 @@ Value semantics per `speaker_index`:
 
 | target | per cell per band | Ref |
 |---|---|---|
-| ≥ 0 | that speaker's linear VBAP gain in the band-restricted topology (0 if the speaker is not in the band; bands with < 3 speakers get a uniform `1/√n` fill for their speakers) | `band_gaintable.rs:79-84`, `live_params.rs:2198-2240` |
+| ≥ 0 | that speaker's linear gain in the band-restricted topology (0 if the speaker is not in the band; a band of one or two speakers is sampled from its engine too, as it renders) | `band_gaintable.rs:79-84`, `RendererControl::build_band_gaintable_full` in `live_params.rs` |
 | −1 | `√Σᵢ gᵢ²` over all speakers (1.0 = unit energy) | 93-102 |
 | −2 | max over the 6 grid neighbours of the L2 distance between energy-normalised gain vectors; 0 = same configuration, √2 = disjoint sets, ≤ 2; cells with `√Σg² ≤ 1e-6` and pairs touching them contribute 0 | 109-135, 180-228 |
 | −3 | max over the 6 neighbours of the distance (room units, [−1,1]³) the `g²`-weighted speaker-position centroid moves | 141-172 |
