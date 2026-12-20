@@ -213,18 +213,43 @@ pub fn ask(target: SocketAddr, request: &Request) -> Result<Answer, Failure> {
 /// since, or one too old to say its instance (and to refuse a request meant
 /// for another), is asked nothing more ([`Failure::OtherEngine`]).
 pub fn ask_of(target: SocketAddr, instance: i32, request: &Request) -> Result<Answer, Failure> {
-    let (mut stream, mut wire) = connect(target)?;
-    let list = exchange(&mut stream, &mut wire, &Request::List);
-    match self::instance(&list) {
-        Some(answered) if answered == instance => exchange(&mut stream, &mut wire, request),
-        answered => match list {
-            // Not an answer at all: why, rather than another engine.
-            Err(failure @ (Failure::NoAnswer | Failure::Broken(_) | Failure::Malformed)) => {
-                Err(failure)
-            }
-            _ => Err(Failure::OtherEngine(answered)),
-        },
+    match list_then(target, Some(instance), |_| Some(request.clone())) {
+        (_, Some(answer)) => answer,
+        (list, None) => list,
     }
+}
+
+/// The list, then on the same connection the request `then` makes of the
+/// list's answer, if any. With `instance`, the list must be that
+/// instance's, or nothing more is asked and the list's answer is
+/// [`Failure::OtherEngine`]: a connection is to one process, so what is
+/// decided from the list is asked of the engine that gave it.
+pub fn list_then(
+    target: SocketAddr,
+    instance: Option<i32>,
+    then: impl FnOnce(&Result<Answer, Failure>) -> Option<Request>,
+) -> (Result<Answer, Failure>, Option<Result<Answer, Failure>>) {
+    let (mut stream, mut wire) = match connect(target) {
+        Ok(connection) => connection,
+        Err(failure) => return (Err(failure), None),
+    };
+    let list = exchange(&mut stream, &mut wire, &Request::List);
+    let answered = self::instance(&list);
+    if let Some(instance) = instance
+        && answered != Some(instance)
+        // Not an answer at all: why, rather than another engine.
+        && !matches!(
+            list,
+            Err(Failure::NoAnswer | Failure::Broken(_) | Failure::Malformed)
+        )
+    {
+        return (Err(Failure::OtherEngine(answered)), None);
+    }
+    let Some(request) = then(&list) else {
+        return (list, None);
+    };
+    let answer = exchange(&mut stream, &mut wire, &request);
+    (list, Some(answer))
 }
 
 /// A connection to the engine at `target`, an address on this machine, and

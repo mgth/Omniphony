@@ -635,25 +635,34 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
             settle(&request, answer, None);
         }
         Job::Begin { name, role, host } => {
-            let list = wire::ask(target, &Request::List);
-            // Whether a device is paired under the name now, not when the
-            // list was last asked.
-            let new_name = match &list {
-                Ok(answer) => answer
-                    .clients
-                    .as_ref()
-                    .is_some_and(|clients| !clients.iter().any(|client| client.name == name)),
-                Err(_) => false,
-            };
-            if !settle(&Request::List, list, None) {
-                return;
-            }
             let request = Request::Begin {
                 name: name.clone(),
                 role: role.as_str().to_string(),
                 instance,
             };
-            let answer = wire::ask(target, &request);
+            // The code is asked on the connection whose list was read: of the
+            // engine that list came from, proven to be the instance shown
+            // when the engine says its instance.
+            let mut new_name = false;
+            let mut list_settled = false;
+            let (list, answer) =
+                wire::list_then(target, instance.filter(|_| checks_instance), |list| {
+                    // Whether a device is paired under the name now, not when
+                    // the list was last asked.
+                    new_name = list.as_ref().is_ok_and(|answer| {
+                        answer.clients.as_ref().is_some_and(|clients| {
+                            !clients.iter().any(|client| client.name == name)
+                        })
+                    });
+                    list_settled = true;
+                    settle(&Request::List, list.clone(), None).then(|| request.clone())
+                });
+            if !list_settled {
+                settle(&Request::List, list, None);
+            }
+            let Some(answer) = answer else {
+                return;
+            };
             let made = answer.as_ref().ok().and_then(|answer| {
                 let link = wire::link(
                     &host,
@@ -985,7 +994,7 @@ mod tests {
     }
 
     /// An engine on loopback answering each request with the next reply, as
-    /// many as there are, several on one connection if asked, and handing
+    /// many as there are (one more request is written down, unanswered), several on one connection if asked, and handing
     /// back what it was asked: each address, after `& ` when it came on the
     /// connection of the request before, with `@` and the instance it was
     /// meant for when it named one.
@@ -1019,9 +1028,6 @@ mod tests {
                 let mut first = true;
                 while let Ok(Some(packet)) = osc_contract::stream::read_frame(&mut stream, 1 << 16)
                 {
-                    let Some(reply) = replies.next() else {
-                        return asked;
-                    };
                     if let rosc::OscPacket::Message(message) =
                         rosc::decoder::decode_udp(&packet).unwrap().1
                     {
@@ -1036,6 +1042,10 @@ mod tests {
                         asked.push(if first { addr } else { format!("& {addr}") });
                         first = false;
                     }
+                    // Written down even when there is no reply left for it.
+                    let Some(reply) = replies.next() else {
+                        return asked;
+                    };
                     let packet =
                         rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
                             addr: osc_contract::PAIR_REPLY.into(),
@@ -1123,7 +1133,7 @@ mod tests {
             engine.join().unwrap(),
             [
                 osc_contract::PAIR_LIST.to_string(),
-                meant(osc_contract::PAIR_BEGIN, 7)
+                format!("& {}", meant(osc_contract::PAIR_BEGIN, 7))
             ]
         );
 
@@ -1280,7 +1290,7 @@ mod tests {
             [
                 osc_contract::PAIR_LIST.to_string(),
                 osc_contract::PAIR_LIST.to_string(),
-                meant(osc_contract::PAIR_BEGIN, 3),
+                format!("& {}", meant(osc_contract::PAIR_BEGIN, 3)),
                 // The instance proven on the connection that revokes.
                 osc_contract::PAIR_LIST.to_string(),
                 format!("& {}", meant(osc_contract::PAIR_REVOKE, 3))
@@ -1408,11 +1418,11 @@ mod tests {
             engine.join().unwrap(),
             [
                 osc_contract::PAIR_LIST.to_string(),
-                meant(osc_contract::PAIR_BEGIN, 3),
+                format!("& {}", meant(osc_contract::PAIR_BEGIN, 3)),
                 osc_contract::PAIR_LIST.to_string(),
                 format!("& {}", meant(osc_contract::PAIR_WITHDRAW, 3)),
                 osc_contract::PAIR_LIST.to_string(),
-                meant(osc_contract::PAIR_BEGIN, 3),
+                format!("& {}", meant(osc_contract::PAIR_BEGIN, 3)),
                 osc_contract::PAIR_LIST.to_string(),
                 format!("& {}", meant(osc_contract::PAIR_WITHDRAW, 3)),
             ]
@@ -1442,7 +1452,7 @@ mod tests {
             engine.join().unwrap(),
             [
                 osc_contract::PAIR_LIST.to_string(),
-                meant(osc_contract::PAIR_BEGIN, 3),
+                format!("& {}", meant(osc_contract::PAIR_BEGIN, 3)),
                 osc_contract::PAIR_LIST.to_string(),
                 format!("& {}", meant(osc_contract::PAIR_WITHDRAW, 3)),
             ],
@@ -1515,7 +1525,7 @@ mod tests {
         );
     }
 
-    /// A revocation goes only to the instance whose list the section showed,
+    /// A change goes only to the instance whose list the section showed,
     /// proven on the connection that carries it: another instance there, or
     /// one that cannot say (an older engine, which would not refuse it), is
     /// asked nothing more.
@@ -1546,6 +1556,25 @@ mod tests {
             let shown = Snapshot::read(&state, Instant::now());
             assert_eq!(shown.error, Some(Problem::EngineChanged));
             assert_eq!(shown.clients.len(), 1, "the list read before stays");
+        }
+
+        // A code is asked on the connection whose list was read, and only if
+        // that list is the instance shown: an engine that took the port
+        // between the click and the list, or one that cannot say, issues
+        // none.
+        for list in [list_reply(&[], 4), r#"{"ok":true,"clients":[]}"#.into()] {
+            let (addr, engine) = fake_engine(vec![list]);
+            let state = connected(addr, 3);
+            assert!(apply(&state, begin(&state, "tablet")));
+            settled(&state);
+            assert_eq!(
+                engine.join().unwrap(),
+                [osc_contract::PAIR_LIST],
+                "no code asked"
+            );
+            let shown = Snapshot::read(&state, Instant::now());
+            assert_eq!(shown.error, Some(Problem::EngineChanged));
+            assert!(shown.code.is_none());
         }
 
         // The engine refuses a request meant for another instance: said so.
