@@ -15,7 +15,9 @@
 //!   the capture point and the resampler, so the latency measurement stays
 //!   exact when the pipeline loses or adds frames.
 //!
-//! See `docs/resampling-rework-plan.md` for the design.
+//! See `docs/latency-regulation.md` for what it does, and
+//! `docs/archive/resampling-rework-plan.md` for the design and its
+//! measurements.
 //!
 //! Times are seconds on one monotonic reference clock (`CLOCK_MONOTONIC` on
 //! Linux), positions are frame counts. Nothing here allocates after

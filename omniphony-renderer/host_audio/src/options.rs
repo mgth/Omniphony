@@ -46,7 +46,7 @@ pub static LIVE_INPUT: OptionGroup = OptionGroup {
     i18n_key: "section.audioInput",
 };
 
-/// The latency loop (`docs/resampling-rework-plan.md`): the output takes a
+/// The latency loop (`docs/latency-regulation.md`): the output takes a
 /// new value at once, with a realign.
 pub static SYNC: OptionGroup = OptionGroup {
     key: "sync",
