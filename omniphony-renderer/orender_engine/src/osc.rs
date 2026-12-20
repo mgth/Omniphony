@@ -1858,10 +1858,14 @@ fn pairing_answer(
             let Some(role) = runtime_control::remote_policy::Role::parse_remote(&text(1)) else {
                 return refuse("role must be viewer, operator or admin");
             };
-            match desk.auth.begin_pairing(&text(0), role) {
-                Ok(code) => json!({
+            match desk.auth.begin_code(&text(0), role) {
+                Ok(issued) => json!({
                     "ok": true,
-                    "code": code,
+                    "code": issued.code,
+                    // Whether the name was paired when the code was made,
+                    // decided with it: the list a client read before may
+                    // be older.
+                    "replaces": issued.replaces,
                     "expiresSeconds": remote_auth::CODE_LIFETIME.as_secs(),
                     "fingerprint": desk.fingerprint,
                     "port": desk.port,

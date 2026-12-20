@@ -500,6 +500,9 @@ fn a_request_meant_for_another_instance_changes_nothing() {
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply.get("code").is_none(), "{reply}");
     assert!(refusals(&mut tablet).is_empty(), "the tablet is still in");
+    // A code says whether it replaces a client paired under its name.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]);
+    assert_eq!(reply["replaces"], true, "{reply}");
     let reply = bench.ask(
         osc_contract::PAIR_REVOKE,
         vec![s("tablet"), OscType::Int(instance)],
@@ -512,6 +515,7 @@ fn a_request_meant_for_another_instance_changes_nothing() {
 
     // A withdrawal meant for another instance leaves the code waiting.
     let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("phone"), s("viewer")]);
+    assert_eq!(reply["replaces"], false, "{reply}");
     let code = reply["code"].as_str().unwrap().to_string();
     let other = OscType::Int(instance.wrapping_add(1));
     let reply = bench.ask(

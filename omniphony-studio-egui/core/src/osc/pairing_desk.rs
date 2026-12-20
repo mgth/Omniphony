@@ -109,6 +109,10 @@ pub struct Answer {
     /// After [`Request::Withdraw`]: whether the code was still waiting. Not:
     /// it was used, expired or replaced meanwhile.
     pub withdrawn: Option<bool>,
+    /// After [`Request::Begin`]: whether a client was paired under the name
+    /// when the code was made, decided with the code; `None` from an engine
+    /// before it said.
+    pub replaces: Option<bool>,
 }
 
 impl std::fmt::Debug for Answer {
@@ -123,6 +127,7 @@ impl std::fmt::Debug for Answer {
             .field("service", &self.service)
             .field("instance", &self.instance)
             .field("withdrawn", &self.withdrawn)
+            .field("replaces", &self.replaces)
             .finish()
     }
 }
@@ -446,6 +451,7 @@ pub(crate) fn parse(json: &str) -> Result<Answer, Failure> {
         service: value["service"].as_bool(),
         instance,
         withdrawn: value["withdrawn"].as_bool(),
+        replaces: value["replaces"].as_bool(),
     })
 }
 
@@ -562,7 +568,7 @@ mod tests {
     #[test]
     fn a_code_is_asked_for_by_name_and_role() {
         let (addr, engine) = fake_engine(
-            r#"{"ok":true,"code":"ABCD-EFGH-JKLM","expiresSeconds":600,"fingerprint":"sha384:ab","port":9443}"#,
+            r#"{"ok":true,"code":"ABCD-EFGH-JKLM","expiresSeconds":600,"fingerprint":"sha384:ab","port":9443,"replaces":true}"#,
             3,
         );
         let answer = ask(
@@ -586,6 +592,7 @@ mod tests {
         assert_eq!(answer.expires_seconds, Some(600));
         assert_eq!(answer.port, Some(9443));
         assert_eq!(answer.fingerprint.as_deref(), Some("sha384:ab"));
+        assert_eq!(answer.replaces, Some(true));
     }
 
     #[test]
