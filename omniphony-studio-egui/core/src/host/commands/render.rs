@@ -1,4 +1,4 @@
-//! Spatialization / render-backend controls: spread, distance model & diffuse,
+//! Spatialization / render-backend controls: distance model & diffuse,
 //! hybrid backend, the generic backend param setter, and the precomputed-table
 //! (cartesian / polar) evaluation settings.
 //!
@@ -10,77 +10,6 @@ use super::OscControlMsg;
 use super::{SharedState, send_control, send_distance_metric};
 use crate::model::app_state::MirrorAxes;
 use crate::osc_contract;
-
-pub fn control_spread_min(state: &SharedState, value: f32) {
-    let clamped = value.max(0.0).min(1.0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_SPREAD_MIN.to_string(),
-            value: clamped,
-        },
-    );
-}
-
-pub fn control_spread_max(state: &SharedState, value: f32) {
-    let clamped = value.max(0.0).min(1.0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_SPREAD_MAX.to_string(),
-            value: clamped,
-        },
-    );
-}
-
-pub fn control_spread_from_distance(state: &SharedState, enable: i32) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_SPREAD_FROM_DISTANCE.to_string(),
-            value: if enable != 0 { 1 } else { 0 },
-        },
-    );
-}
-
-pub fn control_size_to_spread_mode(state: &SharedState, value: String) {
-    let normalized = value.trim().to_ascii_lowercase();
-    if !matches!(
-        normalized.as_str(),
-        "max" | "mean" | "projection_perpendicular"
-    ) {
-        return;
-    }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_SPREAD_SIZE_TO_SPREAD_MODE.to_string(),
-            value: normalized,
-        },
-    );
-}
-
-pub fn control_spread_distance_range(state: &SharedState, value: f32) {
-    let v = value.max(0.01);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_SPREAD_DISTANCE_RANGE.to_string(),
-            value: v,
-        },
-    );
-}
-
-pub fn control_spread_distance_curve(state: &SharedState, value: f32) {
-    let v = value.max(0.0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_SPREAD_DISTANCE_CURVE.to_string(),
-            value: v,
-        },
-    );
-}
 
 pub fn control_distance_model(state: &SharedState, value: String) {
     let normalized = value.trim().to_ascii_lowercase();
@@ -685,40 +614,6 @@ pub fn control_render_input_pipe(state: &SharedState, value: String) {
             value: value.trim().to_string(),
         },
     );
-}
-
-/// Node positions of the cartesian gain table, per axis, or `null` when no
-/// cartesian grid is configured.
-///
-/// The Studio's snap-to-grid has to land on the nodes the renderer actually
-/// samples at. The frontend used to rebuild them from the published interval
-/// counts, which meant re-implementing two protocol conventions: that the
-/// counts are intervals rather than nodes, and that the height axis is
-/// asymmetric (an optional negative half at its own resolution, stopping short
-/// of zero so both halves do not claim it). Both now come from
-/// `omniphony_geometry`, which is also what the renderer builds the table with.
-pub fn get_vbap_grid_nodes(state: &SharedState) -> Option<serde_json::Value> {
-    let cartesian = {
-        let s = state.inner.lock().unwrap();
-        s.vbap_cartesian.clone()
-    };
-
-    // Intervals, as published. Anything under one interval is not a grid.
-    let x_intervals = cartesian.x_size.unwrap_or(0);
-    let y_intervals = cartesian.y_size.unwrap_or(0);
-    let z_intervals = cartesian.z_size.unwrap_or(0);
-    if x_intervals < 1 || y_intervals < 1 || z_intervals < 1 {
-        return None;
-    }
-    let z_neg_nodes = cartesian.z_neg_size.unwrap_or(0) as usize;
-
-    // Intervals -> nodes, the same conversion `live_params.rs` applies before
-    // handing the counts to the table builder.
-    let x = geometry::evenly_spaced_axis(x_intervals as usize + 1, -1.0, 1.0);
-    let y = geometry::evenly_spaced_axis(y_intervals as usize + 1, -1.0, 1.0);
-    let z = geometry::cartesian_z_axis(z_intervals as usize + 1, z_neg_nodes);
-
-    Some(serde_json::json!({ "x": x, "y": y, "z": z }))
 }
 
 /// Sample the hybrid backend's blend curve at `count + 1` evenly spaced

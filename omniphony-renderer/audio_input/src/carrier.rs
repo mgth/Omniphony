@@ -25,7 +25,7 @@
 
 use spdif::pcm::{SAMPLE_BYTES, iamf_bursts, words_from_f32le};
 
-use super::reader::END_OF_STREAM_S;
+use crate::reader::END_OF_STREAM_S;
 
 /// What a chunk of the sink's linear PCM is.
 #[derive(Debug, PartialEq, Eq)]

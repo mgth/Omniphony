@@ -316,8 +316,9 @@ pub(crate) fn load_or_create_identity(dir: &Path) -> Result<Identity, String> {
             ));
         }
     }
-    // ECDSA P-384: no post-quantum signature is usable in a TLS certificate
-    // yet, and a 256-bit curve is not what a key kept for years starts on.
+    // ECDSA P-384: a post-quantum signature (ML-DSA) is usable in a TLS
+    // certificate only on its own, not yet in the hybrid our crypto rules
+    // want, and a 256-bit curve is not what a key kept for years starts on.
     // The file holds whatever key it was made with, so a later algorithm
     // replaces this one without a format change (docs/crypto-inventory.md).
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
