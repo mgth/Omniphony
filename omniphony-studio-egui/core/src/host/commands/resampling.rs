@@ -1,14 +1,14 @@
 //! The latency target and the settings of the loop that holds it.
 //!
 //! Each command forwards a single value to the renderer over OSC. See
-//! `docs/resampling-rework-plan.md` for what the renderer does with them.
+//! `docs/latency-regulation.md` for what the renderer does with them.
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
 use crate::osc_contract;
 
 /// The two settings of the sync engine's latency loop
-/// (`docs/resampling-rework-plan.md`), host options of the renderer.
+/// (`docs/latency-regulation.md`), host options of the renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncSetting {
     /// Bandwidth of the latency loop (Hz); 0 is the source's own default.

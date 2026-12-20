@@ -30,9 +30,9 @@ pub struct RequestedAudioOutputConfig {
     pub source_clock: SourceClock,
 }
 
-/// The clock a source runs on, as asked for (`docs/resampling-rework-plan.md`
-/// §2.1). The input decides what is possible: a setting it cannot have falls
-/// back to its own.
+/// The clock a source runs on, as asked for (`docs/latency-regulation.md`,
+/// "The source's clock"). The input decides what is possible: a setting it
+/// cannot have falls back to its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceClock {
     /// The input's own: `own` for the renderer's sink, `follow` for a pipe,

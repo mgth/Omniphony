@@ -779,7 +779,7 @@ pub struct LiveInputConfig {
 impl RenderConfig {
     /// The keys this section sets that nothing reads any more: the tuning of
     /// the adaptive resampler the renderer regulated its output with before
-    /// it held an end-to-end latency (`docs/resampling-rework-plan.md`), and
+    /// it held an end-to-end latency (`docs/latency-regulation.md`), and
     /// the parts of the live input that went with it or that no host ever
     /// read. They are kept as they are when the config is saved; a host says
     /// once that it ignores them.

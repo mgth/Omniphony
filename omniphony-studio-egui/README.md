@@ -38,7 +38,7 @@ records current acceptance gaps; the phase reports above are historical.
 The core is its own crate so that egui can be replaced the way the web
 frontend was: see [`ARCHITECTURE.md`](ARCHITECTURE.md). CI keeps UI crates out of
 its dependency graph and `tests/architecture.rs` keeps protocol and behaviour
-out of the UI; [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md)
+out of the UI; [`docs/archive/studio-egui-boundary-plan.md`](../docs/archive/studio-egui-boundary-plan.md)
 records how the boundary was restored.
 
 ## Build and run
