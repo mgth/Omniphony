@@ -23,7 +23,8 @@ pub enum FallbackReason {
     /// cpal could not open its ASIO host, or the host could not list devices.
     AsioUnavailable,
     /// The ASIO host lists no output device: no ASIO driver is installed, or
-    /// none of the installed ones could be loaded.
+    /// none of the installed ones could be loaded or offers a sample format
+    /// the ASIO host opens (cpal lists Float64 drivers and refuses them).
     NoAsioDevice,
     /// The requested device is not an ASIO device but is a WASAPI one: a
     /// device chosen while output was on WASAPI, kept in the config.
@@ -63,7 +64,8 @@ impl FallbackReason {
         match self {
             FallbackReason::AsioUnavailable => "the ASIO host could not be opened",
             FallbackReason::NoAsioDevice => {
-                "no ASIO output device was found (no ASIO driver installed, or none could be loaded)"
+                "no ASIO output device was found (no ASIO driver installed, or none could be loaded \
+                 or offers a sample format the ASIO host opens)"
             }
             FallbackReason::DeviceOnlyUnderWasapi => {
                 "the requested output device is not an ASIO device but is a WASAPI one"

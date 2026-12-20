@@ -538,7 +538,7 @@ mod imp {
     use super::SyncOutputConfig;
     use crate::host_choice::too_few_channels_message;
     use crate::sync_output::core::OutputCore;
-    use crate::sync_output::cpal_adapter::{CpalSyncOutput, StreamWatch, fill_silence, playable};
+    use crate::sync_output::cpal_adapter::{CpalSyncOutput, StreamWatch, fill_silence, opens};
 
     /// One thread at a time opens a host and walks its devices: the engine
     /// thread opens outputs while the control thread lists the devices for a
@@ -608,6 +608,39 @@ mod imp {
         }
     }
 
+    /// Whether `host` can open `device`'s output in a format the adapter
+    /// plays ([`opens`]): not an ASIO driver that offers Float64 only, which
+    /// cpal lists and then refuses to open. Other hosts list what they open,
+    /// and their devices are not asked for their formats again (the lists
+    /// are polled). A device that cannot say what it offers is let through:
+    /// opening it says why it cannot play.
+    fn host_opens(host: cpal::HostId, device: &cpal::Device) -> bool {
+        #[cfg(target_os = "windows")]
+        if host == cpal::HostId::Asio {
+            return device
+                .supported_output_configs()
+                .map(|mut ranges| ranges.any(|range| opens(host, range.sample_format())))
+                .unwrap_or(true);
+        }
+        let _ = (host, device);
+        true
+    }
+
+    /// The device an output with none named opens: the host's default, and
+    /// on ASIO, which has none (cpal takes the first driver), the first
+    /// driver it can open, as [`device_names`] lists them. One driver is
+    /// loaded at a time: `find` drops each refused one before the next.
+    fn default_device(host: &cpal::Host) -> Option<cpal::Device> {
+        #[cfg(target_os = "windows")]
+        if host.id() == cpal::HostId::Asio {
+            return host
+                .output_devices()
+                .ok()?
+                .find(|device| host_opens(cpal::HostId::Asio, device));
+        }
+        host.default_output_device()
+    }
+
     /// The host's output devices by name, one device alive at a time
     /// ([`super::names_one_at_a_time`]: ASIO loads one driver at a time),
     /// with the ASIO driver an output is playing on.
@@ -619,9 +652,14 @@ mod imp {
     /// open one is added back. Not once its stream has failed: the device's
     /// return is then told by the list.
     fn device_names(host: &cpal::Host) -> Option<Vec<String>> {
+        let host_id = host.id();
         let names = host
             .output_devices()
-            .map(|devices| super::names_one_at_a_time(devices, device_name))
+            .map(|devices| {
+                super::names_one_at_a_time(devices, |device| {
+                    device_name(device).filter(|_| host_opens(host_id, device))
+                })
+            })
             .map_err(|e| log::debug!("{:?} host cannot list output devices: {e}", host.id()))
             .ok()?;
         let open = open_output();
@@ -874,28 +912,32 @@ mod imp {
                 .output_devices()?
                 .find(|device| device_name(device).is_some_and(|n| n == target))
                 .ok_or_else(|| anyhow!("{name} output device '{target}' not found"))?,
-            None => host
-                .default_output_device()
-                .ok_or_else(|| anyhow!("no default {name} output device"))?,
+            None => {
+                default_device(&host).ok_or_else(|| anyhow!("no default {name} output device"))?
+            }
         };
         let device_name = device_name(&device).unwrap_or_default();
         let host_id = host.id();
         let offered: Vec<cpal::SupportedStreamConfigRange> =
             device.supported_output_configs()?.collect();
-        // Only formats the adapter plays (DSD is not PCM): a device whose
-        // other ranges are wide enough is played in those.
+        // Only formats the adapter plays and the host opens (DSD is not PCM;
+        // ASIO refuses Float64): a device whose other ranges are wide enough
+        // is played in those.
         let ranges: Vec<_> = offered
             .iter()
-            .filter(|r| playable(r.sample_format()))
+            .filter(|r| opens(host_id, r.sample_format()))
             .cloned()
             .collect();
         if ranges.is_empty() && !offered.is_empty() {
+            // Each format once: a device lists one range per rate and width.
+            let mut formats: Vec<cpal::SampleFormat> = Vec::new();
+            for format in offered.iter().map(|r| r.sample_format()) {
+                if !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
             return Err(anyhow!(
-                "{name} device '{device_name}' offers no PCM format: {:?}",
-                offered
-                    .iter()
-                    .map(|r| r.sample_format())
-                    .collect::<Vec<_>>()
+                "{name} device '{device_name}' offers no format {name} can play: {formats:?}"
             ));
         }
         let offers: Vec<Offer> = ranges
@@ -1030,8 +1072,7 @@ mod imp {
                 let host = choose_output_host(None).ok()?.0;
                 #[cfg(not(target_os = "windows"))]
                 let host = output_host(None).ok()?.host;
-                host.default_output_device()
-                    .and_then(|device| device_name(&device))
+                default_device(&host).and_then(|device| device_name(&device))
             }
         }
     }

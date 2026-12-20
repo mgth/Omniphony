@@ -209,6 +209,28 @@ pub fn playable(format: cpal::SampleFormat) -> bool {
     builder(format).is_some()
 }
 
+/// Whether cpal's ASIO host opens a stream in `format`. It lists a driver's
+/// Float64 sample types as `F64`, but its stream check takes I16, I24, I32
+/// and F32 only, and refuses the rest before building the stream.
+pub fn asio_opens(format: cpal::SampleFormat) -> bool {
+    use cpal::SampleFormat as F;
+    matches!(format, F::I16 | F::I24 | F::I32 | F::F32)
+}
+
+/// Whether a stream in `format` can be played on `host`: [`playable`], and
+/// one the host opens ([`asio_opens`] on ASIO). Negotiation, the device
+/// lists and the default device all go by it, so a device the host cannot
+/// open is neither chosen nor listed.
+pub fn opens(host: cpal::HostId, format: cpal::SampleFormat) -> bool {
+    #[cfg(target_os = "windows")]
+    if host == cpal::HostId::Asio && !asio_opens(format) {
+        return false;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = host;
+    playable(format)
+}
+
 /// The largest f32 below 1.0: full scale in every integer format. 1.0 is
 /// one step past it, which a 24-bit conversion does not saturate (it wraps
 /// to negative full scale).
@@ -328,6 +350,52 @@ mod tests {
         }
         for format in [F::DsdU8, F::DsdU16, F::DsdU32] {
             assert!(!playable(format), "{format:?}");
+        }
+    }
+
+    /// cpal's ASIO host lists a Float64 driver as `F64` and refuses to open
+    /// it: only the formats its stream check takes count there, each of
+    /// which the adapter plays.
+    #[test]
+    fn asio_opens_the_formats_its_stream_check_takes() {
+        for format in [F::I16, F::I24, F::I32, F::F32] {
+            assert!(asio_opens(format), "{format:?}");
+            assert!(playable(format), "{format:?}");
+        }
+        for format in [
+            F::F64,
+            F::I8,
+            F::I64,
+            F::U8,
+            F::U16,
+            F::U24,
+            F::U32,
+            F::U64,
+            F::DsdU8,
+        ] {
+            assert!(!asio_opens(format), "{format:?}");
+        }
+    }
+
+    /// On the ASIO host, a format counts only if cpal's ASIO stream check
+    /// takes it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_asio_host_opens_no_float64() {
+        let asio = cpal::HostId::Asio;
+        assert!(!opens(asio, F::F64));
+        assert!(!opens(asio, F::U16));
+        for format in [F::I16, F::I24, F::I32, F::F32] {
+            assert!(opens(asio, format), "{format:?}");
+        }
+    }
+
+    /// Off ASIO, a host opens what the adapter plays.
+    #[test]
+    fn other_hosts_open_what_the_adapter_plays() {
+        let host = cpal::default_host().id();
+        for format in [F::F64, F::I16, F::U8, F::DsdU8] {
+            assert_eq!(opens(host, format), playable(format), "{format:?}");
         }
     }
 
