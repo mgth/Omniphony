@@ -900,8 +900,10 @@ fn apply_control_effects(
 ) -> ControlOutcome {
     // Persist before notifying, so a client reacting to the notification by
     // reading the config finds the change already there.
-    runtime_control::persist::persist_ops(control, &effects.persist);
-    if effects.mark_dirty {
+    let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
+    // A view write the file has no running profile for waits for the Save:
+    // it is unsaved like any other change until then.
+    if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {
         publish_changed(control, host, socket, clients, effects.notify);
