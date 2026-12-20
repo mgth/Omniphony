@@ -50,6 +50,10 @@ stand:
   live state from there, so the previous owner does not write it again when it
   is torn down later (a track change creates the new engine before it destroys
   the old one), nor when it stands by again or is torn down while standing by.
+  An engine that never held the port (another kept it and would not yield,
+  and it runs on without a listener) hands nothing over: the port's holder
+  owns the live state, and this engine's teardown does not replace its
+  handoff.
   That early write is for a successor that asks for the same port; one that
   binds another port, or reads its configuration before it binds, gets the
   write the departing engine makes at its teardown. A successor that could not

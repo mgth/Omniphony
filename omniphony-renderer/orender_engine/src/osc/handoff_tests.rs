@@ -6,7 +6,7 @@
 //! track's engine before it destroys the old one) reads as soon as it binds,
 //! so there the listener thread itself writes the handoff before it lets go.
 
-use super::test_support::{SERIAL, listening_sender};
+use super::test_support::{SERIAL, listening_sender, test_sender};
 use super::*;
 use renderer::config::{Config, live_sidecar_path};
 use renderer::live_params::ProfilesInfo;
@@ -554,4 +554,51 @@ fn a_clean_host_of_the_files_profile_drops_its_overlay_before_it_lets_go() {
         );
         drop(taken);
     }
+}
+
+/// A second engine starts while another process holds the port and will not
+/// yield: its bind fails, and it runs on without a listener. The port's
+/// holder owns the live state, so this engine's teardown (its own state
+/// unsaved, or another profile than the file's) leaves the holder's handoff
+/// as it was. Once it does bind the port, what it accepts is handed over as
+/// for any listener.
+#[test]
+fn a_sender_that_never_held_the_port_hands_nothing_over() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("never-bound");
+
+    // The holder: another process's listener, which has handed its
+    // unsaved state over to whatever takes the port next.
+    let holder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let (owner_control, owner, _) = listener(&scratch);
+    edit_rear(&owner_control, 3.75);
+    owner.write_live_handoff_sidecar();
+    drop(owner);
+    renderer::config::clear_live_overlay_cache(&scratch.config());
+    assert_eq!(rear_in(&scratch.sidecar()), Some(3.75));
+
+    let control = fixture_control();
+    control.set_config_path(scratch.config());
+    let mut sender = test_sender();
+    sender.attach_renderer_control(Arc::clone(&control));
+    sender.start_listener(port, false).unwrap();
+    assert!(!sender.is_listening(), "the port is the holder's");
+    edit_rear(&control, 1.0);
+    drop(sender);
+    assert_eq!(
+        rear_in(&scratch.sidecar()),
+        Some(3.75),
+        "a sender that never held the port replaced its holder's handoff"
+    );
+
+    // Once the holder is gone and the sender binds, its listener's state is
+    // handed over at its teardown.
+    drop(holder);
+    let mut sender = test_sender();
+    sender.attach_renderer_control(Arc::clone(&control));
+    sender.start_listener(port, false).unwrap();
+    assert!(sender.is_listening(), "the port is free again");
+    drop(sender);
+    assert_eq!(rear_in(&scratch.sidecar()), Some(1.0));
 }
