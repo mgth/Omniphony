@@ -555,7 +555,8 @@ fn non_identity_quat(pose: renderer::binaural::HeadPose) -> Option<[f32; 4]> {
 /// Returns `false` when the change is not saved by this write, and the
 /// caller then marks the live state unsaved, or it would be lost on a clean
 /// quit: when the file has no section for the running profile, so the fields
-/// wait for the Save that makes it ([`persist_render_fields_to_path`]), and
+/// wait for the Save that makes it, when the write fails
+/// ([`persist_render_fields_to_path`]), and
 /// when the write ends a handoff the rest of the state still needed
 /// ([`write_ends_handoff`]).
 pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
@@ -619,8 +620,10 @@ pub fn write_ends_handoff(control: &RendererControl, path: &Path, handoff_wanted
 /// value stays in the live state, and the Save, which makes the profile,
 /// writes it — while a file that does not exist is made, as that profile's.
 /// A pending overlay is amended only when it is that profile's. Returns
-/// `false` when the fields wait for the Save that way, and `true` otherwise
-/// (a failed write is logged, as before).
+/// `false` when the fields did not reach the file: they wait for the Save
+/// that way, or the write failed (logged); and `true` once they are written,
+/// or when the file is one this build refuses (it fails to parse, or a newer
+/// build wrote it: logged, left untouched), which no Save writes either.
 ///
 /// The same fields are written into a pending live-handoff overlay, if there
 /// is one, rather than discarding it: the overlay holds the *other* edits the
@@ -642,6 +645,11 @@ pub fn persist_render_fields_to_path(
             .ok()
             .map(|config| config.active_profile_name().to_string())
     });
+    // A file this build refuses (it fails to parse, or a newer build wrote
+    // it) is left untouched, and so is the state: the Save is refused on it
+    // too, so an unsaved mark would be one no Save could clear, and would
+    // hand the fallback state over as if it were the user's.
+    let refused = loaded.is_err();
     let written = loaded.and_then(|mut config| {
         let name = running_profile_in(&mut config, path, running.map(str::to_string));
         let Some(render) = config.profile_render_mut(&name) else {
@@ -659,6 +667,12 @@ pub fn persist_render_fields_to_path(
     });
     if let Err(e) = written {
         log::warn!("failed to persist a live change to {}: {e}", path.display());
+        // A write that failed: the value is the live state's alone, unsaved
+        // until a Save writes it (and handed over as such when the host
+        // leaves).
+        if !refused {
+            placed = false;
+        }
     }
     renderer::config::amend_live_overlay(path, |overlay| {
         // An overlay is one profile's unsaved state, in its `render`.
@@ -2192,6 +2206,63 @@ mod tests {
             assert_eq!(render.meter_rate, Some(17.0));
             assert_eq!(render.diag_rate, Some(3.0));
             clear_live_overlay_cache(&path);
+        }
+
+        /// A targeted write that does not reach the file (one it cannot
+        /// write, one that does not load) is not reported as saved: the
+        /// dispatch then marks the state unsaved, so the value is handed
+        /// over as such, not restored clean from a section that never got it.
+        #[cfg(unix)]
+        #[test]
+        fn a_targeted_write_that_fails_leaves_the_value_unsaved() {
+            use std::os::unix::fs::PermissionsExt;
+            let (_dir, path) = a_beside_b("unwritable");
+            let parent = path.parent().unwrap().to_path_buf();
+            let set_mode = |mode: u32| {
+                for p in [&path, &parent] {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+                }
+            };
+            let control = clean_running(&path, "a");
+            control.set_meter_rate_hz(11.0);
+            assert!(
+                persist_ops(&control, &[PersistOp::METER_RATE]),
+                "a write that lands"
+            );
+
+            set_mode(0o555);
+            let probe = parent.join("probe");
+            if std::fs::write(&probe, "").is_ok() {
+                // Permissions do not bind this user (root): nothing to test.
+                let _ = std::fs::remove_file(&probe);
+                set_mode(0o755);
+                return;
+            }
+            control.set_meter_rate_hz(17.0);
+            let placed = persist_ops(&control, &[PersistOp::METER_RATE]);
+            set_mode(0o755);
+            assert!(!placed, "a write that failed was reported as saved");
+            let on_disk = Config::load(&path).unwrap();
+            assert_eq!(
+                on_disk.profile_render("a").and_then(|r| r.meter_rate),
+                Some(11.0)
+            );
+            // As the OSC dispatch does with a write that is not saved.
+            control.mark_dirty();
+            hand_over(&control, &path);
+            let (handed, unsaved) = Config::load_or_default_with_live(&path);
+            assert!(unsaved, "the value is handed over unsaved");
+            assert_eq!(handed.active_profile_name(), "a");
+            assert_eq!(handed.render.and_then(|r| r.meter_rate), Some(17.0));
+            clear_live_overlay_cache(&path);
+
+            // A file this build refuses is left as it is, and so is the
+            // state: no Save writes such a file, so none could clear the mark.
+            let broken = "render: [not, a, section\n";
+            std::fs::write(&path, broken).unwrap();
+            control.set_meter_rate_hz(23.0);
+            assert!(persist_ops(&control, &[PersistOp::METER_RATE]));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         }
 
         /// A file that names its active profile without a `render:` section
