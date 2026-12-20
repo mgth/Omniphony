@@ -1177,23 +1177,24 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     continue;
                 }
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
-                    ctx.renderer
-                        .live
-                        .write()
-                        .speakers
-                        .entry(speaker_patch.id)
-                        .or_default()
-                        .delay_ms = delay_ms;
-                    adopted |= ctx.renderer.with_editable_layout(|layout| {
-                        match layout.speakers.get_mut(speaker_patch.id) {
-                            Some(speaker) => {
-                                let edited = speaker.delay_ms != delay_ms;
-                                speaker.delay_ms = delay_ms;
-                                edited
-                            }
-                            None => false,
-                        }
+                    // Compared with the delay the speaker plays, as the
+                    // snapshot publishes it and a Save writes it: its live
+                    // one, else its layout's. The two can differ, as after a
+                    // reload whose layout did not load, which keeps the live
+                    // delays over the layout standing in.
+                    let layout_delay = ctx.renderer.with_editable_layout(|layout| {
+                        let speaker = layout.speakers.get_mut(speaker_patch.id)?;
+                        let before = speaker.delay_ms;
+                        speaker.delay_ms = delay_ms;
+                        Some(before)
                     });
+                    let previous = {
+                        let mut live = ctx.renderer.live.write();
+                        let entry = live.speakers.get(&speaker_patch.id).map(|p| p.delay_ms);
+                        live.speakers.entry(speaker_patch.id).or_default().delay_ms = delay_ms;
+                        entry.or(layout_delay)
+                    };
+                    adopted |= previous.is_some_and(|previous| previous.max(0.0) != delay_ms);
                     ctx.renderer.mark_speaker_params_dirty();
                     changed = true;
                 }

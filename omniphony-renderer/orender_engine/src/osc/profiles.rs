@@ -2494,6 +2494,89 @@ osc_port: 9000
             }
         }
 
+        /// mgth/Omniphony#1088, review round 1: a speaker's position sent
+        /// again as the layout has it, in either coordinate system, is no
+        /// edit, although the other representation derived from it need not
+        /// come back bit-identical.
+        #[test]
+        fn a_position_sent_again_unchanged_keeps_the_stand_in() {
+            for system in ["polar", "cartesian"] {
+                let dir = TempDir::new(&format!("orender-stand-in-same-pos-path-{system}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) = runtime_on(
+                    &format!("same-pos-{system}"),
+                    linked(&link),
+                    Some(link.clone()),
+                );
+                let control = runtime.control();
+                for id in 0..control.editable_layout().speakers.len() {
+                    let speaker = control.editable_layout().speakers[id].clone();
+                    let edit = match system {
+                        "polar" => serde_json::json!({
+                            "id": id,
+                            "azimuth": speaker.azimuth,
+                            "elevation": speaker.elevation,
+                            "distance": speaker.distance,
+                        }),
+                        _ => serde_json::json!({
+                            "id": id, "x": speaker.x, "y": speaker.y, "z": speaker.z,
+                        }),
+                    };
+                    let patch = serde_json::json!({ "speakerEdits": [edit] }).to_string();
+                    send(
+                        &control,
+                        osc_contract::CONTROL_CONFIG_LAYOUT,
+                        vec![OscType::String(patch)],
+                    );
+                    assert!(
+                        control.layout_substitute().is_some(),
+                        "{system}: speaker {id} sent as it is"
+                    );
+                }
+                save(&control);
+                assert_eq!(layout_of(&path, "default"), (Some(link), 0), "{system}");
+            }
+        }
+
+        /// mgth/Omniphony#1088, review round 1: a delay is compared with
+        /// the one the speaker plays, its live one, which a reload whose
+        /// layout did not load keeps over the layout standing in (here
+        /// 2.5 ms over the layout's 0): sent again, it is no edit; brought
+        /// to the layout's value, it is one.
+        #[test]
+        fn a_delay_is_compared_with_the_one_playing() {
+            for (tag, sent, adopts) in [("same", 2.5_f32, false), ("back", 0.0, true)] {
+                let dir = TempDir::new(&format!("orender-stand-in-live-delay-path-{tag}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) = runtime_on(
+                    &format!("live-delay-{tag}"),
+                    linked(&link),
+                    Some(link.clone()),
+                );
+                let control = runtime.control();
+                assert_eq!(control.editable_layout().speakers[0].delay_ms, 0.0);
+                control.live.write().speakers.entry(0).or_default().delay_ms = 2.5;
+
+                let patch = format!(r#"{{"speakerEdits":[{{"id":0,"delayMs":{sent}}}]}}"#);
+                send(
+                    &control,
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    vec![OscType::String(patch)],
+                );
+
+                assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+                assert_eq!(control.live.read().speakers[&0].delay_ms, sent, "{tag}");
+                save(&control);
+                let (saved_link, speakers) = layout_of(&path, "default");
+                if adopts {
+                    assert_eq!(saved_link, None, "{tag}");
+                    assert_eq!(speakers, 12, "{tag}: the layout in use saved");
+                } else {
+                    assert_eq!((saved_link, speakers), (Some(link), 0), "{tag}");
+                }
+            }
+        }
+
         /// A profile switch, a reload and a resume settle the mark from the
         /// section they bring in: one with a layout that loads is the
         /// section's again; one without a layout keeps the layout playing,
