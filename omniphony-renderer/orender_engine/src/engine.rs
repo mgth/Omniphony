@@ -657,7 +657,8 @@ impl Engine {
     /// itself and resolved its own overrides into it (the standalone
     /// renderer's command-line flags): `config` is used as given instead of
     /// being read from `config_yaml_path`, which stays the file Save writes
-    /// to. `live_restored`: the config came with a live-handoff sidecar, so
+    /// to. `live_restored`: the config carries the unsaved state of a live
+    /// handoff (a clean one, which only says which profile ran, does not), so
     /// what runs is unsaved.
     pub fn from_config(
         config_yaml_path: Option<&Path>,
@@ -698,16 +699,26 @@ impl Engine {
         let t_total = std::time::Instant::now();
         let loaded_cfg = config;
         // Client-visible profiles view (active name + list), applied to the
-        // control below once it exists; see docs/config-profiles.md.
+        // control below once it exists; see docs/config-profiles.md. The
+        // config's own: a restored handoff is built over the file as it is
+        // (its names, which every profile operation acts on), with the
+        // handed-over profile active.
         let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        // Whether the config actually loaded, from the config this host runs
+        // and whether it came from a live handoff, as the decoder-less runtime
+        // takes it (`seed_host_state`): never a second look at the process's
+        // cached handoff, which can have changed since the host's read.
+        let load_status = config_yaml_path.map(|path| match loaded_cfg.as_ref() {
+            Some(cfg) => renderer::config::live_load_status(path, cfg, live_restored),
+            None => Config::load_status(path),
+        });
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
-        let layout = if let Some(p) = speaker_layout_path {
-            SpeakerLayout::from_file(p)?
-        } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
-            l
-        } else {
-            SpeakerLayout::preset("7.1.4")?
+        // The host's own file, else the section's layout as a profile switch
+        // reads it: embedded, else its link (`section_start_layout`).
+        let layout = match speaker_layout_path {
+            Some(p) => SpeakerLayout::from_file(p)?,
+            None => crate::degraded::section_start_layout(render_cfg.as_ref())?,
         };
 
         // Resolve the bridges with the shared strict policy (identical for
@@ -797,7 +808,7 @@ impl Engine {
             // Surfaced in Studio's About to catch host config mismatches. A
             // restored sidecar that was the previous instance's fallback
             // keeps parse_error, whatever the file now holds.
-            let status = renderer::config::boot_load_status(path);
+            let status = load_status.unwrap_or_else(|| Config::load_status(path));
             match status {
                 renderer::config::ConfigLoadStatus::Loaded => {}
                 renderer::config::ConfigLoadStatus::NewerSchema => log::warn!(
@@ -1907,5 +1918,43 @@ impl Drop for DecodeWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod running_profile_names {
+    use super::*;
+
+    /// A host started on a handed-over state lists the file's profiles, not
+    /// the handoff's copy of them, and runs the handed-over one: the config
+    /// it restored is built over the file as it is, so its own profiles view
+    /// is that one, with no second read of the file.
+    #[test]
+    fn a_host_lists_the_files_profiles_and_runs_the_handed_over_one() {
+        let dir = renderer::test_support::TempDir::new("orender-host-profiles-info");
+        let path = dir.join("config.yaml");
+        let mut file = Config {
+            active_profile: Some("b".into()),
+            render: Some(Default::default()),
+            ..Default::default()
+        };
+        file.profiles.insert("a".into(), Default::default());
+        file.save(&path).unwrap();
+        let mut handed = Config::load(&path).unwrap();
+        handed.seat_profile("a");
+        handed
+            .save_without_backup(&renderer::config::live_sidecar_path(&path))
+            .unwrap();
+        // A profile the user adds after the handoff was written.
+        file.profiles.insert("new".into(), Default::default());
+        file.save(&path).unwrap();
+
+        let (loaded, restored) = Config::load_or_default_with_live(&path);
+        assert!(restored);
+        let info = loaded.profiles_info();
+        renderer::config::discard_live_sidecar(&path);
+
+        assert_eq!(info.active, "a");
+        assert_eq!(info.names, ["a", "b", "new"]);
     }
 }
