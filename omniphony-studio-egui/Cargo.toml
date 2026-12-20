@@ -80,7 +80,9 @@ resources = [
 # Omniphony's supported minimum; Ubuntu 22.04's own 0.3.48 is too old.
 depends = [
     "libpipewire-0.3-0 (>= 0.3.65)",
-    # The head-tracker helper's Bluetooth source (BlueZ over D-Bus).
+    # D-Bus: the head-tracker helper's Bluetooth source (BlueZ), and the file
+    # dialogs, which rfd opens through the XDG desktop portal with a dlopened
+    # libdbus-1.so.3 (zenity is its fallback when that fails).
     "libdbus-1-3",
     "libvulkan1",
     "libxkbcommon0",
@@ -113,7 +115,9 @@ excluded-libraries = [
     "libasound*",
     "libstdc++*",
     "libgcc_s*",
-    # The head-tracker helper's D-Bus client, which every desktop has.
+    # The head-tracker helper's D-Bus client, which every desktop has. (The
+    # file dialogs dlopen libdbus-1.so.3 at runtime, so it is never bundled
+    # for them anyway.)
     "libdbus-1*",
 ]
 
@@ -167,7 +171,7 @@ serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
 # Native file dialogs (layout import/export), same crate as the Tauri host.
-rfd = "0.16"
+rfd = "0.18"
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
 
 [dev-dependencies]
