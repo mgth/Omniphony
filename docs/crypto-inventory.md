@@ -28,7 +28,7 @@ UDP by design.
 | Certificate fingerprint (what a client pins) | SHA-384, written `sha384:<hex>` | `osc::remote_auth::DIGEST` | as long as the identity |
 | Client token | 256 random bits, hex | `osc::remote_auth::RemoteAuth::pair` | until revoked |
 | Token hash kept by the engine | SHA-384, written `sha384:<hex>` | `osc::remote_auth::DIGEST` | as long as the token |
-| Pairing code | 12 symbols of a 32-symbol alphabet (60 bits) | `osc::remote_auth::RemoteAuth::begin_pairing` | 10 minutes, one use, 5 wrong tries per minute and address |
+| Pairing code | 12 symbols of a 32-symbol alphabet (60 bits) | `osc::remote_auth::RemoteAuth::begin_code` | 10 minutes, one use, 5 wrong tries per minute and address; dropped earlier when withdrawn alone (`withdraw_code`), replaced by a newer code for its name, or its name revoked |
 | Random source | the operating system's, through `aws-lc-rs` | `aws_lc_rs::rand::SystemRandom` | — |
 
 ### Why these

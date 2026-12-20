@@ -1,6 +1,6 @@
 # Spike S1 — `own` source-clock mechanics
 
-Phase-0 spike for [resampling-rework-plan.md](../resampling-rework-plan.md) §2.1
+Phase-0 spike for [resampling-rework-plan.md](../archive/resampling-rework-plan.md) §2.1
 (`own` mode). Date: 2026-10-01. Code: `spikes/s1-own-clock/` (throwaway C, see
 "Reproducing" at the end).
 

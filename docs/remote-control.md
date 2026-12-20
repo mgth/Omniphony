@@ -267,13 +267,15 @@ The standby's yield reply names the port it keeps relaying on, so the
 player's engine knows: it opens no authenticated listener of its own, even
 when its config asks for one, and the pairing requests it is asked on its
 control port (`orender pair`, Studio) go on to the standby, which answers
-them with its own registry. Pairing and revoking therefore work the same
-while a player plays. If the standby has gone meanwhile, the player's
+them with its own registry. Pairing, withdrawing a code and revoking
+therefore work the same while a player plays: the player's engine checks
+the instance a request names against its own (the one the client asked)
+and puts its own on the answer. If the standby has gone meanwhile, the player's
 engine says so; its remote clients went with it, and the engines the player
 starts from then on decide afresh. A resume that finds the port still held
 (one sent early, or by another program) leaves the standby standing by,
 relaying, on the same resume port, and the sessions relayed to the player
-go on. A player whose engine predates contract revision 16 does not read
+go on. A player whose engine predates contract revision 17 does not read
 the relay port in the yield reply: it opens a listener of its own, which
 finds the authenticated port held, so pairing and revoking from its control
 port are off while it plays. From revision 15 on, it still takes the

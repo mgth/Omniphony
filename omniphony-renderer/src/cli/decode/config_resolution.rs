@@ -339,6 +339,7 @@ pub(super) fn effective_to_config(
         extra: existing.map(|c| c.extra.clone()).unwrap_or_default(),
         // A sidecar mark, never written to the persistent file.
         live_from_parse_error: false,
+        live_saved: false,
     })
 }
 
