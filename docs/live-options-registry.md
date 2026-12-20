@@ -55,9 +55,12 @@ Progress:
   `LegacyAddr::None`.
 - **Groups, step 4 landed**: host-declared options (`HostOptionSpec<H>`,
   published and set through `HostControlHandler`'s option methods) — the
-  standalone renderer's `audio_output` (live, restarts the output),
-  `adaptive_resampling` (live) and `live_input` (`Staged`, restarts the input
-  when applied) groups, 38 options; the JSON patches and their `/apply` as
+  standalone renderer's `audio_output` (live, restarts the output) and
+  `live_input` (`Staged`, restarts the input when applied) groups, with an
+  adaptive-resampling group the resampling rework has since removed; the
+  `sync` group (live, restarts the output) now holds the latency
+  regulation's settings (`docs/latency-regulation.md`), for 13 host options
+  in all (the host table below); the JSON patches and their `/apply` as
   aliases; `/control/options/apply`; `/state/host_options`; the
   `OptionalInt` kind, the `Unset` default and a `Null` raw value;
   `OptionFlags::EMBEDDED_ONLY` (`decode_thread`).
@@ -323,7 +326,7 @@ still seeds them) and the SOFA upload.
 
 The renderer crate knows nothing of audio devices, so the settings a host
 owns are declared by the host, in its own crate: `HostOptionSpec<H>` rows
-over its state `H` (`host_audio::options::HOST_OPTIONS`, over `HostAudio`).
+over its state `H` (`host_audio::options::HOST_OPTIONS`, over `HostIo`).
 A row has the same declaration as a core row (key, kind, default, flags,
 group, i18n, legacy alias) and functions reaching the host's state: `set`
 (the requested value), `get_json`, an optional `applied_json` (the value in
@@ -480,7 +483,11 @@ Why these are not options:
    for a boolean, a float, an integer or an enum of fixed values, each with
    a fixed default. Any other row (a free-form string, an array, a dynamic
    enum, a `Build` default) needs its sample listed in the test's
-   `non_default_samples`, or the test panics naming it.
+   `non_default_samples`, or the test panics naming it. A free-form string
+   also needs a command-line sample in `src/cli/options.rs`
+   (`string_sample`), which the test of the generated flags
+   (`every_generated_flag_reaches_the_config_through_its_row`) panics
+   without.
 
 ## The problem
 
