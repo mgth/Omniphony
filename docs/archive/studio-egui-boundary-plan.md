@@ -18,7 +18,7 @@ Progress:
   (#677); the native Studio is the only one.
 
 The rules this plan converges on are stated in
-[`omniphony-studio-egui/ARCHITECTURE.md`](../omniphony-studio-egui/ARCHITECTURE.md).
+[`omniphony-studio-egui/ARCHITECTURE.md`](../../omniphony-studio-egui/ARCHITECTURE.md).
 This document is the path there.
 
 ## Why

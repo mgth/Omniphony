@@ -42,10 +42,7 @@ Contracts held by tests; change the page and the test together.
 | [from-file-evaluator-architecture.md](from-file-evaluator-architecture.md) | Serialized evaluation artifacts |
 | [latency-regulation.md](latency-regulation.md) | How the output is held at a latency target |
 | [iamf-matroska-mapping.md](iamf-matroska-mapping.md) | Draft IAMF-in-Matroska codec mapping |
-| [iamf-transport-plan.md](iamf-transport-plan.md) | Proposal: raw OBU stream over the Raw transport and a private IEC 61937 encapsulation for IAMF |
-| [dsp-validation-report.md](dsp-validation-report.md), [superpowers/](superpowers/) | DSP validation harness: design and measurements |
-| [studio-egui-boundary-plan.md](studio-egui-boundary-plan.md) | The native Studio's core/UI boundary |
-| [studio-native-ui-specs/](studio-native-ui-specs/) | The native Studio's UI, panel by panel |
+| [dsp-validation-report.md](dsp-validation-report.md), [superpowers/specs/](superpowers/specs/) | DSP validation harness: design and measurements |
 | [studio-native-completion.md](studio-native-completion.md), [studio-native-acceptance.md](studio-native-acceptance.md), [studio-native-manual-validation.md](studio-native-manual-validation.md) | Native Studio acceptance plan, evidence and procedure |
 
 Engine-side references live next to the code: the bridge ABI
@@ -62,9 +59,9 @@ page states its own status at the top; trust that line over this table.
 | Page | Subject |
 |---|---|
 | [installer.md](installer.md) | One installer for player, engine and Studio |
-| [binaural-view-plan.md](binaural-view-plan.md) | The Studio's 3D view in binaural mode |
 | [iamf-matroska-plan.md](iamf-matroska-plan.md) | Implementing version 0.2 of the IAMF-in-Matroska mapping |
-| [resampling-audit-2026-10.md](resampling-audit-2026-10.md), [resampling-rework-plan.md](resampling-rework-plan.md), [resampling-rework/](resampling-rework/) | The audit of the old latency regulation, the rework that replaced it, and its spikes |
+| [iamf-transport-plan.md](iamf-transport-plan.md) | IAMF beyond the in-process path: a private IEC 61937 encapsulation (burst format, receiver and sender as built; the step on the real audio link still open) and a raw OBU stream |
+| [resampling-rework/](resampling-rework/) | The spikes of the resampling rework (its plan is archived; [latency-regulation.md](latency-regulation.md) describes what runs) |
 
 ## Process
 
@@ -79,7 +76,10 @@ page states its own status at the top; trust that line over this table.
 [`archive/`](archive/) keeps plans, investigations and reports that describe
 the code as it was: the audio-input plan, the PipeWire bridge investigation,
 the runtime-control refactor plan, the DAC latency sawtooth report, the native
-Studio's spike and phase plans, the Tauri/WebGL notes, and the early design
-notes written in French (gain algorithm, crossover, ramp strategy, render
-backend and evaluation refactors, Studio/orender state). They are not kept up
-to date; read them for the reasoning, not as a description of the code.
+Studio's spike and phase plans, its core/UI boundary plan and the UI
+specifications read from the web Studio before the port, the binaural view
+plan, the resampling audit and rework plan, the DSP validation harness's
+implementation plan, the Tauri/WebGL notes, and the early design notes written
+in French (gain algorithm, crossover, ramp strategy, render backend and
+evaluation refactors, Studio/orender state). They are not kept up to date;
+read them for the reasoning, not as a description of the code.

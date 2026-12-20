@@ -295,5 +295,5 @@ pass after. The Studio follows in one line (`RenderPath::warps_with_room`,
 (panels draw, the path resolution and the OSC reading live in the core),
 the persistence classification (new switches are display prefs; nothing
 new reaches `config.yaml`), i18n ×8, `BINAURAL.md` ("What Studio shows")
-and `docs/studio-native-ui-specs/scene.md` updated. Verification on an
+and `docs/archive/studio-native-ui-specs/scene.md` updated. Verification on an
 isolated orender + Studio pair, with the BBC set for D.
