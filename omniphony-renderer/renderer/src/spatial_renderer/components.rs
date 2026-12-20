@@ -406,20 +406,21 @@ pub(super) struct BandRenderer {
 }
 
 impl BandRenderer {
-    /// The engine for `band` of `layout`. `geometry_generation` is the one of
-    /// the published topology `layout` comes from: the band's gain model is
-    /// recorded as built for that geometry, not for whatever generation the
-    /// control has reached by the time this runs. `room` is that topology's
-    /// too: the band's speakers are placed in the room its objects pan in.
+    /// The engine for `band` of `topology`'s layout, built from that
+    /// topology: its gain model is recorded as built for its geometry
+    /// generation, not for whatever generation the control has reached by
+    /// the time this runs; the band's speakers are placed in its room, the
+    /// one its objects pan in; and the band is built with its distance
+    /// settings, which every request on these bands carries, not with the
+    /// live params as they stand when the worker gets to it.
     pub(super) fn from_band(
         band: &FreqBand,
-        layout: &crate::speaker_layout::SpeakerLayout,
-        room: crate::live_params::RoomRatios,
-        geometry_generation: u64,
+        topology: &RenderTopology,
         num_speakers: usize,
         control: &Arc<RendererControl>,
         prev: Option<&BandRenderer>,
     ) -> Result<Self> {
+        let layout = &topology.speaker_layout;
         let speaker_indices = band.speaker_indices.clone();
         // Log which speakers fall into this crossover band and its frequency range.
         // A speaker is in band [lo, hi) when its usable range overlaps it, so the
@@ -460,14 +461,15 @@ impl BandRenderer {
                     .collect(),
             };
             let mut plan = control
-                .prepare_topology_rebuild_for_layout(band_layout, room)
+                .prepare_topology_rebuild_for_layout(band_layout, topology.room)
                 .ok_or_else(|| anyhow::anyhow!("failed to prepare band topology rebuild"))?;
             // The plan carries the control's generation as of now, which an
             // edit made since `layout` was published has already moved on:
             // a model of this layout recorded under it would be reused, at
             // the same generation, for the layout of that edit. Bands are
             // built on the stage's worker, so "since" can be a whole build.
-            plan.geometry_generation = geometry_generation;
+            plan.geometry_generation = topology.geometry_generation;
+            topology.distance.pin(&mut plan.evaluation_build_config);
             // Reuse the previous band's geometry when it covers the same speakers
             // and the geometry generation is unchanged: `build_topology_reusing`
             // then re-wraps the model (no re-triangulation).
@@ -490,7 +492,7 @@ impl BandRenderer {
         })
     }
 
-    /// The prepared engine for this band, when it has one (≥3 speakers).
+    /// The prepared engine for this band, when it has one (any speaker).
     pub(super) fn engine(&self) -> Option<&Arc<PreparedRenderEngine>> {
         self.topology.as_ref().map(|t| &t.backend)
     }

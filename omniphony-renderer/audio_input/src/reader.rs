@@ -364,7 +364,11 @@ mod platform {
     pub fn open_pipe(path: &Path, drain_on_open: bool) -> std::io::Result<Box<dyn ByteSource>> {
         let c = CString::new(path.as_os_str().as_bytes())?;
         if !path.exists() {
-            // For this user alone (`sys::input::create_fifo` says why).
+            // For this user alone (0600): at a fixed path in `/tmp`, a FIFO
+            // every account may open lets any of them feed the decoders or
+            // read what the player writes. A renderer fed by another account
+            // is given a FIFO made beforehand with the permissions wanted
+            // (`mkfifo -m 0620 …`), used as it is.
             // SAFETY: valid NUL-terminated path.
             if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -414,7 +418,7 @@ mod platform {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
             })?;
             // And one an earlier release left open to every account is
-            // closed to them, as `InputReader` does for the other hosts.
+            // closed to them.
             sys::input::narrow_legacy_fifo(&file, path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{e:#}"))
             })?;
@@ -655,9 +659,8 @@ mod tests {
         Scratch(path)
     }
 
-    /// `orender render` on a pipe reads through this opener, not through
-    /// `sys::input::InputReader`: the FIFO an earlier release left at 0666
-    /// is narrowed here too, and one shared through a group is kept.
+    /// The FIFO an earlier release left at 0666 is narrowed when it is
+    /// opened, and one shared through a group is kept.
     #[cfg(unix)]
     #[test]
     fn opening_the_pipe_closes_an_old_open_fifo_and_keeps_a_group_one() {
@@ -683,6 +686,24 @@ mod tests {
         let shared = fifo("group", 0o620);
         let source = platform::open_pipe(&shared.0, false).expect("this user's FIFO");
         assert_eq!(mode(&shared.0), 0o620);
+        drop(source);
+    }
+
+    /// A pipe input that does not exist yet is made a FIFO for this user
+    /// alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_pipe_input_is_made_private() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let path = Scratch(std::env::temp_dir().join(format!(
+            "orender-sync-reader-{}-new.pipe",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_file(&path.0);
+        let source = platform::open_pipe(&path.0, false).expect("made and opened");
+        let meta = std::fs::metadata(&path.0).unwrap();
+        assert!(meta.file_type().is_fifo());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         drop(source);
     }
 
