@@ -561,7 +561,7 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         domains.push("audio");
         // The output device and the latency target live in the audio-output
         // stage, with what regulates it. `sync` is the engine that holds an
-        // end-to-end latency (`docs/resampling-rework-plan.md`); a renderer
+        // end-to-end latency (`docs/latency-regulation.md`); a renderer
         // from before it said `adaptive_resampling` here, with the tuning
         // controls a client then showed.
         control_config.push("audio");

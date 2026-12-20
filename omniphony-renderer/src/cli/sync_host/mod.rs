@@ -1,5 +1,5 @@
 //! The render host: what `orender render` runs
-//! (`docs/resampling-rework-plan.md`).
+//! (`docs/latency-regulation.md`).
 //!
 //! ```text
 //! capture (pipe reader, PipeWire sink, file) ─► engine thread: IEC 61937 deframe
@@ -24,8 +24,8 @@
 //!
 //! With the OSC server on (`--osc`, or the config's `render.osc`), the host
 //! publishes the latency it holds, the latency it measures and the servo's
-//! quantities ([`telemetry`], plan §16), and takes its settings from its
-//! clients ([`controls`]).
+//! quantities ([`telemetry`], `docs/archive/resampling-rework-plan.md` §16),
+//! and takes its settings from its clients ([`controls`]).
 //!
 //! The output is PipeWire's on Linux and cpal's (ASIO or WASAPI, CoreAudio)
 //! on Windows and macOS, or a file; the input is a pipe (a FIFO, a named pipe
@@ -2605,6 +2605,26 @@ mod tests {
         assert_eq!(pipewire_position_name("Centre"), "FC");
         assert_eq!(pipewire_position_name("aux3"), "AUX3");
         assert_eq!(pipewire_position_name("Lsd"), "LSD");
+    }
+
+    /// The four speaker names the PipeWire output used to rename (`C`, `BL`,
+    /// `BR`, and `BC`, which PipeWire reads as bottom centre) come out as
+    /// `FC`, `RL`, `RR` and `RC`, in any case and with any padding: a name
+    /// falls through, trimmed and in upper case, only when its label has no
+    /// PipeWire position, and these four have one. The output states the
+    /// positions it is given, so this is the only place they are spelled.
+    #[test]
+    fn non_pipewire_spellings_never_pass_through() {
+        for (spellings, position) in [
+            (["C", "c", " C "], "FC"),
+            (["BL", "bl", " Bl "], "RL"),
+            (["BR", "br", " bR "], "RR"),
+            (["BC", "bc", " Bc "], "RC"),
+        ] {
+            for name in spellings {
+                assert_eq!(pipewire_position_name(name), position, "{name:?}");
+            }
+        }
     }
 
     /// A second of each known pipe carrier is a second of source frames at
