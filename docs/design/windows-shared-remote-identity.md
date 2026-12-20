@@ -136,7 +136,10 @@ waited 20 seconds, so it cannot hold the relay's threads and sockets.
 
 The relay answers what it refuses itself in the order the client sent
 it. It numbers each sync it passes on (an argument of its own, put first
-and taken off the acknowledgement again) and, for a packet it refuses,
+and taken off the acknowledgement again; a sync so near the packet bound
+that the number would push the acknowledgement past it goes on as the
+number alone, and the relay keeps the client's bytes to rebuild the
+acknowledgement) and, for a packet it refuses,
 sends the engine a sync of its own instead: the refusal goes to the
 client when that sync is acknowledged, after the engine's answers to
 everything sent before. A client's own syncs come back with its own
@@ -152,7 +155,11 @@ arguments.
   and on Windows it could not read the files anyway.
 - Pairing requests (`/omniphony/pair/{begin,list,revoke}`) that reach
   that engine are forwarded to the yielder's standby socket, off the
-  dispatcher thread, and its answer is sent back. `orender pair` and
+  dispatcher thread, and its answer is sent back. Each client's requests
+  are forwarded one after another, so its answers come in the order it
+  asked; past four waiting, a request is refused, in that order too.
+  The engine reads the yield reply for as long as it negotiates the port,
+  so a standby slow to answer is still heard. `orender pair` and
   Studio's pairing panel work unchanged while a film plays. The answer
   carries the service's fingerprint and port, which are what the new
   client must pin and reach. If the yielder has gone meanwhile (the
@@ -220,10 +227,10 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Player starts (service yields) | Route becomes relay; open sessions end; reconnecting clients are relayed | PR 2 |
 | Player stops (resume sent) | Route becomes local; relayed sessions end; reconnecting clients are served locally | PR 2 |
 | Player crashes (no resume) | Relayed sessions end when the loopback connection drops; new ones fail to connect and end; the standby's port probe resumes the service | PR 2 |
-| Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, pairing still forwarded | PR 2 |
+| Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, the relayed sessions and the ended ones kept for a revocation go on, pairing still forwarded | PR 2 |
 | Standby gone, a pairing request on the player's engine | Refused at once (the resume port refuses); the gone standby is forgotten, so the player's next engine decides afresh | PR 2 |
 | Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
-| Player's engine older than revision 16 | It ignores the relay port in the yield reply and finds the authenticated port held: no remote control while it plays | PR 2 (documented) |
+| Player's engine of revision 15 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
@@ -232,12 +239,12 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Pairing while relaying | Forwarded to the service's standby socket | PR 2 |
 | A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |
 | A relayed client stops reading | Let go after 20 seconds of a blocked write | PR 2 |
-| A client revoked just after its relayed session ended | The engine is still told (15 s), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
+| A client revoked just after its relayed session ended | The engine is still told (15 s, the last 16 sessions of each client), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
 | Upgrade or install with files the player made | Handed to the service | PR 4 |
 | Service removed | Files handed back to the removing account | PR 4 |
 | A relay hello that is not the first packet, or on the authenticated listener | Ignored and not answered: the connection stays as it was | PR 1 |
 | A first relay hello naming `local`, an unknown role or no name | The connection ends, unanswered | PR 1 |
-| The player's engine is older than revision 15 | No answer to the hello: the relay ends the session, nothing forwarded | PR 2 |
+| The player's engine is older than revision 15 | No answer to the hello: the relay ends the session, nothing forwarded; no remote control while it plays | PR 2 |
 
 ## Pull requests (stacked)
 
