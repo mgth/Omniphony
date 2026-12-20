@@ -1880,7 +1880,9 @@ fn sidecar_fresh(sidecar: &Path, ttl: Duration) -> bool {
 /// with unsaved state runs that `render` whole, the input plumbing it ran
 /// with included, unsaved, and so does a saved one whose profile the file no
 /// longer has (deleted since, or the file gone): the overlay is all that
-/// holds it.
+/// holds it. With the file gone, that profile is all there is: the overlay's
+/// copy of the rest of the file (other profiles, top-level keys) went with
+/// the file, as it would have with the previous host still running.
 /// Over a file that fails to parse the overlay is taken whole, as it was
 /// written (that file is refused until a Reload anyway). Either way the
 /// machine's listener settings are the file's
@@ -1903,8 +1905,12 @@ fn restore_overlay(overlay: &Config, config_path: &Path) -> (Config, bool) {
             (cfg, unsaved)
         }
         Ok(None) => {
-            let mut cfg = overlay.clone();
-            cfg.live_saved = false;
+            let mut cfg = Config {
+                active_profile: overlay.active_profile.clone(),
+                render: overlay.render.clone(),
+                live_from_parse_error: overlay.live_from_parse_error,
+                ..Config::default()
+            };
             cfg.take_listener_settings_from(&Config::default());
             (cfg, true)
         }

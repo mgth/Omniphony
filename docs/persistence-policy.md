@@ -151,7 +151,9 @@ runs, or by a profile operation that names them.
   and by its `--save-config` alike. A running profile the file no longer
   holds (or a file gone) is handed over, and restored, unsaved, since the
   sidecar is all that has it, also when the profile went missing after the
-  sidecar was written; over a file that fails to parse, the sidecar is taken
+  sidecar was written; with the file gone, that profile is all that is
+  restored, the file's other profiles and keys having gone with it. Over a
+  file that fails to parse, the sidecar is taken
   as it was written (that file is refused until a Reload anyway). A file removed under a host that ran on it
   is handed over too, whatever profile it ran, by a host that still holds
   its port (one standing by handed over as it yielded, above); a host that started without a

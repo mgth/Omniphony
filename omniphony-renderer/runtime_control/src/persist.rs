@@ -2134,6 +2134,43 @@ mod tests {
             clear_live_overlay_cache(&path);
         }
 
+        /// A handoff over a file removed since restores the profile it ran
+        /// and nothing else of the file it was taken over: that file's other
+        /// profiles and top-level keys went with it. From the sidecar and
+        /// from the cache alike, clean handoff or not.
+        #[test]
+        fn a_handoff_over_a_removed_file_restores_its_profile_alone() {
+            for dirty in [false, true] {
+                let (_dir, path) = a_beside_b(&format!("handoff-removed-{dirty}"));
+                let control = clean_running(&path, "a");
+                if dirty {
+                    control.mark_dirty();
+                }
+                hand_over(&control, &path);
+                std::fs::remove_file(&path).unwrap();
+                for read in ["sidecar", "cache"] {
+                    let (config, unsaved) = Config::load_or_default_with_live(&path);
+                    assert!(unsaved, "{dirty} {read}");
+                    assert_eq!(config.profile_names(), ["a"], "{dirty} {read}");
+                    assert!(
+                        !config.extra.contains_key("top_level_future"),
+                        "{dirty} {read}"
+                    );
+                    assert_eq!(
+                        config
+                            .render
+                            .as_ref()
+                            .and_then(|r| r.output_file.as_deref()),
+                        Some("of_a"),
+                        "{dirty} {read}"
+                    );
+                    assert!(!config.live_saved, "{dirty} {read}");
+                }
+                assert!(renderer::config::live_overlay_unsaved(&path), "{dirty}");
+                clear_live_overlay_cache(&path);
+            }
+        }
+
         /// A file removed under a clean host that ran on it, the implicit
         /// `default` profile included, leaves the state nowhere else: it is
         /// handed over, unsaved. A host that started without a file has
