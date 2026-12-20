@@ -186,31 +186,33 @@ render state, and is listed as such in the persistence policy's exceptions).
 **Pairing from Studio.** A Studio connected to an engine on its own machine
 shows a *Pair a device* section (both views): a name, a role, and which of
 this machine's addresses goes into the link (the one the default route leaves
-from is offered first); then the code, the link with a Copy button, its QR
-code for a phone or a tablet, and the time it has left; and the paired
-clients, each with Revoke. A code for a paired name replaces that device once
-used. A code can be withdrawn: Studio names it in `/omniphony/pair/withdraw`,
-which takes back that code and nothing else, so a device paired under the
-name, or one that used the code first, stays paired. An engine before contract
-revision 16 has no `withdraw`: there a code lasts until it is used or expires,
-and Studio says so. A withdrawal that finds the code gone (used under a name
-already paired, replaced by a newer one, or expired) says so too. Studio sends
-the requests `orender pair` sends, and `withdraw`, over its own loopback
-connections, asks the list before each code, on the connection that asks for
-it, and names the engine it pairs with: the Windows service, a player's
-engine, or a renderer started on its own (`service` in the `list` answer, and
-the engine's capabilities). Each request that changes something names the
-engine instance the section showed (`instance`); from revision 16 on, another
-instance that took the control port since refuses it, an answer from another
-instance is dropped, and so is an answer that does not say its instance (an
-older engine that took the port). A code, a revocation or a withdrawal is
-asked on the connection whose list answer proved that instance. An engine
-before revision 16 neither says its instance nor checks it: there Studio has
-only the instance it heard last. While the listener is off it shows what to
-set in `config.yaml` when the config gives it no address, and the engine's
-reason when it failed to open; it never writes that setting. The code and the
-link are held in Studio's memory while they are valid, and never logged or
-saved (`host::commands::pairing_desk`). *Copy* puts the link on the system
+from is offered first, and an address the machine no longer has when the code
+is asked is refused, the choices read again); then the code, the link with a
+Copy button, its QR code for a phone or a tablet, and the time it has left;
+and the paired clients, each with Revoke. A code for a paired name replaces
+that device once used. A code can be withdrawn: Studio names it in
+`/omniphony/pair/withdraw`, which takes back that code and nothing else, so a
+device paired under the name, or one that used the code first, stays paired.
+An engine before contract revision 16 has no `withdraw`: there a code lasts
+until it is used or expires, and Studio says so. A withdrawal that finds the
+code gone (used under a name already paired, replaced by a newer one, or
+expired) says so too. Studio sends the requests `orender pair` sends, and
+`withdraw`, over its own loopback connections, asks the list before each code,
+on the connection that asks for it, and names the engine it pairs with: the
+Windows service, a player's engine, or a renderer started on its own
+(`service` in the `list` answer, and the engine's capabilities). Each request
+that changes something names the engine instance the section showed
+(`instance`); from revision 16 on, another instance that took the control port
+since refuses it, an answer from another instance is dropped, and so is an
+answer that does not say its instance (an older engine that took the port). A
+code, a revocation or a withdrawal is asked on the connection whose list
+answer proved that instance. An engine before revision 16 neither says its
+instance nor checks it: there Studio has only the instance it heard last.
+While the listener is off it shows what to set in `config.yaml` when the
+config gives it no address, and the engine's reason when it failed to open; it
+never writes that setting. The code and the link are held in Studio's memory
+while they are valid, and never logged or saved
+(`host::commands::pairing_desk`). *Copy* puts the link on the system
 clipboard, where a clipboard manager may keep it: the code in it is worthless
 once used, withdrawn or expired.
 On Windows the Start menu's *Omniphony - pair a device* opens Studio on
