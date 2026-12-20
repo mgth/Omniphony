@@ -1381,8 +1381,9 @@ fn render_baseline(counts: &Counts) -> String {
 /// Every invocation of `declared_options!` is read, of either form and
 /// however spaced, and neither the macro's own text nor a test module's
 /// invocation; a row it declares is not hand-wired, even where
-/// `HAND_WIRED_ROWS` lists it by name. A fixture: no registry row has the
-/// nested form yet.
+/// `HAND_WIRED_ROWS` lists it by name. A fixture, so that both forms stay
+/// covered whichever ones the registry happens to use (its reverb and
+/// binaural groups use the nested form).
 #[test]
 fn every_declared_options_invocation_is_read() {
     let source = r#"
