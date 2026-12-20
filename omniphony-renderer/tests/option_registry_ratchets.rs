@@ -1589,12 +1589,16 @@ enum Bounds {
     /// passes (a literal).
     Grid { sender: &'static str },
     /// A range the core hands the widget, written `(a, b)` just after
-    /// `anchor`, text found once in `file` (under `omniphony-studio-egui/`);
-    /// the widget's file must spell each of `uses` (how it takes that
-    /// range).
+    /// `anchor` (`Self::Variant => (`), text found once in `file` (under
+    /// `omniphony-studio-egui/`). The same variant's arm of `key_method`
+    /// must spell the row's key. The widget's file must spell each of
+    /// `uses` (how it takes that range), the first binding the range and
+    /// the last taking it, in that scope, with nothing in between naming
+    /// the bound names ([`pair_range_reaches_widget`]).
     Pair {
         file: &'static str,
         anchor: &'static str,
+        key_method: &'static str,
         uses: &'static [&'static str],
     },
     /// No literal range to hold to the schema, for the reason given.
@@ -1645,6 +1649,7 @@ const fn pair(
     key: &'static str,
     core_file: &'static str,
     anchor: &'static str,
+    key_method: &'static str,
     uses: &'static [&'static str],
 ) -> UiRow {
     UiRow {
@@ -1653,6 +1658,7 @@ const fn pair(
         bounds: Bounds::Pair {
             file: core_file,
             anchor,
+            key_method,
             uses,
         },
     }
@@ -1705,6 +1711,8 @@ const GRID_FLOOR: &str = "floor";
 
 /// The sync settings' ranges, which `SyncSetting::range` hands the widget.
 const SYNC_SETTINGS: &str = "core/src/host/commands/resampling.rs";
+/// The method of `SyncSetting` that names each variant's key.
+const SYNC_KEY: &str = "key";
 /// How the sync settings' widget takes that range.
 const SYNC_WIDGET: &[&str] = &["let (min, max) = setting.range();", ".range(min..=max)"];
 
@@ -1728,6 +1736,7 @@ const UI_ROWS: &[UiRow] = &[
         "loop_bandwidth_hz",
         SYNC_SETTINGS,
         "Self::LoopBandwidthHz => (",
+        SYNC_KEY,
         SYNC_WIDGET,
     ),
     pair(
@@ -1735,6 +1744,7 @@ const UI_ROWS: &[UiRow] = &[
         "realign_threshold_ms",
         SYNC_SETTINGS,
         "Self::RealignThresholdMs => (",
+        SYNC_KEY,
         SYNC_WIDGET,
     ),
     unchecked(
@@ -2918,6 +2928,112 @@ fn closing_paren(code: &[u8], open: usize) -> usize {
     code.len()
 }
 
+/// The variant a `pair` row's anchor names: `Self::Variant` in
+/// `Self::Variant => (`.
+fn pair_variant(anchor: &str) -> Result<&str, String> {
+    anchor
+        .strip_suffix(" => (")
+        .filter(|variant| variant.starts_with("Self::"))
+        .ok_or_else(|| format!("the anchor {anchor:?} is not `Self::Variant => (`"))
+}
+
+/// That `variant`'s arm of the method `key_method` in `core` (the file of a
+/// `pair` row's range) spells `key`, and no other arm names the variant: a
+/// widget handed one variant's range writes that variant's key.
+fn pair_key_matches(
+    core: &Scanned,
+    anchor: &str,
+    key_method: &str,
+    key: &str,
+) -> Result<(), String> {
+    let variant = pair_variant(anchor)?;
+    let methods: Vec<Function> = functions(core)
+        .into_iter()
+        .filter(|f| f.name == key_method)
+        .collect();
+    let [method] = &methods[..] else {
+        return Err(format!(
+            "{} functions named `{key_method}`, not one: the key of {variant} is not found",
+            methods.len()
+        ));
+    };
+    let arm = format!("{variant} =>");
+    let body = &core.code[method.body.clone()];
+    let arms: Vec<usize> = body
+        .match_indices(&arm)
+        .map(|(at, _)| method.body.start + at)
+        .filter(|&at| core.code[at + variant.len()..].starts_with(" =>"))
+        .filter(|&at| !is_ident(core.code.as_bytes()[at + variant.len()]))
+        .collect();
+    let [at] = arms[..] else {
+        return Err(format!(
+            "`{key_method}` has {} arms for {variant}, not one",
+            arms.len()
+        ));
+    };
+    let spelled = string_literals(core, at..method.body.end)
+        .first()
+        .map(|&(_, text)| text);
+    if spelled != Some(key) {
+        return Err(format!(
+            "`{key_method}` gives {variant} the key {spelled:?}, not {key:?}: the widget \
+             handed {variant}'s range writes another option"
+        ));
+    }
+    Ok(())
+}
+
+/// That the widget takes the range a `pair` row's core hands it unchanged:
+/// the first of `uses` (`let (min, max) = ...;`) binds it, the last (the
+/// widget's `.range(min..=max)`) follows within the same braces, and
+/// nothing in between names either bound (a `let max = max.min(100.0);`
+/// would narrow it).
+fn pair_range_reaches_widget(ui: &Scanned, uses: &[&str]) -> Result<(), String> {
+    let (Some(first), Some(last)) = (uses.first(), uses.last()) else {
+        return Err("no `uses`".to_owned());
+    };
+    let names: Vec<&str> = first
+        .strip_prefix("let (")
+        .and_then(|rest| rest.split_once(')'))
+        .map(|(names, _)| names.split(',').map(str::trim).collect())
+        .filter(|names: &Vec<&str>| names.len() == 2 && names.iter().all(|n| !n.is_empty()))
+        .ok_or_else(|| format!("the first of `uses`, {first:?}, does not bind `let (lo, hi)`"))?;
+    let starts: Vec<usize> = ui.code.match_indices(first).map(|(at, _)| at).collect();
+    let [start] = starts[..] else {
+        return Err(format!("{first:?} occurs {} times, not once", starts.len()));
+    };
+    let from = start + first.len();
+    let code = ui.code.as_bytes();
+    let mut depth = 0usize;
+    let mut end = None;
+    for k in from..code.len() {
+        if ui.code[k..].starts_with(last) {
+            end = Some(k);
+            break;
+        }
+        match code[k] {
+            b'{' => depth += 1,
+            b'}' if depth == 0 => break,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    let end = end.ok_or_else(|| {
+        format!("{last:?} does not follow {first:?} within its braces: the widget may take another range")
+    })?;
+    let between = &ui.code[from..end];
+    if let Some(name) = names
+        .iter()
+        .find(|name| word_positions(between, name).next().is_some())
+    {
+        return Err(format!(
+            "`{name}` is named between {first:?} and {last:?}: the range may not reach \
+             the widget as the core hands it"
+        ));
+    }
+    Ok(())
+}
+
 /// The range a row's widget spans, in the option's unit: `(None, max)` for
 /// an [`Bounds::Upper`] row.
 fn read_bounds(
@@ -2958,7 +3074,12 @@ fn read_bounds(
             let (_, hi) = read_bounds(&upper, files)?;
             return Ok((Some(floor), hi));
         }
-        Bounds::Pair { file, anchor, uses } => {
+        Bounds::Pair {
+            file,
+            anchor,
+            key_method,
+            uses,
+        } => {
             if uses.is_empty() || !file.starts_with("core/src/host/") {
                 return Err(format!(
                     "UI_ROWS: the `pair` row of `{}` must name how the widget takes its \
@@ -2967,21 +3088,23 @@ fn read_bounds(
                 ));
             }
             let ui = format!("{STUDIO_UI}/{}", row.file);
-            let ui_text = files
-                .get(&ui)
-                .map(|scanned| scanned.text.as_str())
-                .unwrap_or_default();
-            if let Some(missing) = uses.iter().find(|text| !ui_text.contains(**text)) {
+            let empty = scan("");
+            let ui_scanned = files.get(&ui).unwrap_or(&empty);
+            if let Some(missing) = uses.iter().find(|text| !ui_scanned.text.contains(**text)) {
                 return Err(format!(
                     "{ui}: `{}`'s widget no longer spells {missing:?}: it may not take \
                      the range {file} hands it",
                     row.key
                 ));
             }
+            pair_range_reaches_widget(ui_scanned, uses)
+                .map_err(|e| format!("{ui}: `{}`'s widget: {e}", row.key))?;
             let path = repo_root().join("omniphony-studio-egui").join(file);
             let source = std::fs::read_to_string(&path)
                 .map_err(|e| format!("reading {}: {e}", path.display()))?;
             let scanned = scan(&source);
+            pair_key_matches(&scanned, anchor, key_method, row.key)
+                .map_err(|e| format!("{file}: {e}"))?;
             let at = found_once(&scanned, file, anchor)?;
             let after = &scanned.code[at + anchor.len()..];
             let close = after
@@ -3053,6 +3176,98 @@ fn same(a: f64, b: f64) -> bool {
         return a == b;
     }
     (a as f32) == (b as f32) || (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+}
+
+/// A `pair` row holds the variant's key with its range, and the widget to
+/// the range as the core hands it (#1093's review, remark 8): swapped keys,
+/// a narrowed bound, a range taken in another scope each fail.
+#[test]
+fn pair_rows_bind_the_key_and_the_widget_to_the_range() {
+    const CORE: &str = r#"
+impl SyncSetting {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::LoopBandwidthHz => "loop_bandwidth_hz",
+            Self::RealignThresholdMs => "realign_threshold_ms",
+        }
+    }
+    pub fn range(self) -> (f64, f64) {
+        match self {
+            Self::LoopBandwidthHz => (0.0, 1.0),
+            Self::RealignThresholdMs => (1.0, 1000.0),
+        }
+    }
+}"#;
+    const UI: &str = r#"
+fn rows(&mut self, ui: &mut Ui) {
+    for setting in ROWS {
+        let (min, max) = setting.range();
+        let mut value = setting.get(&self.host);
+        row(ui, |ui| {
+            ui.add(egui::DragValue::new(&mut value).range(min..=max));
+        });
+    }
+}"#;
+    let bandwidth = ("Self::LoopBandwidthHz => (", "loop_bandwidth_hz");
+    let realign = ("Self::RealignThresholdMs => (", "realign_threshold_ms");
+    let key_ok = |core: &str, (anchor, key): (&str, &str)| {
+        pair_key_matches(&scan(core), anchor, SYNC_KEY, key)
+    };
+    let widget_ok = |ui: &str| pair_range_reaches_widget(&scan(ui), SYNC_WIDGET);
+
+    for row in [bandwidth, realign] {
+        assert_eq!(key_ok(CORE, row), Ok(()), "{row:?}");
+    }
+    assert_eq!(widget_ok(UI), Ok(()));
+
+    // The two keys swapped: each variant's range reaches the other option.
+    let swapped = CORE
+        .replace("=> \"loop_bandwidth_hz\"", "=> \"TMP\"")
+        .replace("=> \"realign_threshold_ms\"", "=> \"loop_bandwidth_hz\"")
+        .replace("=> \"TMP\"", "=> \"realign_threshold_ms\"");
+    for row in [bandwidth, realign] {
+        assert!(key_ok(&swapped, row).is_err(), "{row:?} with swapped keys");
+    }
+    // A variant with no arm, or two.
+    let missing = CORE.replace(
+        "            Self::RealignThresholdMs => \"realign_threshold_ms\",\n",
+        "",
+    );
+    assert!(key_ok(&missing, realign).is_err());
+    let twice = CORE.replace(
+        "            Self::RealignThresholdMs => \"realign_threshold_ms\",",
+        "            Self::RealignThresholdMs => \"realign_threshold_ms\",\n            Self::RealignThresholdMs => \"loop_bandwidth_hz\",",
+    );
+    assert!(key_ok(&twice, realign).is_err());
+
+    // A bound narrowed between the range and the widget.
+    let narrowed = UI.replace(
+        "let (min, max) = setting.range();",
+        "let (min, max) = setting.range();\n        let max = max.min(100.0);",
+    );
+    assert!(widget_ok(&narrowed).is_err(), "narrowed upper bound");
+    let lowered = UI.replace(
+        "let mut value = setting.get(&self.host);",
+        "let mut value = setting.get(&self.host).max(min);",
+    );
+    assert!(widget_ok(&lowered).is_err(), "a bound named in between");
+    // The widget's range outside the braces the range is bound in: the
+    // `min` and `max` it takes are the function's, not the setting's.
+    let elsewhere = UI
+        .replace(
+            "fn rows(&mut self, ui: &mut Ui)",
+            "fn rows(&mut self, ui: &mut Ui, min: f64, max: f64)",
+        )
+        .replace(".range(min..=max)", ".range(0.0..=1.0)")
+        .replace(
+            "    }\n}",
+            "    }\n    ui.add(egui::DragValue::new(&mut 0.0).range(min..=max));\n}",
+        );
+    assert_eq!(elsewhere.matches(".range(min..=max)").count(), 1);
+    assert!(
+        widget_ok(&elsewhere).is_err(),
+        "range taken in another scope"
+    );
 }
 
 #[test]
