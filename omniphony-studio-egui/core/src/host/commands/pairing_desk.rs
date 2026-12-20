@@ -994,10 +994,11 @@ mod tests {
     }
 
     /// An engine on loopback answering each request with the next reply, as
-    /// many as there are (one more request is written down, unanswered), several on one connection if asked, and handing
+    /// many as there are, several on one connection if asked, and handing
     /// back what it was asked: each address, after `& ` when it came on the
     /// connection of the request before, with `@` and the instance it was
-    /// meant for when it named one.
+    /// meant for when it named one. A further request on the connection of
+    /// the last reply is written down too, unanswered.
     fn fake_engine(replies: Vec<String>) -> (SocketAddr, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1006,7 +1007,8 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let handle = std::thread::spawn(move || {
-            // One entry per request, so at most as many as there are replies.
+            // One entry per request: as many as there are replies, and one
+            // more if asked on the connection of the last.
             let mut asked = Vec::new();
             let mut replies = replies.into_iter().peekable();
             while replies.peek().is_some() {
@@ -1558,10 +1560,10 @@ mod tests {
             assert_eq!(shown.clients.len(), 1, "the list read before stays");
         }
 
-        // A code is asked on the connection whose list was read, and only if
-        // that list is the instance shown: an engine that took the port
-        // between the click and the list, or one that cannot say, issues
-        // none.
+        // No code is asked of an engine that took the port between the
+        // click and the list, or of one that cannot say its instance (the
+        // desk refuses that list). That the code is asked on the list's own
+        // connection is what the `& ` in the tests above shows.
         for list in [list_reply(&[], 4), r#"{"ok":true,"clients":[]}"#.into()] {
             let (addr, engine) = fake_engine(vec![list]);
             let state = connected(addr, 3);
