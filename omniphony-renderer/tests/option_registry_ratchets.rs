@@ -3665,21 +3665,41 @@ fn balanced(text: &str) -> bool {
 }
 
 /// The factor a [`Unit::Scaled`] conversion applies: `x / 100.0` is 0.01,
-/// `x * 1000.0` is 1000.
+/// `x * 1000.0` is 1000, and a chain multiplies its steps
+/// (`x / 10.0 / 100.0` is 0.001). Anything but a name followed by `/ n` or
+/// `* n` steps, each a literal, is refused.
 fn scale_factor(conversion: &str) -> Result<f64, String> {
-    let (by, divide) = match (conversion.rsplit_once(" / "), conversion.rsplit_once(" * ")) {
-        (Some((_, by)), None) => (by, true),
-        (None, Some((_, by))) => (by, false),
-        _ => {
-            return Err(format!(
-                "the conversion {conversion:?} is not `value / n` or `value * n`"
-            ));
-        }
+    let not_simple = || {
+        format!("the conversion {conversion:?} is not `value / n` or `value * n`, chained or not")
     };
-    match parse_number(by) {
-        Some(n) if n != 0.0 && n.is_finite() => Ok(if divide { 1.0 / n } else { n }),
-        _ => Err(format!(
-            "the conversion {conversion:?} does not scale by a literal"
+    let mut words = conversion.split(' ');
+    let value = words.next().unwrap_or_default();
+    if value.is_empty()
+        || value.starts_with(|c: char| c.is_ascii_digit())
+        || !value.bytes().all(is_ident)
+    {
+        return Err(not_simple());
+    }
+    let mut factor = None;
+    while let Some(op) = words.next() {
+        let divide = match op {
+            "/" => true,
+            "*" => false,
+            _ => return Err(not_simple()),
+        };
+        let n = words
+            .next()
+            .and_then(parse_number)
+            .filter(|n| *n != 0.0 && n.is_finite())
+            .ok_or_else(|| format!("the conversion {conversion:?} does not scale by a literal"))?;
+        let so_far = factor.unwrap_or(1.0);
+        factor = Some(if divide { so_far / n } else { so_far * n });
+    }
+    match factor {
+        None => Err(not_simple()),
+        Some(f) if f != 0.0 && f.is_finite() => Ok(f),
+        Some(_) => Err(format!(
+            "the conversion {conversion:?} scales by zero or an infinity"
         )),
     }
 }
@@ -3851,6 +3871,33 @@ fn scaled_rows_read_the_conversion_their_widget_applies() {
     assert!(scale_factor("radius_cm").is_err());
     assert!(scale_factor("radius_cm / scale").is_err());
     assert!(scale_factor("radius_cm / 0.0").is_err());
+    // A chain is read whole (#1105's review, remark 4): `/ 10.0 / 100.0`
+    // is 0.001, not the last step's 0.01.
+    let chain = scale_factor("radius_cm / 10.0 / 100.0").unwrap();
+    assert!(same(chain, 0.001), "{chain}");
+    assert_eq!(scale_factor("cutoff_khz * 10.0 * 100.0"), Ok(1000.0));
+    assert_eq!(scale_factor("percent * 10.0 / 1000.0"), Ok(0.01));
+    for refused in [
+        "radius_cm / 10.0 + 1.0",
+        "radius_cm / 10.0 /",
+        "10.0 / radius_cm",
+        "(radius_cm / 10.0) / 100.0",
+        "100.0 * 10.0",
+        "100 * 10.0",
+        "radius_cm.round() / 100.0",
+    ] {
+        assert!(scale_factor(refused).is_err(), "{refused}");
+    }
+    // Refused for the shape, not read as a bad step.
+    for shape in ["radius_cm as f64 / 100.0", "radius_cm  / 100.0"] {
+        let e = scale_factor(shape).unwrap_err();
+        assert!(e.contains("is not `value / n`"), "{shape}: {e}");
+    }
+    // The product is checked, not only each step.
+    for out_of_range in ["x * f64::MAX * 10.0", "x * 1e-200 * 1e-200"] {
+        let e = scale_factor(out_of_range).unwrap_err();
+        assert!(e.contains("zero or an infinity"), "{out_of_range}: {e}");
+    }
 
     const UI: &str = r#"
 fn draw(&mut self, ui: &mut Ui) {
@@ -3900,6 +3947,9 @@ fn other(&mut self) {
         "cmd::control_radius(&self.host, radius_cm / 100.0 / 10.0)",
     );
     assert!(read(&chained, "radius_cm / 100.0").is_err(), "chained");
+    // The row names the whole chain: read at 0.001.
+    let (lo, hi) = read(&chained, "radius_cm / 100.0 / 10.0").unwrap();
+    assert!(same(lo.unwrap(), 0.005) && same(hi, 0.015), "{lo:?} {hi}");
     for sent in [
         "(radius_cm / 100.0) / 10.0",
         "2.0 * (radius_cm / 100.0)",
