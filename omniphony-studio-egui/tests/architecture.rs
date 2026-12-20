@@ -2,14 +2,17 @@
 //!
 //! The Studio is meant to outlive its UI toolkit: the web frontend gave way to
 //! egui, and egui may one day give way to something else. That stays cheap
-//! only while the code keeps two tiers apart (see `ARCHITECTURE.md`):
+//! only while the code keeps its tiers apart (see `ARCHITECTURE.md`):
 //!
 //! - the **core**, `core/` (omniphony-studio-core), speaks the renderer's
 //!   protocol and owns the application's state and behaviour. It is its own
 //!   crate: the compiler stops it from importing the UI, and CI stops any UI
 //!   crate from entering its dependency graph;
-//! - the **UI tier**, this crate (`app`, `main`, `panels`, `prefs`, `ui`,
-//!   `view`, `render`), draws and asks the core to act.
+//! - the **UI tier**, this crate (`app`, `main`, `panels`, `prefs`, `ui`),
+//!   draws and asks the core to act.
+//!
+//! The 3D scene is a third crate, `scene/` (`view`, `render`), which this
+//! scan does not cover.
 //!
 //! The compiler cannot see the second half of the rule: UI code that speaks
 //! the protocol, writes the model or runs behaviour of its own. This test
@@ -108,7 +111,7 @@ const RULES: &[Rule] = &[
             r"\bureq::\w+",
         ])],
         // Start-up assets, read once before the first frame: the fonts the
-        // composition root installs and the head mesh the renderer draws.
+        // composition root installs.
         exempt: &["src/main.rs"],
     },
     Rule {

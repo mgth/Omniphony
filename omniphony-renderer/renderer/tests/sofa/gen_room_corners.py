@@ -86,8 +86,9 @@ def main():
 
     def room_type(file):
         # Keep the original attribute's storage. Deleting/recreating it with
-        # H5LTset_attribute_string leaves a gap in the dense attribute heap;
-        # sofar's current heap reader then misses the attributes after it.
+        # H5LTset_attribute_string leaves free space in the dense attribute
+        # heap, where sofar's reader before mgth/sofar#1 stopped, missing the
+        # attributes after it; in place, either reader reads them all.
         with ExitStack() as stack:
             attr = attribute_open(file, b"RoomType", 0)
             stack.callback(attribute_close, attr)
