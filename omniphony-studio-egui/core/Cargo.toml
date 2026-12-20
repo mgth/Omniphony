@@ -44,11 +44,11 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys",
 # SOFA global attributes for the HRTF browser's licence line. The same pin as
 # the renderer's (omniphony-renderer/Cargo.toml lists what the fork carries):
 # a corrupt download is an error rather than a panic or an endless read,
-# attributes written as UTF-8 or padded are read, every global attribute is
-# read however many a set has (the IRCAM sets' licence line), and a set is
-# opened without its responses (`LazySofa`), a room set included. Pure Rust,
-# and without the default features it brings no DSP (we read three strings,
-# never convolve).
+# attributes written as UTF-8 or padded are read, and every readable row of a
+# dense attribute heap is read however many a set has (the IRCAM sets' licence
+# line). We read the root group's attributes without parsing any variable
+# (upstream's `sofar::hdf`). Pure Rust, and without the default features it
+# brings no DSP (we read three strings, never convolve).
 sofar = { git = "https://github.com/mgth/sofar", rev = "f13b866272f2c7030a711c1e449b93c67b9cd549", default-features = false }
 
 # The installed fonts, for the face that draws Han text in the UI language

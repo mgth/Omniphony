@@ -16,6 +16,7 @@ fn main() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    use audio_output::pipewire_registry::{MainLoopConnection, connect_main_loop};
     use audio_output::sync_output::{
         OutputCore, OutputCoreConfig, PipewireSyncOutput, PipewireSyncOutputConfig, SourceTap,
         SyncTelemetry, reference_now_s,
@@ -38,10 +39,11 @@ fn main() -> anyhow::Result<()> {
     let sink_thread = {
         let stop = Arc::clone(&stop_sink);
         std::thread::spawn(move || -> anyhow::Result<()> {
-            pw::init();
-            let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-            let context = pw::context::ContextRc::new(&mainloop, None)?;
-            let core = context.connect_rc(None)?;
+            let MainLoopConnection {
+                mainloop,
+                context: _context,
+                core,
+            } = connect_main_loop()?;
             let props = pw::properties::properties! {
                 "factory.name" => "support.null-audio-sink",
                 "node.name" => SINK,
