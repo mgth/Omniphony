@@ -464,16 +464,23 @@ Why these are not options:
    fails in CI when they drift).
 2. Draw its control in the Studio panel that owns it
    (`omniphony-studio-egui/src/panels/`): read the value with `Live::option`
-   and write it through the generic setter (`StudioSpike::set_option`). A
-   numeric option the Studio writes needs a row in the ratchets' `UI_ROWS`
-   saying where its range comes from (a `widget` row, for example, whose
-   literal range is then held to the schema), or an `unchecked` row saying
-   why it has none.
+   and write it through the generic setter (`StudioSpike::set_option`).
+   That setter sends a string, a boolean or a number, and lowercases a
+   string: an array value (`room_ratio`) or a case-sensitive one
+   (`hrir_source`, which can hold a path) goes through a typed command of
+   its own (`commands::speakers::control_room_ratio`,
+   `commands::binaural::control_hrir_source`). A numeric option the Studio
+   writes needs a row in the ratchets' `UI_ROWS` saying where its range
+   comes from (a `widget` row, for example, whose literal range is then
+   held to the schema), or an `unchecked` row saying why it has none.
 3. Done: OSC (generic + schema), the `orender render --<key>` flag,
    persistence, CLI/FFI seeding, replan invalidation, the snapshot block and
    the CI contract checks all derive from the row. The conformance net fails
    if a layer is missing, and derives its non-default sample from the row
-   (only a free-form string needs one listed).
+   for a boolean, a float, an integer or an enum of fixed values, each with
+   a fixed default. Any other row (a free-form string, an array, a dynamic
+   enum, a `Build` default) needs its sample listed in the test's
+   `non_default_samples`, or the test panics naming it.
 
 ## The problem
 
