@@ -1,6 +1,6 @@
 //! The Latency section: the latency meter with its markers, the trace of the
 //! latency and of the rate that holds it, the target latency, and the
-//! settings of the loop (`docs/resampling-rework-plan.md`).
+//! settings of the loop (`docs/latency-regulation.md`).
 //!
 //! Each number is typed and applied on its own: a new target or loop setting
 //! reopens the output, which is not something a drag should do on the way.
