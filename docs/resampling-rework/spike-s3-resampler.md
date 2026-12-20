@@ -1,6 +1,6 @@
 # Spike S3 — Variable-ratio resampler for the output core
 
-Phase-0 spike of [the resampling rework plan](../resampling-rework-plan.md)
+Phase-0 spike of [the resampling rework plan](../archive/resampling-rework-plan.md)
 (§1 req. 3 and 5, §2.2 `N_play`, §3 "Resampler", §4 Phase 0 S3). State:
 workflow `resampling-rework`, Omniphony `8450cbff`. Code, harnesses and raw
 results: [`spikes/s3-resampler/`](../../spikes/s3-resampler/), a standalone
