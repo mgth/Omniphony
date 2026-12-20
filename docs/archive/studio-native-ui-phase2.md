@@ -594,7 +594,7 @@ a transient stays readable after it has passed.
 ## Not covered by this pass
 
 Specifications for all of it were extracted from the web sources first and are
-in [`studio-native-ui-specs/`](../studio-native-ui-specs/).
+in [`studio-native-ui-specs/`](studio-native-ui-specs/).
 
 - **Left overlay**: the dead rows of the audio input panel (backend, imported
   layout, channel count, sample rate, map, LFE mode), which belong to the legacy

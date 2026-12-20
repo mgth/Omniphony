@@ -2,8 +2,7 @@
 //!
 //! Both build their client here, so every request the Studio makes to the web
 //! negotiates the same TLS, chosen by [`POLICY`] rather than by `ureq`'s
-//! defaults (TLS 1.2 allowed, `ring` with no post-quantum key exchange,
-//! AES-128 suites offered).
+//! defaults (TLS 1.2 allowed, AES-128 suites offered).
 //!
 //! The policy is a table of algorithm names, resolved against the `aws-lc-rs`
 //! provider when the first client is built. Replacing an algorithm, or
@@ -14,15 +13,24 @@
 //!
 //! The table follows the workspace's crypto rules: TLS 1.3 only; the hybrid
 //! `X25519MLKEM768` exchange first, then the classical P-384, X25519 and
-//! P-256; AES-256-GCM and ChaCha20-Poly1305 only. Checked on 2026-12-12, every
-//! host the Studio reaches accepts it: `api.github.com` (release check) and
-//! `sofacoustics.org` (SOFA catalogue) negotiate TLS 1.3 with X25519, since
-//! neither offers the hybrid group yet; GitHub's release-asset hosts
-//! (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`)
-//! negotiate `X25519MLKEM768`.
+//! P-256; AES-256-GCM and ChaCha20-Poly1305 only. Checked on 2026-12-19, every
+//! host the Studio reaches accepts it: `api.github.com` (release check)
+//! negotiates TLS 1.3 with X25519 and `sofacoustics.org` (SOFA catalogue) with
+//! P-384, since neither offers the hybrid group yet; GitHub's release-asset
+//! hosts (`objects.githubusercontent.com`,
+//! `release-assets.githubusercontent.com`) negotiate `X25519MLKEM768`.
 //!
 //! Server certificates are checked against the Mozilla roots bundled at build
 //! time (`webpki-roots`), as `ureq` did before.
+//!
+//! `ureq` takes the policy as a rustls `CryptoProvider` and builds the client
+//! configuration itself, offering every protocol version rustls knows. A
+//! rustls client only offers a version it has a cipher suite for, so the
+//! provider's suites are what holds the connection to the policy's versions:
+//! [`resolve`] refuses a policy whose suites and versions disagree, and
+//! `tls12_server_is_refused` checks it end to end. `ureq` is built without a
+//! provider of its own (`rustls-no-provider`), so neither `ring` nor a second
+//! `aws-lc-rs` configuration is compiled in.
 //!
 //! The client speaks HTTPS and nothing else: a plain `http://` URL, including
 //! one a server redirects to, is refused before any connection is opened, so
@@ -34,7 +42,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::crypto::CryptoProvider;
-use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// Algorithms by name, in order of preference.
 ///
@@ -54,17 +62,16 @@ pub const POLICY: TlsPolicy = TlsPolicy {
     cipher_suites: &["TLS13_AES_256_GCM_SHA384", "TLS13_CHACHA20_POLY1305_SHA256"],
 };
 
-/// A policy turned into what rustls takes.
-struct Resolved {
-    provider: CryptoProvider,
-    versions: Vec<&'static SupportedProtocolVersion>,
-}
-
 /// Look up every name of `policy` in the `aws-lc-rs` provider, keeping the
 /// policy's order. Any name it does not know is an error, never skipped: a
 /// policy that silently lost its first choice would still connect, with less
 /// than it says.
-fn resolve(policy: &TlsPolicy) -> Result<Resolved, String> {
+///
+/// The suites must also match the versions exactly: `ureq` offers every
+/// version that has a suite, so a suite for a version the policy leaves out
+/// would bring that version back, and a version with no suite would never be
+/// offered.
+fn resolve(policy: &TlsPolicy) -> Result<CryptoProvider, String> {
     use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, ALL_KX_GROUPS, default_provider};
 
     fn pick<T: Copy>(
@@ -102,40 +109,58 @@ fn resolve(policy: &TlsPolicy) -> Result<Resolved, String> {
         ALL_CIPHER_SUITES,
         |s| format!("{:?}", s.suite()),
     )?;
-    Ok(Resolved {
-        provider: CryptoProvider {
-            cipher_suites,
-            kx_groups,
-            ..default_provider()
-        },
-        versions,
+    for suite in &cipher_suites {
+        let version = suite.version().version;
+        if !versions.iter().any(|v| v.version == version) {
+            return Err(format!(
+                "TLS policy: cipher suite {:?} is for {version:?}, which the policy leaves out",
+                suite.suite()
+            ));
+        }
+    }
+    for version in &versions {
+        if !cipher_suites
+            .iter()
+            .any(|s| s.version().version == version.version)
+        {
+            return Err(format!(
+                "TLS policy: no cipher suite for {:?}",
+                version.version
+            ));
+        }
+    }
+    Ok(CryptoProvider {
+        cipher_suites,
+        kx_groups,
+        ..default_provider()
     })
 }
 
-fn build_config(policy: &TlsPolicy) -> Result<ClientConfig, String> {
+/// A rustls client configuration made from [`POLICY`] and the bundled roots
+/// the way `ureq` makes its own (every protocol version, the provider's
+/// suites deciding which are offered). The agent never uses it: the network
+/// test connects with it to report what each host negotiates. What the agent
+/// itself offers is checked on the wire, by `agent_offers_the_policy`.
+#[cfg(test)]
+fn build_config(policy: &TlsPolicy) -> Result<rustls::ClientConfig, String> {
+    use rustls::{ClientConfig, RootCertStore};
+
+    let provider = resolve(policy)?;
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    build_config_with_roots(policy, roots)
-}
-
-fn build_config_with_roots(
-    policy: &TlsPolicy,
-    roots: RootCertStore,
-) -> Result<ClientConfig, String> {
-    let Resolved { provider, versions } = resolve(policy)?;
     Ok(ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&versions)
+        .with_protocol_versions(rustls::ALL_VERSIONS)
         .map_err(|e| format!("TLS policy: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth())
 }
 
-/// [`POLICY`]'s client configuration, built once and shared.
-fn client_config() -> Result<Arc<ClientConfig>, String> {
-    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| build_config(&POLICY).map(Arc::new))
+/// [`POLICY`]'s provider, resolved once and shared.
+fn policy_provider() -> Result<Arc<CryptoProvider>, String> {
+    static PROVIDER: OnceLock<Result<Arc<CryptoProvider>, String>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| resolve(&POLICY).map(Arc::new))
         .clone()
 }
 
@@ -149,25 +174,64 @@ pub struct Client(ureq::Agent);
 
 impl Client {
     /// A GET request to `url`, sent with `.call()`.
-    pub fn get(&self, url: &str) -> ureq::Request {
-        self.0.get(url)
+    pub fn get(&self, url: &str) -> Request {
+        Request(self.0.get(url))
     }
 }
 
-/// A [`Client`] with these timeouts.
-pub fn agent(connect: Duration, read: Duration) -> Result<Client, String> {
-    Ok(Client(agent_with(client_config()?, connect, read)))
+/// A request from a [`Client`]: headers, then [`Request::call`]. It wraps
+/// `ureq`'s request builder rather than handing it out, because that one can
+/// override the agent's configuration for one request (`.config()`), and
+/// with it `https_only`, without naming `ureq`.
+pub struct Request(ureq::RequestBuilder<ureq::typestate::WithoutBody>);
+
+impl Request {
+    /// Set a request header.
+    pub fn header(self, name: &str, value: &str) -> Self {
+        Request(self.0.header(name, value))
+    }
+
+    /// Send the request. A status of 400 or more is an error, as in ureq 2.
+    pub fn call(self) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        self.0.call()
+    }
 }
 
-fn agent_with(config: Arc<ClientConfig>, connect: Duration, read: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .tls_config(config)
+/// A [`Client`] with these timeouts: `connect` to open the connection, `read`
+/// for each read from it (headers and body alike, so a long download is not
+/// cut short while data keeps coming).
+pub fn agent(connect: Duration, read: Duration) -> Result<Client, String> {
+    Ok(Client(agent_with(
+        policy_provider()?,
+        RootCerts::WebPki,
+        connect,
+        read,
+    )))
+}
+
+fn agent_with(
+    provider: Arc<CryptoProvider>,
+    roots: RootCerts,
+    connect: Duration,
+    read: Duration,
+) -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .root_certs(roots)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
         // ureq follows a redirect to `http://` unless told not to, which would
         // hand the caller an answer no TLS ever protected.
         .https_only(true)
-        .timeout_connect(connect)
-        .timeout_read(read)
+        // ureq 3 reads a proxy from the environment by default; ureq 2 did
+        // not, and nothing in the Studio asks for one.
+        .proxy(None)
+        .timeout_connect(Some(connect))
+        .timeout_per_read(Some(read))
         .build()
+        .new_agent()
 }
 
 #[cfg(test)]
@@ -183,16 +247,10 @@ mod tests {
         build_config(&POLICY).expect("POLICY names only what aws-lc-rs provides");
     }
 
-    /// What a connection will offer, read back from the built configuration
-    /// rather than from the table, so a change in how it is built shows here.
+    /// The resolved provider, in the policy's order. What the agent actually
+    /// sends is checked on the wire by `agent_offers_the_policy`.
     #[test]
-    fn config_offers_tls13_hybrid_first_and_strong_suites_only() {
-        let Resolved { versions, .. } = resolve(&POLICY).unwrap();
-        assert_eq!(
-            names(&versions, |v| format!("{:?}", v.version)),
-            ["TLSv1_3"]
-        );
-
+    fn provider_has_tls13_hybrid_first_and_strong_suites_only() {
         let config = build_config(&POLICY).unwrap();
         let provider = config.crypto_provider();
         assert_eq!(
@@ -239,12 +297,68 @@ mod tests {
             })
             .contains("no key exchange group")
         );
+        // A suite for a version the policy leaves out would bring that
+        // version back through ureq, which offers every version that has one.
+        assert!(
+            bad(TlsPolicy {
+                cipher_suites: &[
+                    "TLS13_AES_256_GCM_SHA384",
+                    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+                ],
+                ..POLICY
+            })
+            .contains("which the policy leaves out")
+        );
+        assert!(
+            bad(TlsPolicy {
+                versions: &["TLSv1_3", "TLSv1_2"],
+                ..POLICY
+            })
+            .contains("no cipher suite for TLSv1_2")
+        );
     }
 
-    /// A TLS 1.3 server on loopback, with a certificate from a throwaway CA,
-    /// that answers every request with `response`. Returns its port and the
-    /// CA's root store.
-    fn tls_server(response: String) -> (u16, RootCertStore) {
+    /// What a client offered in its ClientHello, by rustls' names.
+    #[derive(Debug, Default)]
+    struct Offer {
+        cipher_suites: Vec<String>,
+        groups: Vec<String>,
+    }
+
+    /// Serves the one certificate and records each ClientHello's offer.
+    #[derive(Debug)]
+    struct Recorder {
+        key: Arc<rustls::sign::CertifiedKey>,
+        offers: Arc<std::sync::Mutex<Vec<Offer>>>,
+    }
+
+    impl rustls::server::ResolvesServerCert for Recorder {
+        fn resolve(
+            &self,
+            hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            let offer = Offer {
+                cipher_suites: names(hello.cipher_suites(), |s| format!("{s:?}")),
+                groups: names(hello.named_groups().unwrap_or_default(), |g| {
+                    format!("{g:?}")
+                }),
+            };
+            self.offers.lock().unwrap().push(offer);
+            Some(self.key.clone())
+        }
+    }
+
+    /// A TLS server on loopback speaking `versions`, with a certificate from a
+    /// throwaway CA, that answers every request with `response`. Returns its
+    /// port, the CA's certificate, and what each client offered.
+    fn tls_server(
+        response: String,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (
+        u16,
+        ureq::tls::Certificate<'static>,
+        Arc<std::sync::Mutex<Vec<Offer>>>,
+    ) {
         use std::io::{Read, Write};
 
         let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
@@ -257,20 +371,24 @@ mod tests {
             .unwrap()
             .signed_by(&key, &issuer)
             .unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(ca.der().clone()).unwrap();
+        let ca_cert = ureq::tls::Certificate::from_der(ca.der()).to_owned();
 
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certified = rustls::sign::CertifiedKey::from_der(
             vec![cert.der().clone()],
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            &provider,
         )
         .unwrap();
+        let offers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Recorder {
+                key: Arc::new(certified),
+                offers: offers.clone(),
+            }));
         let server = Arc::new(server);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -291,13 +409,18 @@ mod tests {
                 let _ = tls.flush();
             }
         });
-        (port, roots)
+        (port, ca_cert, offers)
     }
 
-    fn test_agent(roots: RootCertStore) -> ureq::Agent {
-        let config = build_config_with_roots(&POLICY, roots).unwrap();
+    /// [`agent`]'s client, trusting only `ca`.
+    fn test_agent(ca: ureq::tls::Certificate<'static>) -> Client {
         let timeout = Duration::from_secs(5);
-        agent_with(Arc::new(config), timeout, timeout)
+        Client(agent_with(
+            policy_provider().unwrap(),
+            RootCerts::Specific(Arc::new(vec![ca])),
+            timeout,
+            timeout,
+        ))
     }
 
     /// The control for the redirect test: the same server, answering instead
@@ -305,14 +428,51 @@ mod tests {
     #[test]
     fn agent_reaches_a_tls13_server() {
         let body = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-        let (port, roots) = tls_server(body.to_string());
-        let answer = test_agent(roots)
+        let (port, ca, _) = tls_server(body.to_string(), &[&rustls::version::TLS13]);
+        let answer = test_agent(ca)
             .get(&format!("https://127.0.0.1:{port}/"))
             .call()
             .unwrap()
-            .into_string()
+            .into_body()
+            .read_to_string()
             .unwrap();
         assert_eq!(answer, "ok");
+    }
+
+    /// What the agent offers on the wire, read from its ClientHello: `ureq`
+    /// builds the rustls configuration itself, so this, not the provider, is
+    /// what a server sees. The policy's suites and groups, in its order, and
+    /// nothing else.
+    #[test]
+    fn agent_offers_the_policy() {
+        let body = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (port, ca, offers) = tls_server(body.to_string(), &[&rustls::version::TLS13]);
+        test_agent(ca)
+            .get(&format!("https://127.0.0.1:{port}/"))
+            .call()
+            .unwrap();
+        let offers = offers.lock().unwrap();
+        let [offer] = offers.as_slice() else {
+            panic!("expected one handshake: {offers:?}");
+        };
+        assert_eq!(offer.cipher_suites, POLICY.cipher_suites, "{offer:?}");
+        assert_eq!(offer.groups, POLICY.kx_groups, "{offer:?}");
+    }
+
+    /// A server that only speaks TLS 1.2 is refused, though ureq builds its
+    /// configuration with every version: the policy's suites are TLS 1.3
+    /// only, so the client never offers 1.2, and the server, which has 1.2
+    /// suites for this key, answers the hello with a `protocol_version`
+    /// alert. (rustls' error reaches ureq's caller through `io::Error`.)
+    #[test]
+    fn tls12_server_is_refused() {
+        let body = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (port, ca, _) = tls_server(body.to_string(), &[&rustls::version::TLS12]);
+        let error = test_agent(ca)
+            .get(&format!("https://127.0.0.1:{port}/"))
+            .call()
+            .unwrap_err();
+        assert!(error.to_string().contains("ProtocolVersion"), "{error}");
     }
 
     /// A redirect from HTTPS to plain HTTP is refused, and the plain address
@@ -326,16 +486,12 @@ mod tests {
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{plain_port}/\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
         );
-        let (port, roots) = tls_server(redirect);
-        let error = test_agent(roots)
+        let (port, ca, _) = tls_server(redirect, &[&rustls::version::TLS13]);
+        let error = test_agent(ca)
             .get(&format!("https://127.0.0.1:{port}/"))
             .call()
             .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            ureq::ErrorKind::InsecureRequestHttpsOnly,
-            "{error}"
-        );
+        assert!(matches!(error, ureq::Error::RequireHttpsOnly(_)), "{error}");
         assert!(
             plain.accept().is_err(),
             "the plain HTTP address was contacted"
@@ -351,11 +507,7 @@ mod tests {
             .get("http://127.0.0.1:9/")
             .call()
             .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            ureq::ErrorKind::InsecureRequestHttpsOnly,
-            "{error}"
-        );
+        assert!(matches!(error, ureq::Error::RequireHttpsOnly(_)), "{error}");
     }
 
     /// The lines of `text` that mention `ureq` as a word: a path, an import,
@@ -435,7 +587,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
-        let config = client_config().unwrap();
+        let config = Arc::new(build_config(&POLICY).unwrap());
         for host in [
             "api.github.com",
             "sofacoustics.org",
@@ -461,6 +613,19 @@ mod tests {
                 conn.negotiated_key_exchange_group().unwrap().name(),
                 conn.negotiated_cipher_suite().unwrap().suite(),
             );
+
+            // And through the agent itself, which builds its own
+            // configuration from the provider: any HTTP answer, an error
+            // status included, means the TLS handshake went through.
+            let timeout = Duration::from_secs(10);
+            match agent(timeout, timeout)
+                .unwrap()
+                .get(&format!("https://{host}/"))
+                .call()
+            {
+                Ok(_) | Err(ureq::Error::StatusCode(_)) => {}
+                Err(error) => panic!("{host} through the agent: {error}"),
+            }
         }
     }
 }

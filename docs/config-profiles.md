@@ -46,7 +46,12 @@ Design rules:
   and the `config.live.yaml` sidecar all keep operating on `config.render`
   exactly as before. That section *is* the active profile. Live OSC tweaks
   therefore persist into the active profile with **zero changes** to the
-  existing persistence machinery.
+  existing persistence machinery — as long as the profile the engine runs is
+  the one the file has active. When it is not (a live handoff restored over a
+  file switched meanwhile, a file switched under a running engine), the
+  engine's writes go to the profile it runs, under `profiles:`, and `render:`
+  and `active_profile` stay the file's: see "Which profile a write lands in"
+  in [persistence-policy.md](persistence-policy.md).
 - **`profiles:` mirrors every profile by name**, including the active one.
   `Config::save()` upserts `profiles[active_profile] = render` before
   serialising, so the mirror can never be more current than `render:` when
@@ -90,11 +95,21 @@ restart-required behaviour elsewhere.
 
 ## Switching semantics
 
-`switch(new_name)` on the control thread. Switching to the already-active
-name is a strict no-op (state re-broadcast only), and the target profile's
-layout is preflighted first: a profile whose `speaker_layout` file no longer
-loads refuses the switch outright instead of half-applying its parameters on
-the previous layout.
+`switch(new_name)` on the control thread. Switching to the running profile
+is a strict no-op (state re-broadcast only), and the target profile is
+preflighted first, read as the switch reads it (a room in metres replaces
+its ratio keys): a profile whose `speaker_layout` file no longer loads, or
+whose render settings a build refuses (a `room_ratio` that overflows or does
+not parse, an unknown distance model, a Cartesian grid size no table can be
+built with: `renderer_build::check_render_config`), refuses the switch
+outright, before anything is saved or committed, instead of half-applying
+its parameters on the previous layout. A reload in place (an embedded host,
+which cannot restart) and a standby resume check the render settings of the
+section they read the same way: on one that would not run they change
+nothing (the engine keeps the profile it runs, its live state and its save
+flag) and say why on `/state/config/save_error`
+(`docs/persistence-policy.md`). The CLI reloads by restarting on the file,
+which a start checks as it always has: one it cannot start on ends the run.
 
 1. **Unsaved edits** of the outgoing profile are discarded: a profile
    operation never saves behind the user's back
@@ -117,7 +132,11 @@ the previous layout.
    layout may have changed; if one is already running, the request is queued
    and re-triggered when it finishes rather than dropped.
 4. **Stage + rebuild**: install the new profile's layout in
-   `editable_layout`, bump the geometry generation and run the existing
+   `editable_layout` (a profile without one keeps the running layout), at
+   the radius the profile's room stores: half its width in metres, or its
+   `room_scale_m` next to a room kept in ratios
+   (`RenderConfig::fit_layout_to_room`). Then bump the geometry generation
+   and run the existing
    background recompute (`catch_unwind`, `recompute_error` broadcast on
    failure — a broken profile shows the standard Studio error banner and the
    audio keeps playing on the previous topology).
@@ -143,7 +162,7 @@ Primitive operations, composed by Studio:
 |--------------------------------------|----------------|--------|
 | `/omniphony/control/profile/switch`  | `s name`, `s "save"`? | switch as above |
 | `/omniphony/control/profile/create`  | `s name`       | live state → `profiles[name]` (no switch; the active profile's file untouched) |
-| `/omniphony/control/profile/delete`  | `s name`       | remove; refused for the active profile |
+| `/omniphony/control/profile/delete`  | `s name`       | remove; refused for the active profile (the one the engine runs, and the one the file has active) |
 | `/omniphony/control/profile/rename`  | `s old, s new` | rename key; follows `active_profile` if it was active |
 | `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}` |
 

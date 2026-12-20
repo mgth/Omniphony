@@ -28,7 +28,7 @@ UDP by design.
 | Certificate fingerprint (what a client pins) | SHA-384, written `sha384:<hex>` | `osc::remote_auth::DIGEST` | as long as the identity |
 | Client token | 256 random bits, hex | `osc::remote_auth::RemoteAuth::pair` | until revoked |
 | Token hash kept by the engine | SHA-384, written `sha384:<hex>` | `osc::remote_auth::DIGEST` | as long as the token |
-| Pairing code | 12 symbols of a 32-symbol alphabet (60 bits) | `osc::remote_auth::RemoteAuth::begin_pairing` | 10 minutes, one use, 5 wrong tries per minute and address |
+| Pairing code | 12 symbols of a 32-symbol alphabet (60 bits) | `osc::remote_auth::RemoteAuth::begin_code` | 10 minutes, one use, 5 wrong tries per minute and address; dropped earlier when withdrawn alone (`withdraw_code`), replaced by a newer code for its name, or its name revoked |
 | Random source | the operating system's, through `aws-lc-rs` | `aws_lc_rs::rand::SystemRandom` | — |
 
 ### Why these
@@ -114,25 +114,31 @@ part to revisit first.
 | `rustls` 0.23 | TLS 1.3, both ends | `aws_lc_rs` provider named explicitly on every configuration; no process-wide default is installed |
 | `aws-lc-rs` 1 (`aws-lc-sys`) | key exchange, AEAD, signatures, digests, random | AWS-LC built from C at compile time: `cc` on the common targets, cmake otherwise; `prebuilt-nasm` so a Windows build needs no NASM |
 | `rcgen` 0.14 | the self-signed certificate | engine only (and Studio's tests); 0.14 can also make ML-DSA keys and certificates with the `aws_lc_rs` feature we build it with, which nothing of ours uses (see the P-384 note above) |
-| `ureq` 2 | Studio's outgoing HTTPS client | takes the `rustls` configuration `host/https.rs` builds, never its own |
+| `ureq` 3 | Studio's outgoing HTTPS client | built with `rustls-no-provider`: takes the `aws-lc-rs` provider `host/https.rs` resolves from the policy, and has none of its own |
 | `webpki-roots` | the Mozilla roots Studio's HTTPS client checks servers against | bundled at build time |
-| `ring` 0.17 | none of ours | compiled into Studio only because `ureq`'s `tls` feature enables `rustls`' `ring` provider; no configuration of ours selects it |
 
 ### Studio's outgoing HTTPS
 
 Both callers, the release check (`host/services/updates.rs`) and the SOFA
 catalogue browser and download (`host/commands/sofa.rs`), get their client
-from `host/https.rs`, which builds a `rustls` configuration on the
-`aws-lc-rs` provider from a table of algorithm names (`POLICY`): TLS 1.3
-only; key exchange `X25519MLKEM768`, then P-384, X25519, P-256; AES-256-GCM
-and ChaCha20-Poly1305 only. A name the provider does not know fails the
-first request (and a test), rather than being skipped. Servers are checked
+from `host/https.rs`, which resolves a table of algorithm names (`POLICY`)
+into an `aws-lc-rs` provider for `ureq`: TLS 1.3 only; key exchange
+`X25519MLKEM768`, then P-384, X25519, P-256; AES-256-GCM and
+ChaCha20-Poly1305 only. A name the provider does not know fails the first
+request (and a test), rather than being skipped. `ureq` 3 builds the
+`rustls` configuration itself and enables every protocol version; a rustls
+client only offers a version it has a cipher suite for, so the provider's
+TLS 1.3-only suites keep it to TLS 1.3 (the policy is refused if its suites
+and versions disagree, and a test checks that a TLS 1.2-only server is
+refused). `ureq` brings no provider of its own, so `ring` is not compiled
+into Studio. Servers are checked
 against the public web PKI (`webpki-roots`); a plain `http://` URL, a
 redirect to one included, is refused before any connection. This client
 carries no secret of ours: what it protects is the integrity of what is
 downloaded (a release notice, a SOFA file) and the privacy of what is asked.
-On 2026-12-12 the GitHub API and `sofacoustics.org` negotiated X25519 (no
-hybrid group offered yet), GitHub's release-asset hosts `X25519MLKEM768`.
+On 2026-12-19 the GitHub API negotiated X25519 and `sofacoustics.org`
+P-384 (neither offers the hybrid group yet), GitHub's release-asset hosts
+`X25519MLKEM768`.
 
 ### Not cryptography: store names
 

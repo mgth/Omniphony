@@ -182,6 +182,8 @@ fn tls_connect_with(port: u16, fingerprint: &str, provider: Arc<CryptoProvider>)
 struct Bench {
     _sender: OscSender,
     local: Wire<TcpStream>,
+    /// The loopback control port, both transports.
+    port: u16,
     control: Arc<renderer::live_params::RendererControl>,
     dir: PathBuf,
 }
@@ -194,6 +196,15 @@ impl Bench {
     /// As [`Bench::new`], with the config directory filled by `prepare`
     /// before the engine opens its listener.
     fn prepared(tag: &str, prepare: impl FnOnce(&std::path::Path)) -> Self {
+        Self::built(tag, true, prepare)
+    }
+
+    /// An engine whose config sets no `render.remote_control_port`.
+    fn without_listener(tag: &str) -> Self {
+        Self::built(tag, false, |_| {})
+    }
+
+    fn built(tag: &str, remote: bool, prepare: impl FnOnce(&std::path::Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("remote-tests-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -201,7 +212,7 @@ impl Bench {
         let control = fixture_control();
         let mut sender = test_sender();
         sender.attach_renderer_control(Arc::clone(&control));
-        sender.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        sender.set_remote_control(remote.then(|| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
         sender.set_remote_control_dir(dir.clone());
         // Both transports: the local client connects over the stream one.
         let port = listen_on_both(
@@ -216,6 +227,7 @@ impl Bench {
         Self {
             _sender: sender,
             local: Wire { stream },
+            port,
             control,
             dir,
         }
@@ -229,6 +241,47 @@ impl Bench {
             .until(osc_contract::PAIR_REPLY)
             .expect("a pairing request is answered");
         serde_json::from_str(&text(reply.last().unwrap(), 0)).unwrap()
+    }
+
+    /// A new loopback connection, as a relay opens one for a remote client's
+    /// session: held to `role` from its first packet.
+    fn relayed(&self, role: &str, name: &str) -> Wire<TcpStream> {
+        self.relayed_session(role, name).0
+    }
+
+    /// [`Self::relayed`], with the engine's number for the session.
+    fn relayed_session(&self, role: &str, name: &str) -> (Wire<TcpStream>, i64) {
+        let mut wire = self.loopback();
+        wire.send(osc_contract::RELAY_SESSION, vec![s(role), s(name)]);
+        let ok = wire.next().expect("the relay packet is answered first");
+        assert_eq!(ok.addr, osc_contract::RELAY_SESSION_OK);
+        assert_eq!(text(&ok, 0), role);
+        let Some(OscType::Long(session)) = ok.args.get(1) else {
+            panic!("the answer numbers the session: {ok:?}");
+        };
+        assert_eq!(
+            ok.args.get(2),
+            Some(&OscType::Long(super::inbound::engine_instance())),
+            "and names the engine's instance"
+        );
+        (wire, *session)
+    }
+
+    /// Revoke the relayed session the word `args` names, as a relay does:
+    /// on a connection of its own, which the engine then closes.
+    fn revoke_relayed(&self, args: Vec<OscType>) {
+        let mut word = self.loopback();
+        word.send(osc_contract::RELAY_SESSION_REVOKED, args);
+        assert_eq!(word.next().map(|m| m.addr), None, "closed, not answered");
+    }
+
+    /// A new plain loopback connection.
+    fn loopback(&self) -> Wire<TcpStream> {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Wire { stream }
     }
 
     /// Pair a new client: its connection, its token, the listener's port and
@@ -257,7 +310,7 @@ impl Drop for Bench {
 
 /// The refusals a client got for what it sent before a sync: `(address,
 /// code)`, in order.
-fn refusals(client: &mut Tls) -> Vec<(String, String)> {
+fn refusals<S: Read + Write>(client: &mut Wire<S>) -> Vec<(String, String)> {
     client.send(osc_contract::SYNC, vec![OscType::Int(1)]);
     client
         .until(osc_contract::SYNC_ACK)
@@ -334,6 +387,11 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
 
     let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
     assert_eq!(reply["clients"][0]["name"], "tablet", "{reply}");
+    // A test is never the Windows service.
+    assert_eq!(reply["service"], false, "{reply}");
+    assert_eq!(reply["instance"], bench._sender.instance_epoch, "{reply}");
+    // A paired engine's answers say nothing of a listener that is off.
+    assert!(reply.get("listener").is_none(), "{reply}");
 
     // Revoking the client ends its connections and its token.
     let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet")]);
@@ -345,6 +403,132 @@ fn a_paired_administrator_controls_the_engine_but_never_its_bridges() {
         late.next().map(|m| m.addr),
         Some(osc_contract::AUTH_REFUSED.to_string())
     );
+    drop(bench);
+}
+
+/// A waiting code is taken back by naming it, and nothing else goes with
+/// it: not a code for the name made since, not a client paired under the
+/// name, and not one that used the code first.
+#[test]
+fn withdrawing_a_code_takes_back_that_code_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("withdraw");
+    let begin = |bench: &mut Bench, name: &str| {
+        let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s(name), s("viewer")]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let port = reply["port"].as_u64().unwrap() as u16;
+        let fingerprint = reply["fingerprint"].as_str().unwrap().to_string();
+        (
+            reply["code"].as_str().unwrap().to_string(),
+            port,
+            fingerprint,
+        )
+    };
+    let withdraw = |bench: &mut Bench, name: &str, code: &str| {
+        let reply = bench.ask(osc_contract::PAIR_WITHDRAW, vec![s(name), s(code)]);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply
+    };
+    let names = |reply: &serde_json::Value| -> Vec<String> {
+        reply["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|client| client["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A code replaced by a newer one for the name is not waiting; the newer
+    // one is, and nothing else is.
+    let (first, port, fingerprint) = begin(&mut bench, "tablet");
+    let (second, ..) = begin(&mut bench, "tablet");
+    assert_eq!(withdraw(&mut bench, "tablet", &first)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "phone", &second)["withdrawn"], false);
+    assert_eq!(withdraw(&mut bench, "tablet", &second)["withdrawn"], true);
+    let mut late = tls_connect(port, &fingerprint);
+    late.send(osc_contract::PAIR, vec![s(&second)]);
+    assert_eq!(
+        late.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_REFUSED.to_string()),
+        "a withdrawn code pairs nobody"
+    );
+
+    // A code for a paired name, withdrawn: the client stays, connected.
+    let (mut phone, ..) = bench.pair("phone", "viewer");
+    let (again, ..) = begin(&mut bench, "phone");
+    let reply = withdraw(&mut bench, "phone", &again);
+    assert_eq!(reply["withdrawn"], true, "{reply}");
+    assert_eq!(names(&reply), ["phone"]);
+    assert!(refusals(&mut phone).is_empty(), "the phone is still in");
+
+    // A code used first: it no longer waits, and the client it paired stays.
+    let (used, ..) = begin(&mut bench, "laptop");
+    let mut laptop = tls_connect(port, &fingerprint);
+    laptop.send(osc_contract::PAIR, vec![s(&used)]);
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::PAIR_TOKEN.to_string())
+    );
+    assert_eq!(
+        laptop.next().map(|m| m.addr),
+        Some(osc_contract::AUTH_OK.to_string())
+    );
+    let reply = withdraw(&mut bench, "laptop", &used);
+    assert_eq!(reply["withdrawn"], false, "{reply}");
+    assert!(names(&reply).contains(&"laptop".to_string()), "{reply}");
+    assert!(refusals(&mut laptop).is_empty(), "the laptop is still in");
+    drop(bench);
+}
+
+/// A request meant for another engine instance (one that took the control
+/// port after the one a client read) is refused and changes nothing; one
+/// meant for this instance, or naming none, is carried out.
+#[test]
+fn a_request_meant_for_another_instance_changes_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("instance");
+    let instance = bench._sender.instance_epoch;
+    let other = OscType::Int(instance.wrapping_add(1));
+    let (mut tablet, ..) = bench.pair("tablet", "viewer");
+    let reply = bench.ask(osc_contract::PAIR_REVOKE, vec![s("tablet"), other.clone()]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["instance"], instance, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_BEGIN,
+        vec![s("phone"), s("viewer"), other],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply.get("code").is_none(), "{reply}");
+    assert!(refusals(&mut tablet).is_empty(), "the tablet is still in");
+    // A code says whether it replaces a client paired under its name.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]);
+    assert_eq!(reply["replaces"], true, "{reply}");
+    let reply = bench.ask(
+        osc_contract::PAIR_REVOKE,
+        vec![s("tablet"), OscType::Int(instance)],
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        tablet.is_disconnected(),
+        "revoked on the engine it was meant for"
+    );
+
+    // A withdrawal meant for another instance leaves the code waiting.
+    let reply = bench.ask(osc_contract::PAIR_BEGIN, vec![s("phone"), s("viewer")]);
+    assert_eq!(reply["replaces"], false, "{reply}");
+    let code = reply["code"].as_str().unwrap().to_string();
+    let other = OscType::Int(instance.wrapping_add(1));
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other.clone()],
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    // The instance is the last argument: an integer before it is not.
+    let reply = bench.ask(
+        osc_contract::PAIR_WITHDRAW,
+        vec![s("phone"), s(&code), other, OscType::Int(instance)],
+    );
+    assert_eq!(reply["withdrawn"], true, "the code still waited: {reply}");
     drop(bench);
 }
 
@@ -666,6 +850,8 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
     });
     let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
     assert_eq!(reply["ok"], false);
+    // The port is set: a client does not advise setting it.
+    assert_eq!(reply["listener"], "failed", "{reply}");
     let error = reply["error"].as_str().unwrap();
     assert!(
         error.contains("the authenticated listener is off")
@@ -695,6 +881,34 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
     drop(bench);
 }
 
+/// An engine whose config asks for no listener says so in words a client
+/// can act on, and every answer names the engine's instance, refusals
+/// included: a client tells it from an engine that takes the port after it.
+#[test]
+fn a_pairing_request_says_the_listener_is_not_set_and_names_the_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::without_listener("unset");
+    let instance = bench._sender.instance_epoch;
+    for (addr, args) in [
+        (osc_contract::PAIR_LIST, vec![]),
+        (osc_contract::PAIR_BEGIN, vec![s("tablet"), s("viewer")]),
+        (osc_contract::PAIR_REVOKE, vec![s("tablet")]),
+    ] {
+        let reply = bench.ask(addr, args);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["listener"], "unconfigured", "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("remote_control_port"),
+            "{reply}"
+        );
+        assert_eq!(reply["instance"], instance, "{reply}");
+    }
+    drop(bench);
+}
+
 /// A credential file refused for what it is (here, one with a second name)
 /// is not another account's: the advice for that case is not given.
 #[cfg(unix)]
@@ -712,4 +926,356 @@ fn a_hard_linked_identity_is_not_called_another_accounts() {
     assert!(error.contains("a hard link"), "{error}");
     assert!(!error.contains("private to the account"), "{error}");
     drop(bench);
+}
+
+/// What a client is sent that its role decides: controls that need more
+/// than a viewer, more than an operator, or a path no remote client names,
+/// and a pairing request. Nothing here stops, restarts or yields the engine.
+fn role_corpus() -> Vec<(&'static str, Vec<OscType>)> {
+    vec![
+        (osc_contract::CONTROL_STATE_REFRESH, vec![]),
+        (osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]),
+        (osc_contract::CONTROL_FILE_LIST, vec![s("hrtf")]),
+        (
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+            vec![s("/usr/lib/evil.so")],
+        ),
+        (
+            osc_contract::CONTROL_RENDER_INPUT_PIPE,
+            vec![s("/tmp/not-a-pipe")],
+        ),
+        (
+            osc_contract::CONTROL_OBJECT_TEST_CLIP,
+            vec![s("/etc/passwd")],
+        ),
+        (osc_contract::PAIR_BEGIN, vec![s("friend"), s("admin")]),
+    ]
+}
+
+/// What `client` was refused and answered for [`role_corpus`]: the control
+/// errors, and whether the pairing request was granted.
+fn corpus_answers<S: Read + Write>(client: &mut Wire<S>) -> (Vec<(String, String)>, bool) {
+    for (addr, args) in role_corpus() {
+        client.send(addr, args);
+    }
+    client.send(osc_contract::SYNC, vec![OscType::Int(7)]);
+    let seen = client.until(osc_contract::SYNC_ACK).expect("acked");
+    let errors = seen
+        .iter()
+        .filter(|m| m.addr == osc_contract::STATE_CONTROL_ERROR)
+        .map(|m| (text(m, 0), text(m, 1)))
+        .collect();
+    let paired = seen
+        .iter()
+        .find(|m| m.addr == osc_contract::PAIR_REPLY)
+        .map(|m| serde_json::from_str::<serde_json::Value>(&text(m, 0)).unwrap())
+        .expect("the pairing request is answered")["ok"]
+        == true;
+    (errors, paired)
+}
+
+/// A loopback connection that carries a relayed session gets, role by role,
+/// exactly what a client of the authenticated listener paired with that
+/// role gets: the engine's own checks, never a local client's rights.
+#[test]
+fn a_relayed_session_gets_what_a_direct_one_gets_role_by_role() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-roles");
+    for role in ["viewer", "operator", "admin"] {
+        let (mut direct, ..) = bench.pair(&format!("direct {role}"), role);
+        let mut relayed = bench.relayed(role, &format!("relayed {role}"));
+        let direct = corpus_answers(&mut direct);
+        let relayed = corpus_answers(&mut relayed);
+        assert_eq!(relayed, direct, "{role}");
+        assert!(!direct.1, "{role}: no remote client pairs another one");
+        let refused: Vec<_> = direct.0.iter().map(|(addr, _)| addr.as_str()).collect();
+        for path in [
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+            osc_contract::CONTROL_RENDER_INPUT_PIPE,
+            osc_contract::CONTROL_OBJECT_TEST_CLIP,
+        ] {
+            assert!(refused.contains(&path), "{role}: {path} refused");
+        }
+    }
+    // The same corpus from a plain loopback client: the bridge path and the
+    // pipe are local controls, and pairing is its to ask. (The clip and the
+    // pipe fail on their own, as files that are not there.)
+    let mut local = bench.loopback();
+    let (errors, paired) = corpus_answers(&mut local);
+    assert!(paired, "a local client pairs");
+    assert!(
+        !errors
+            .iter()
+            .any(|(_, code)| code == osc_contract::CONTROL_ERROR_NOT_ALLOWED),
+        "nothing is refused to a local client for its role: {errors:?}"
+    );
+    drop(bench);
+}
+
+/// The relay's packet counts only as a local connection's first: said later,
+/// or on the authenticated listener, it changes nothing; one that names no
+/// remote role ends the connection rather than leave it local.
+#[test]
+fn a_relay_packet_only_ever_lowers_a_new_local_connection() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-misuse");
+
+    // Not first: still local, so it may still pair.
+    let mut late = bench.loopback();
+    late.send(osc_contract::SYNC, vec![OscType::Int(1)]);
+    late.until(osc_contract::SYNC_ACK).expect("acked");
+    late.send(osc_contract::RELAY_SESSION, vec![s("viewer"), s("late")]);
+    late.send(osc_contract::SYNC, vec![OscType::Int(2)]);
+    let seen = late.until(osc_contract::SYNC_ACK).expect("acked");
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m.addr == osc_contract::RELAY_SESSION_OK),
+        "not answered: nothing changed"
+    );
+    assert!(corpus_answers(&mut late).1, "still a local client");
+
+    // A first packet naming `local`, a role that is none, or no name: the
+    // connection ends before anything it sent is acted on.
+    let before = bench.control.live.read().master_gain;
+    for args in [
+        vec![s("local"), s("sneaky")],
+        vec![s("root"), s("sneaky")],
+        vec![s("admin")],
+        vec![s("admin"), s("  ")],
+        vec![OscType::Int(2), s("sneaky")],
+    ] {
+        let mut wire = bench.loopback();
+        wire.send(osc_contract::RELAY_SESSION, args.clone());
+        wire.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.125)]);
+        assert_eq!(wire.next().map(|m| m.addr), None, "{args:?}: not answered");
+        assert!(wire.is_disconnected(), "{args:?}");
+    }
+    assert_eq!(bench.control.live.read().master_gain, before);
+
+    // An authenticated client that says it is relayed keeps its own role:
+    // a viewer stays a viewer, and nothing it says makes it local.
+    let (mut viewer, ..) = bench.pair("wall", "viewer");
+    viewer.send(osc_contract::RELAY_SESSION, vec![s("admin"), s("wall")]);
+    viewer.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.75)]);
+    let seen = {
+        viewer.send(osc_contract::SYNC, vec![OscType::Int(3)]);
+        viewer.until(osc_contract::SYNC_ACK).expect("acked")
+    };
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m.addr == osc_contract::RELAY_SESSION_OK)
+    );
+    viewer.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.75)]);
+    assert_eq!(
+        refusals(&mut viewer),
+        [(
+            osc_contract::CONTROL_GAIN.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )]
+    );
+    // A relayed session saying it again keeps the role it started with.
+    let mut relayed = bench.relayed("viewer", "relayed wall");
+    relayed.send(osc_contract::RELAY_SESSION, vec![s("admin"), s("x")]);
+    relayed.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.75)]);
+    assert_eq!(
+        refusals(&mut relayed),
+        [(
+            osc_contract::CONTROL_GAIN.to_string(),
+            osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()
+        )]
+    );
+    assert_eq!(bench.control.live.read().master_gain, before);
+    drop(bench);
+}
+
+/// A relay ends a revoked client's session as the engine ends one of its
+/// own, on a connection of its own: the word is not queued behind what the
+/// session sent. Here the session's reader is held in the middle of a
+/// packet, where a word sent on the session itself would never be read; the
+/// session still ends, and what it sent is never acted on.
+#[test]
+fn a_relay_revokes_the_session_it_carries() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let bench = Bench::new("relay-revoked");
+    let before = bench.control.live.read().master_gain;
+    let (mut relayed, session) = bench.relayed_session("admin", "tablet");
+    let (mut other, _) = bench.relayed_session("admin", "phone");
+
+    let gain = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: osc_contract::CONTROL_GAIN.to_string(),
+        args: vec![OscType::Float(0.0625)],
+    }))
+    .unwrap();
+    let gain = frame(&gain).unwrap();
+    let (head, tail) = gain.split_at(gain.len() / 2);
+    relayed.stream.write_all(head).unwrap();
+    relayed.stream.flush().unwrap();
+
+    bench.revoke_relayed(revocation(session));
+    // The engine closed the session: what is still sent is not read.
+    let _ = relayed.stream.write_all(tail);
+    assert_eq!(relayed.next().map(|m| m.addr), None, "the session ended");
+    assert_eq!(bench.control.live.read().master_gain, before);
+    // Only that session.
+    assert!(!other.is_disconnected(), "another relayed session goes on");
+    drop(bench);
+}
+
+/// What a relayed session sent whole, and the engine read and queued, is
+/// dropped when the session is revoked before it is dispatched: revoked,
+/// not merely closed (a closed connection's queue is still dispatched).
+#[test]
+fn a_relay_revocation_drops_what_the_session_queued() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-revoked-queued");
+    let before = bench.control.live.read().master_gain;
+    let (mut relayed, session) = bench.relayed_session("admin", "tablet");
+
+    let hold = DispatchHold::new(session as u64);
+    relayed.send(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.0625)]);
+    hold.reached();
+    bench.revoke_relayed(revocation(session));
+    drop(hold);
+
+    assert!(relayed.is_disconnected(), "the session ended");
+    // Dispatched in order: once the local client's sync is answered, the
+    // held packet has been dealt with.
+    bench.local.send(osc_contract::SYNC, vec![OscType::Int(7)]);
+    bench
+        .local
+        .until(osc_contract::SYNC_ACK)
+        .expect("the dispatcher goes on");
+    assert_eq!(bench.control.live.read().master_gain, before);
+    drop(bench);
+}
+
+/// Stream connections whose packets the dispatcher stops at, each with
+/// whether it has: see [`DispatchHold`].
+static DISPATCH_HOLDS: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+static DISPATCH_HELD: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Called by the dispatcher with each packet it is about to dispatch: one
+/// from a held connection waits, in the dispatcher's hands, until the hold
+/// is dropped (or ten seconds, so a failed test does not wedge the others).
+pub(super) fn dispatch_hold_point(from: &super::peer::Peer) {
+    let super::peer::Peer::Tcp(peer) = from else {
+        return;
+    };
+    let id = peer.id();
+    let mut holds = DISPATCH_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hold) = holds.iter_mut().find(|(held, _)| *held == id) else {
+        return;
+    };
+    hold.1 = true;
+    DISPATCH_HELD.notify_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while holds.iter().any(|(held, _)| *held == id) {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return;
+        };
+        holds = DISPATCH_HELD
+            .wait_timeout(holds, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// The dispatcher stops before the next packet of stream connection `id`
+/// (a relayed session's number) until this is dropped.
+struct DispatchHold(u64);
+
+impl DispatchHold {
+    fn new(id: u64) -> Self {
+        DISPATCH_HOLDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, false));
+        Self(id)
+    }
+
+    /// Wait until the dispatcher holds a packet of the connection: read
+    /// whole, queued, and not dispatched.
+    fn reached(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut holds = DISPATCH_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        while !holds.iter().any(|&(held, at)| held == self.0 && at) {
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("the dispatcher reaches the held connection's packet");
+            holds = DISPATCH_HELD
+                .wait_timeout(holds, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Drop for DispatchHold {
+    fn drop(&mut self) {
+        DISPATCH_HOLDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(held, _)| held != self.0);
+        DISPATCH_HELD.notify_all();
+    }
+}
+
+/// The word is only taken as the first packet of a local connection, and
+/// only ends a relayed session: said by a relayed session, later on a
+/// connection, or naming another kind of connection, it changes nothing.
+#[test]
+fn only_a_local_connection_revokes_a_relayed_session() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-revoke-misuse");
+    let (mut target, session) = bench.relayed_session("viewer", "wall");
+
+    // From a relayed session (whatever it says, it is not local).
+    let mut relayed = bench.relayed("admin", "tablet");
+    relayed.send(osc_contract::RELAY_SESSION_REVOKED, revocation(session));
+    assert!(!relayed.is_disconnected(), "ignored, not acted on");
+    assert!(!target.is_disconnected());
+
+    // From a client of the authenticated listener, as the first packet it
+    // sends once admitted: an admin is still not local.
+    let (mut admin, _, _, _) = bench.pair("desk", "admin");
+    admin.send(osc_contract::RELAY_SESSION_REVOKED, revocation(session));
+    assert!(!admin.is_disconnected(), "ignored, not acted on");
+    assert!(!target.is_disconnected());
+
+    // Not the first packet of a local connection.
+    let mut late = bench.loopback();
+    late.send(osc_contract::SYNC, vec![OscType::Int(1)]);
+    late.until(osc_contract::SYNC_ACK).expect("acked");
+    late.send(osc_contract::RELAY_SESSION_REVOKED, revocation(session));
+    assert!(!late.is_disconnected(), "ignored, not acted on");
+    assert!(!target.is_disconnected());
+
+    // A number that is no relayed session's (the local connection's own
+    // is never relayed), or no number, or another engine's instance (one
+    // that held the port before, whose numbers may be this one's): the
+    // connection closes, nothing else.
+    let instance = OscType::Long(super::inbound::engine_instance());
+    let other = OscType::Long(super::inbound::engine_instance() ^ 1);
+    for word in [
+        vec![OscType::Long(session + 1_000_000), instance.clone()],
+        vec![OscType::Long(-1), instance.clone()],
+        vec![OscType::Int(session as i32), instance.clone()],
+        vec![OscType::String(session.to_string()), instance],
+        vec![OscType::Long(session), other],
+        vec![OscType::Long(session)],
+    ] {
+        bench.revoke_relayed(word);
+    }
+    assert!(!target.is_disconnected(), "no relayed session was named");
+    drop(bench);
+}
+
+/// The revocation of this engine's relayed session `session`.
+fn revocation(session: i64) -> Vec<OscType> {
+    vec![
+        OscType::Long(session),
+        OscType::Long(super::inbound::engine_instance()),
+    ]
 }

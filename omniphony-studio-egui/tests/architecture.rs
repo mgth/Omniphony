@@ -31,7 +31,7 @@
 //! The scan is lexical, not a parse: comments are skipped and string literals
 //! are only looked into by the rule on OSC addresses. It is a tripwire. Each
 //! rule is retired once the boundary refactor makes the compiler enforce it
-//! (`docs/studio-egui-boundary-plan.md`).
+//! (`docs/archive/studio-egui-boundary-plan.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -392,7 +392,7 @@ fn render_baseline(counts: &Counts) -> String {
     let mut out = String::from(
         "# Architecture ratchet baseline: the violations of each rule, per file,\n\
          # that the boundary refactor has not removed yet. See tests/architecture.rs,\n\
-         # ARCHITECTURE.md and docs/studio-egui-boundary-plan.md.\n\
+         # ARCHITECTURE.md and docs/archive/studio-egui-boundary-plan.md.\n\
          #\n\
          # Counts only ever go down. After removing a violation, regenerate with\n\
          #   UPDATE_ARCHITECTURE_BASELINE=1 cargo test --test architecture\n\

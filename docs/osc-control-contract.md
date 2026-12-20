@@ -188,7 +188,7 @@ carries what a client needs to notice either. The contract crate's
   carries `binaural.sphereCoordinates`. An older engine ignores the address
   and publishes no such key, which a client reads as off.
 - **Latency loop** (revision 7) — the output is held at a latency target by
-  one loop (`docs/resampling-rework-plan.md`), set with `/control/latency_target`
+  one loop (`docs/latency-regulation.md`), set with `/control/latency_target`
   and the host options `loop_bandwidth_hz`, `realign_threshold_ms` and
   `source_clock`. The regulation it replaces is gone with its addresses:
   everything under `/control/adaptive_resampling`, the live input's
@@ -315,7 +315,7 @@ held at; it is the host option `latency_target` of the `audio_output` group.
 The loop that holds it has three more host options with no address of their
 own, set through `/control/option(s)`: `loop_bandwidth_hz`,
 `realign_threshold_ms` and `source_clock` (group `sync`). See
-`docs/resampling-rework-plan.md`.
+`docs/latency-regulation.md`.
 
 ### Audio output & live input
 
@@ -629,7 +629,7 @@ snapshot, but none commits the user's unsaved edits
 |---|---|---|
 | `/control/profile/switch` | name s, mode s? | Switch to a profile (refused if its layout file is missing). The outgoing profile's unsaved edits are discarded, unless `mode` is `"save"`: then they are saved into it first (the full Save), and a failed save cancels the switch. |
 | `/control/profile/create` | name s | Create a profile from the current state, unsaved edits included; the active profile's file and unsaved state are untouched. |
-| `/control/profile/delete` | name s | Delete a profile. Unsaved edits stay pending. |
+| `/control/profile/delete` | name s | Delete a profile; refused for the active one (the profile this engine runs, and the one the file has active). Unsaved edits stay pending. |
 | `/control/profile/rename` | old s, new s | Rename a profile. Unsaved edits stay pending. |
 
 A name that comes in — `create`'s, `rename`'s `new` — is trimmed, and refused
@@ -780,7 +780,7 @@ and heatmap configuration.
 | `/control/option` | s key, value | Generic setter for any declared live option — see [Live options](#live-options). |
 | `/control/options` | (s key, value)… | Grouped setter: several declared live options applied at once, one rebuild and one notification — see [Live options](#live-options). |
 | `/control/options/apply` | s group | Apply a group of declared options (a `staged` group's staged values; a `live` group is acknowledged) — see [Live options](#live-options). |
-| `/control/save_config` | — | Persist the current config. |
+| `/control/save_config` | — | Persist the current config, into the profile this engine runs (`/state/profiles` `active`), whichever profile the file has active (`docs/persistence-policy.md`). |
 | `/control/reload_config` | — | Discard the live state (including a handoff sidecar) and reload config from disk. The CLI renderer restarts its pipeline; an embedded (mpv) renderer re-applies the config in place — layout, live params, active profile — while host-owned fields (output device, live input, bridge path) wait for the next engine start. |
 | `/control/restart` | — | Restart the render pipeline keeping the unsaved live state, which comes back unsaved (it rides the live-handoff sidecar). For a change only a restart applies, such as a new bridge. CLI renderer only; an embedded renderer ignores it. |
 | `/control/quit` | — | Shut the engine down. |
@@ -1050,14 +1050,63 @@ that could not be is answered `{ok: false, error}` and changes nothing. A newer
 code for a name replaces the one still pending, and revoking a name withdraws
 its pending code. A client on the
 engine's own machine manages the pairings on the loopback transports:
-`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list` and
-`/omniphony/pair/revoke [name s]`, each answered to its sender alone on
-`/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
-fingerprint?, port?, clients?: [{name, role}]}`). From any other client they
-are answered `{ok: false}`. `fingerprint` is the digest of the engine's
-certificate with the name of its algorithm, `sha384:<hex>`; a client checks it
-with the digest it names (`sha384` or `sha512`) and refuses one it does not
-know.
+`/omniphony/pair/begin [name s, role s]`, `/omniphony/pair/list`,
+`/omniphony/pair/revoke [name s]` and
+`/omniphony/pair/withdraw [name s, code s]`, each answered to its sender alone
+on `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
+fingerprint?, port?, clients?: [{name, role}], service?, listener?, instance?,
+withdrawn?, replaces?}`). From any other client they are answered
+`{ok: false}`. Contract revision 16 adds `withdraw`, the `instance` argument
+below and the keys `service`, `listener`, `instance`, `withdrawn` and
+`replaces`: an older engine answers
+without them, ignores the argument, and does not know `withdraw`. `instance`
+is the engine's heartbeat epoch, in every answer: a client that asked one
+engine tells its answer from that of an engine that took the control port
+since. A request may also end with `[instance i]`, the epoch it is meant for:
+any other instance refuses it and changes nothing, so a client that read one
+engine's list never revokes a name on the engine that took the port after it.
+`withdraw` takes back the waiting code it names for that name, and nothing
+else: a client paired under the name stays, and so does a newer code that
+replaced it. Its answer says in `withdrawn` whether the code was still
+waiting, with the list; checked and done at once, so a code used meanwhile is
+either used or withdrawn. The answer to `begin` says in `replaces` whether a
+client was paired under the name when the code was made, decided with the
+code: once used, it replaces that client's key, which a list read before may
+not show. The answer to `list` says, in `service`, whether the
+engine runs as the Windows service (`false` elsewhere), so Studio can name the
+engine it pairs others with. A refusal because the authenticated listener is
+off says why in `error` and, in `listener`, whether the config gives it no
+address (`unconfigured`: `render.remote_control_port` is not set, or
+`render.remote_control_bind` is not an IPv4 address) or it `failed` to open.
+`fingerprint` is the digest of the engine's certificate with the name of its
+algorithm, `sha384:<hex>`; a client checks it with the digest it names
+(`sha384` or `sha512`) and refuses one it does not know.
+
+Contract revision 15 adds `/omniphony/relay/session [role s, name s]`, the
+first packet of a loopback stream connection that carries a remote client's
+session for a relay: an engine in standby keeps its authenticated listener
+and passes each admitted session on to the engine that holds the control
+port (`docs/remote-control.md`). From that packet on, the connection is held
+to `role` (`viewer`, `operator` or `admin`) exactly as a client of the
+authenticated listener paired with that role is: the same refusals, and no
+pairing requests. The engine answers it, before anything else on that
+connection, with `/omniphony/relay/session/ok [role s, session h,
+instance h]`: the role the connection is now held to, the engine's number
+for the session, and a number random to the engine's process. It only lowers a local connection's rights: sent
+later, or on the authenticated listener, it changes nothing and is not
+answered; a first packet that names no remote role, or no name, ends the
+connection. No credential crosses it: the relay has already admitted the
+client. An older engine does not know the address, answers nothing, and goes
+on treating the connection as the local client it is: so a relay sends nothing
+more on a connection until it has read the answer, with the role it asked for.
+When the relay's client is revoked, or paired again under its name, the relay
+opens a new loopback stream connection and sends
+`/omniphony/relay/session/revoked [session h, instance h]` as its only
+packet: the engine whose `instance` it names (another that took the port
+since ignores it) ends that session and drops what it sent and has not handled yet, as
+it does for a revoked client of its own, then closes the new connection
+without an answer. Said on a connection of its own, the revocation is not
+queued behind what the session sent.
 
 ## Address index
 
@@ -1310,7 +1359,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>Session and streams (24)</summary>
+<details><summary>Session and streams (28)</summary>
 
 - `/omniphony/auth`
 - `/omniphony/auth/ok`
@@ -1328,9 +1377,13 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/pair/reply`
 - `/omniphony/pair/revoke`
 - `/omniphony/pair/token`
+- `/omniphony/pair/withdraw`
 - `/omniphony/playout/block`
 - `/omniphony/playout/heard`
 - `/omniphony/register`
+- `/omniphony/relay/session`
+- `/omniphony/relay/session/ok`
+- `/omniphony/relay/session/revoked`
 - `/omniphony/spatial/frame`
 - `/omniphony/sync`
 - `/omniphony/sync/ack`

@@ -1,5 +1,5 @@
 //! The output stage: a device held at a latency target
-//! (`docs/latency-regulation.md`, `docs/resampling-rework-plan.md`).
+//! (`docs/latency-regulation.md`).
 //!
 //! - [`core`]: the callback body shared by every backend;
 //! - [`clock`]: the reference clock all timestamps are taken on;
