@@ -116,6 +116,46 @@ edits: a switch discards them unless it carries `"save"` (the full Save first,
 no switch if it fails), create copies the live state into the new profile
 only, rename and delete leave them pending.
 
+The room scale (`render.room_scale_m`, metres per ratio unit: the layout
+radius a room kept in ratios plays at) is render / engine state like the
+room itself. `--save-config` writes it next to a room it keeps in ratio
+keys (a `--room-ratio` width other than 1, which the metres cannot hold), at
+the scale the file's room had. Every write of the whole live state (the Save,
+a save-and-switch, a profile created from the live state, the handoff
+sidecar) stores the room in metres instead, whose width is the scale, and
+drops the key, unless the next load would not read that room back: a load
+takes the width as the reference, so it multiplies the scale by the width
+ratio and divides every other ratio by it, and when the scale would leave
+1 cm–1 km or a ratio 0.01–100 (a room 0.5 wide and 60 long, say), the room
+is written in its ratio keys next to `room_scale_m` at the layout radius
+instead, and reloads as it was. Profile copies and renames carry the key
+with the section.
+Whichever layout a section plays on is fitted to the scale it stores, in
+metres or in the key: the one it embeds or links, the host's, the 7.1.4
+default (also in place of a link that does not load) at engine start and in
+the decoder-less runtime, and the profile's layout, linked or embedded, or
+the running one it keeps (also in place of a link that does not load, on a
+reload and a standby resume), on a profile switch, a reload and a standby
+resume.
+Every value is read bounded, so no save writes a room that is not finite:
+the scale lies between 1 cm and 1 km (half a width that is infinite or not a
+number is ignored, one of 0 or below is raised to 1 cm; a `room_scale_m` that
+is no length or not above 0 is ignored, so the layout keeps its own radius),
+an extent in metres that is no length reads as absent and one beyond 100 km
+is lowered to it, and every room ratio lies within the bounds the room
+options take (0.01 to 100; a `room_ratio` part that is no number makes the
+config malformed, as any other malformed ratio: a start on it is refused,
+and so are a profile switch, a reload in place and a standby resume,
+before they change anything (the engine keeps the profile it runs, its live
+state and its save flag, below); a rear, lower or centre blend that is no number reads as
+absent). The live writers store the room, in metres rounded to the
+micrometre or in ratios, against the layout radius brought within the same
+bounds (a section without a scale on a layout wider than 1 km reloads at
+1 km). `--save-config` drops a room length, scale, rear, lower or centre
+blend the file held that is no number, and refuses to write a room the run
+cannot play (a malformed `room_ratio`, whatever flags come with it, unless a
+`--room-ratio` replaces it), leaving the file as it was.
+
 ### Which profile a write lands in
 
 An engine writes the profile it **runs**: the one the configuration its live

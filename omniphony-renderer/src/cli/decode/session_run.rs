@@ -351,6 +351,9 @@ pub fn cmd_render(args: &RenderArgs, cli: &Cli, arg_sources: &RenderArgSources<'
 }
 
 #[cfg(test)]
+mod room_scale_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::command::{Commands, ParsedCli};
