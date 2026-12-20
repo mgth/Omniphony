@@ -164,9 +164,11 @@ room goes in metres, and the linked layout is fitted to it when it loads
 (step 4 above), so a room resized on the stand-in carries over. A section
 that stores no scale keeps none: its room goes in ratio keys alone, and the
 linked layout plays at its own radius, not the stand-in's. A room the user
-resized while the stand-in played is theirs, though the stand-in is not: it
-goes in metres, and the linked layout is fitted to it once it loads. The
-Studio's room form, which edits the room in metres, resizes it this way.
+changed in metres while the stand-in played (its radius, or a depth, height,
+rear or lower extent) is theirs, though the stand-in is not: it goes in
+metres, and the linked layout is fitted to it once it loads; a handoff of
+that state carries it to the next instance, whose Save keeps it. A commit of
+the Studio's room form that leaves every extent as it was is no change.
 
 It ends when a configured layout loads (a switch to a profile with a layout of
 its own, the next start) or when the user makes the layout shown theirs:

@@ -372,9 +372,6 @@ pub fn store_live_into_render(
     host: Option<&dyn HostControlHandler>,
     render: &mut RenderConfig,
 ) {
-    // Read before the room is written: a section that stores no room scale
-    // keeps none while a stand-in plays (below).
-    let unscaled = render.room_scale().is_none();
     let live = control.live.read();
     render.set_bridges(&control.bridge_paths());
     render.input_pipe = control
@@ -463,25 +460,35 @@ pub fn store_live_into_render(
     // The layout in use stands in for the configured one, which did not
     // load (`SubstituteLayout`): the configured one is written, as the
     // runtime found it, never the stand-in. The room above is written in
-    // metres against the layout in use, as it plays, where the section
-    // stores a scale (the stand-in was fitted to it) or the user resized the
-    // room meanwhile (that size is theirs: the configured layout is fitted
-    // to it once it loads); a section that stores none keeps none otherwise,
-    // or the stand-in's radius would become the scale the configured layout
-    // is fitted to: its room goes in ratios alone, and that layout plays at
-    // its own radius, as it did.
+    // metres against the layout in use, as it plays, where the section the
+    // stand-in plays for stores a scale (the stand-in was fitted to it) or
+    // the user changed the room in metres meanwhile (that size is theirs:
+    // the configured layout is fitted to it once it loads). Over a section
+    // that stores none, a room left as it was goes back as the section
+    // stored it, in ratios alone, or the stand-in's radius would become the
+    // scale the configured layout is fitted to (`StandInRoom`).
     if let Some(configured) = control.layout_substitute() {
-        let resized = control.stand_in_room_resized();
         render.speaker_layout = configured.link;
         render.current_layout = None;
-        if unscaled && !resized {
-            let live = control.live.read();
-            renderer::config_fields::room::store_unscaled(
-                render,
-                live.room_ratio,
-                live.room_ratio_rear,
-                live.room_ratio_lower,
-            );
+        if let Some(room) = control.stand_in_room().filter(|room| !room.scaled) {
+            let radius_m = control.with_editable_layout(|layout| layout.radius_m);
+            let unchanged = {
+                let live = control.live.read();
+                room.same_metres(
+                    live.room_ratio,
+                    live.room_ratio_rear,
+                    live.room_ratio_lower,
+                    radius_m,
+                )
+            };
+            if unchanged {
+                renderer::config_fields::room::store_unscaled(
+                    render,
+                    room.ratios,
+                    room.rear,
+                    room.lower,
+                );
+            }
         }
     }
 }

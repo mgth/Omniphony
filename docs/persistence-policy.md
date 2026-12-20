@@ -280,8 +280,12 @@ layout shown. Its radius is not written as the room scale either: where the
 section stores a scale the stand-in was fitted to it, and the room is
 written in metres as for any layout; a section that stores none keeps none,
 its room written in ratio keys alone, so the linked layout plays at its own
-radius once it loads, unless the user resized the room meanwhile: that size
-is theirs, written in metres, and the linked layout is fitted to it.
+radius once it loads, unless the user changed the room in metres meanwhile
+(its radius, or any extent at the same width): that size is theirs, written
+in metres, and the linked layout is fitted to it. Which applies is decided
+from the section the stand-in took the stage for, and the room it then
+played, not from the file at save time. A room brought back to exactly the metres it
+played at then is taken as left as it was.
 
 A config read differently than it is written — one from before
 `render.evaluation_grid`, migrated when the bridges load

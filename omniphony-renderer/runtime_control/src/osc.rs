@@ -1017,8 +1017,8 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         if let Some(radius_m) = patch.radius_m {
             let radius_m = radius_m.max(0.01);
             // The room's size, not the speakers: no edit of a stand-in
-            // layout's own (see below), but a size the user gave the room.
-            let resized = ctx.renderer.with_editable_layout(|layout| {
+            // layout's own (see below).
+            let _ = ctx.renderer.with_editable_layout(|layout| {
                 if (layout.radius_m - radius_m).abs() > f32::EPSILON {
                     layout.radius_m = radius_m;
                     true
@@ -1026,9 +1026,6 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
                     false
                 }
             });
-            if resized {
-                ctx.renderer.note_room_resized();
-            }
         }
 
         if let Some(add_speaker) = patch.add_speaker {
@@ -1753,16 +1750,8 @@ fn render_evaluation_mode_from_file(
 fn layout_radius_m(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     if let Some(v) = parse_f32_arg(msg.args.first()).map(|f| f.max(0.01)) {
-        let resized = ctx.renderer.with_editable_layout(|layout| {
-            let resized = layout.radius_m != v;
-            layout.radius_m = v;
-            resized
-        });
-        // The room's size: no edit of a stand-in layout's own, but a size
-        // the user gave the room (`config_layout`).
-        if resized {
-            ctx.renderer.note_room_resized();
-        }
+        ctx.renderer
+            .with_editable_layout(|layout| layout.radius_m = v);
         effects.mark_dirty = true;
         effects.log_message = Some(format!("OSC: layout radius_m → {}", v));
     }

@@ -212,6 +212,7 @@ impl NoBridgeRuntime {
             control.set_host_layout_unavailable(reason);
         }
         control.set_layout_substitute(resolved.substitute);
+        control.record_stand_in_room(render_cfg.is_some_and(|r| r.room_scale().is_some()));
 
         Ok(Self {
             osc: None,

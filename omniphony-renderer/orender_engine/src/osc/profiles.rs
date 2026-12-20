@@ -671,6 +671,8 @@ fn apply_switched_profile(
     if let Err(e) = crate::renderer_build::apply_render_config_live(control, render) {
         log::warn!("profile switch: live re-seed failed: {e}");
     }
+    // The section's room is in place, the layout fitted to it.
+    control.record_stand_in_room(render.room_scale().is_some());
 
     // Synthesized-object plans key on the options epoch; the wholesale
     // re-seed above may have changed any of them without going through
@@ -2656,14 +2658,17 @@ osc_port: 9000
             }
         }
 
-        /// A room resized on a stand-in is the user's size, which the
-        /// configured layout is fitted to once it loads, although the
+        /// A room changed in metres on a stand-in is the user's size, which
+        /// the configured layout is fitted to once it loads, although the
         /// stand-in is not saved: over a section that stores no room scale
-        /// a Save then writes the room at that size. Unresized, it writes
-        /// the room in ratios alone (see
+        /// a Save then writes the room in metres, by a new radius or a new
+        /// depth at the same width (mgth/Omniphony#1088, review round 4),
+        /// and so does a Save in the instance a handoff of that state
+        /// starts. Left as it was, the room goes back in ratios alone (see
         /// `a_stored_room_scale_is_played_and_saved_back_on_every_layout`).
         #[test]
-        fn a_room_resized_on_a_stand_in_is_saved_at_its_size() {
+        fn a_room_changed_on_a_stand_in_is_saved_at_its_size() {
+            let floats = |values: &[f32]| values.iter().map(|v| OscType::Float(*v)).collect();
             for (tag, addr, args) in [
                 (
                     "layout radius",
@@ -2673,7 +2678,12 @@ osc_port: 9000
                 (
                     "radius",
                     osc_contract::CONTROL_LAYOUT_RADIUS_M,
-                    vec![OscType::Float(3.0)],
+                    floats(&[3.0]),
+                ),
+                (
+                    "front",
+                    osc_contract::CONTROL_ROOM_RATIO,
+                    floats(&[2.0, 4.0, 1.0]),
                 ),
                 ("none", "", vec![]),
             ] {
@@ -2690,13 +2700,61 @@ osc_port: 9000
                     send(&control, addr, args);
                 }
                 assert!(control.layout_substitute().is_some(), "{tag}: no edit");
-                save(&control);
+                let changed = !addr.is_empty();
+                // The room as it plays, in metres: the width is 2 × the
+                // width ratio × the radius, half of it the scale.
+                let scale = control.live.read().room_ratio[0]
+                    * control.with_editable_layout(|layout| layout.radius_m);
+                let check = |written: &RenderConfig, what: &str| {
+                    assert_eq!(written.speaker_layout, Some(link.clone()), "{tag}: {what}");
+                    if changed {
+                        assert_eq!(written.room_scale(), Some(scale), "{tag}: {what}");
+                    } else {
+                        assert_eq!(written.room_scale(), None, "{tag}: {what}");
+                        assert_eq!(
+                            written.room_ratio.as_deref(),
+                            Some("2,3,1"),
+                            "{tag}: {what}"
+                        );
+                    }
+                };
+
+                // The handoff a quit leaves, then the instance it starts,
+                // its link still missing, and that instance's Save.
+                control.mark_dirty();
+                let sidecar = renderer::config::live_sidecar_path(&path);
+                runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+                    .expect("handoff");
+                let (handed_over, restored) = Config::load_or_default_with_live(&path);
+                assert!(restored, "{tag}");
+                check(handed_over.render.as_ref().unwrap(), "the handoff");
+                drop(runtime);
+                let next = crate::NoBridgeRuntime::build(crate::NoBridgeSetup::embedded(
+                    Some(path.clone()),
+                    Some(handed_over),
+                    true,
+                    Some(link.clone()),
+                    vec![],
+                    48_000,
+                    "no bridge".into(),
+                    None,
+                ))
+                .expect("runtime");
+                let next = next.control();
+                assert!(next.layout_substitute().is_some(), "{tag}: next instance");
+                save(&next);
                 let saved = Config::load(&path).unwrap().render.unwrap();
-                assert_eq!(saved.speaker_layout, Some(link.clone()), "{tag}");
-                // Width ratio 2 at a radius of 3 m: 12 m wide, a scale of 6.
-                let resized = !addr.is_empty();
-                assert_eq!(saved.room_width_m, resized.then_some(12.0), "{tag}");
-                assert_eq!(saved.room_scale(), resized.then_some(6.0), "{tag}");
+                check(&saved, "the next instance's Save");
+                // The link back, at a radius of its own: it plays at the
+                // user's room, or at its own radius where that is left.
+                let mut back = SpeakerLayout::preset("7.1.4").unwrap();
+                back.radius_m = 2.0;
+                back.save_to_file(&link).unwrap();
+                let plays =
+                    crate::start_layout::start_layout(None, Some(&saved)).expect("the link loads");
+                assert!(plays.1.is_none(), "{tag}: the link is the section's");
+                let expected = if changed { scale } else { 2.0 };
+                assert_eq!(plays.0.radius_m, expected, "{tag}: the link plays");
             }
         }
 

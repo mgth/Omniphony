@@ -867,6 +867,12 @@ impl Engine {
         // profile switch replays, so the embedded host cannot drift from
         // either (FFI/CLI parity by construction; see docs/config-profiles.md).
         crate::renderer_build::seed_runtime_state_from_render_config(&control, render_cfg.as_ref());
+        // The section's room is in place, the layout fitted to it.
+        control.record_stand_in_room(
+            render_cfg
+                .as_ref()
+                .is_some_and(|render| render.room_scale().is_some()),
+        );
 
         // Publish the bridge's supported DRC modes (so studio shows the DRC
         // control). The decode-side mode itself is pushed to the bridge lazily
