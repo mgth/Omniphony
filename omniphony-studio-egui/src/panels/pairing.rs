@@ -155,6 +155,11 @@ impl PairingPanel {
                 {
                     action = Some(cmd::Action::Refresh);
                 }
+                // A check that failed (no answer, another engine) says so:
+                // the banner above is what the engine said before.
+                if let Some(error) = &snapshot.error {
+                    error_line(ui, error);
+                }
                 return action;
             }
             cmd::Listener::Unknown => {
@@ -325,7 +330,9 @@ impl PairingPanel {
                 draw_qr(ui, qr);
                 widgets::note(ui, t("pairing.qrNote"));
             }
-            ui.horizontal(|ui| {
+            // Wrapped: at the narrowest panel, in a longer language, the two
+            // do not fit on one line.
+            ui.horizontal_wrapped(|ui| {
                 if code.withdrawable
                     && let Some(on) = snapshot.shown_for
                     && ui
@@ -491,6 +498,7 @@ fn problem_text(problem: &cmd::Problem) -> String {
             t("pairing.error.engineChanged").to_string()
         }
         cmd::Problem::NotStarted => t("pairing.error.notStarted").to_string(),
+        cmd::Problem::AddressGone => t("pairing.error.addressGone").to_string(),
     }
 }
 
@@ -553,6 +561,80 @@ mod tests {
             text_of(&clipped.shape, &mut text);
         }
         (intent, text)
+    }
+
+    /// How wide the panel draws `snapshot` in a column `width` points wide:
+    /// wider than `width` when something in it does not wrap.
+    fn width_drawn(panel: &mut PairingPanel, snapshot: &cmd::Snapshot, width: f32) -> f32 {
+        let ctx = egui::Context::default();
+        let mut drawn = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.allocate_ui(egui::vec2(width, f32::INFINITY), |ui| {
+                ui.set_max_width(width);
+                panel.show(ui, snapshot);
+                drawn = ui.min_rect().width();
+            });
+        });
+        output.textures_delta.clear();
+        drawn
+    }
+
+    /// A code on show, for the tests.
+    fn code_view() -> cmd::CodeView {
+        let link = "omniphony://192.168.1.20:9443/?fp=sha384:ab&code=ABCD-EFGH-JKLM";
+        cmd::CodeView {
+            name: "tablet".into(),
+            role: cmd::Role::Operator,
+            code: "ABCD-EFGH-JKLM".into(),
+            link: link.into(),
+            qr: cmd::Qr::of(link).map(std::sync::Arc::new),
+            remaining: Duration::from_secs(300),
+            withdrawable: true,
+            replaces: true,
+        }
+    }
+
+    /// At the narrowest panel, nothing the section draws is wider than the
+    /// panel: the code and its buttons (on one line, 277 points in English
+    /// before they wrapped), the form, the devices with a revocation armed,
+    /// the listener off.
+    #[test]
+    fn nothing_is_wider_than_the_narrowest_panel() {
+        let width = crate::ui::layout::MIN_WIDTH;
+        let clients = vec![cmd::Client {
+            name: "living-room-tablet".into(),
+            role: "operator".into(),
+        }];
+        let mut with_code = snapshot(cmd::Listener::On);
+        with_code.code = Some(code_view());
+        with_code.shown_for = Some(cmd::EngineId::unmatched());
+        with_code.clients = clients.clone();
+        let mut form = snapshot(cmd::Listener::On);
+        form.clients = clients;
+        form.shown_for = Some(cmd::EngineId::unmatched());
+        form.error = Some(cmd::Problem::AddressGone);
+        let mut off = snapshot(off(Some(cmd::ListenerOff::Unconfigured)));
+        off.error = Some(cmd::Problem::Failed(cmd::Failure::NoAnswer));
+        for (what, shown) in [("code", &with_code), ("form", &form), ("off", &off)] {
+            let mut panel = PairingPanel {
+                revoke_confirm: Some("living-room-tablet".into()),
+                ..Default::default()
+            };
+            let drawn = width_drawn(&mut panel, shown, width);
+            assert!(drawn <= width, "{what}: {drawn} > {width}");
+        }
+    }
+
+    /// Asked again while the listener is off, a check that failed says so
+    /// under the engine's earlier reason.
+    #[test]
+    fn a_failed_check_shows_under_the_listener_off() {
+        let mut panel = PairingPanel::default();
+        let mut shown = snapshot(off(Some(cmd::ListenerOff::Unconfigured)));
+        shown.error = Some(cmd::Problem::Failed(cmd::Failure::NoAnswer));
+        let (_, text) = drawn(&mut panel, &shown);
+        assert!(text.contains(t("pairing.off.howTo")), "{text}");
+        assert!(text.contains(t("pairing.error.noAnswer")), "{text}");
     }
 
     /// Opened on an engine not asked yet, the section asks it; not while a
@@ -693,6 +775,7 @@ mod tests {
             Problem::NotStarted,
             Problem::CodeGone,
             Problem::Failed(Failure::OtherEngine(Some(4))),
+            Problem::AddressGone,
         ];
         let texts: Vec<String> = problems.iter().map(problem_text).collect();
         assert_eq!(texts[0], "no such client");
