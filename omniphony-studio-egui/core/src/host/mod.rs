@@ -8,7 +8,6 @@ pub mod capabilities;
 pub mod channels;
 pub mod commands;
 pub mod config;
-pub mod control;
 pub mod diagnostics;
 pub mod engine_deploy;
 pub mod https;
