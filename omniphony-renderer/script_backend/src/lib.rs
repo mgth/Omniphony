@@ -108,9 +108,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow, bail};
+use mlua::chunk::ChunkMode;
 use mlua::{
-    ChunkMode, Function, HookTriggers, Lua, LuaOptions, MetaMethod, StdLib, Table, UserData,
-    UserDataMethods, Value, VmState,
+    Function, HookTriggers, Lua, LuaOptions, MetaMethod, StdLib, Table, UserData, UserDataMethods,
+    Value, VmState,
 };
 
 use renderer::backend_params::{ParamSpec, ParamValue};
@@ -460,7 +461,9 @@ fn sandboxed_lua() -> Result<Lua> {
         string.raw_set("dump", Value::Nil)
     };
     strip().map_err(|e| anyhow!("failed to sandbox the Lua VM: {e}"))?;
-    let _ = lua.set_memory_limit(MEMORY_LIMIT_BYTES);
+    // Like the hook below: without the limit a script has no memory cap.
+    lua.set_memory_limit(MEMORY_LIMIT_BYTES)
+        .map_err(|e| anyhow!("failed to set the Lua memory limit: {e}"))?;
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
         |_lua, _debug| {
@@ -477,7 +480,9 @@ fn sandboxed_lua() -> Result<Lua> {
                 Ok(VmState::Continue)
             }
         },
-    );
+    )
+    // Without the hook a script has no instruction budget: no VM then.
+    .map_err(|e| anyhow!("failed to install the Lua instruction budget: {e}"))?;
     Ok(lua)
 }
 
