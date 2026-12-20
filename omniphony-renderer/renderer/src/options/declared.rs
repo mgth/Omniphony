@@ -15,13 +15,18 @@
 //! the value. A row may replace any of the four functions when it needs to
 //! (a legacy wire shape, a value always written).
 //!
-//! Options whose live value sits inside a larger structure (the binaural
-//! stage, the room, the evaluation layer, the hybrid backend) are declared by
-//! hand in `HAND_WIRED_ROWS`.
+//! An option whose live value sits inside a larger structure (the binaural
+//! stage, the room, the evaluation layer, the hybrid backend) and whose saved
+//! value sits in a config field or section is declared by a row of the
+//! macro's `@nested` form instead: the row names those paths, and the macro
+//! generates its [`OptionSpec`] alone (the field, its default and the section
+//! are the structure's), as a constant of a `nested` module that
+//! `HAND_WIRED_ROWS` lists in the row's place. Those not yet folded are
+//! written by hand there.
 
 use super::{
     LegacyAddr, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, RawOptionValue,
-    bool_canonical, clamp_to, raw_bool, raw_float, raw_int, raw_str, round6,
+    bool_canonical, clamp_to, raw_bool, raw_float, raw_float_if, raw_int, raw_str, round6,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
@@ -49,6 +54,22 @@ pub trait DeclaredValue: Clone + Sized {
     /// A value read from the config, bounded like a client write.
     fn bounded(self, _kind: OptionKind) -> Self {
         self
+    }
+    /// A client value for a nested row: as [`from_raw`](Self::from_raw),
+    /// refused unless a float passes the row's `accept` predicate before it
+    /// is bounded ([`raw_float_if`]). Other types have no predicate.
+    fn from_raw_if(
+        raw: &RawOptionValue,
+        kind: OptionKind,
+        _accept: fn(f32) -> bool,
+    ) -> Option<Self> {
+        Self::from_raw(raw, kind)
+    }
+    /// A config value as a nested row seeds it: bounded like a client write,
+    /// or `None` (the live value kept) when a float is not finite or fails
+    /// the row's `accept` predicate.
+    fn seeded(self, kind: OptionKind, _accept: fn(f32) -> bool) -> Option<Self> {
+        Some(self.bounded(kind))
     }
 }
 
@@ -94,6 +115,16 @@ impl DeclaredValue for f32 {
     }
     fn bounded(self, kind: OptionKind) -> Self {
         clamp_to(kind, self)
+    }
+    fn from_raw_if(
+        raw: &RawOptionValue,
+        kind: OptionKind,
+        accept: fn(f32) -> bool,
+    ) -> Option<Self> {
+        raw_float_if(raw, kind, accept)
+    }
+    fn seeded(self, kind: OptionKind, accept: fn(f32) -> bool) -> Option<Self> {
+        (self.is_finite() && accept(self)).then(|| clamp_to(kind, self))
     }
 }
 
@@ -292,7 +323,151 @@ macro_rules! given_or {
     };
 }
 
+/// A nested row's `accept` predicate: given on a `Float` row only, every
+/// value accepted when absent.
+// Used by the `@nested` form only, which no registry row invokes yet.
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! nested_accept {
+    (Float ; $accept:expr) => {
+        $accept
+    };
+    ($cat:ident $(($ety:ty))? ; $accept:expr) => {
+        compile_error!("`accept:` applies to a Float row")
+    };
+    ($cat:ident $(($ety:ty))? ;) => {
+        (|_: f32| true) as fn(f32) -> bool
+    };
+}
+
+/// A nested row's saved value (`Option<_>`), read from a field of the config
+/// (`(field)`) or of a section (`(section / section_mut . field)`: `section`
+/// reads it as an `Option<&_>`, `section_mut` creates it when absent).
+// Used by the `@nested` form only, which no registry row invokes yet.
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! nested_saved {
+    ($render:ident ; $field:ident) => {
+        $render.$field.clone()
+    };
+    ($render:ident ; $section:ident / $section_mut:ident . $field:ident) => {
+        $section($render).and_then(|section| section.$field.clone())
+    };
+}
+
+/// Write a nested row's value into the config. `always`: the live value as
+/// it is, its section created when absent (the binaural sections' rows).
+/// `unless_default`: as a flat declared row, rounded, absent at the default;
+/// an absent section is not created to hold nothing.
+// Used by the `@nested` form only, which no registry row invokes yet.
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! nested_store {
+    (always, $render:ident, $value:expr, $default:expr ; $field:ident) => {
+        $render.$field = Some($value.clone())
+    };
+    (always, $render:ident, $value:expr, $default:expr ; $section:ident / $section_mut:ident . $field:ident) => {
+        $section_mut($render).$field = Some($value.clone())
+    };
+    (unless_default, $render:ident, $value:expr, $default:expr ; $field:ident) => {
+        $render.$field = (!$value.is_default($default)).then(|| $value.stored())
+    };
+    (unless_default, $render:ident, $value:expr, $default:expr ; $section:ident / $section_mut:ident . $field:ident) => {
+        if !$value.is_default($default) {
+            $section_mut($render).$field = Some($value.stored());
+        } else if $section($render).is_some_and(|section| section.$field.is_some()) {
+            $section_mut($render).$field = None;
+        }
+    };
+}
+
 macro_rules! declared_options {
+    // A row whose live value sits inside a larger structure, and whose saved
+    // value in a config field or section:
+    //
+    // * `live:` the field's path in `LiveParams`;
+    // * `config:` where it is saved, `(field)` of `RenderConfig` or
+    //   `(section / section_mut . field)` (see `nested_saved!`);
+    // * `save:` `always` or `unless_default` (see `nested_store!`);
+    // * `accept:` (a `Float` row, optional) a predicate a value must pass,
+    //   from a client or the config, before it is bounded by the kind.
+    //
+    // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
+    // default and the section are the structure's, so `$default` must be
+    // the structure's default (the conformance net checks it). One
+    // invocation per module: it defines the module `nested`.
+    //
+    // The generated seed bounds a float to its kind after `accept:`; a row
+    // whose saved value is taken unbounded keeps its own `seed:`, and one
+    // whose live value is no plain field path (an array element) stays
+    // written by hand.
+    (@nested $(
+        $(#[doc = $doc:literal])*
+        $name:ident: $cat:ident $(($ety:ty))? = $default:expr => {
+            live: $($live:ident).+,
+            config: ($($config:tt)+),
+            save: $save:ident,
+            $(accept: $accept:expr,)?
+            kind: $kind:expr,
+            flags: $flags:expr,
+            group: $group:expr,
+            i18n: $i18n:expr,
+            help: $help:expr,
+            alias: $alias:expr,
+            $(set: $set:expr,)?
+            $(store: $store:expr,)?
+            $(seed: $seed:expr,)?
+        }
+    )*) => {
+        /// The registry rows of the declared options that live in a larger
+        /// structure, one constant each.
+        #[allow(non_upper_case_globals)]
+        pub(in crate::options) mod nested {
+            use super::*;
+            $(
+                $(#[doc = $doc])*
+                pub(in crate::options) const $name: OptionSpec = OptionSpec {
+                    key: stringify!($name),
+                    kind: $kind,
+                    default: declared_default!($cat $(($ety))?, $default),
+                    flags: $flags,
+                    group: $group,
+                    i18n_key: $i18n,
+                    help_i18n_key: $help,
+                    legacy_control_addr: $alias,
+                    set: given_or!($($set)? ; |live: &mut LiveParams, raw: &RawOptionValue, _env: &OptionEnv| {
+                        let value = <declared_ty!($cat $(($ety))?) as DeclaredValue>::from_raw_if(
+                            raw,
+                            $kind,
+                            nested_accept!($cat $(($ety))? ; $($accept)?),
+                        )?;
+                        let canonical = value.canonical();
+                        live.$($live).+ = value;
+                        Some(canonical)
+                    }),
+                    get_json: |live: &LiveParams| live.$($live).+.to_json(),
+                    config_store: given_or!($($store)? ; |render: &mut RenderConfig, live: &LiveParams, _env: &OptionEnv| {
+                        let value = &live.$($live).+;
+                        nested_store!($save, render, value, $default ; $($config)+);
+                    }),
+                    config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+                        if let Some(value) = nested_saved!(render ; $($config)+).and_then(|value| {
+                            <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
+                                value,
+                                $kind,
+                                nested_accept!($cat $(($ety))? ; $($accept)?),
+                            )
+                        }) {
+                            live.$($live).+ = value;
+                        }
+                    }),
+                };
+            )*
+
+            /// Every row of this declaration, for the tests.
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(in crate::options) const ROWS: &[OptionSpec] = &[$($name),*];
+        }
+    };
+
     ($(
         $(#[doc = $doc:literal])*
         $name:ident: $cat:ident $(($ety:ty))? = $default:expr => {
@@ -806,5 +981,392 @@ mod tests {
                 .expect_err(&format!("accepted a repeated key: {yaml}"));
             assert!(err.to_string().contains("duplicate field"), "{yaml}: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    //! The `@nested` form, proven against the rows still written by hand: a
+    //! row declared through it behaves as the hand-written row of the same
+    //! key on every layer (schema, client write, read, save, seed), each of
+    //! its config shapes (a field, a section, saved always or unless at the
+    //! default) and predicates covered. The proof rows are declared here, under
+    //! test; the registry's own rows are folded separately.
+
+    use super::*;
+    use crate::options::{
+        BRIR, BRIR_TAIL_FLOOR_KIND, EVALUATION, HEAD_TRACKING, LIVE_OPTIONS,
+        OBJECT_SIZE_INTERVALS_KIND, PREDELAY_KIND, REVERB_SIZE_KIND, RT60_KIND, UNIT_LEVEL_KIND,
+        binaural_cfg, binaural_cfg_mut, head_tracking_cfg, head_tracking_cfg_mut, non_negative,
+        positive, reverb_cfg, reverb_cfg_mut, schema_entry,
+    };
+
+    mod proof {
+        use super::*;
+
+        declared_options! { @nested
+            /// A switch in a section of a section, saved always.
+            reverb_enabled: Bool = false => {
+                live: binaural.reverb.enabled,
+                config: (reverb_cfg / reverb_cfg_mut . enabled),
+                save: always,
+                kind: OptionKind::Bool,
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n: "binaural.lateReverb",
+                help: Some("help.binaural.lateReverb"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_ENABLED),
+            }
+            /// A float with no predicate.
+            reverb_level: Float = 0.25 => {
+                live: binaural.reverb.level,
+                config: (reverb_cfg / reverb_cfg_mut . level),
+                save: always,
+                kind: UNIT_LEVEL_KIND,
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n: "binaural.reverbLevel",
+                help: Some("help.binaural.reverbLevel"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_LEVEL),
+            }
+            /// A float that must be positive.
+            reverb_rt60_s: Float = 0.35 => {
+                live: binaural.reverb.rt60_s,
+                config: (reverb_cfg / reverb_cfg_mut . rt60_s),
+                save: always,
+                accept: positive,
+                kind: RT60_KIND,
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n: "binaural.rt60",
+                help: Some("help.binaural.rt60"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60),
+            }
+            /// A float that must not be negative.
+            reverb_predelay_ms: Float = 20.0 => {
+                live: binaural.reverb.predelay_ms,
+                config: (reverb_cfg / reverb_cfg_mut . predelay_ms),
+                save: always,
+                accept: non_negative,
+                kind: PREDELAY_KIND,
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n: "binaural.reverbPredelay",
+                help: None,
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_PREDELAY),
+            }
+            /// A float of a one-level section, in a group.
+            brir_tail_floor_db: Float = 60.0 => {
+                live: binaural.brir.tail_floor_db,
+                config: (binaural_cfg / binaural_cfg_mut . brir_tail_floor_db),
+                save: always,
+                accept: positive,
+                kind: BRIR_TAIL_FLOOR_KIND,
+                flags: OptionFlags::NONE,
+                group: Some(&BRIR),
+                i18n: "binaural.brirTailFloor",
+                help: Some("help.binaural.brirTailFloor"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_TAIL_FLOOR),
+            }
+            /// A switch whose default is true.
+            binaural_air_absorption: Bool = true => {
+                live: binaural.air_absorption,
+                config: (binaural_cfg / binaural_cfg_mut . air_absorption),
+                save: always,
+                kind: OptionKind::Bool,
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n: "binaural.airAbsorption",
+                help: Some("help.binaural.airAbsorption"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_AIR_ABSORPTION),
+            }
+            /// A switch of another section, in a group.
+            head_tracking_invert: Bool = false => {
+                live: binaural.tracking.invert,
+                config: (head_tracking_cfg / head_tracking_cfg_mut . invert),
+                save: always,
+                kind: OptionKind::Bool,
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n: "binaural.invertRotation",
+                help: Some("help.binaural.invertRotation"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
+            }
+            /// An integer in a field of the config, absent at its default.
+            evaluation_object_size_intervals: Int = 0 => {
+                live: evaluation.object_size_intervals,
+                config: (evaluation_object_size_intervals),
+                save: unless_default,
+                kind: OBJECT_SIZE_INTERVALS_KIND,
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n: "evaluation.objectSizeIntervals",
+                help: Some("help.eval.objectSizeIntervals"),
+                alias: LegacyAddr::Exact(
+                    osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
+                ),
+            }
+        }
+
+        /// A float of a section, absent at its default (no hand-written row
+        /// saves this way: proven on its own below).
+        pub(super) mod sparse {
+            use super::*;
+
+            declared_options! { @nested
+                reverb_size: Float = 1.0 => {
+                    live: binaural.reverb.size,
+                    config: (reverb_cfg / reverb_cfg_mut . size),
+                    save: unless_default,
+                    accept: positive,
+                    kind: REVERB_SIZE_KIND,
+                    flags: OptionFlags::NONE,
+                    group: None,
+                    i18n: "binaural.reverbSize",
+                    help: Some("help.binaural.reverbSize"),
+                    alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_SIZE),
+                }
+            }
+        }
+    }
+
+    fn hand_written(key: &str) -> &'static OptionSpec {
+        LIVE_OPTIONS
+            .iter()
+            .find(|spec| spec.key == key)
+            .unwrap_or_else(|| panic!("`{key}` is a registry row"))
+    }
+
+    fn schema(spec: &OptionSpec) -> serde_json::Value {
+        schema_entry(
+            spec.key,
+            spec.kind,
+            spec.default,
+            spec.flags,
+            spec.group,
+            spec.i18n_key,
+            spec.help_i18n_key,
+        )
+    }
+
+    /// What a client may send, refused values included.
+    fn raws() -> Vec<RawOptionValue<'static>> {
+        let mut raws: Vec<RawOptionValue<'static>> = [
+            -1.0,
+            0.0,
+            0.05,
+            0.123_456_789,
+            0.25,
+            0.5,
+            1.0,
+            2.5,
+            20.0,
+            150.0,
+            3e9,
+            1e12,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]
+        .into_iter()
+        .map(RawOptionValue::Number)
+        .collect();
+        raws.extend([
+            RawOptionValue::Str(" 0.7 "),
+            RawOptionValue::Str("12"),
+            RawOptionValue::Str("x"),
+            RawOptionValue::Str("true"),
+            RawOptionValue::Bool(true),
+            RawOptionValue::Bool(false),
+            RawOptionValue::Null,
+            RawOptionValue::Numbers(&[1.0]),
+        ]);
+        raws
+    }
+
+    /// Write `value` into a proof row's saved field as a hand-edited file
+    /// would, bypassing every check.
+    fn poke(key: &str, render: &mut RenderConfig, value: f64) {
+        match key {
+            "reverb_enabled" => reverb_cfg_mut(render).enabled = Some(value > 0.0),
+            "reverb_level" => reverb_cfg_mut(render).level = Some(value as f32),
+            "reverb_rt60_s" => reverb_cfg_mut(render).rt60_s = Some(value as f32),
+            "reverb_predelay_ms" => reverb_cfg_mut(render).predelay_ms = Some(value as f32),
+            "brir_tail_floor_db" => {
+                binaural_cfg_mut(render).brir_tail_floor_db = Some(value as f32)
+            }
+            "binaural_air_absorption" => {
+                binaural_cfg_mut(render).air_absorption = Some(value > 0.0)
+            }
+            "head_tracking_invert" => head_tracking_cfg_mut(render).invert = Some(value > 0.0),
+            "evaluation_object_size_intervals" => {
+                render.evaluation_object_size_intervals = Some(value as usize)
+            }
+            other => panic!("no poke for `{other}`"),
+        }
+    }
+
+    const SAVED: [f64; 12] = [
+        -1.0,
+        0.0,
+        0.05,
+        0.5,
+        1.0,
+        2.5,
+        20.0,
+        150.0,
+        1e12,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+
+    /// A config holding the sections a save may write into, filled by the
+    /// hand-written rows from a live state of their own.
+    fn populated() -> RenderConfig {
+        let mut live = LiveParams::default();
+        let env = OptionEnv::detached();
+        for spec in proof::nested::ROWS {
+            let spec = hand_written(spec.key);
+            (spec.set)(&mut live, &RawOptionValue::Number(2.5), &env);
+        }
+        let mut render = RenderConfig::default();
+        for spec in proof::nested::ROWS {
+            (hand_written(spec.key).config_store)(&mut render, &live, &env);
+        }
+        render
+    }
+
+    #[test]
+    fn a_nested_row_behaves_as_the_hand_written_row_of_its_key() {
+        let env = OptionEnv::detached();
+        assert_eq!(proof::nested::ROWS.len(), 8);
+        for generated in proof::nested::ROWS {
+            let key = generated.key;
+            let hand = hand_written(key);
+            // Published alike.
+            assert_eq!(schema(generated), schema(hand), "{key}: schema");
+            assert_eq!(
+                format!("{:?}", generated.legacy_control_addr),
+                format!("{:?}", hand.legacy_control_addr),
+                "{key}: alias"
+            );
+            // Its default is the structure's.
+            assert_eq!(
+                generated.default.to_json(),
+                (generated.get_json)(&LiveParams::default()),
+                "{key}: default"
+            );
+            for raw in raws() {
+                // A client write, from the default and from another value.
+                for start in [None, Some(RawOptionValue::Number(1.0))] {
+                    let mut by_generated = LiveParams::default();
+                    let mut by_hand = LiveParams::default();
+                    if let Some(start) = &start {
+                        (hand.set)(&mut by_generated, start, &env);
+                        (hand.set)(&mut by_hand, start, &env);
+                    }
+                    let echoed = (generated.set)(&mut by_generated, &raw, &env);
+                    assert_eq!(
+                        echoed,
+                        (hand.set)(&mut by_hand, &raw, &env),
+                        "{key}: set {raw:?}"
+                    );
+                    let read = (generated.get_json)(&by_generated);
+                    assert_eq!(read, (hand.get_json)(&by_hand), "{key}: get after {raw:?}");
+                    assert_eq!(read, (hand.get_json)(&by_generated), "{key}: get");
+                    // Saved alike, into an empty config and a populated one.
+                    for base in [RenderConfig::default(), populated()] {
+                        let mut saved_generated = base.clone();
+                        let mut saved_hand = base;
+                        (generated.config_store)(&mut saved_generated, &by_generated, &env);
+                        (hand.config_store)(&mut saved_hand, &by_hand, &env);
+                        assert_eq!(
+                            format!("{saved_generated:?}"),
+                            format!("{saved_hand:?}"),
+                            "{key}: store after {raw:?}"
+                        );
+                    }
+                }
+            }
+            // Seeded alike from what a file may hold, onto the default and
+            // onto another value; nothing saved keeps the live value.
+            for value in SAVED.iter().map(|v| Some(*v)).chain([None]) {
+                let mut render = populated();
+                match value {
+                    Some(value) => poke(key, &mut render, value),
+                    None => render = RenderConfig::default(),
+                }
+                for start in [None, Some(RawOptionValue::Number(1.0))] {
+                    let mut by_generated = LiveParams::default();
+                    let mut by_hand = LiveParams::default();
+                    if let Some(start) = &start {
+                        (hand.set)(&mut by_generated, start, &env);
+                        (hand.set)(&mut by_hand, start, &env);
+                    }
+                    (generated.config_seed)(&mut by_generated, &render, &env);
+                    (hand.config_seed)(&mut by_hand, &render, &env);
+                    let (seeded, expected) = (
+                        (generated.get_json)(&by_generated),
+                        (hand.get_json)(&by_hand),
+                    );
+                    // The one difference: an integer saved beyond its kind
+                    // goes through the flat declared rows' `usize` bounding,
+                    // where the hand-written row takes it as it is. That
+                    // bounding casts through `i64`, so a value from 2^63 up
+                    // wraps to the kind's minimum: a defect of the flat
+                    // rows, kept here and reported, not fixed in passing.
+                    if key == "evaluation_object_size_intervals"
+                        && let Some(value) = value
+                        && value > i32::MAX as f64
+                    {
+                        let by_the_form = if value >= 2f64.powi(63) {
+                            0
+                        } else {
+                            i32::MAX as usize
+                        };
+                        assert_eq!(
+                            seeded,
+                            serde_json::json!(by_the_form),
+                            "{key}: seed {value}"
+                        );
+                        assert_eq!(expected, serde_json::json!(value as usize));
+                        continue;
+                    }
+                    assert_eq!(seeded, expected, "{key}: seed {value:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sparse_nested_row_is_absent_at_its_default_and_creates_no_section() {
+        let env = OptionEnv::detached();
+        let row = &proof::sparse::nested::reverb_size;
+        let mut live = LiveParams::default();
+        // At the default: nothing written, no section created.
+        let mut render = RenderConfig::default();
+        (row.config_store)(&mut render, &live, &env);
+        assert!(binaural_cfg(&render).is_none());
+        // Off the default: written rounded, the section created.
+        assert!((row.set)(&mut live, &RawOptionValue::Number(1.234_567_89), &env).is_some());
+        (row.config_store)(&mut render, &live, &env);
+        assert_eq!(reverb_cfg(&render).and_then(|r| r.size), Some(1.234_568));
+        // Back at the default: the field cleared, the section kept.
+        (row.set)(&mut live, &RawOptionValue::Number(1.0), &env);
+        (row.config_store)(&mut render, &live, &env);
+        let section = reverb_cfg(&render).expect("kept");
+        assert_eq!(section.size, None);
+        // Seeded through its predicate: a refused value keeps the live one.
+        let mut seeded = LiveParams::default();
+        reverb_cfg_mut(&mut render).size = Some(-1.0);
+        (row.config_seed)(&mut seeded, &render, &env);
+        assert_eq!(
+            (row.get_json)(&seeded),
+            (row.get_json)(&LiveParams::default())
+        );
+        reverb_cfg_mut(&mut render).size = Some(1.5);
+        (row.config_seed)(&mut seeded, &render, &env);
+        assert_eq!((row.get_json)(&seeded), serde_json::json!(1.5_f32));
     }
 }
