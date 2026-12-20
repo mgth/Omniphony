@@ -1028,6 +1028,11 @@ impl OscSender {
                     let waited = wait_started.elapsed();
                     hrtf_upload_waited(&mut hrtf_upload, waited);
                     store_upload_waited(&mut store_upload, waited, &socket, &clients);
+                    // A test holds the dispatcher here, a packet in hand.
+                    #[cfg(test)]
+                    if let Ok(inbound::Inbound::Packet { from, .. }) = &received {
+                        remote_tests::dispatch_hold_point(from);
+                    }
                     match received {
                         Ok(inbound::Inbound::Closed(peer)) => {
                             hrtf_upload_peer_closed(&mut hrtf_upload, &peer);

@@ -301,9 +301,76 @@ fn read_stream(
     clients: Arc<OscClientRegistry>,
 ) {
     let backlog = Arc::new(Backlog::default());
+    let mut first = true;
     loop {
         match read_frame(&mut stream, STREAM_PACKET_MAX) {
             Ok(Some(bytes)) => {
+                // A relay says, before anything else, whose session the
+                // connection carries; it is never dispatched, and said
+                // later it changes nothing.
+                if is_relay_session(&bytes) {
+                    if std::mem::take(&mut first) && peer.role() == Role::Local {
+                        match relay_session(&bytes) {
+                            Some((role, name)) if peer.relay_as(role) => {
+                                relayed_sessions_add(&peer);
+                                // Said before anything is dispatched: the
+                                // relay forwards nothing until it reads it.
+                                let ok = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                                    addr: osc_contract::RELAY_SESSION_OK.to_string(),
+                                    args: vec![
+                                        OscType::String(role.as_str().to_string()),
+                                        OscType::Long(peer.id() as i64),
+                                        OscType::Long(engine_instance()),
+                                    ],
+                                }));
+                                if !ok.is_ok_and(|ok| peer.send_reliable(&ok).is_ok()) {
+                                    break;
+                                }
+                                log::info!(
+                                    "OSC stream client tcp#{}: relays '{name}' as {}",
+                                    peer.id(),
+                                    role.as_str()
+                                );
+                                continue;
+                            }
+                            // A relay whose client's role is not known
+                            // must not go on as a local client.
+                            _ => {
+                                log::warn!(
+                                    "OSC stream client tcp#{}: a relayed session with no \
+                                     remote role; closed",
+                                    peer.id()
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    log::debug!(
+                        "OSC stream client tcp#{}: {} ignored (not its first packet)",
+                        peer.id(),
+                        osc_contract::RELAY_SESSION
+                    );
+                    continue;
+                }
+                // A relay whose client was revoked, on a connection of its
+                // own: what the session sent and is still queued is
+                // dropped, as for a revoked client of this engine's own
+                // listener. Nothing else is taken on that connection.
+                if is_address(&bytes, osc_contract::RELAY_SESSION_REVOKED) {
+                    if std::mem::take(&mut first) && peer.role() == Role::Local {
+                        revoke_relayed_session(&bytes, &peer);
+                    } else {
+                        log::debug!(
+                            "OSC stream client tcp#{}: {} ignored (not the first packet of a \
+                             local connection)",
+                            peer.id(),
+                            osc_contract::RELAY_SESSION_REVOKED
+                        );
+                        continue;
+                    }
+                    break;
+                }
+                first = false;
                 let Some(credit) = backlog.take(bytes.len(), || peer.is_closed()) else {
                     break;
                 };
@@ -332,6 +399,103 @@ fn read_stream(
     // the listener has dispatched everything queued above. No listener left
     // to tell is no state left to drop.
     let _ = tx.send(Inbound::Closed(Peer::Tcp(peer)));
+}
+
+/// Whether `packet` is a [`osc_contract::RELAY_SESSION`] message. Read off
+/// the bytes ([`is_address`]), so the reader decodes nothing else.
+fn is_relay_session(packet: &[u8]) -> bool {
+    is_address(packet, osc_contract::RELAY_SESSION)
+}
+
+/// A number random to this process, named with each relayed session's: a
+/// revocation of a session another engine numbered (one that held the
+/// port before, whose numbers this process may reuse) is not this one's.
+pub(crate) fn engine_instance() -> i64 {
+    static INSTANCE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *INSTANCE.get_or_init(|| {
+        use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 8];
+        // Without the system's randomness, the time: still another
+        // process's number in practice.
+        if SystemRandom::new().fill(&mut bytes).is_err() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            bytes = (now ^ u64::from(std::process::id())).to_le_bytes();
+        }
+        i64::from_le_bytes(bytes)
+    })
+}
+
+/// The relayed sessions this engine holds, by connection: what
+/// `osc_contract::RELAY_SESSION_REVOKED` names. Entries go with their
+/// connection.
+static RELAYED_SESSIONS: Mutex<Vec<Weak<StreamPeer>>> = Mutex::new(Vec::new());
+
+fn relayed_sessions_add(peer: &Arc<StreamPeer>) {
+    let mut sessions = RELAYED_SESSIONS.lock().unwrap();
+    sessions.retain(|session| session.strong_count() > 0);
+    sessions.push(Arc::downgrade(peer));
+}
+
+/// End the relayed session `packet` (`RELAY_SESSION_REVOKED [session h,
+/// instance h]`) names, as a revoked client's: [`StreamPeer::revoke`] drops
+/// what it queued. Only a relayed session of this engine's: a number that
+/// names a connection of another kind, or none, or another engine's
+/// instance, changes nothing.
+fn revoke_relayed_session(packet: &[u8], from: &StreamPeer) {
+    let session = match super::decode::decode_datagram(packet) {
+        Ok((_, OscPacket::Message(message))) => match message.args.as_slice() {
+            [OscType::Long(session), OscType::Long(instance)] if *instance == engine_instance() => {
+                u64::try_from(*session).ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let found = session.and_then(|session| {
+        RELAYED_SESSIONS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|peer| peer.id() == session)
+    });
+    match found {
+        Some(peer) => {
+            log::info!(
+                "OSC stream client tcp#{}: revoked by its relay (tcp#{})",
+                peer.id(),
+                from.id()
+            );
+            peer.revoke();
+        }
+        None => log::debug!(
+            "OSC stream client tcp#{}: {} names no relayed session ({session:?})",
+            from.id(),
+            osc_contract::RELAY_SESSION_REVOKED
+        ),
+    }
+}
+
+/// Whether `packet` is a message to `addr`: the address, then its NUL.
+fn is_address(packet: &[u8], addr: &str) -> bool {
+    let addr = addr.as_bytes();
+    packet.starts_with(addr) && packet.get(addr.len()) == Some(&0)
+}
+
+/// The remote role and the client's name a relay's first packet declares;
+/// `None` when it names no remote role (`local` included) or no name.
+fn relay_session(packet: &[u8]) -> Option<(Role, String)> {
+    let Ok((_, OscPacket::Message(message))) = super::decode::decode_datagram(packet) else {
+        return None;
+    };
+    match message.args.as_slice() {
+        [OscType::String(role), OscType::String(name)] if !name.trim().is_empty() => {
+            Some((Role::parse_remote(role)?, name.trim().to_string()))
+        }
+        _ => None,
+    }
 }
 
 /// What one stream connection has queued for the listener and not yet seen
