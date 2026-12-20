@@ -18,7 +18,7 @@ drawing, not re-porting the behaviour. The port lost the boundary on the way in
 — panels sent raw OSC, wrote the model and ran timers from draw code — and
 three of its regressions came from exactly that (#447). This document states
 the boundary and `tests/architecture.rs` enforces it; how it was restored is
-recorded in [`docs/studio-egui-boundary-plan.md`](../docs/studio-egui-boundary-plan.md).
+recorded in [`docs/archive/studio-egui-boundary-plan.md`](../docs/archive/studio-egui-boundary-plan.md).
 
 ## Three tiers
 
