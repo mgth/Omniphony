@@ -11,7 +11,7 @@ const CATCH_UP_S: f64 = 0.003;
 /// With short cycles, cover one read (including lookahead) plus the
 /// scheduler catch-up window. This limits how much the producer queues,
 /// never how long the device must wait before starting.
-pub(super) fn paced_level(target_frames: usize, demand: f64, rate: u32, after_gap: bool) -> usize {
+pub fn paced_level(target_frames: usize, demand: f64, rate: u32, after_gap: bool) -> usize {
     if demand <= 0.0 {
         return target_frames.max(1);
     }
@@ -30,7 +30,7 @@ pub(super) fn paced_level(target_frames: usize, demand: f64, rate: u32, after_ga
 
 /// Before the first timestamp, briefly cover short periods too.
 /// An idle graph goes back to its normal polling interval.
-pub(super) fn initial_cap(next_s: f64, started: Instant, cap: Duration) -> Duration {
+pub fn initial_cap(next_s: f64, started: Instant, cap: Duration) -> Duration {
     if next_s == 0.0 && started.elapsed() < Duration::from_millis(32) {
         cap.min(Duration::from_micros(500))
     } else {
@@ -43,7 +43,7 @@ pub(super) fn initial_cap(next_s: f64, started: Instant, cap: Duration) -> Durat
 /// deferring the refill by a cycle. Only group short cycles
 /// that fit inside the existing wait budget. Demand is a high-water mark
 /// in source frames, including the resampler's lookahead.
-pub(super) fn refill_hint(
+pub fn refill_hint(
     next_s: f64,
     now_s: f64,
     level: usize,
@@ -68,7 +68,7 @@ pub(super) fn refill_hint(
 /// On Linux the reference clock is CLOCK_MONOTONIC. If the thread is
 /// descheduled between reading the clock and entering the kernel, that
 /// time already counts towards the wait.
-pub(super) fn sleep(next_s: f64, now_s: f64, cap: Duration) {
+pub fn sleep(next_s: f64, now_s: f64, cap: Duration) {
     let wait = delay(next_s, now_s, cap);
     #[cfg(target_os = "linux")]
     if let Ok(until) = Duration::try_from_secs_f64(now_s + wait.as_secs_f64())

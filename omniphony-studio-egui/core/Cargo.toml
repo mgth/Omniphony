@@ -46,10 +46,12 @@ webpki-roots = "1"
 # SOFA global attributes for the HRTF browser's licence line. The same pin as
 # the renderer's (omniphony-renderer/Cargo.toml lists what the fork carries):
 # a corrupt download is an error rather than a panic or an endless read,
-# attributes written as UTF-8 or padded are read, and a set is opened without
-# its responses (`LazySofa`), a room set included. Pure Rust, and without the
-# default features it brings no DSP (we read three strings, never convolve).
-sofar = { git = "https://github.com/mgth/sofar", rev = "471696c088978db597d2528bb407cfa82598ae17", default-features = false }
+# attributes written as UTF-8 or padded are read, every global attribute is
+# read however many a set has (the IRCAM sets' licence line), and a set is
+# opened without its responses (`LazySofa`), a room set included. Pure Rust,
+# and without the default features it brings no DSP (we read three strings,
+# never convolve).
+sofar = { git = "https://github.com/mgth/sofar", rev = "f13b866272f2c7030a711c1e449b93c67b9cd549", default-features = false }
 
 # The installed fonts, for the face that draws Han text in the UI language
 # (`fonts`). The version and features egui_system_font_provider uses, so the
@@ -89,4 +91,4 @@ libc = "0.2"
 [dev-dependencies]
 # A self-signed certificate for the engine's side of `osc::secure`'s tests,
 # and a throwaway CA and server certificate for host::https's.
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

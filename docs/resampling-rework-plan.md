@@ -2430,7 +2430,7 @@ Not a phase of this plan: the receiving end of
 [iamf-transport-plan.md](iamf-transport-plan.md), on this host.
 
 - The capture's pump passes the sink's linear PCM through a gate
-  (`sync_host::carrier`). PCM that holds IAMF bursts of the private IEC
+  (`audio_input::carrier`). PCM that holds IAMF bursts of the private IEC
   61937 type (16-bit words, one per float sample) is handed over as the
   words it carries, as an IEC 958 carrier with the capture's transport
   count: another stream of the same capture, which the host deframes and

@@ -1155,6 +1155,8 @@ mod tests {
             "../omniphony-renderer/host_audio/src/lib.rs",
             "../omniphony-renderer/orender_engine/src/osc.rs",
             "../omniphony-renderer/orender_engine/src/osc/dispatch.rs",
+            // dispatch.rs's test modules, in files of their own.
+            "../omniphony-renderer/orender_engine/src/osc/dispatch/",
             "../omniphony-renderer/orender_engine/src/osc/transport.rs",
             "../omniphony-renderer/orender_engine/src/osc/export.rs",
             "../omniphony-renderer/orender_engine/src/osc/recompute.rs",

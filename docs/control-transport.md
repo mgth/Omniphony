@@ -176,7 +176,7 @@ whole current mechanism. Nothing is removed from the UDP path.
 
 ### Tests
 
-- The engine's UDP dispatch tests (`osc/dispatch.rs`, `listening_sender`)
+- The engine's UDP dispatch tests (`osc/dispatch/`, `listening_sender`)
   are parameterized over the transport, so every contract test runs on both.
 - A slow-reader test: a TCP client that never reads is disconnected, and
   telemetry publication timing does not move.
