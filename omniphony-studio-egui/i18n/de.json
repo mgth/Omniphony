@@ -208,7 +208,7 @@
   "pairing.roleNote.admin": "Alles, was ein Bediener darf, dazu Speichern, Profile, Uploads, Neustart und Beenden.",
   "pairing.address": "Adresse dieses Rechners",
   "help.pairing.address": "Die Adresse, unter der das andere Gerät laut Link diesen Rechner erreicht. Die wahrscheinlichste in Ihrem Netzwerk steht zuerst; wählen Sie eine andere, wenn das Gerät in einem anderen Netzwerk ist. Nennt render.remote_control_bind der Engine eine Adresse, wählen Sie diese.",
-  "pairing.noAddress": "Dieser Rechner hat keine Netzwerkadresse, die ein anderes Gerät erreichen könnte.",
+  "pairing.noAddress": "Dieser Rechner hat keine Netzwerkadresse, die ein anderes Gerät erreichen könnte. Aktualisieren liest sie erneut, sobald er eine hat.",
   "pairing.begin": "Code holen",
   "pairing.paired": "{name} ist gekoppelt.",
   "pairing.error": "Nicht ausgeführt: {error}",

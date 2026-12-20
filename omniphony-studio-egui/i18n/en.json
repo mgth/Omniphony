@@ -208,7 +208,7 @@
   "pairing.roleNote.admin": "Everything an operator does, plus save, profiles, uploads, restart and quit.",
   "pairing.address": "This machine's address",
   "help.pairing.address": "The address the link gives the other device to reach this machine. The likely one on your network comes first; pick another if the device is on another network. If the engine's render.remote_control_bind names one address, pick that one.",
-  "pairing.noAddress": "This machine has no network address another device could reach.",
+  "pairing.noAddress": "This machine has no network address another device could reach. Once it has one, Refresh reads its addresses again.",
   "pairing.begin": "Get a code",
   "pairing.paired": "{name} is paired.",
   "pairing.error": "Not done: {error}",

@@ -208,7 +208,7 @@
   "pairing.roleNote.admin": "操作员的全部权限，外加保存、配置文件、上传、重启和退出。",
   "pairing.address": "本机地址",
   "help.pairing.address": "链接告诉另一台设备用来访问本机的地址。最可能的网络地址排在最前；如果设备在其他网络上，请选择其他地址。如果引擎的 render.remote_control_bind 指定了某个地址，请选择该地址。",
-  "pairing.noAddress": "本机没有其他设备可访问的网络地址。",
+  "pairing.noAddress": "本机没有其他设备可访问的网络地址。获得地址后，点击刷新重新读取。",
   "pairing.begin": "获取代码",
   "pairing.paired": "{name} 已配对。",
   "pairing.error": "未完成：{error}",

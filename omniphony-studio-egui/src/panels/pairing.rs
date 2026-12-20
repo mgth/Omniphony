@@ -295,7 +295,11 @@ impl PairingPanel {
                         .color(theme::OK),
                 );
             }
-            if let Some(error) = &snapshot.error {
+            // An address gone with none left to pick: the note above says
+            // it, and "pick another" would point at an empty list.
+            let nothing_to_pick =
+                snapshot.addresses.is_empty() && snapshot.error == Some(cmd::Problem::AddressGone);
+            if let Some(error) = snapshot.error.as_ref().filter(|_| !nothing_to_pick) {
                 error_line(ui, error);
             }
         });
@@ -655,6 +659,24 @@ mod tests {
         let (_, text) = drawn(&mut panel, &shown);
         assert!(text.contains(t("pairing.off.howTo")), "{text}");
         assert!(text.contains(t("pairing.error.noAnswer")), "{text}");
+    }
+
+    /// An address gone with none left says the machine has no address, not
+    /// to pick another from an empty list; with addresses left, it says to
+    /// pick one.
+    #[test]
+    fn an_address_gone_with_none_left_does_not_ask_to_pick() {
+        let mut panel = PairingPanel::default();
+        let mut shown = snapshot(cmd::Listener::On);
+        shown.shown_for = Some(cmd::EngineId::unmatched());
+        shown.error = Some(cmd::Problem::AddressGone);
+        shown.addresses.clear();
+        let (_, text) = drawn(&mut panel, &shown);
+        assert!(text.contains(t("pairing.noAddress")), "{text}");
+        assert!(!text.contains(t("pairing.error.addressGone")), "{text}");
+        shown.addresses = vec![std::net::Ipv4Addr::new(10, 0, 0, 7)];
+        let (_, text) = drawn(&mut panel, &shown);
+        assert!(text.contains(t("pairing.error.addressGone")), "{text}");
     }
 
     /// Opened on an engine not asked yet, the section asks it; not while a

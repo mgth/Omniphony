@@ -208,7 +208,7 @@
   "pairing.roleNote.admin": "Todo lo que hace un operador, más guardar, perfiles, subidas, reiniciar y salir.",
   "pairing.address": "Dirección de esta máquina",
   "help.pairing.address": "La dirección que el enlace da al otro dispositivo para llegar a esta máquina. La más probable en su red va primero; elija otra si el dispositivo está en otra red. Si render.remote_control_bind del motor indica una dirección, elija esa.",
-  "pairing.noAddress": "Esta máquina no tiene ninguna dirección de red a la que otro dispositivo pueda llegar.",
+  "pairing.noAddress": "Esta máquina no tiene ninguna dirección de red a la que otro dispositivo pueda llegar. Actualizar las vuelve a leer en cuanto tenga una.",
   "pairing.begin": "Obtener un código",
   "pairing.paired": "{name} está emparejado.",
   "pairing.error": "No realizado: {error}",

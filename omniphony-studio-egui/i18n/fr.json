@@ -208,7 +208,7 @@
   "pairing.roleNote.admin": "Tout ce que fait un opérateur, plus l'enregistrement, les profils, les envois, le redémarrage et l'arrêt.",
   "pairing.address": "Adresse de cette machine",
   "help.pairing.address": "L'adresse que le lien donne à l'autre appareil pour joindre cette machine. La plus probable sur votre réseau vient en premier ; choisissez-en une autre si l'appareil est sur un autre réseau. Si render.remote_control_bind du moteur nomme une adresse, choisissez celle-là.",
-  "pairing.noAddress": "Cette machine n'a aucune adresse réseau joignable par un autre appareil.",
+  "pairing.noAddress": "Cette machine n'a aucune adresse réseau joignable par un autre appareil. Actualiser les relit dès qu'elle en a une.",
   "pairing.begin": "Obtenir un code",
   "pairing.paired": "{name} est appairé.",
   "pairing.error": "Non effectué : {error}",
