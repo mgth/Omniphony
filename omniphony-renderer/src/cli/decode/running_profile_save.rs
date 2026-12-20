@@ -84,3 +84,68 @@ fn save_config_over_a_handoff_saves_the_profile_it_ran() {
         renderer::config::discard_live_sidecar(&path);
     }
 }
+
+/// `--save-config` over a handoff whose file was removed since saves the
+/// profile it ran alone: the other profiles and top-level keys of the file
+/// it was taken over went with that file.
+#[cfg(test)]
+#[test]
+fn save_config_over_a_handoff_of_a_removed_file_saves_its_profile_alone() {
+    for dirty in [true, false] {
+        let dir = renderer::test_support::TempDir::new(&format!(
+            "orender-cli-save-removed-handoff-{dirty}"
+        ));
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "obsolete_key: gone\nactive_profile: b\nrender:\n  future_key: of_b\nprofiles:\n  a:\n    future_key: of_a\n",
+        )
+        .unwrap();
+        let control = renderer::test_support::fixture_control();
+        control.set_config_path(path.clone());
+        control.set_config_status(Some("loaded".into()));
+        control.set_profiles_info(ProfilesInfo {
+            active: "a".into(),
+            names: vec!["a".into(), "b".into()],
+        });
+        if dirty {
+            control.mark_dirty();
+        }
+        runtime_control::persist::save_live_config_to_path(
+            &control,
+            None,
+            &path,
+            &live_sidecar_path(&path),
+        )
+        .expect("handoff");
+        std::fs::remove_file(&path).unwrap();
+
+        let (config, restored) = Config::load_or_default_with_live(&path);
+        assert!(restored, "dirty {dirty}: the handoff holds it alone");
+        let parsed = ParsedCli::parse_from(["orender", "render"]).expect("parse render args");
+        let args = match parsed.cli.command {
+            Commands::Render(ref a) => a.clone(),
+            _ => unreachable!("explicit render subcommand"),
+        };
+        let out = effective_to_config(&args, &parsed.render_sources(), &parsed.cli, Some(&config))
+            .expect("build config");
+
+        assert_eq!(out.active_profile_name(), "a", "dirty {dirty}");
+        assert_eq!(
+            own_key(out.render.as_ref()).as_deref(),
+            Some("of_a"),
+            "dirty {dirty}"
+        );
+        assert_eq!(
+            out.profile_names(),
+            ["a"],
+            "dirty {dirty}: b went with the file"
+        );
+        assert!(
+            !out.extra.contains_key("obsolete_key"),
+            "dirty {dirty}: the file's keys went with it"
+        );
+        renderer::config::discard_live_sidecar(&path);
+        renderer::config::clear_live_overlay_cache(&path);
+    }
+}
