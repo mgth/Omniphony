@@ -131,10 +131,12 @@ is written in its ratio keys next to `room_scale_m` at the layout radius
 instead, and reloads as it was. Profile copies and renames carry the key
 with the section.
 Whichever layout a section plays on is fitted to the scale it stores, in
-metres or in the key: the one it embeds, the host's, the 7.1.4 default at
-engine start and in the decoder-less runtime (a link plays there only as the
-CLI's `--speaker-layout`), and the profile's layout, linked or embedded, or the
-running one it keeps, on a profile switch, a reload and a standby resume.
+metres or in the key: the one it embeds or links, the host's, the 7.1.4
+default (also in place of a link that does not load) at engine start and in
+the decoder-less runtime, and the profile's layout, linked or embedded, or
+the running one it keeps (also in place of a link that does not load, on a
+reload and a standby resume), on a profile switch, a reload and a standby
+resume.
 Every value is read bounded, so no save writes a room that is not finite:
 the scale lies between 1 cm and 1 km (half a width that is infinite or not a
 number is ignored, one of 0 or below is raised to 1 cm; a `room_scale_m` that

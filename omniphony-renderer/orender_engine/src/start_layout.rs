@@ -75,9 +75,10 @@ mod tests {
     }
 
     /// Every layout a start can resolve (the host's file, the one the
-    /// section embeds, the implicit 7.1.4) plays at the scale the section's
-    /// room stores, on an engine start and on the decoder-less runtime; a
-    /// room without a scale leaves each at its own radius, as before.
+    /// section embeds or links, the implicit 7.1.4, also in place of a link
+    /// that does not load) plays at the scale the section's room stores, on
+    /// an engine start and on the decoder-less runtime; a room without a
+    /// scale leaves each at its own radius, as before.
     #[test]
     fn every_start_layout_plays_at_the_stored_room_scale() {
         let dir = TempDir::new("orender-start-layout-room");
@@ -87,6 +88,10 @@ mod tests {
         host_layout.save_to_file(&host).unwrap();
         let mut embedded = SpeakerLayout::preset("5.1").unwrap();
         embedded.radius_m = 2.5;
+        let link = dir.join("link.yaml");
+        let mut linked = SpeakerLayout::preset("9.1.6").unwrap();
+        linked.radius_m = 3.5;
+        linked.save_to_file(&link).unwrap();
         let implicit_radius = SpeakerLayout::preset("7.1.4").unwrap().radius_m;
         let mut cells = 0;
         for (room, section, scale) in rooms() {
@@ -94,12 +99,17 @@ mod tests {
                 ("host", Some(host.as_path()), 1.5),
                 ("embedded", None, 2.5),
                 ("implicit", None, implicit_radius),
+                ("link", None, 3.5),
+                ("missing link", None, implicit_radius),
             ] {
                 cells += 1;
                 let cell = format!("{room} × {source}");
                 let mut render = section.clone();
-                if source == "embedded" {
-                    render.current_layout = Some(embedded.clone());
+                match source {
+                    "embedded" => render.current_layout = Some(embedded.clone()),
+                    "link" => render.speaker_layout = Some(link.clone()),
+                    "missing link" => render.speaker_layout = Some(dir.join("missing.yaml")),
+                    _ => {}
                 }
                 // As `Config::load` hands it over.
                 render.normalize_room_meters();
@@ -128,7 +138,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(cells, 9);
+        assert_eq!(cells, 15);
         // No section: the layout's own radius.
         assert_eq!(
             start_layout(Some(&host), None).unwrap().radius_m,

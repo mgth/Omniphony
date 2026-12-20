@@ -606,15 +606,16 @@ fn apply_switched_profile(
         None => return Ok(()),
     };
     // Nothing changes for a section that would not run: the callers then keep
-    // the running profile's name and leave the state unsaved.
+    // the running profile, its live state and its save flag.
     crate::renderer_build::check_render_config(render)?;
 
-    // Preflighted by the handler, so a load failure here is unexpected — but
-    // still keep the current layout rather than half-applying.
+    // A switch preflighted the layout, so a load failure is unexpected there;
+    // a reload and a resume did not, and a link that does not load keeps the
+    // running layout, as for a section that names none.
     let new_layout = match resolve_profile_layout(Some(render)) {
         Ok(layout) => layout,
         Err(e) => {
-            log::warn!("profile switch: layout resolution failed after preflight: {e}");
+            log::warn!("{e}; the running layout is kept");
             None
         }
     };
@@ -2430,7 +2431,13 @@ mod room_scale_tests {
                     ("embedded", embedded.radius_m),
                     ("link", linked.radius_m),
                     ("none", running_radius),
+                    // A reload or a resume keeps the running layout in place
+                    // of a link that does not load; a switch refuses it.
+                    ("missing link", running_radius),
                 ] {
+                    if source == "missing link" && op.contains("switch") {
+                        continue;
+                    }
                     cells += 1;
                     let cell = format!("{op} × {room} × {source}");
                     let dir = TempDir::new("orender-profile-room-scale");
@@ -2441,6 +2448,7 @@ mod room_scale_tests {
                     match source {
                         "embedded" => section.current_layout = Some(embedded.clone()),
                         "link" => section.speaker_layout = Some(link.clone()),
+                        "missing link" => section.speaker_layout = Some(dir.join("missing.yaml")),
                         _ => {}
                     }
                     write_file(&path, op, section.clone());
@@ -2527,7 +2535,7 @@ mod room_scale_tests {
                 }
             }
         }
-        assert_eq!(cells, 36);
+        assert_eq!(cells, 42);
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
 
@@ -2743,27 +2751,57 @@ mod room_scale_tests {
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
 
-    /// A profile whose room is stored in metres plays them, whatever ratio
-    /// keys sit next to them (the metres win at a switch): stale, even
-    /// malformed, ratio keys do not refuse the switch.
+    /// A section whose room is stored in metres plays them, whatever ratio
+    /// keys sit next to them (the metres win as the section is read): stale,
+    /// even malformed, ratio keys refuse no path that reads it into the
+    /// engine (a switch, a reload, a standby resume from the file or from a
+    /// handed-over state).
     #[test]
-    fn stale_ratio_keys_next_to_metres_do_not_refuse_a_switch() {
-        let dir = TempDir::new("orender-profile-stale-ratio");
-        let path = dir.join("config.yaml");
-        write_file(
-            &path,
+    fn stale_ratio_keys_next_to_metres_refuse_nothing() {
+        let section = RenderConfig {
+            room_width_m: Some(8.0),
+            room_ratio: Some("1,abc,1".into()),
+            ..Default::default()
+        };
+        for op in [
             "switch",
-            RenderConfig {
-                room_width_m: Some(8.0),
-                room_ratio: Some("1,abc,1".into()),
-                ..Default::default()
-            },
-        );
-        let control = fixture_control();
-        control.set_config_path(path.clone());
-        handle(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
-        assert_eq!(Config::load(&path).unwrap().active_profile_name(), "b");
-        assert_eq!(control.editable_layout().radius_m, 4.0);
+            "reload",
+            "standby resume",
+            "standby resume from a handed-over state",
+        ] {
+            let dir = TempDir::new("orender-profile-stale-ratio");
+            let path = dir.join("config.yaml");
+            if op == "standby resume from a handed-over state" {
+                write_file(&path, "reload", RenderConfig::default());
+                Config {
+                    render: Some(section.clone()),
+                    ..Default::default()
+                }
+                .save(&renderer::config::live_sidecar_path(&path))
+                .unwrap();
+            } else {
+                write_file(&path, op, section.clone());
+            }
+            let control = fixture_control();
+            control.set_config_path(path.clone());
+            match op {
+                "switch" => {
+                    handle(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                    assert_eq!(Config::load(&path).unwrap().active_profile_name(), "b");
+                }
+                _ => apply(
+                    if op == "reload" {
+                        "reload"
+                    } else {
+                        "standby resume"
+                    },
+                    &control,
+                ),
+            }
+            assert_eq!(control.editable_layout().radius_m, 4.0, "{op}");
+            assert_eq!(control.live.read().room_ratio[0], 1.0, "{op}");
+            renderer::config::clear_live_overlay_cache(&path);
+        }
     }
 }
 
