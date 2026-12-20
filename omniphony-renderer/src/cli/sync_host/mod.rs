@@ -226,6 +226,24 @@ impl OutputWatch {
         self.last_device = Some(device);
         present
     }
+
+    /// The device asked for its stream to be rebuilt and could not be
+    /// opened then (`Epoch::reopen_failed`): it is tried once more, a poll
+    /// after `now`, as if it had been gone. Once per watch.
+    fn arm_retry(&mut self, now: Instant) {
+        if !self.retry_armed {
+            self.retry_armed = true;
+            self.seen_absent = true;
+            self.next_poll = now + OUTPUT_POLL;
+        }
+    }
+
+    /// That retry was made on the device last observed and did not open it:
+    /// it is used up. Only that device gone and back, or another one in its
+    /// place, opens the output again; the same device a poll later does not.
+    fn retry_failed(&mut self) {
+        self.seen_absent = false;
+    }
 }
 
 /// What an epoch plays.
@@ -1168,10 +1186,8 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 retry_armed: false,
                 last_device: None,
             });
-            if reopen_failed && !watch.retry_armed {
-                watch.retry_armed = true;
-                watch.seen_absent = true;
-                watch.next_poll = now + OUTPUT_POLL;
+            if reopen_failed {
+                watch.arm_retry(now);
             }
             if now >= watch.next_poll {
                 watch.next_poll = now + OUTPUT_POLL;
@@ -1185,9 +1201,11 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                             "sync host: opening {} again for the audio held for it",
                             target.unwrap_or("the output device")
                         );
-                        ep.retry_held(&mut engine, &ctx);
+                        let tried = ep.retry_held(&mut engine, &ctx);
                         if !ep.output_lost() {
                             output_watch = None;
+                        } else if tried {
+                            watch.retry_failed();
                         }
                     } else {
                         engine.recycle(ep.release_held());
@@ -1655,10 +1673,11 @@ impl Epoch {
     /// The retry, in this epoch, of a device that could not be opened after
     /// asking for its stream to be built again, now that it is listed: the
     /// blocks held for it play on it. If it does not open, they are let go.
-    fn retry_held(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) {
+    /// Whether the device was tried: not with nothing held to open it for.
+    fn retry_held(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) -> bool {
         let Some(format) = self.held_format() else {
             self.reopen_failed = false;
-            return;
+            return false;
         };
         self.device_failed = false;
         self.reopen_failed = false;
@@ -1666,6 +1685,7 @@ impl Epoch {
         if self.device.is_none() {
             engine.recycle(self.release_held());
         }
+        true
     }
 
     /// The blocks held for a retry that will not come (the device is not
@@ -3558,6 +3578,32 @@ mod tests {
         assert!(watch.observe(Some("Speakers (stereo)".to_owned())));
         assert!(!watch.seen_absent, "the same default: nothing to retry");
         // The default goes back to the eight-channel endpoint.
+        assert!(watch.observe(Some("Speakers (7.1)".to_owned())));
+        assert!(watch.seen_absent, "another default reopens the output");
+    }
+
+    /// The retry armed after a failed reopen is made once: made on a
+    /// paced source's held audio and failed, the same device a poll later
+    /// opens nothing (closing the epoch would reset the decoder for the
+    /// same failure); the default switched back still does.
+    #[test]
+    fn a_failed_paced_retry_is_used_up() {
+        let mut watch = watch();
+        let now = Instant::now();
+        watch.arm_retry(now);
+        assert_eq!(watch.next_poll, now + OUTPUT_POLL);
+        // The poll the retry waited for: the stereo default is there, and
+        // the retry is due.
+        assert!(watch.observe(Some("Speakers (stereo)".to_owned())));
+        assert!(watch.seen_absent, "the armed retry is due");
+        // Paced source: the held audio's reopen fails on it.
+        watch.retry_failed();
+        assert!(watch.observe(Some("Speakers (stereo)".to_owned())));
+        assert!(!watch.seen_absent, "the same device: the retry is used up");
+        // Armed once per watch.
+        watch.arm_retry(now);
+        assert!(!watch.seen_absent, "not armed twice");
+        // The default goes back to the endpoint the output opens.
         assert!(watch.observe(Some("Speakers (7.1)".to_owned())));
         assert!(watch.seen_absent, "another default reopens the output");
     }
