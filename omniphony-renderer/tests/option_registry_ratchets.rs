@@ -2439,9 +2439,8 @@ fn ui_writes(
                 glob |= modules.contains(&before[start..]);
             }
         }
-        let mut site = |key: &String| {
-            *out.entry((file.clone(), key.clone())).or_insert(0) += 1;
-        };
+        // Each write where it is seen: (position, key, how many).
+        let mut sites: Vec<(usize, String, usize)> = Vec::new();
         for (k, c) in code.char_indices() {
             if !(c.is_ascii_alphabetic() || c == '_') || (k > 0 && is_ident(code.as_bytes()[k - 1]))
             {
@@ -2455,14 +2454,124 @@ fn ui_writes(
             }
             let name = aliases.get(name).copied().unwrap_or(name);
             if let Some(keys) = core.get(name) {
-                keys.intersection(numeric).for_each(&mut site);
+                sites.extend(keys.intersection(numeric).map(|key| (k, key.clone(), 1)));
             }
         }
-        for (key, n) in literal_sites(scanned, numeric) {
+        sites.extend(literal_site_positions(scanned, numeric));
+        for (_, key, n) in follow_helpers(scanned, sites) {
             *out.entry((file.clone(), key)).or_insert(0) += n;
         }
     }
     out
+}
+
+/// The writes of a file's helpers that its own code calls, moved to their
+/// callers (#1093's review, remark 6): a widget that writes through a
+/// helper (`self.set_master_gain(value)`) is a place of its own, as a
+/// second widget calling the same helper is another. A helper is a
+/// function that builds no widget ([`widget_call`]) and spans no `a..=b`:
+/// it forwards a value its caller's widget chose. A function that draws
+/// its widgets itself (`hrtf_rows`, drawn by two views) keeps its writes
+/// where they are, each checked against its row once. A call whose
+/// arguments are all literals (`self.set_master_gain(1.0)`) sets a fixed
+/// value, a reset rather than a widget, and is not counted; a reference
+/// that is not a call (the function passed as a value) is. A function the
+/// file does not call (a panel's `show`, called from elsewhere) keeps its
+/// writes where they are.
+fn follow_helpers(
+    scanned: &Scanned,
+    mut sites: Vec<(usize, String, usize)>,
+) -> Vec<(usize, String, usize)> {
+    let code = &scanned.code;
+    let functions = functions(scanned);
+    // Innermost helpers first, then their callers in turn: at most one
+    // pass per function, so mutual recursion cannot spin.
+    for _ in 0..=functions.len() {
+        let mut moved = false;
+        for f in &functions {
+            let body = &code[f.body.clone()];
+            if widget_call(body).is_some() || body.contains("..=") {
+                continue;
+            }
+            let inside: Vec<(usize, String, usize)> = sites
+                .iter()
+                .filter(|(at, ..)| f.body.contains(at))
+                .cloned()
+                .collect();
+            if inside.is_empty() {
+                continue;
+            }
+            let callers: Vec<usize> = references(code, &f.name)
+                .filter(|at| !f.body.contains(at) && !is_definition(code, *at))
+                .collect();
+            if callers.is_empty() {
+                continue;
+            }
+            sites.retain(|(at, ..)| !f.body.contains(at));
+            for at in callers {
+                if literal_call(code, at + f.name.len()) {
+                    continue;
+                }
+                sites.extend(inside.iter().map(|(_, key, n)| (at, key.clone(), *n)));
+            }
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+    sites
+}
+
+/// Where `name` is named as a function of this file: `self.name`,
+/// `Self::name` or a bare `name`, not a method or path of something else
+/// (`ui.show(…)`, `Group::new`).
+fn references<'a>(code: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    word_positions(code, name).filter(move |&at| {
+        let before = &code[..at];
+        let own = before.ends_with("self.") || before.ends_with("Self::");
+        let other = before.ends_with('.') || before.ends_with("::");
+        own || !other
+    })
+}
+
+/// Whether the name at `at` is the one a `fn` declares.
+fn is_definition(code: &str, at: usize) -> bool {
+    code[..at].trim_end().ends_with("fn")
+}
+
+/// Whether the reference ending at `end` is a call whose arguments are all
+/// literals (numbers, `true`, `false`): a reset to a fixed value.
+fn literal_call(code: &str, end: usize) -> bool {
+    let rest = &code[end..];
+    if !rest.starts_with('(') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut close = None;
+    for (k, c) in rest.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return false;
+    };
+    let args = &rest[1..close];
+    !args.trim().is_empty()
+        && args
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .all(|a| parse_number(a).is_some() || a == "true" || a == "false")
 }
 
 /// The `use` statements of a file.
@@ -2482,13 +2591,26 @@ fn use_spans(code: &str) -> Vec<std::ops::Range<usize>> {
 /// scan misses (another file, a `use … as` alias, a format capture) is a
 /// gap the literal rule had too, never a write lost.
 fn literal_sites(scanned: &Scanned, numeric: &BTreeSet<String>) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (_, key, n) in literal_site_positions(scanned, numeric) {
+        *out.entry(key).or_insert(0) += n;
+    }
+    out
+}
+
+/// [`literal_sites`], each where it is seen: a constant's writes at its
+/// declaration, a literal at itself.
+fn literal_site_positions(
+    scanned: &Scanned,
+    numeric: &BTreeSet<String>,
+) -> Vec<(usize, String, usize)> {
     let code = &scanned.code;
     let uses = use_spans(code);
     let written = |at: usize| {
         !uses.iter().any(|statement| statement.contains(&at))
             && !READS.contains(&enclosing_call(code, at))
     };
-    let mut out = BTreeMap::new();
+    let mut out = Vec::new();
     let mut held = Vec::new();
     for KeyConstant {
         name,
@@ -2504,7 +2626,7 @@ fn literal_sites(scanned: &Scanned, numeric: &BTreeSet<String>) -> BTreeMap<Stri
         let writes = word_positions(code, name)
             .filter(|at| scope.contains(at) && !decl.contains(at) && written(*at))
             .count();
-        *out.entry(literal.to_owned()).or_insert(0) += writes.max(1);
+        out.push((decl.start, literal.to_owned(), writes.max(1)));
         held.push(decl);
     }
     for (at, literal) in string_literals(scanned, 0..code.len()) {
@@ -2512,7 +2634,7 @@ fn literal_sites(scanned: &Scanned, numeric: &BTreeSet<String>) -> BTreeMap<Stri
             && !held.iter().any(|decl| decl.contains(&at))
             && !READS.contains(&enclosing_call(code, at))
         {
-            *out.entry(literal.to_owned()).or_insert(0) += 1;
+            out.push((at, literal.to_owned(), 1));
         }
     }
     out
@@ -3361,6 +3483,100 @@ fn other(&mut self) {
         "    let shown = radius_cm / 100.0;\n    if slider(",
     );
     assert!(read(&twice, "radius_cm / 100.0").is_err());
+}
+
+/// A write through a helper counts at each widget that calls it, not once
+/// in the helper (#1093's review, remark 6); a call with literal arguments
+/// is a reset, and a function that draws its own widget keeps its write.
+#[test]
+fn writes_through_a_helper_count_at_its_callers() {
+    // Sites as `follow_helpers` takes them: each `WRITE` marks a write of
+    // `k_gain` where it stands.
+    let count = |source: &str| -> usize {
+        let scanned = scan(source);
+        let sites = scanned
+            .code
+            .match_indices("WRITE")
+            .map(|(at, _)| (at, "k_gain".to_owned(), 1))
+            .collect();
+        follow_helpers(&scanned, sites)
+            .iter()
+            .map(|(.., n)| n)
+            .sum()
+    };
+    const ONE: &str = r#"
+impl Panel {
+    fn show(&mut self, ui: &mut Ui) {
+        let response = ui.add(egui::Slider::new(&mut value, 0.0..=2.0));
+        if response.double_clicked() {
+            self.set_gain(1.0);
+        } else if response.changed() {
+            self.set_gain(value);
+        }
+    }
+    fn set_gain(&mut self, gain: f32) {
+        WRITE(&self.host, gain);
+    }
+}"#;
+    assert_eq!(count(ONE), 1, "one widget and a reset");
+    // A second widget through the same helper.
+    let second = ONE.replace(
+        "            self.set_gain(value);\n",
+        "            self.set_gain(value);\n        }\n        if ui.add(egui::Slider::new(&mut fine, 0.0..=8.0)).changed() {\n            self.set_gain(fine);\n",
+    );
+    assert_eq!(count(&second), 2, "a second widget");
+    // Through a chain of helpers, or a free function, or `Self::`.
+    let chained = ONE
+        .replace("self.set_gain(value);", "self.apply(value);")
+        .replace(
+            "    fn set_gain(",
+            "    fn apply(&mut self, v: f32) {\n        self.set_gain(v);\n    }\n    fn set_gain(",
+        );
+    assert_eq!(count(&chained), 1, "a chain of helpers");
+    let chained_twice = chained.replace(
+        "self.apply(value);",
+        "self.apply(value);\n            Self::apply(self, value);",
+    );
+    assert_eq!(count(&chained_twice), 2, "called twice through a chain");
+    let free = r#"
+fn show(ui: &mut Ui, host: &Host) {
+    if ui.add(egui::Slider::new(&mut a, 0.0..=2.0)).changed() { set_gain(host, a); }
+    if ui.add(egui::Slider::new(&mut b, 0.0..=8.0)).changed() { set_gain(host, b); }
+}
+fn set_gain(host: &Host, gain: f32) { WRITE(host, gain); }"#;
+    assert_eq!(count(free), 2, "a free helper");
+    // Passed as a value: a place the scan cannot see the widget of.
+    let passed = ONE.replace("self.set_gain(value);", "row(ui, Self::set_gain);");
+    assert_eq!(count(&passed), 1);
+    let passed_twice = ONE.replace(
+        "self.set_gain(value);",
+        "row(ui, Self::set_gain);\n            row(ui, Self::set_gain);",
+    );
+    assert_eq!(count(&passed_twice), 2, "passed as a value twice");
+    // Another receiver's method of the same name is not a call of it.
+    let other = ONE.replace(
+        "self.set_gain(value);",
+        "self.set_gain(value);\n            ui.set_gain(value);",
+    );
+    assert_eq!(count(&other), 1, "another receiver's `set_gain`");
+    // A function that draws its widget, drawn by two views: one widget.
+    const DRAWS: &str = r#"
+impl Panel {
+    pub fn tab(&mut self, ui: &mut Ui) { self.rows(ui); }
+    pub fn essentials(&mut self, ui: &mut Ui) { self.rows(ui); }
+    fn rows(&mut self, ui: &mut Ui) {
+        if ui.add(egui::Slider::new(&mut value, 0.0..=2.0)).changed() {
+            WRITE(&self.host, value);
+        }
+    }
+}"#;
+    assert_eq!(count(DRAWS), 1, "a widget drawn by two views");
+    // Mutual recursion ends.
+    let looped = r#"
+fn a(x: f32) { b(x); WRITE(x); }
+fn b(x: f32) { a(x); }
+fn show(ui: &mut Ui) { if ui.add(egui::Slider::new(&mut v, 0.0..=1.0)).changed() { a(v); } }"#;
+    assert!(count(looped) >= 1);
 }
 
 #[test]
