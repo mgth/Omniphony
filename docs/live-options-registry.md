@@ -3,39 +3,39 @@
 Status: accepted — written after the Side/Back state-sync bug (see "The
 incident" below); related fix: `fix/studio-live-options-state-sync`.
 
-The web (Tauri) Studio this RFC refers to (its JS binder, `state.js`, the
-`src-tauri` mirror) was removed before 0.7.0 (#677); its sources are at
+The Studio is the native one (`omniphony-studio-egui`). The sections from
+"The problem" on are the RFC as written, when the Studio was a web (Tauri)
+application; that Studio was removed before 0.7.0 (#677), and its sources
+are at
 [commit 49372dd6](https://github.com/mgth/Omniphony/tree/49372dd6d10bffbcb2b182603b64f53a3e3a9897/omniphony-studio).
-The native Studio reads the same `options` block and schema.
 
 Progress:
 
 - **Phase 0 landed**: the live-options conformance net
-  (`omniphony-renderer/runtime_control/tests/live_options_conformance.rs`) and
-  the knip dead-code gate in the Studio CI.
+  (`omniphony-renderer/runtime_control/tests/live_options_conformance.rs`).
 - **Phase 1 landed**: the registry itself (`renderer/src/options.rs`) with the
   fixed-channel-source family migrated; the generic `/omniphony/control/option` setter
   (legacy addresses are aliases); one shared config seed used by BOTH the CLI
   bootstrap and `Engine::from_paths`; one shared store used by the full save
   and the targeted persists; the snapshot `options` block + the
-  `/state/options_schema` publication; the Tauri/JS `options` passthrough; and
-  the options-schema ↔ Studio i18n contract check in CI. The plan
+  `/state/options_schema` publication; and the options-schema ↔ Studio i18n
+  contract check in CI
+  (`omniphony-studio-egui/scripts/check-options-schema.mjs`, on the core's
+  and the standalone host's schemas). The plan
   signatures compare `RendererControl::options_epoch` — bumped by
   `options::apply_to_control` only when a `REPLAN`-flagged option **actually
   changes value** (a redundant re-send must not re-prime the stages) — instead
   of enumerating options field by field, so a new re-planning option cannot be
   forgotten in a signature.
-- **Phase 2 landed**: the Studio `data-option` binder
-  ([`omniphony-studio/src/options-binder.js`](https://github.com/mgth/Omniphony/blob/49372dd6d10bffbcb2b182603b64f53a3e3a9897/omniphony-studio/src/options-binder.js)). A control declares its option in
-  markup (`data-option="surround_placement"` + `data-option-value` /
-  `data-option-on`/`-off` / `data-option-empty` by shape); the binder wires
-  both directions through the single generic `control_option` Tauri command.
-  The five per-option apply functions, listener blocks and Tauri commands are
-  deleted; the scalar fields left the typed `LiveOptionsState` mirror (the
-  document-valued companions stay); the hard-coded `state.js` defaults are
-  gone — values come from the snapshot's `options` block, pre-snapshot
-  defaults from the published `/state/options_schema`, and pre-connect the
-  controls keep their baked HTML default.
+- **Phase 2, in the Studio**: the Studio reads a declared option's value
+  from the snapshot's `options` block, falling back to the published
+  `/state/options_schema` default while the snapshot holds no value for it
+  (`Live::option`),
+  and writes it through the generic setter
+  (`commands::engine::control_option`; from a panel,
+  `StudioSpike::set_option`). Its controls are drawn by hand in the panel that
+  owns them, most with their ranges written there; some still write the
+  option's legacy alias. Both are counted by the ratchets below.
 - **Phase 3 (in progress)**: remaining `LiveParams` scalars fold in
   opportunistically, as they get touched. See "Current state" below for what
   the registry declares today.
@@ -66,7 +66,7 @@ Progress:
   generic row (`panels/staged_apply.rs`) offers the Apply of a group while it
   holds staged values, through `/control/options/apply`. The Audio Input
   section shows it under its own Apply, which still sends the section's edits
-  as one document. (The web Studio, since removed, never had it.)
+  as one document.
 
 ### Current state
 
@@ -179,6 +179,10 @@ What the implementation settled on, where it differs from the proposal below:
   kind's `arity()`), `Int { min, max }` (a number rounded to the nearest
   integer, clamped) and `DynamicEnum { source }` (one of a set the host
   provides at runtime — `backends` — validated against the running host).
+  Published, every kind takes one shape, `options::SchemaKind`
+  (`options/schema_kind.rs`), the shape the backend, object-generator and
+  phantom parameter listings (`ParamKind`) publish; `/state/options_schema`
+  keeps its flat fields, converted at that edge (`SchemaKind::flat_fields`).
 - **Defaults**: `OptionDefault::Build` declares no fixed default — the value
   the renderer was built with (the cartesian grid the bridge suggests, the
   polar elevation count, which depends on whether negative elevations are
@@ -203,9 +207,12 @@ What the implementation settled on, where it differs from the proposal below:
   change what is heard, so every row reaches the file through the Save button
   only and is seeded from it at boot (`docs/persistence-policy.md`). An OSC
   set marks the config dirty only when the value actually changed.
-- **Setters**: `raw_bool` / `raw_str` / `raw_float` read a raw value by
-  shape; a `Float` row states its bounds once, in its `kind` constant, and
-  the setter (`raw_float`) and the seed (`clamp_to`) read them from there.
+- **Setters**: `raw_bool` / `raw_str` / `raw_float` / `raw_int` /
+  `raw_optional_int` read a raw value by shape, and `raw_float_if` refuses a
+  float its `accept` predicate rejects before clamping it (the binaural
+  handlers refused, rather than clamped, a zero room size or a negative
+  pre-delay); a `Float` row states its bounds once, in its `kind` constant,
+  and the setter (`raw_float`) and the seed (`clamp_to`) read them from there.
 - **Storage**: no store and no macro-generated `OptionId`. Options stay typed
   `LiveParams` fields read directly on the audio path; a row carries
   `set` / `get_json` / `config_store` / `config_seed` function pointers that
@@ -237,6 +244,14 @@ What the implementation settled on, where it differs from the proposal below:
   config pins — a skip-if-default key would otherwise keep the previous
   profile's value.
 - **Groups**: see "Groups" below.
+- **Ratchets** (`omniphony-renderer/tests/option_registry_ratchets.rs`):
+  counts that may only fall, against `tests/option-registry-baseline.txt` —
+  the hand-wired rows of each options file, the Studio core's writes to an
+  option's own address (its alias, or another address that sets it) rather
+  than the generic setter, and the exceptions to the check that
+  holds a Studio widget's range to the schema (known drifts, `unchecked`
+  rows of `UI_ROWS`, extra places in `UI_SITES`). A count that falls is
+  recorded with `UPDATE_OPTION_REGISTRY_BASELINE=1`.
 - **Not built**: the phase-3 check "a config key outside the registry and the
   known legacy list fails" does not exist; the conformance net only proves
   that each declared (or hand-wired) option reaches every layer.
@@ -437,8 +452,8 @@ Why these are not options:
 ## Adding a live option today
 
 1. Add ONE row to `declared_options!` in `renderer/src/options/declared.rs`
-   (+ Studio i18n keys). It generates the live field, the config key, the
-   default and the registry row. (An option inside the binaural, room,
+   (+ its i18n keys in `omniphony-studio-egui/i18n/`). It generates the live
+   field, the config key, the default and the registry row. (An option inside the binaural, room,
    evaluation or hybrid structures is a row of the macro's `@nested` form,
    which names its live field and its saved field, listed by name in
    `HAND_WIRED_ROWS` at its place, with a `seed:` of its own where a saved
@@ -447,20 +462,24 @@ Why these are not options:
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test
    fails in CI when they drift).
-2. Add the control markup with its `data-option` attribute (a switch, a
-   toggle-btn pair or a select — no JS).
+2. Draw its control in the Studio panel that owns it
+   (`omniphony-studio-egui/src/panels/`): read the value with `Live::option`
+   and write it through the generic setter (`StudioSpike::set_option`). A
+   numeric option the Studio writes needs a row in the ratchets' `UI_ROWS`
+   saying where its range comes from (a `widget` row, for example, whose
+   literal range is then held to the schema), or an `unchecked` row saying
+   why it has none.
 3. Done: OSC (generic + schema), the `orender render --<key>` flag,
-   persistence, CLI/FFI seeding, replan
-   invalidation, the snapshot block, the UI wiring and the CI contract checks
-   all derive from the row + the markup. The conformance net fails if a layer
-   is missing, and derives its non-default sample from the row (only a
-   free-form string needs one listed). Only an option with bespoke UI side
-   effects needs code (one entry in the binder's `AFTER_SET`).
+   persistence, CLI/FFI seeding, replan invalidation, the snapshot block and
+   the CI contract checks all derive from the row. The conformance net fails
+   if a layer is missing, and derives its non-default sample from the row
+   (only a free-form string needs one listed).
 
 ## The problem
 
-Adding ONE live-tunable option (say `surround_placement`) currently means
-declaring it in up to **ten** places, each one silently optional:
+Before the registry, adding ONE live-tunable option (say
+`surround_placement`) meant declaring it in up to **ten** places, each one
+silently optional:
 
 | # | Layer | Where |
 |---|-------|-------|
@@ -602,6 +621,8 @@ Contributor cost for a new option: **one `OptionSpec` entry + i18n keys.**
   The pattern is already proven in-repo at param scale.
 
 ## Migration plan (incremental, no big-bang)
+
+> Historical: the plan as proposed. "Progress" at the top says what landed.
 
 - **Phase 0** — safety nets: conformance test + schema dump + knip. Small PRs,
   immediate protection for the current hand-wired options.
