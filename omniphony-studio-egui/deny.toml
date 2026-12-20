@@ -1,0 +1,102 @@
+# cargo-deny policy for the native Studio workspace, gated in CI
+# (.github/workflows/ci.yml, job `lint`). Same rules as
+# omniphony-renderer/deny.toml; the duplicates, the licences and the allowed
+# git sources differ.
+#
+# Run it as CI does, from omniphony-studio-egui/:
+#
+#   cargo deny --workspace --locked check
+#
+# `--workspace` makes every member (the Studio, its core and its scene) a root.
+
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# RUSTSEC-2026-0370/0371/0372 (`zvariant`, `zvariant_derive`, `zbus_names`
+# unmaintained) come in through accesskit_unix (rfd 0.18 no longer uses
+# zbus), so "workspace" does not report them; they are tracked in #1033.
+unmaintained = "workspace"
+
+[bans]
+# A second version of a crate fails the check, so a new duplicate is a
+# decision made in review rather than lockfile drift. The duplicates already in
+# the graph are listed below, each pinned to the version that is the odd one
+# out: when an upgrade removes one, cargo-deny warns that its skip is
+# unnecessary, and the entry goes.
+multiple-versions = "deny"
+wildcards = 'allow'
+skip = [
+    # winit 0.30 is still on the previous generation of its platform crates;
+    # egui, rfd, arboard and wgpu have moved on.
+    { crate = "smithay-client-toolkit@0.19.2", reason = "winit 0.30; smithay-clipboard is on 0.20" },
+    { crate = "calloop@0.13.0", reason = "follows smithay-client-toolkit 0.19 (winit)" },
+    { crate = "calloop-wayland-source@0.3.0", reason = "follows smithay-client-toolkit 0.19 (winit)" },
+    { crate = "rustix@0.38.44", reason = "winit 0.30 and its calloop 0.13; the rest of the graph is on 1.x" },
+    { crate = "linux-raw-sys@0.4.15", reason = "follows rustix 0.38" },
+    { crate = "thiserror@1.0.69", reason = "calloop 0.13, smithay-client-toolkit 0.19 and ndk (winit)" },
+    { crate = "thiserror-impl@1.0.69", reason = "follows thiserror 1" },
+    { crate = "bitflags@1.3.2", reason = "core-graphics 0.23 and redox_syscall 0.4 (winit 0.30)" },
+    { crate = "objc2@0.5.2", reason = "winit 0.30 and accesskit_macos; egui, rfd and wgpu are on 0.6" },
+    { crate = "objc2-foundation@0.2.2", reason = "follows objc2 0.5" },
+    { crate = "objc2-app-kit@0.2.2", reason = "follows objc2 0.5" },
+    { crate = "block2@0.5.1", reason = "follows objc2 0.5" },
+    { crate = "miniz_oxide@0.8.9", reason = "png; flate2 is on 0.9" },
+    { crate = "hashbrown@0.15.5", reason = "petgraph (naga)" },
+    { crate = "hashbrown@0.16.1", reason = "gpu-allocator (wgpu)" },
+    { crate = "foldhash@0.1.5", reason = "follows hashbrown 0.15" },
+    { crate = "rustc-hash@1.1.0", reason = "naga and wgpu-core; type-map (egui) is on 2.x" },
+    { crate = "nom@7.1.3", reason = "rosc; tree_magic_mini (wl-clipboard-rs) is on 8" },
+    { crate = "syn@3.0.5", reason = "serde_derive, clap_derive, thiserror 2, zbus and zerovec among others; slightly more proc macros are still on 2" },
+    # ureq 2: goes with the move to ureq 3 (#1033).
+    { crate = "getrandom@0.2.17", reason = "ring, only there for ureq 2's TLS" },
+    { crate = "getrandom@0.3.4", reason = "ahash and rand_core; tempfile is on 0.4" },
+    { crate = "webpki-roots@0.26.11", reason = "ureq 2; the core is on 1.x" },
+    # Four generations; 0.61 (eframe, egui-winit, zbus, polling) is the main
+    # one. Moving the core to 0.61 (#1033) does not remove 0.59: rustix 0.38
+    # (winit 0.30) is on it too.
+    { crate = "windows-sys@0.52.0", reason = "winit 0.30, ring (ureq 2), arboard, rustix 1, tempfile" },
+    { crate = "windows-sys@0.59.0", reason = "the core and rustix 0.38 (winit 0.30)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# mgth-i18n, the translation loader shared with the other mgth tools, taken
+# from the toolbox repository at a pinned commit; and the `sofar` fork, which
+# the core reads SOFA files with, pinned to the same commit as the renderer's
+# patch (#1032).
+allow-git = ["https://github.com/mgth/mgth-toolbox.git", "https://github.com/mgth/sofar"]
+
+[licenses]
+confidence-threshold = 0.93
+
+# The project is GPL-3.0-or-later; everything allowed here is compatible with
+# distributing the combined work under it.
+allow = [
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+exceptions = [
+    # egui's built-in fonts (Ubuntu-Light, Hack, Noto Emoji, emoji-icon-font),
+    # shipped as data: font licences, which cover the fonts themselves and not
+    # the program that embeds them.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+    # Mozilla's CA root list, as data.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]

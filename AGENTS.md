@@ -1,5 +1,51 @@
 # Agent instructions
 
+## Working in this repository
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) is the contributor guide: the layout, the
+build and test commands, how to write a test, the DSP goldens, what CI gates.
+It applies to an agent as it does to a person, and
+[`docs/README.md`](docs/README.md) says what each design page is for. What
+follows is what an agent most often gets wrong.
+
+- **English only**: code, comments, commit messages, pull requests, docs. The
+  older history contains French; new work does not.
+- **Pull requests only.** One topic branch per concern (`feat/…`, `fix/…`,
+  `docs/…`, `ci/…`, `chore/…`), with a generic descriptive name; never push to
+  `main` or `release`. "For pull request authors" below says how a pull
+  request is opened and reviewed.
+- **The realtime path stays cheap.** In render, decode and output code: no
+  allocation, lock, hashmap lookup or repeated computation per sample or per
+  frame, and static decisions hoisted out of the loops. Malformed input is
+  refused or bounded, never a panic. The long-term target includes embedded
+  hardware: of two designs, take the one with the simpler steady-state cost
+  and the least memory churn, not the one that is quicker to write.
+- **Contracts are held by tests**: the pages under "Design" in
+  `docs/README.md`. Change the page, the code and the test together.
+- **The bridge describes the source; the renderer decides how to render it**
+  ([`docs/channel-object-contract.md`](docs/channel-object-contract.md)). Do
+  not fabricate metadata, positions, bed ids or objects for a fixed-channel
+  source.
+- **Persistence** follows
+  [`docs/persistence-policy.md`](docs/persistence-policy.md): display and
+  cosmetic state is kept the moment it changes; anything that changes what is
+  heard, or how the engine behaves, reaches `config.yaml` only through Save.
+  Classify a new setting or control before wiring it.
+- **Ratchets and tripwires only tighten**: the clippy baseline, the Studio's
+  architecture baseline, the persistence-policy tests. When one fails, change
+  the code. Do not raise a baseline or widen an allow-list to get a change
+  through, unless the maintainer asked for exactly that.
+- **The Studio is `omniphony-studio-egui`**, and the only one: the web (Tauri)
+  Studio was removed in 0.7.0 (#677) and is not to be reintroduced. Read
+  [`omniphony-studio-egui/AGENTS.md`](omniphony-studio-egui/AGENTS.md) before
+  touching it.
+- **Cryptography**: a change that touches it updates
+  [`docs/crypto-inventory.md`](docs/crypto-inventory.md) in the same pull
+  request.
+- **Test media stays anonymous** in everything tracked: no title, source file
+  name, local media path or content hash. Use neutral names (`input.mkv`),
+  configuration or environment variables.
+
 ## Review guidelines
 
 Every review posted on a pull request into `main` follows this contract. The

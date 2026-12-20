@@ -348,6 +348,14 @@ fn is_remote_drive(letter: u8) -> bool {
 mod tests {
     use super::*;
 
+    /// A path as the C calls take it: its bytes, which need not be UTF-8
+    /// (a temporary directory may be named so).
+    #[cfg(unix)]
+    fn c_path(path: &std::path::Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
     /// A network path is refused on its spelling: the check answers for a
     /// server that does not exist, at once, where resolving the path first
     /// would have waited on the name lookup and the connection.
@@ -406,7 +414,7 @@ mod tests {
         let meta = std::fs::metadata(&dir).unwrap();
         assert_eq!(untrusted_folder_reason(&dir, &meta), None);
         if unsafe { libc::geteuid() } == 0 {
-            let c = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            let c = c_path(&dir);
             assert_eq!(unsafe { libc::chown(c.as_ptr(), 65534, 65534) }, 0);
             let reason = untrusted_library_reason(&lib).unwrap().expect("foreign");
             assert!(reason.contains("owned by another user"), "{reason}");
@@ -551,7 +559,7 @@ mod tests {
                 .find(|&g| g != my_group && g != 0)
         };
         if let Some(other) = other {
-            let c = std::ffi::CString::new(lib.to_str().unwrap()).unwrap();
+            let c = c_path(&lib);
             assert_eq!(unsafe { libc::chown(c.as_ptr(), me, other) }, 0);
             let reason = untrusted_library_reason(&lib)
                 .unwrap()
@@ -562,7 +570,7 @@ mod tests {
             assert_eq!(untrusted_library_reason(&lib).unwrap(), None);
 
             // The same for the folder: a member could replace the file.
-            let d = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            let d = c_path(&dir);
             assert_eq!(unsafe { libc::chown(d.as_ptr(), me, other) }, 0);
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
             let reason = untrusted_library_reason(&lib)
