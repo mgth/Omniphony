@@ -146,12 +146,12 @@ fn run(
     let channels = config.channels.max(1);
     let channels_str = channels.to_string();
     props.insert("audio.channels", channels_str.as_str());
-    // The positions, already in PipeWire's spelling: for the format below,
-    // which is where PipeWire reads them, and the property, which only
-    // shows them (`pw-dump`).
-    let positions = config.positions.as_deref();
-    if let Some(names) = positions {
-        props.insert("audio.position", names.join(",").as_str());
+    let StreamLayout {
+        position_property,
+        format,
+    } = stream_layout(&config)?;
+    if let Some(names) = position_property.as_deref() {
+        props.insert("audio.position", names);
     }
     if let Some(target) = config.target.as_deref() {
         for (k, v) in output_target_properties(target) {
@@ -190,7 +190,6 @@ fn run(
         .register()
         .map_err(|e| anyhow!("PipeWire listener: {e:?}"))?;
 
-    let format = format_pod(config.rate, channels, positions)?;
     let pod = pw::spa::pod::Pod::from_bytes(&format).ok_or_else(|| anyhow!("format pod"))?;
 
     {
@@ -214,6 +213,24 @@ fn run(
     }
     main_loop.stop();
     Ok(())
+}
+
+/// What the stream tells PipeWire of its channels.
+struct StreamLayout {
+    /// `audio.position`, which only shows them (`pw-dump`).
+    position_property: Option<String>,
+    /// The format, which is where PipeWire reads them ([`format_pod`]).
+    format: Vec<u8>,
+}
+
+/// The stream's channels as `config` states them: its positions as given,
+/// already in PipeWire's spelling, in the property and the format alike.
+fn stream_layout(config: &PipewireSyncOutputConfig) -> Result<StreamLayout> {
+    let positions = config.positions.as_deref();
+    Ok(StreamLayout {
+        position_property: positions.map(|names| names.join(",")),
+        format: format_pod(config.rate, config.channels.max(1), positions)?,
+    })
 }
 
 /// The format the stream is connected with: F32 at `rate`, `channels` wide,
@@ -426,6 +443,35 @@ mod tests {
         let info = parse(&format_pod(48_000, 2, Some(&names)).unwrap());
         assert!(info.flags().contains(AudioInfoRawFlags::UNPOSITIONED));
         assert_eq!(info.position()[0], SPA_AUDIO_CHANNEL_UNKNOWN);
+    }
+
+    /// A device's own map reaches PipeWire as it is, in the property and
+    /// the format: its `BC` (bottom centre) stays `BC`, distinct from its
+    /// `RC` (rear centre), where a renaming of speaker names once turned it
+    /// into a second `RC`.
+    #[test]
+    fn a_device_map_reaches_the_stream_as_given() {
+        use pw::spa::sys as spa;
+        let config = PipewireSyncOutputConfig {
+            node_name: "test".to_owned(),
+            target: Some("sink".to_owned()),
+            channels: 4,
+            positions: Some(["FL", "FR", "BC", "RC"].map(str::to_owned).to_vec()),
+            rate: 48_000,
+            quantum: 1024,
+        };
+        let layout = stream_layout(&config).unwrap();
+        assert_eq!(layout.position_property.as_deref(), Some("FL,FR,BC,RC"));
+        let info = parse(&layout.format);
+        assert_eq!(
+            &info.position()[..4],
+            &[
+                spa::SPA_AUDIO_CHANNEL_FL,
+                spa::SPA_AUDIO_CHANNEL_FR,
+                spa::SPA_AUDIO_CHANNEL_BC,
+                spa::SPA_AUDIO_CHANNEL_RC
+            ]
+        );
     }
 
     #[test]
