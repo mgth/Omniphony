@@ -408,7 +408,8 @@ pub fn store_live_into_render(
     // DRC, the fixed-channel family, the room, …) + their param bags and the
     // virtual bed: one call covers what the OSC targeted persists cover, so
     // the full save and the per-option writes cannot drift. After the layout:
-    // the room is written in metres against its radius.
+    // the room is written against its radius (in metres, or in ratios next
+    // to `room_scale_m` when the metres would not read back).
     renderer::options::store_live_to_config(
         render,
         &live,

@@ -606,18 +606,23 @@ fn apply_switched_profile(
         None => return Ok(()),
     };
     // Nothing changes for a section that would not run: the callers then keep
-    // the running profile's name and leave the state unsaved.
+    // the running profile, its live state and its save flag.
     crate::renderer_build::check_render_config(render)?;
 
-    // Preflighted by the handler, so a load failure here is unexpected — but
-    // still keep the current layout rather than half-applying.
+    // A switch preflighted the layout, so a load failure is unexpected there;
+    // a reload and a resume did not, and a link that does not load keeps the
+    // running layout, as for a section that names none.
     let new_layout = match resolve_profile_layout(Some(render)) {
         Ok(layout) => layout,
         Err(e) => {
-            log::warn!("profile switch: layout resolution failed after preflight: {e}");
+            log::warn!("{e}; the running layout is kept");
             None
         }
     };
+    // Whichever layout plays, it plays at the scale the section's room
+    // stores (a profile without a layout keeps the current one, fitted).
+    let new_layout =
+        new_layout.map(|layout| crate::start_layout::fit_to_room(layout, Some(render)));
     if let Some(layout) = new_layout {
         // Per-speaker live params follow the layout: re-seed the delays the
         // same way construction does (shared helper), dropping the previous
@@ -631,6 +636,7 @@ fn apply_switched_profile(
         }
         control.with_editable_layout(|l| *l = layout);
     } else {
+        control.with_editable_layout(|layout| render.fit_layout_to_room(layout));
         // The unsaved inline filters belong to the state being left, like
         // every other unsaved edit: the files the layout names take over.
         let had_inline = {
@@ -960,7 +966,7 @@ osc_port: 9000
     /// a loopback datagram to the receiving socket from another thread, so it
     /// can still be on its way when the handler returns; the drain waits for
     /// the socket to go quiet rather than take only what is already there.
-    fn save_errors(client: &UdpSocket) -> Vec<String> {
+    pub(super) fn save_errors(client: &UdpSocket) -> Vec<String> {
         fn collect(packet: rosc::OscPacket, out: &mut Vec<String>) {
             match packet {
                 rosc::OscPacket::Message(msg) => {
@@ -2265,6 +2271,902 @@ osc_port: 9000
             assert!(close(gain_of(&path, "b"), -3.0));
             assert_eq!(control.profiles_info().active, "b");
             drop(runtime);
+        }
+    }
+}
+
+#[cfg(test)]
+mod room_scale_tests {
+    //! A profile's room plays and saves at the scale it stores, on every path
+    //! that reads a section into the running engine (switch, save-and-switch,
+    //! reload, standby resume) and whichever layout it plays on.
+
+    use super::*;
+    use renderer::config::{Config, RenderConfig};
+    use renderer::speaker_layout::SpeakerLayout;
+    use renderer::test_support::{TempDir, fixture_control};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// `[width, front, height, rear, lower]` in metres: the room a section's
+    /// ratios stand for at `radius` (width is twice the ratio, as stored).
+    fn dimensions(ratio: [f32; 3], rear: f32, lower: f32, radius: f32) -> [f32; 5] {
+        [
+            2.0 * ratio[0] * radius,
+            ratio[1] * radius,
+            ratio[2] * radius,
+            rear * radius,
+            lower * radius,
+        ]
+    }
+
+    /// The room a start on `render` plays (no host layout).
+    fn started_dimensions(render: &RenderConfig) -> [f32; 5] {
+        let radius = crate::start_layout::start_layout(None, Some(render))
+            .expect("a start plays")
+            .radius_m;
+        let room = renderer::config_fields::room::resolve(render).unwrap();
+        dimensions(room.ratio, room.rear, room.lower, radius)
+    }
+
+    fn close(a: [f32; 5], b: [f32; 5]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-3)
+    }
+
+    /// The rooms a section can store, and the radius it plays at (`None`: the
+    /// radius of the layout it plays on).
+    fn rooms() -> [(&'static str, RenderConfig, Option<f32>); 3] {
+        [
+            (
+                "metres",
+                RenderConfig {
+                    room_width_m: Some(8.0),
+                    room_front_m: Some(12.0),
+                    room_rear_m: Some(6.0),
+                    ..Default::default()
+                },
+                Some(4.0),
+            ),
+            (
+                "ratios and scale",
+                RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    room_ratio_rear: Some(1.5),
+                    room_scale_m: Some(4.0),
+                    ..Default::default()
+                },
+                Some(4.0),
+            ),
+            (
+                "ratios alone",
+                RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    room_ratio_rear: Some(1.5),
+                    ..Default::default()
+                },
+                None,
+            ),
+        ]
+    }
+
+    fn handle(control: &Arc<RendererControl>, addr: &str, args: &[&str]) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let msg = OscMessage {
+            addr: addr.to_string(),
+            args: args
+                .iter()
+                .map(|a| OscType::String(a.to_string()))
+                .collect(),
+        };
+        assert!(handle_profile_message(
+            &msg,
+            control,
+            None,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        ));
+    }
+
+    /// Read the file into the running engine the way `op` does.
+    fn apply(op: &str, control: &Arc<RendererControl>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let cache = Arc::new(GaintableCache::new());
+        match op {
+            "switch" => handle(control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]),
+            "save and switch" => handle(
+                control,
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["b", "save"],
+            ),
+            "reload" => reload_config_in_place(control, None, &socket, &clients, &cache),
+            "standby resume" => adopt_handoff_live_state(control, &socket, &clients, &cache),
+            _ => unreachable!("{op}"),
+        }
+    }
+
+    /// The file `op` reads: the section under test as profile "b" for a
+    /// switch (from an active "a" on another room), as the active section for
+    /// a reload or a resume.
+    fn write_file(path: &Path, op: &str, section: RenderConfig) {
+        let mut config = Config {
+            active_profile: Some("a".into()),
+            render: Some(RenderConfig {
+                room_width_m: Some(3.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if op.contains("switch") {
+            config.create_profile("b").unwrap();
+            config.profiles.insert("b".into(), section);
+        } else {
+            config.render = Some(section);
+        }
+        config.save(path).unwrap();
+    }
+
+    /// A section's room, stored in metres or in ratios next to its scale,
+    /// plays at that scale on every layout the section can play on (its own,
+    /// a file it links, none: the running one is kept) and through every path
+    /// that reads it into the engine. The next Save writes the same room, and
+    /// a start on the saved file plays it again. A room in ratios without a
+    /// scale (a file from before the key) plays at the layout's own radius,
+    /// as before. The Save, a profile created from the live state and the
+    /// handoff sidecar each write the room played, in metres.
+    #[test]
+    fn a_stored_room_scale_is_played_and_saved_back_on_every_layout() {
+        let mut embedded = SpeakerLayout::preset("5.1").unwrap();
+        embedded.radius_m = 1.5;
+        let mut linked = SpeakerLayout::preset("7.1").unwrap();
+        linked.radius_m = 2.5;
+        let running_radius = 1.0;
+        let mut failed = Vec::new();
+        let mut cells = 0;
+        for op in ["switch", "save and switch", "reload", "standby resume"] {
+            for (room, section, scale) in rooms() {
+                for (source, own_radius) in [
+                    ("embedded", embedded.radius_m),
+                    ("link", linked.radius_m),
+                    ("none", running_radius),
+                    // A reload or a resume keeps the running layout in place
+                    // of a link that does not load; a switch refuses it.
+                    ("missing link", running_radius),
+                ] {
+                    if source == "missing link" && op.contains("switch") {
+                        continue;
+                    }
+                    cells += 1;
+                    let cell = format!("{op} × {room} × {source}");
+                    let dir = TempDir::new("orender-profile-room-scale");
+                    let path = dir.join("config.yaml");
+                    let link = dir.join("link.yaml");
+                    linked.save_to_file(&link).unwrap();
+                    let mut section = section.clone();
+                    match source {
+                        "embedded" => section.current_layout = Some(embedded.clone()),
+                        "link" => section.speaker_layout = Some(link.clone()),
+                        "missing link" => section.speaker_layout = Some(dir.join("missing.yaml")),
+                        _ => {}
+                    }
+                    write_file(&path, op, section.clone());
+
+                    let control = fixture_control();
+                    control.set_config_path(path.clone());
+                    control.with_editable_layout(|layout| layout.radius_m = running_radius);
+                    apply(op, &control);
+
+                    let radius = scale.unwrap_or(own_radius);
+                    let mut expected_section = section;
+                    expected_section.normalize_room_meters();
+                    let room_ratios = renderer::config_fields::room::resolve(&expected_section)
+                        .expect("the room parses");
+                    let expected = dimensions(
+                        room_ratios.ratio,
+                        room_ratios.rear,
+                        room_ratios.lower,
+                        radius,
+                    );
+                    let played = {
+                        let live = control.live.read();
+                        dimensions(
+                            live.room_ratio,
+                            live.room_ratio_rear,
+                            live.room_ratio_lower,
+                            control.editable_layout().radius_m,
+                        )
+                    };
+                    if !close(played, expected) {
+                        failed.push(format!("{cell}: plays {played:?}, expected {expected:?}"));
+                        continue;
+                    }
+                    // Every write of the whole live state stores the room it
+                    // plays: the Save, a profile created from it, the handoff
+                    // sidecar a quit or a yield leaves (of an unsaved state:
+                    // a clean one hands over only which profile ran); a start
+                    // on what each wrote plays it again.
+                    control.mark_dirty();
+                    let sidecar = renderer::config::live_sidecar_path(&path);
+                    runtime_control::persist::save_live_config_to_path(
+                        &control, None, &path, &sidecar,
+                    )
+                    .expect("handoff");
+                    let (handed_over, restored) = Config::load_or_default_with_live(&path);
+                    assert!(restored, "{cell}");
+                    handle(&control, osc_contract::CONTROL_PROFILE_CREATE, &["c"]);
+                    let mut created = Config::load(&path)
+                        .unwrap()
+                        .profiles
+                        .remove("c")
+                        .expect("c");
+                    created.normalize_room_meters();
+                    runtime_control::persist::save_live_config(&control, None).expect("save");
+                    let saved = Config::load(&path).unwrap().render.unwrap();
+                    for (what, written) in [
+                        ("the Save", saved),
+                        ("the created profile", created),
+                        ("the handoff", handed_over.render.unwrap()),
+                    ] {
+                        let metres = [
+                            written.room_width_m,
+                            written.room_front_m,
+                            written.room_height_m,
+                            written.room_rear_m,
+                            written.room_lower_m,
+                        ]
+                        .map(|m| m.unwrap_or(f32::NAN));
+                        if !close(metres, expected) {
+                            failed.push(format!(
+                                "{cell}: {what} writes {metres:?}, expected {expected:?}"
+                            ));
+                        }
+                        if written.room_scale_m.is_some() {
+                            failed.push(format!("{cell}: {what} keeps room_scale_m"));
+                        }
+                        let restarted = started_dimensions(&written);
+                        if !close(restarted, expected) {
+                            failed.push(format!(
+                                "{cell}: a start on {what} plays {restarted:?}, expected {expected:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 42);
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+
+    /// A section the engine cannot play (a room ratio that overflows or does
+    /// not parse, next to a scale; a distance model it does not know) changes
+    /// nothing on any path that reads a section into the running engine
+    /// (a switch, a save-and-switch, a reload in place, a standby resume
+    /// from the saved file or from a handed-over state), whichever layout the section plays on: the layout keeps its
+    /// radius and speakers, the live room and options and the load status
+    /// stay the outgoing ones, and the refusal reaches the clients. A switch
+    /// is not committed (the file is left as it was); a reload keeps the
+    /// profile list and a handoff left behind; a resume does not keep the
+    /// refused state as the overlay a later start would read. Every path
+    /// keeps the save flag: the engine still runs its own profile.
+    #[test]
+    fn a_section_the_engine_cannot_play_changes_nothing_on_any_path() {
+        let unplayable = [
+            (
+                "overflowing ratio",
+                RenderConfig {
+                    room_ratio: Some("1,1e39,1".into()),
+                    room_scale_m: Some(4.0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "ratio that does not parse",
+                RenderConfig {
+                    room_ratio: Some("1,abc,1".into()),
+                    room_scale_m: Some(4.0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "unknown distance model",
+                RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    room_scale_m: Some(4.0),
+                    vbap_distance_model: Some("no such model".into()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let ops = [
+            "switch",
+            "save and switch",
+            "reload",
+            "standby resume",
+            "standby resume from a handed-over state",
+        ];
+        let mut embedded = SpeakerLayout::preset("5.1").unwrap();
+        embedded.radius_m = 1.5;
+        let mut linked = SpeakerLayout::preset("7.1").unwrap();
+        linked.radius_m = 2.5;
+        let failed = std::sync::Mutex::new(Vec::new());
+        // One thread per path: each cell builds a renderer.
+        std::thread::scope(|scope| {
+            for op in ops {
+                let (failed, unplayable, embedded, linked) =
+                    (&failed, &unplayable, &embedded, &linked);
+                scope.spawn(move || {
+                    let mut found = Vec::new();
+                    for (what, section) in unplayable {
+                        for source in ["embedded", "link", "none"] {
+                            for unsaved_before in [true, false] {
+                                let cell =
+                                    format!("{op} × {what} × {source} × unsaved {unsaved_before}");
+                                let dir = TempDir::new("orender-profile-unplayable");
+                                let path = dir.join("config.yaml");
+                                let sidecar = renderer::config::live_sidecar_path(&path);
+                                let link = dir.join("link.yaml");
+                                linked.save_to_file(&link).unwrap();
+                                let mut section = section.clone();
+                                match source {
+                                    "embedded" => section.current_layout = Some(embedded.clone()),
+                                    "link" => section.speaker_layout = Some(link.clone()),
+                                    _ => {}
+                                }
+                                if op == "standby resume from a handed-over state" {
+                                    write_file(&path, "reload", RenderConfig::default());
+                                    Config {
+                                        render: Some(section),
+                                        ..Default::default()
+                                    }
+                                    .save(&sidecar)
+                                    .unwrap();
+                                } else {
+                                    write_file(&path, op, section);
+                                }
+                                if op == "reload" {
+                                    // A handoff another host left behind.
+                                    Config::default().save(&sidecar).unwrap();
+                                }
+                                let before = std::fs::read_to_string(&path).unwrap();
+
+                                let control = fixture_control();
+                                control.set_config_path(path.clone());
+                                control.with_editable_layout(|layout| layout.radius_m = 1.0);
+                                {
+                                    let mut live = control.live.write();
+                                    live.room_ratio = [1.5, 2.5, 1.25];
+                                    live.options.surround_placement =
+                                        renderer::live_params::SurroundPlacement::Back;
+                                }
+                                if unsaved_before {
+                                    control.mark_dirty();
+                                } else {
+                                    control.mark_clean();
+                                }
+                                let state = |control: &Arc<RendererControl>| {
+                                    let layout = control.editable_layout();
+                                    let live = control.live.read();
+                                    format!(
+                                        "radius {} speakers {:?} room {:?} {} {} placement {:?} \
+                                 status {:?} profiles {:?}",
+                                        layout.radius_m,
+                                        layout.speaker_names(),
+                                        live.room_ratio,
+                                        live.room_ratio_rear,
+                                        live.room_ratio_lower,
+                                        live.options.surround_placement,
+                                        control.config_status(),
+                                        control.profiles_info(),
+                                    )
+                                };
+                                let unsaved = |control: &Arc<RendererControl>| {
+                                    control
+                                        .config_dirty
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                };
+                                let running = state(&control);
+
+                                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                                let clients =
+                                    Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+                                let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+                                clients.insert_permanent(&crate::osc::peer::Peer::Udp(
+                                    client.local_addr().unwrap(),
+                                ));
+                                let cache = Arc::new(GaintableCache::new());
+                                let message = |args: &[&str]| OscMessage {
+                                    addr: osc_contract::CONTROL_PROFILE_SWITCH.to_string(),
+                                    args: args
+                                        .iter()
+                                        .map(|a| OscType::String(a.to_string()))
+                                        .collect(),
+                                };
+                                match op {
+                                    "switch" | "save and switch" => {
+                                        let args: &[&str] = if op == "switch" {
+                                            &["b"]
+                                        } else {
+                                            &["b", "save"]
+                                        };
+                                        handle_profile_message(
+                                            &message(args),
+                                            &control,
+                                            None,
+                                            &socket,
+                                            &clients,
+                                            &cache,
+                                        );
+                                    }
+                                    "reload" => reload_config_in_place(
+                                        &control, None, &socket, &clients, &cache,
+                                    ),
+                                    _ => adopt_handoff_live_state(
+                                        &control, &socket, &clients, &cache,
+                                    ),
+                                }
+                                let errors = super::tests::save_errors(&client);
+
+                                let after = state(&control);
+                                if after != running {
+                                    found.push(format!("{cell}: runs {after}, was {running}"));
+                                }
+                                let expected_unsaved = unsaved_before;
+                                if unsaved(&control) != expected_unsaved {
+                                    found.push(format!(
+                                        "{cell}: unsaved {}, expected {expected_unsaved}",
+                                        unsaved(&control)
+                                    ));
+                                }
+                                if !errors.iter().any(|e| !e.is_empty()) {
+                                    found.push(format!("{cell}: no refusal reported ({errors:?})"));
+                                }
+                                if op.contains("switch")
+                                    && std::fs::read_to_string(&path).unwrap() != before
+                                {
+                                    found.push(format!("{cell}: the file changed"));
+                                }
+                                if op == "reload" && !sidecar.exists() {
+                                    found.push(format!("{cell}: the handoff left behind is gone"));
+                                }
+                                if op.starts_with("standby resume") {
+                                    let (_, restored) = Config::load_or_default_with_live(&path);
+                                    if restored {
+                                        found.push(format!("{cell}: the refused state is kept"));
+                                    }
+                                }
+                                renderer::config::clear_live_overlay_cache(&path);
+                            }
+                        }
+                    }
+                    failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(found);
+                });
+            }
+        });
+        let failed = failed.into_inner().unwrap();
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+
+    /// A section whose room is stored in metres plays them, whatever ratio
+    /// keys sit next to them (the metres win as the section is read): stale,
+    /// even malformed, ratio keys refuse no path that reads it into the
+    /// engine (a switch, a reload, a standby resume from the file or from a
+    /// handed-over state).
+    #[test]
+    fn stale_ratio_keys_next_to_metres_refuse_nothing() {
+        let section = RenderConfig {
+            room_width_m: Some(8.0),
+            room_ratio: Some("1,abc,1".into()),
+            ..Default::default()
+        };
+        for op in [
+            "switch",
+            "reload",
+            "standby resume",
+            "standby resume from a handed-over state",
+        ] {
+            let dir = TempDir::new("orender-profile-stale-ratio");
+            let path = dir.join("config.yaml");
+            if op == "standby resume from a handed-over state" {
+                write_file(&path, "reload", RenderConfig::default());
+                Config {
+                    render: Some(section.clone()),
+                    ..Default::default()
+                }
+                .save(&renderer::config::live_sidecar_path(&path))
+                .unwrap();
+            } else {
+                write_file(&path, op, section.clone());
+            }
+            let control = fixture_control();
+            control.set_config_path(path.clone());
+            match op {
+                "switch" => {
+                    handle(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                    assert_eq!(Config::load(&path).unwrap().active_profile_name(), "b");
+                }
+                _ => apply(
+                    if op == "reload" {
+                        "reload"
+                    } else {
+                        "standby resume"
+                    },
+                    &control,
+                ),
+            }
+            assert_eq!(control.editable_layout().radius_m, 4.0, "{op}");
+            assert_eq!(control.live.read().room_ratio[0], 1.0, "{op}");
+            renderer::config::clear_live_overlay_cache(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod running_profile_tests {
+    //! The file can name another active profile than the one the engine
+    //! runs: a reload in place or a standby resume that refused the file's
+    //! keeps the running one. Every write of the live state then goes into
+    //! the running profile, and the file's active profile is left as the
+    //! user wrote it.
+
+    use super::*;
+    use renderer::config::{Config, RenderConfig};
+    use renderer::speaker_layout::SpeakerLayout;
+    use renderer::test_support::{TempDir, fixture_control};
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn handle(control: &Arc<RendererControl>, addr: &str, args: &[&str]) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let msg = OscMessage {
+            addr: addr.to_string(),
+            args: args
+                .iter()
+                .map(|a| OscType::String(a.to_string()))
+                .collect(),
+        };
+        assert!(handle_profile_message(
+            &msg,
+            control,
+            None,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        ));
+    }
+
+    fn reload(control: &Arc<RendererControl>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        reload_config_in_place(
+            control,
+            None,
+            &socket,
+            &clients,
+            &Arc::new(GaintableCache::new()),
+        );
+    }
+
+    fn resume(control: &Arc<RendererControl>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        adopt_handoff_live_state(control, &socket, &clients, &Arc::new(GaintableCache::new()));
+    }
+
+    /// A section that plays on `preset`, in a room of `width` metres.
+    fn section(preset: &str, width: f32) -> RenderConfig {
+        RenderConfig {
+            current_layout: Some(SpeakerLayout::preset(preset).unwrap()),
+            room_width_m: Some(width),
+            ..Default::default()
+        }
+    }
+
+    /// Profile `name`'s section as the file holds it.
+    fn stored(path: &Path, name: &str) -> String {
+        let config = Config::load(path).unwrap();
+        let section = if config.active_profile_name() == name {
+            config.render.clone()
+        } else {
+            config.profiles.get(name).cloned()
+        };
+        serde_yaml_ng::to_string(&section).unwrap()
+    }
+
+    /// The gain of profile `name`'s first speaker, as the file holds it.
+    fn first_gain_db(path: &Path, name: &str) -> Option<f32> {
+        let config = Config::load(path).unwrap();
+        let section = if config.active_profile_name() == name {
+            config.render
+        } else {
+            config.profiles.get(name).cloned()
+        };
+        Some(section?.current_layout?.speakers.first()?.gain_db)
+    }
+
+    /// The edit the running profile carries and only it may receive.
+    const EDITED_GAIN_DB: f32 = -6.0;
+
+    /// A file on profiles "a" (5.1), "b" and "c" (7.1); the engine runs "a"
+    /// with an unsaved speaker gain, and the file then names "b" active with
+    /// `break_b` done to its section, which `refusal` refuses.
+    fn running_a_while_the_file_names_b(
+        dir: &TempDir,
+        refusal: &str,
+        break_b: &str,
+    ) -> (std::path::PathBuf, Arc<RendererControl>, String) {
+        let path = dir.join("config.yaml");
+        let mut config = Config {
+            active_profile: Some("a".into()),
+            render: Some(section("5.1", 4.0)),
+            ..Default::default()
+        };
+        for name in ["b", "c"] {
+            config.create_profile(name).unwrap();
+            config.profiles.insert(name.into(), section("7.1", 6.0));
+        }
+        config.save(&path).unwrap();
+        let control = fixture_control();
+        control.set_config_path(path.clone());
+        reload(&control);
+        assert_eq!(control.profiles_info().active, "a");
+        control.live.write().speakers.entry(0).or_default().gain = 0.5;
+        control.mark_dirty();
+
+        // The user edits the file: "b" active, its section broken.
+        let mut edited = Config::load(&path).unwrap();
+        edited.switch_profile("b").unwrap();
+        let b = edited.render.as_mut().unwrap();
+        match break_b {
+            "overflowing ratio" => {
+                b.room_width_m = None;
+                b.room_ratio = Some("1,1e39,1".into());
+                b.room_scale_m = Some(4.0);
+            }
+            "unknown distance model" => {
+                b.vbap_distance_model = Some("no such model".into());
+            }
+            _ => unreachable!("{break_b}"),
+        }
+        edited.save(&path).unwrap();
+        let b_before = stored(&path, "b");
+
+        match refusal {
+            "reload" => reload(&control),
+            "standby resume" => resume(&control),
+            _ => unreachable!("{refusal}"),
+        }
+        assert_eq!(
+            control.profiles_info().active,
+            "a",
+            "{refusal} × {break_b}: refused"
+        );
+        (path, control, b_before)
+    }
+
+    /// After a refused reload or standby resume, each write of the live
+    /// state (the Save, a save-and-switch, a targeted write, the handoff a
+    /// quit or a yield leaves and a save by the host that takes it over,
+    /// a profile created from the live state, a rename of the running
+    /// profile followed by a Save, a delete of the running profile) leaves
+    /// the file's "b" as the user wrote it, and its active profile too
+    /// unless the write switches; the Saves store the edit into "a". A
+    /// switch to the file's active profile, once fixed, is a real one.
+    #[test]
+    fn a_write_after_a_refused_file_goes_into_the_running_profile() {
+        let steps = [
+            "save",
+            "save and switch",
+            "targeted write",
+            "handoff then resume and save",
+            "handoff then start and save",
+            "create",
+            "rename then save",
+            "delete the running profile",
+            "switch to the fixed file profile",
+        ];
+        let failed = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for step in steps {
+                let failed = &failed;
+                scope.spawn(move || {
+                    let mut found = Vec::new();
+                    for refusal in ["reload", "standby resume"] {
+                        for break_b in ["overflowing ratio", "unknown distance model"] {
+                            let cell = format!("{refusal} × {break_b} × {step}");
+                            let dir = TempDir::new("orender-running-profile");
+                            let (path, control, b_before) =
+                                running_a_while_the_file_names_b(&dir, refusal, break_b);
+                            let sidecar = renderer::config::live_sidecar_path(&path);
+                            let mut saved_into = Some("a");
+                            let mut active_after = "b";
+                            match step {
+                                "save" => {
+                                    runtime_control::persist::save_live_config(&control, None)
+                                        .expect("save");
+                                }
+                                "save and switch" => {
+                                    handle(
+                                        &control,
+                                        osc_contract::CONTROL_PROFILE_SWITCH,
+                                        &["c", "save"],
+                                    );
+                                    active_after = "c";
+                                    if control.profiles_info().active != "c" {
+                                        found.push(format!(
+                                            "{cell}: runs {:?}",
+                                            control.profiles_info()
+                                        ));
+                                    }
+                                }
+                                "targeted write" => {
+                                    saved_into = None;
+                                    control.set_meter_rate_hz(7.0);
+                                    runtime_control::persist::persist_ops(
+                                        &control,
+                                        &[runtime_control::persist::PersistOp::METER_RATE],
+                                    );
+                                    let config = Config::load(&path).unwrap();
+                                    let a_rate =
+                                        config.profiles.get("a").and_then(|a| a.meter_rate);
+                                    if a_rate != Some(7.0) {
+                                        found.push(format!("{cell}: \"a\" meter rate {a_rate:?}"));
+                                    }
+                                }
+                                "handoff then resume and save" | "handoff then start and save" => {
+                                    runtime_control::persist::save_live_config_to_path(
+                                        &control, None, &path, &sidecar,
+                                    )
+                                    .expect("handoff");
+                                    let next = fixture_control();
+                                    next.set_config_path(path.clone());
+                                    if step == "handoff then resume and save" {
+                                        resume(&next);
+                                    } else {
+                                        let (handed_over, restored) =
+                                            Config::load_or_default_with_live(&path);
+                                        assert!(restored, "{cell}");
+                                        crate::renderer_build::seed_host_state(
+                                            &next,
+                                            &crate::renderer_build::HostStateSeed {
+                                                config_path: Some(&path),
+                                                config: Some(&handed_over),
+                                                live_restored: restored,
+                                                requested_bridge_paths: &[],
+                                                cadence_defaults_hz: (30.0, 1.0),
+                                            },
+                                        );
+                                        if let Some(layout) =
+                                            handed_over.render.and_then(|r| r.current_layout)
+                                        {
+                                            next.with_editable_layout(|l| *l = layout.clone());
+                                            next.live.write().speakers =
+                                                renderer::live_params::speaker_live_from_layout(
+                                                    &layout,
+                                                );
+                                        }
+                                    }
+                                    if next.profiles_info().active != "a" {
+                                        found.push(format!(
+                                            "{cell}: the next host runs {:?}",
+                                            next.profiles_info()
+                                        ));
+                                    }
+                                    runtime_control::persist::save_live_config(&next, None)
+                                        .expect("save");
+                                    renderer::config::clear_live_overlay_cache(&path);
+                                }
+                                "create" => {
+                                    saved_into = Some("d");
+                                    handle(&control, osc_contract::CONTROL_PROFILE_CREATE, &["d"]);
+                                }
+                                "rename then save" => {
+                                    saved_into = Some("a2");
+                                    handle(
+                                        &control,
+                                        osc_contract::CONTROL_PROFILE_RENAME,
+                                        &["a", "a2"],
+                                    );
+                                    if control.profiles_info().active != "a2" {
+                                        found.push(format!(
+                                            "{cell}: runs {:?}",
+                                            control.profiles_info()
+                                        ));
+                                    }
+                                    runtime_control::persist::save_live_config(&control, None)
+                                        .expect("save");
+                                }
+                                "delete the running profile" => {
+                                    saved_into = None;
+                                    handle(&control, osc_contract::CONTROL_PROFILE_DELETE, &["a"]);
+                                    if !Config::load(&path).unwrap().has_profile("a") {
+                                        found.push(format!("{cell}: the running profile is gone"));
+                                    }
+                                }
+                                "switch to the fixed file profile" => {
+                                    saved_into = None;
+                                    let mut fixed = Config::load(&path).unwrap();
+                                    fixed.render = Some(section("7.1", 6.0));
+                                    fixed.save(&path).unwrap();
+                                    handle(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
+                                    if control.profiles_info().active != "b"
+                                        || control.editable_layout().speakers.len() != 8
+                                    {
+                                        found.push(format!(
+                                            "{cell}: runs {:?} on {} speakers",
+                                            control.profiles_info(),
+                                            control.editable_layout().speakers.len()
+                                        ));
+                                    }
+                                }
+                                _ => unreachable!("{step}"),
+                            }
+                            let config = Config::load(&path).unwrap();
+                            if step != "switch to the fixed file profile"
+                                && stored(&path, "b") != b_before
+                            {
+                                found.push(format!("{cell}: \"b\" changed"));
+                            }
+                            if config.active_profile_name() != active_after {
+                                found.push(format!(
+                                    "{cell}: the file names {:?} active",
+                                    config.active_profile_name()
+                                ));
+                            }
+                            if let Some(name) = saved_into
+                                && first_gain_db(&path, name) != Some(EDITED_GAIN_DB)
+                            {
+                                found.push(format!(
+                                    "{cell}: {name:?} holds {:?}",
+                                    first_gain_db(&path, name)
+                                ));
+                            }
+                            renderer::config::clear_live_overlay_cache(&path);
+                        }
+                    }
+                    failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(found);
+                });
+            }
+        });
+        let failed = failed.into_inner().unwrap();
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+
+    /// The running profile gone from the file too (the user removed it while
+    /// making another active): a targeted write leaves the file alone, and a
+    /// Save makes the running profile again from the live state, the file's
+    /// active profile and its section left as they are.
+    #[test]
+    fn a_running_profile_the_file_dropped_comes_back_only_from_a_save() {
+        for refusal in ["reload", "standby resume"] {
+            let dir = TempDir::new("orender-running-profile-dropped");
+            let (path, control, b_before) =
+                running_a_while_the_file_names_b(&dir, refusal, "overflowing ratio");
+            let mut dropped = Config::load(&path).unwrap();
+            dropped.delete_profile("a").unwrap();
+            dropped.save(&path).unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+
+            control.set_meter_rate_hz(7.0);
+            runtime_control::persist::persist_ops(
+                &control,
+                &[runtime_control::persist::PersistOp::METER_RATE],
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{refusal}");
+
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.active_profile_name(), "b", "{refusal}");
+            assert_eq!(stored(&path, "b"), b_before, "{refusal}");
+            assert_eq!(first_gain_db(&path, "a"), Some(EDITED_GAIN_DB), "{refusal}");
         }
     }
 }
