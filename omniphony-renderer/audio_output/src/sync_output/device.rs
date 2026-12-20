@@ -118,6 +118,15 @@ pub fn list_output_devices() -> Vec<(String, String)> {
     imp::list_output_devices()
 }
 
+/// Whether an output opened for `target` (`None`: the default device) would
+/// find its device: listed on the host the open would choose for it. A
+/// client's list ([`list_output_devices`]) is the default host's, which on
+/// Windows is ASIO whenever it has a device, and so misses a WASAPI endpoint
+/// the configuration names.
+pub fn output_device_present(target: Option<&str>) -> bool {
+    imp::output_device_present(target)
+}
+
 /// The host those devices belong to, as a client shows it (`ASIO`,
 /// `WASAPI (fallback: …)`, `CoreAudio`); `None` where there is one host
 /// only and nothing to say, or when none can be opened.
@@ -443,6 +452,14 @@ mod imp {
         crate::pipewire::list_pipewire_output_devices().unwrap_or_default()
     }
 
+    pub fn output_device_present(target: Option<&str>) -> bool {
+        let names: Vec<String> = list_output_devices()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        crate::host_choice::device_listed(target, &names)
+    }
+
     pub fn output_host_label() -> Option<&'static str> {
         None
     }
@@ -635,13 +652,7 @@ mod imp {
             .map_err(|e| log::debug!("ASIO host not available: {e:?}"))
             .ok();
         let asio_devices = asio.as_ref().and_then(device_names);
-        let choice = choose_host(asio_devices.as_deref(), requested, || {
-            cpal::host_from_id(cpal::HostId::Wasapi)
-                .ok()
-                .as_ref()
-                .and_then(device_names)
-                .unwrap_or_default()
-        });
+        let choice = choose_host(asio_devices.as_deref(), requested, wasapi_device_names);
         let host = match (choice, asio) {
             (HostChoice::Asio, Some(host)) => host,
             (HostChoice::Asio, None) => return Err(anyhow!("ASIO host not available")),
@@ -661,6 +672,16 @@ mod imp {
             shared_mode: matches!(choice, HostChoice::WasapiFallback(_)),
             narrows_streams: false,
         })
+    }
+
+    /// The WASAPI host's output device names; none when it cannot be opened.
+    #[cfg(target_os = "windows")]
+    fn wasapi_device_names() -> Vec<String> {
+        cpal::host_from_id(cpal::HostId::Wasapi)
+            .ok()
+            .as_ref()
+            .and_then(device_names)
+            .unwrap_or_default()
     }
 
     #[cfg(target_os = "macos")]
@@ -956,6 +977,33 @@ mod imp {
     pub fn output_host_label() -> Option<&'static str> {
         let _one_at_a_time = host_lock();
         output_host(None).ok().map(|opened| opened.label)
+    }
+
+    /// On Windows, the device is looked for on the host `output_host` would
+    /// choose for `target`, from the same reports, without its fallback
+    /// warning: this runs on every poll of a lost output.
+    pub fn output_device_present(target: Option<&str>) -> bool {
+        let _one_at_a_time = host_lock();
+        #[cfg(target_os = "windows")]
+        {
+            let asio_devices = cpal::host_from_id(cpal::HostId::Asio)
+                .ok()
+                .as_ref()
+                .and_then(device_names);
+            crate::host_choice::listed_on_chosen_host(
+                asio_devices.as_deref(),
+                target,
+                wasapi_device_names,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let names = output_host(target)
+                .ok()
+                .and_then(|opened| device_names(&opened.host))
+                .unwrap_or_default();
+            crate::host_choice::device_listed(target, &names)
+        }
     }
 
     #[cfg(test)]

@@ -202,15 +202,6 @@ struct OutputWatch {
     retry_armed: bool,
 }
 
-/// Whether the device an output is asked on is among `devices` (the names a
-/// client can ask for); with none asked for, whether there is any device.
-fn output_present(target: Option<&str>, devices: &[String]) -> bool {
-    match target {
-        Some(name) => devices.iter().any(|device| device == name),
-        None => !devices.is_empty(),
-    }
-}
-
 /// What an epoch plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpochKind {
@@ -1158,7 +1149,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             if now >= watch.next_poll {
                 watch.next_poll = now + OUTPUT_POLL;
                 let target = settings.output_target.as_deref();
-                let present = output_present(target, &controls::output_device_names());
+                let present = controls::output_device_present(target);
                 if let Some(ep) = epoch.as_mut().filter(|ep| ep.holds_for_retry()) {
                     // What a paced source rendered waited for this retry:
                     // it plays on the device if it opens.
@@ -3506,18 +3497,6 @@ mod tests {
         let mut decoded = Epoch::new(EpochKind::Stream, None);
         decoded.drop_unplayed(1024);
         assert_eq!(decoded.tap.offset(), 0.0);
-    }
-
-    /// The device asked for is there when it is listed; with none asked
-    /// for, when anything is.
-    #[test]
-    fn an_output_is_present_when_its_device_is_listed() {
-        let devices = vec!["dac".to_owned(), "headset".to_owned()];
-        assert!(output_present(Some("headset"), &devices));
-        assert!(!output_present(Some("usb"), &devices));
-        assert!(output_present(None, &devices));
-        assert!(!output_present(None, &[]));
-        assert!(!output_present(Some("dac"), &[]));
     }
 
     /// A source clock asked for where the input has only one changes

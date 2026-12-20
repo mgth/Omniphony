@@ -104,12 +104,14 @@ fn output_devices() -> Vec<OutputDeviceOption> {
         .collect()
 }
 
-/// The names an output can be asked for, as [`output_devices`] lists them.
-pub fn output_device_names() -> Vec<String> {
-    output_devices()
-        .into_iter()
-        .map(|device| device.value)
-        .collect()
+/// Whether an output opened for `target` would find its device, on the host
+/// the open would choose for it. (A unit test never asks the machine's audio
+/// system: nothing is there.)
+pub fn output_device_present(target: Option<&str>) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    audio_output::sync_output::output_device_present(target)
 }
 
 impl Controls {

@@ -108,6 +108,43 @@ pub fn choose_host(
     }
 }
 
+/// Whether the device `requested` names is among `devices`; with none
+/// requested, whether there is any device.
+pub fn device_listed(requested: Option<&str>, devices: &[String]) -> bool {
+    match requested {
+        Some(name) => devices.iter().any(|device| device == name),
+        None => !devices.is_empty(),
+    }
+}
+
+/// Whether an open of `requested` would find its device: listed on the host
+/// [`choose_host`] picks for it, from the same reports. A WASAPI endpoint
+/// asked for while an ASIO driver has devices is looked for under WASAPI,
+/// where the open plays it, not in the ASIO list. WASAPI is enumerated at
+/// most once, and only when the choice needs it.
+pub fn listed_on_chosen_host(
+    asio_devices: Option<&[String]>,
+    requested: Option<&str>,
+    wasapi_devices: impl FnOnce() -> Vec<String>,
+) -> bool {
+    let mut wasapi_devices = Some(wasapi_devices);
+    let mut wasapi_listed = None;
+    let choice = choose_host(asio_devices, requested, || {
+        let listed = wasapi_devices.take().map_or_else(Vec::new, |list| list());
+        wasapi_listed = Some(listed.clone());
+        listed
+    });
+    match choice {
+        HostChoice::Asio => device_listed(requested, asio_devices.unwrap_or_default()),
+        HostChoice::WasapiFallback(_) => {
+            let listed = wasapi_listed
+                .or_else(|| wasapi_devices.take().map(|list| list()))
+                .unwrap_or_default();
+            device_listed(requested, &listed)
+        }
+    }
+}
+
 /// The error an open gives when the device offers fewer channels than the
 /// output needs, instead of dropping the channels it has no room for.
 ///
@@ -208,6 +245,67 @@ mod tests {
             names(&["Speakers (Realtek(R) Audio)"])
         });
         assert_eq!(choice, HostChoice::Asio);
+    }
+
+    /// The device asked for is there when it is listed; with none asked
+    /// for, when anything is.
+    #[test]
+    fn a_device_is_listed_when_its_name_is() {
+        let devices = names(&["dac", "headset"]);
+        assert!(device_listed(Some("headset"), &devices));
+        assert!(!device_listed(Some("usb"), &devices));
+        assert!(device_listed(None, &devices));
+        assert!(!device_listed(None, &[]));
+        assert!(!device_listed(Some("dac"), &[]));
+    }
+
+    /// A WASAPI endpoint asked for while an ASIO driver has devices is
+    /// found where the open plays it, under WASAPI (#1080's recovery poll
+    /// looked for it in the ASIO list and never saw it return).
+    #[test]
+    fn a_wasapi_only_target_beside_an_asio_driver_is_looked_for_under_wasapi() {
+        let asio = names(&["ASIO4ALL v2"]);
+        let target = Some("Speakers (Realtek(R) Audio)");
+        let mut enumerations = 0;
+        assert!(listed_on_chosen_host(Some(&asio), target, || {
+            enumerations += 1;
+            names(&["Speakers (Realtek(R) Audio)", "HDMI (NVIDIA)"])
+        }));
+        assert_eq!(enumerations, 1, "WASAPI is listed once");
+        // Unplugged: under neither host, so the open would stay on ASIO and
+        // fail; the device is not there.
+        let mut enumerations = 0;
+        assert!(!listed_on_chosen_host(Some(&asio), target, || {
+            enumerations += 1;
+            names(&["HDMI (NVIDIA)"])
+        }));
+        assert_eq!(enumerations, 1, "WASAPI is listed once");
+    }
+
+    #[test]
+    fn an_asio_target_or_the_default_is_looked_for_under_asio_alone() {
+        let asio = names(&["ASIO4ALL v2", "Focusrite USB ASIO"]);
+        assert!(listed_on_chosen_host(
+            Some(&asio),
+            Some("Focusrite USB ASIO"),
+            unused
+        ));
+        assert!(listed_on_chosen_host(Some(&asio), None, unused));
+    }
+
+    #[test]
+    fn without_asio_devices_the_target_is_looked_for_under_wasapi() {
+        let wasapi = || names(&["Speakers (Realtek(R) Audio)"]);
+        for asio in [None, Some(&[][..])] {
+            assert!(listed_on_chosen_host(
+                asio,
+                Some("Speakers (Realtek(R) Audio)"),
+                wasapi
+            ));
+            assert!(listed_on_chosen_host(asio, None, wasapi));
+            assert!(!listed_on_chosen_host(asio, Some("Unplugged"), wasapi));
+            assert!(!listed_on_chosen_host(asio, None, Vec::new));
+        }
     }
 
     #[test]

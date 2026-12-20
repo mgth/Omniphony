@@ -25,7 +25,7 @@ pub use self::core::{DeviceTiming, OutputCore, OutputCoreConfig};
 pub use clock::reference_now_s;
 pub use device::{
     ChannelMap, Negotiated, SyncOutput, SyncOutputConfig, list_output_devices, negotiate,
-    output_host_label,
+    output_device_present, output_host_label,
 };
 #[cfg(target_os = "linux")]
 pub use pipewire::{PipewireSyncOutput, PipewireSyncOutputConfig};
