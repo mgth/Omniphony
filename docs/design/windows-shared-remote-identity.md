@@ -158,6 +158,20 @@ arguments.
   client must pin and reach. If the yielder has gone meanwhile (the
   service was stopped), the forwarded request is answered with that,
   after two seconds at most.
+- Not yet done, because the requests it needs are not on main: Studio's
+  pairing panel (#1075) adds `/omniphony/pair/withdraw` and lets any
+  pairing request end with `[instance i]`, the epoch of the engine it is
+  meant for, which every other engine refuses. Whichever of #1075 and
+  #1090 (this forwarding) lands second makes the forwarding engine handle them as
+  follows, or Studio's pairing section breaks while a film plays:
+  - `withdraw` is a pairing request like the other three: forwarded by
+    the engine, and by the relay only as a top-level message
+    (`is_pairing` in `osc.rs`, `check_message` in `osc/relay.rs`).
+  - The forwarding engine checks `instance` against its own epoch,
+    which is the one the client read, and refuses a mismatch itself. It
+    then forwards the request without that argument, since the service
+    has an epoch of its own and would refuse it every time ("another
+    engine"). It stamps its own epoch on the answer it passes back.
 
 ### 5. Windows: remote control is the service's
 
