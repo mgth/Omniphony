@@ -94,7 +94,10 @@ dispatcher routes it:
 - pairing addresses are refused (pairing is asked from the engine's
   machine);
 - head-tracking packets and bundles are refused to a viewer;
-- an undecodable packet is refused.
+- an undecodable packet is not forwarded: it is answered as the engine
+  answers one (`/omniphony/state/control_error "" undecodable <reason>`),
+  at the engine's rate (one answer each 5 s, over every relayed session),
+  its reason cut to about 512 bytes.
 
 A refused packet is answered on the client's connection the way the
 engine answers it (`/omniphony/state/control_error <addr> not_allowed
@@ -112,7 +115,7 @@ C it belongs to the `OscSender` for its whole life: bound once, with one
 | State of the engine holding the listener | Route |
 |---|---|
 | listening (holds the control port) | local: served by this engine's dispatcher, as today |
-| standby (a player holds the port) | relay to `local_address(osc_bind):osc_rx_port`, the engine holding it now |
+| standby (a player holds the port) | relay to the engine holding it now, at `osc_rx_port` on its loopback address: the standby's own `osc_bind` when that is a loopback address, else the loopback address the yield request came from (the player asks from its own), `127.0.0.1` when it came from none |
 | between the two, or shutting down | closed: admitted sessions are ended |
 
 Every change of route ends every open remote session, local or relayed,
@@ -251,7 +254,7 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, the relayed sessions and the ended ones kept for a revocation go on, pairing still forwarded | PR 2 |
 | Standby gone, a pairing request on the player's engine | Refused at once (the resume port refuses); the gone standby is forgotten, so the player's next engine decides afresh | PR 2 |
 | Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
-| Player's engine of revision 15 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control | PR 2 (documented) |
+| Player's engine of revision 15 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
@@ -261,6 +264,7 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |
 | A relayed client stops reading | Let go after 20 seconds of a blocked write | PR 2 |
 | A client revoked just after its relayed session ended | The engine is still told (15 s, the last 16 sessions of each client), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
+| Player A quits, player B takes the port before the service binds it again | B finds the port free and asks nothing: the service's resume fails and it stands by again relaying to A's address. With a service on every address and A and B on different loopback addresses, the relayed sessions end until the next handover | PR 2 (documented) |
 | Upgrade or install with files the player made | Handed to the service | PR 4 |
 | Service removed | Files handed back to the removing account | PR 4 |
 | Service removed by an administrator approving another user's prompt | The files go to that administrator; the user pairs again | PR 4 (documented) |
