@@ -2607,6 +2607,26 @@ mod tests {
         assert_eq!(pipewire_position_name("Lsd"), "LSD");
     }
 
+    /// The four speaker names the PipeWire output used to rename (`C`, `BL`,
+    /// `BR`, and `BC`, which PipeWire reads as bottom centre) come out as
+    /// `FC`, `RL`, `RR` and `RC`, in any case and with any padding: a name
+    /// falls through, trimmed and in upper case, only when its label has no
+    /// PipeWire position, and these four have one. The output states the
+    /// positions it is given, so this is the only place they are spelled.
+    #[test]
+    fn non_pipewire_spellings_never_pass_through() {
+        for (spellings, position) in [
+            (["C", "c", " C "], "FC"),
+            (["BL", "bl", " Bl "], "RL"),
+            (["BR", "br", " bR "], "RR"),
+            (["BC", "bc", " Bc "], "RC"),
+        ] {
+            for name in spellings {
+                assert_eq!(pipewire_position_name(name), position, "{name:?}");
+            }
+        }
+    }
+
     /// A second of each known pipe carrier is a second of source frames at
     /// the render rate.
     fn block(frames: usize, first: f32) -> RenderedAudio {
