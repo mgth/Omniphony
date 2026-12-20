@@ -221,9 +221,10 @@ pub fn ask_of(target: SocketAddr, instance: i32, request: &Request) -> Result<An
 
 /// The list, then on the same connection the request `then` makes of the
 /// list's answer, if any. With `instance`, the list must be that
-/// instance's, or nothing more is asked and the list's answer is
-/// [`Failure::OtherEngine`]: a connection is to one process, so what is
-/// decided from the list is asked of the engine that gave it.
+/// instance's, or nothing more is asked: the list's answer is then
+/// [`Failure::OtherEngine`], or its own failure when it was no answer at
+/// all. A connection is to one process, so what is decided from the list
+/// is asked of the engine that gave it.
 pub fn list_then(
     target: SocketAddr,
     instance: Option<i32>,
@@ -237,13 +238,14 @@ pub fn list_then(
     let answered = self::instance(&list);
     if let Some(instance) = instance
         && answered != Some(instance)
-        // Not an answer at all: why, rather than another engine.
-        && !matches!(
-            list,
-            Err(Failure::NoAnswer | Failure::Broken(_) | Failure::Malformed)
-        )
     {
-        return (Err(Failure::OtherEngine(answered)), None);
+        // Not proven: nothing more is asked. A list that was no answer at
+        // all says why; any other, that the engine is another.
+        let why = match list {
+            Err(Failure::NoAnswer | Failure::Broken(_) | Failure::Malformed) => list,
+            _ => Err(Failure::OtherEngine(answered)),
+        };
+        return (why, None);
     }
     let Some(request) = then(&list) else {
         return (list, None);
@@ -533,6 +535,28 @@ mod tests {
         });
         assert_eq!(ask_of(addr, 7, &revoke).unwrap_err(), Failure::NoAnswer);
         engine.join().unwrap();
+
+        // A list answer that cannot be read proves nothing either: the
+        // engine, which would take more, is asked nothing more.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let engine = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&mut stream, REPLY_MAX);
+            let packet = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+                addr: osc_contract::PAIR_REPLY.into(),
+                args: vec![OscType::String("not json".into())],
+            }))
+            .unwrap();
+            stream.write_all(&frame(&packet).unwrap()).unwrap();
+            // Whatever else comes before the client hangs up.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            matches!(read_frame(&mut stream, REPLY_MAX), Ok(Some(_)))
+        });
+        assert_eq!(ask_of(addr, 7, &revoke).unwrap_err(), Failure::Malformed);
+        assert!(!engine.join().unwrap(), "nothing asked after the list");
     }
 
     #[test]
