@@ -1749,14 +1749,36 @@ pub fn coord_table(
                         let size = vec2(field_width, row_height);
                         match cell {
                             CoordCell::Field(field) => {
+                                // A field shows the value it is given: drawn,
+                                // it never rewrites it, even outside its range.
+                                // The range holds what the user changes —
+                                // typed, dragged, stepped with the arrow keys
+                                // (egui clamps before it steps, so a step
+                                // lands past the range) or set by AccessKit —
+                                // and a value that is not finite, typed or
+                                // set, changes nothing.
+                                let before = field.value;
                                 let mut drag = egui::DragValue::new(&mut field.value)
                                     .speed(field.speed)
-                                    .fixed_decimals(field.decimals);
+                                    .fixed_decimals(field.decimals)
+                                    .clamp_existing_to_range(false)
+                                    .custom_parser(parse_finite);
                                 if let Some(range) = &field.range {
                                     drag = drag.range(range.clone());
                                 }
                                 if ui.add_sized(size, drag).changed() {
-                                    edited = Some((row_index, axis, field.value));
+                                    if let Some(range) = &field.range {
+                                        field.value =
+                                            field.value.clamp(*range.start(), *range.end());
+                                    }
+                                    if !field.value.is_finite() {
+                                        field.value = before;
+                                    }
+                                    // By bits: a NaN the model already held
+                                    // is not an edit of the field.
+                                    if field.value.to_bits() != before.to_bits() {
+                                        edited = Some((row_index, axis, field.value));
+                                    }
                                 }
                             }
                             CoordCell::Blank => {
@@ -1783,6 +1805,22 @@ pub fn coord_table(
         }
     }
     edited
+}
+
+/// egui's own reading of a typed number — whitespace ignored, the minus sign
+/// U+2212 taken as a hyphen — with what is not a finite number refused: egui
+/// would clamp an infinity or a NaN into the field's range, and so turn
+/// "inf" into the largest value there is. Finite as the field's `f32`: "1e39"
+/// is a finite `f64` that a field with no range would store as infinity.
+fn parse_finite(text: &str) -> Option<f64> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .collect();
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| (*value as f32).is_finite())
 }
 
 #[cfg(test)]
@@ -1862,6 +1900,224 @@ mod coord_table_tests {
             output.textures_delta.clear();
             assert!(taken <= width + 0.5, "{taken} pt of {width}");
         }
+    }
+
+    /// A table of one field, `value` held to `range`, and the two cells beside
+    /// it empty.
+    fn one_field(
+        value: f32,
+        range: Option<std::ops::RangeInclusive<f32>>,
+    ) -> [CoordRow<'static>; 1] {
+        let field = CoordCell::field(value, 0.01, 2);
+        [CoordRow {
+            label: "m",
+            help: None,
+            cells: [
+                match range {
+                    Some(range) => field.in_range(range),
+                    None => field,
+                },
+                CoordCell::Empty,
+                CoordCell::Empty,
+            ],
+        }]
+    }
+
+    /// One frame of `table` after `events`: the cell it reports edited, and
+    /// the field's rect.
+    fn frame(
+        ctx: &egui::Context,
+        table: &mut [CoordRow<'_>],
+        events: Vec<egui::Event>,
+    ) -> (Option<(usize, usize, f32)>, egui::Rect) {
+        let mut edited = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| edited = coord_table(ui, "t", ["X", "Y", "Z"], table),
+        );
+        output.textures_delta.clear();
+        let field = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => Some(rect.rect),
+                _ => None,
+            })
+            .unwrap_or(egui::Rect::NOTHING);
+        (edited, field)
+    }
+
+    fn button(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// Click the field of `table`, send `events` a frame each, then press
+    /// Enter: every cell the table reported edited on the way.
+    fn edit_field(
+        mut table: [CoordRow<'static>; 1],
+        events: Vec<egui::Event>,
+    ) -> Vec<(usize, usize, f32)> {
+        let ctx = egui::Context::default();
+        let mut edits = Vec::new();
+        let (_, field) = frame(&ctx, &mut table, Vec::new());
+        let at = field.center();
+        let steps = [
+            vec![egui::Event::PointerMoved(at), button(at, true)],
+            vec![button(at, false)],
+            Vec::new(),
+        ]
+        .into_iter()
+        .chain(events.into_iter().map(|event| vec![event]))
+        .chain([vec![key(egui::Key::Enter)], Vec::new()]);
+        for events in steps {
+            edits.extend(frame(&ctx, &mut table, events).0);
+        }
+        edits
+    }
+
+    /// Type `text` over what a field held to 0.01 and up shows.
+    fn type_into(text: &str) -> Vec<(usize, usize, f32)> {
+        edit_field(
+            one_field(1.0, Some(0.01..=f32::MAX)),
+            vec![egui::Event::Text(text.to_owned())],
+        )
+    }
+
+    /// A number typed in comes back as the edit: what the refusals below are
+    /// measured against.
+    #[test]
+    fn a_number_typed_into_a_field_is_the_edit() {
+        assert_eq!(type_into("2.5"), vec![(0, 0, 2.5)]);
+        assert_eq!(
+            type_into("\u{2212}3"),
+            vec![(0, 0, 0.01)],
+            "held to the range"
+        );
+    }
+
+    /// What is not a finite number edits nothing: egui would have clamped it
+    /// into the range, "inf" and "NaN" to the largest value there is.
+    #[test]
+    fn what_is_not_a_finite_number_edits_nothing() {
+        for text in ["inf", "-inf", "infinity", "NaN", "nan"] {
+            assert_eq!(type_into(text), Vec::new(), "{text}");
+        }
+    }
+
+    /// Nor does a number too large for the field: finite as an `f64`, it is
+    /// infinite as the `f32` a field with no range would store.
+    #[test]
+    fn a_number_past_f32_edits_nothing() {
+        for text in ["1e39", "-1e39"] {
+            let edits = edit_field(
+                one_field(1.0, None),
+                vec![egui::Event::Text(text.to_owned())],
+            );
+            assert_eq!(edits, Vec::new(), "{text}");
+        }
+    }
+
+    /// A value that is not a number, already in the model, is shown and
+    /// never reported back: egui sees it change every frame, NaN being
+    /// unequal to itself.
+    #[test]
+    fn a_nan_in_the_model_is_not_an_edit() {
+        let ctx = egui::Context::default();
+        for range in [Some(0.01..=f32::MAX), None] {
+            let mut table = one_field(f32::NAN, range);
+            for _ in 0..3 {
+                assert_eq!(frame(&ctx, &mut table, Vec::new()).0, None);
+            }
+        }
+    }
+
+    /// What an assistive technology sets is held as what is typed: to the
+    /// range, and to a finite number.
+    #[test]
+    fn a_value_set_by_accesskit_is_held_to_the_range_and_to_a_number() {
+        let set = |value: f64| {
+            let ctx = egui::Context::default();
+            let mut table = one_field(1.0, Some(0.01..=f32::MAX));
+            let (_, field) = frame(&ctx, &mut table, Vec::new());
+            let at = field.center();
+            frame(
+                &ctx,
+                &mut table,
+                vec![egui::Event::PointerMoved(at), button(at, true)],
+            );
+            frame(&ctx, &mut table, vec![button(at, false)]);
+            frame(&ctx, &mut table, Vec::new());
+            let id = ctx
+                .memory(|memory| memory.focused())
+                .expect("the clicked field has the focus");
+            let request = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: id.accesskit_id(),
+                data: Some(egui::accesskit::ActionData::NumericValue(value)),
+            });
+            let mut edits = Vec::new();
+            for events in [vec![request], Vec::new(), Vec::new()] {
+                edits.extend(frame(&ctx, &mut table, events).0);
+            }
+            edits
+        };
+        assert_eq!(set(2.5), vec![(0, 0, 2.5)]);
+        assert_eq!(set(-3.0), vec![(0, 0, 0.01)]);
+        assert_eq!(set(f64::NAN), Vec::new());
+    }
+
+    /// The arrow keys step a field, and its range holds the step: at its
+    /// floor, a step down edits nothing, and a step down to it edits once.
+    #[test]
+    fn an_arrow_key_does_not_step_past_the_range() {
+        let down = |times| vec![key(egui::Key::ArrowDown); times];
+        assert_eq!(
+            edit_field(one_field(0.01, Some(0.01..=f32::MAX)), down(3)),
+            Vec::new()
+        );
+        assert_eq!(
+            edit_field(one_field(0.02, Some(0.01..=f32::MAX)), down(3)),
+            vec![(0, 0, 0.01)]
+        );
+    }
+
+    /// Drawn, a field shows the value it is given and reports no edit, even
+    /// outside its range: a speaker a tool set nearer than the field allows
+    /// stays where the tool set it.
+    #[test]
+    fn a_value_outside_its_range_is_shown_not_rewritten() {
+        let ctx = egui::Context::default();
+        let mut table = one_field(0.005, Some(0.01..=f32::MAX));
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut table, Vec::new()).0, None);
+        }
+        let CoordCell::Field(field) = &table[0].cells[0] else {
+            unreachable!()
+        };
+        assert_eq!(field.value, 0.005);
     }
 }
 

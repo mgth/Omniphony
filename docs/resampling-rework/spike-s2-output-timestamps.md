@@ -21,7 +21,7 @@ it is, and the exact recipe to use.
   `reference-sources/asio_sdk/`.
 
 Spike code: [`spikes/s2-output-timestamps/`](../../spikes/s2-output-timestamps/)
-(standalone cargo project, `pipewire 0.9.2` like the repo; Python analysis).
+(standalone cargo project on `pipewire 0.9.2`, the repo's version when it was written; Python analysis).
 
 ## 0. Summary
 

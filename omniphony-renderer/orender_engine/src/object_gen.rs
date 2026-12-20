@@ -240,8 +240,8 @@ pub(crate) fn find_channel(labels: &[RChannelLabel], want: RChannelLabel) -> Opt
 }
 
 /// One-pole smoothing coefficient from a time constant: `α = 1 − exp(−1/(τ·fs))`,
-/// with `τ = tc_ms` (ms). Shared by the inter-channel statistics smoothers (PAD,
-/// phantom extraction). Idiom shared with `audio_output::iir::step_one_pole`.
+/// with `τ = tc_ms` (ms), through [`renderer::dsp::iir::one_pole_smoothing`].
+/// Shared by the inter-channel statistics smoothers (PAD, phantom extraction).
 pub(crate) fn one_pole_coeff(tc_ms: f32, fs: f32) -> f32 {
     let tau_samples = (tc_ms * 1.0e-3 * fs).max(1.0);
     renderer::dsp::iir::one_pole_smoothing(1.0, tau_samples)

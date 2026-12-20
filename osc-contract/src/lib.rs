@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 15;
+pub const CONTRACT_REVISION: u32 = 16;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -494,7 +494,7 @@ pub const MUTE_STATIC_OBJECTS_SINCE_REVISION: u32 = 14;
 /// The first [`CONTRACT_REVISION`] that knows [`PAIR_WITHDRAW`] and checks
 /// the instance a pairing request names: an older engine has no way to take
 /// back a code alone, so a client offers it only from this one.
-pub const PAIR_WITHDRAW_SINCE_REVISION: u32 = 15;
+pub const PAIR_WITHDRAW_SINCE_REVISION: u32 = 16;
 
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips
@@ -723,12 +723,38 @@ pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
 /// config gives it no address) or `failed` (it could not open); `withdrawn`
 /// whether the code was still waiting. A request may end with `[instance
 /// i]`, the epoch it is meant for: another instance refuses it. `withdraw`,
-/// that argument and the keys after `clients` came in revision 15.
+/// that argument and the keys after `clients` came in revision 16.
 pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
 pub const PAIR_LIST: &str = "/omniphony/pair/list";
 pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";
 pub const PAIR_WITHDRAW: &str = "/omniphony/pair/withdraw";
 pub const PAIR_REPLY: &str = "/omniphony/pair/reply";
+/// The first packet of a loopback stream connection that carries a remote
+/// client's session for it (an engine in standby relaying its authenticated
+/// listener to the engine that holds the control port):
+/// `[role s, name s]`, `role` being `viewer`, `operator` or `admin`. From then
+/// on the connection is held to that role, as a client of the authenticated
+/// listener paired with it would be. A local client may only lower its own
+/// rights with it: anywhere else it changes nothing, and a first packet that
+/// names no such role ends the connection. Answered, before anything else,
+/// with [`RELAY_SESSION_OK`] `[role s, session h, instance h]`: the role the
+/// connection is now held to, the engine's number for the session, and a
+/// number random to that engine's process, both of which
+/// [`RELAY_SESSION_REVOKED`] names. An engine that does not send it (older
+/// than revision 15) did not lower the connection, and a relay sends it
+/// nothing more. Revision 15.
+pub const RELAY_SESSION: &str = "/omniphony/relay/session";
+pub const RELAY_SESSION_OK: &str = "/omniphony/relay/session/ok";
+/// `[session h, instance h]`, the only packet of a new loopback stream
+/// connection: the client of the relayed session the engine numbered
+/// `session` (in its [`RELAY_SESSION_OK`]) was revoked, or paired again
+/// under its name. Only the engine whose `instance` it names acts on it:
+/// another engine that took the port since numbers its own sessions. The
+/// engine ends that session as it ends a revoked client's: what it sent and
+/// the engine has not handled yet is dropped. Said on a connection of its
+/// own, so it is not queued behind what the session sent. The engine then
+/// closes the connection it came on, without an answer. Revision 15.
+pub const RELAY_SESSION_REVOKED: &str = "/omniphony/relay/session/revoked";
 pub const HEARTBEAT: &str = "/omniphony/heartbeat";
 /// Reply to a registered client's [`HEARTBEAT`]: args `[instance_epoch (int),
 /// state_generation (int)]`. The epoch is random per engine instance, so a
@@ -1059,6 +1085,9 @@ pub const ALL_SESSION: &[&str] = &[
     PLAYOUT_BLOCK,
     PLAYOUT_HEARD,
     REGISTER,
+    RELAY_SESSION,
+    RELAY_SESSION_OK,
+    RELAY_SESSION_REVOKED,
     SPATIAL_FRAME,
     SYNC,
     SYNC_ACK,
@@ -1141,6 +1170,8 @@ mod tests {
             "../omniphony-renderer/host_audio/src/lib.rs",
             "../omniphony-renderer/orender_engine/src/osc.rs",
             "../omniphony-renderer/orender_engine/src/osc/dispatch.rs",
+            // dispatch.rs's test modules, in files of their own.
+            "../omniphony-renderer/orender_engine/src/osc/dispatch/",
             "../omniphony-renderer/orender_engine/src/osc/transport.rs",
             "../omniphony-renderer/orender_engine/src/osc/export.rs",
             "../omniphony-renderer/orender_engine/src/osc/recompute.rs",
@@ -1328,7 +1359,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (15, 0x5ce5f3b011db36c2);
+    const PINNED_ADDRESS_SET: (u32, u64) = (16, 0x0bb9225eaca9b0f7);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.
