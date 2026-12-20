@@ -195,10 +195,12 @@ access back from every other account. An engine run by
 another account from the same config directory keeps running, without the
 authenticated listener: its log says `remote control: no authenticated
 listener` with the file it could not read, and `orender pair` asked of it
-answers the same reason. This is what happens on Windows when the renderer
-service and a player's embedded engine both use `%ProgramData%\omniphony`:
-whichever ran first with `remote_control_port` set owns the files, and the
-other has no listener of its own. While a player plays, the service, standing
+answers the same reason. On Windows the renderer service and a player's
+embedded engine both use `%ProgramData%\omniphony`: once the service is
+installed, the files are the service's, and a player's engine opens no
+listener (below); files a player's engine made before the service was
+installed are its account's, and the service has no listener until they
+are given to it. While a player plays, the service, standing
 by, keeps its listener and relays its clients to the player's engine (*Standby
 and the relay* below): remote control is the service's throughout.
 

@@ -265,15 +265,23 @@ pub(crate) const STANDBY_RESUME_REPLY: &str = osc_contract::YIELD_RESUME_PORT;
 /// The renderer service as this machine has it. Not asked in tests, which
 /// play every role themselves and must not depend on whether the machine
 /// running them has the service installed: [`keeper::keeper`]'s own tests
-/// cover each answer.
+/// cover each answer, and a test that needs another sets
+/// [`TEST_RENDERER_SERVICE`] under [`test_support::SERIAL`].
 #[cfg(not(test))]
 fn machine_renderer_service() -> sys::RendererService {
     sys::renderer_service()
 }
 #[cfg(test)]
 fn machine_renderer_service() -> sys::RendererService {
-    sys::RendererService::NotInstalled
+    *TEST_RENDERER_SERVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
+/// The renderer service the engines a test starts see: none, unless the
+/// test says otherwise.
+#[cfg(test)]
+static TEST_RENDERER_SERVICE: Mutex<sys::RendererService> =
+    Mutex::new(sys::RendererService::NotInstalled);
 
 /// Dynamic resume socket allocated by the yield handler when this instance is
 /// asked to stand by, until the render loop's standby path takes it to
@@ -2585,11 +2593,13 @@ fn listener_off(keeper: keeper::Keeper) -> ListenerOff {
             unconfigured: true,
             why,
         },
+        // Not reached: `keeper` says Itself only to an engine whose config
+        // gives the listener an address, which opens it or says why not.
         keeper::Keeper::Itself => ListenerOff {
             unconfigured: true,
             why: "the authenticated listener is off".to_string(),
         },
-        // Pairing goes on to the standby instead: not asked.
+        // Not reached either: pairing goes on to the standby instead.
         keeper::Keeper::Standby { relay, .. } => ListenerOff {
             unconfigured: false,
             why: format!("the engine standing by keeps the authenticated listener (port {relay})"),

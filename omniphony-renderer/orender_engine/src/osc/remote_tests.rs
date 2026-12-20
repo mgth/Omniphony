@@ -957,6 +957,37 @@ fn a_pairing_refusal_advises_the_service_or_the_config() {
     assert_eq!(reply["listener"], "unconfigured", "{reply}");
 }
 
+/// With the renderer service installed and not standing by for it, an
+/// engine that is not the service opens no listener, though its config asks
+/// for one, and a client asking it to pair is told why: `failed`, with the
+/// service's reason, never to set a port; and the answer names the engine.
+#[test]
+fn a_players_engine_leaves_remote_control_to_the_service() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *super::TEST_RENDERER_SERVICE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = sys::RendererService::NotInstalled;
+        }
+    }
+    let _reset = Reset;
+    *super::TEST_RENDERER_SERVICE.lock().unwrap() = sys::RendererService::Stopped;
+    let mut bench = Bench::new("service-keeps-it");
+    assert!(
+        bench.sender.remote_front.is_none(),
+        "no listener of its own"
+    );
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["listener"], "failed", "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("needs it running"), "{error}");
+    assert!(error.contains("not running"), "{error}");
+    assert_eq!(reply["instance"], bench.sender.instance_epoch, "{reply}");
+}
+
 /// An engine whose config asks for no listener says so in words a client
 /// can act on, and every answer names the engine's instance, refusals
 /// included: a client tells it from an engine that takes the port after it.
