@@ -14,7 +14,8 @@ name: CI
 # the README ("Supported platforms"); keep the two in step.
 #
 # The `lint` job ratchets clippy (counts per crate and lint can only go down,
-# omniphony-renderer/scripts/clippy-ratchet.sh), runs cargo-deny and checks
+# omniphony-renderer/scripts/clippy-ratchet.sh), runs cargo-deny on the
+# renderer, native Studio and head-tracker lockfiles, and checks
 # that every action is pinned by commit; `msrv` builds the renderer on its
 # declared minimum Rust.
 #
@@ -57,7 +58,7 @@ jobs:
     # Not on a draft, and under another name then (see the top of this file).
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-and-test (draft, not run)' || 'build-and-test' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Ubuntu 24.04: its stock PipeWire (1.0) satisfies pipewire-rs 0.9
+    # Ubuntu 24.04: its stock PipeWire (1.0) meets Omniphony's minimum
     # (>= 0.3.65), so the gate needs nothing from Launchpad. On 22.04 it
     # needed the pipewire-upstream PPA, and every Launchpad outage blocked
     # every PR (2026-10-21: 503 on each attempt for hours). The release build
@@ -199,7 +200,7 @@ jobs:
           done
           installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
           if ! dpkg --compare-versions "$installed" ge 0.3.65; then
-            echo "libpipewire-0.3-dev $installed installed; pipewire-rs 0.9 needs >= 0.3.65" >&2
+            echo "libpipewire-0.3-dev $installed installed; Omniphony supports >= 0.3.65" >&2
             exit 1
           fi
           echo "libpipewire-0.3-dev $installed"
@@ -854,7 +855,7 @@ jobs:
     # helper it starts: the native Studio is not shipped for Linux arm64.
     #
     # Ubuntu 24.04, like the x64 job, because its stock PipeWire (1.0)
-    # already satisfies pipewire-rs 0.9 (>= 0.3.65), so no PPA is needed.
+    # already meets Omniphony's minimum (>= 0.3.65), so no PPA is needed.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -997,12 +998,13 @@ jobs:
     # Not on a draft, and under another name then (see the top of this file).
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'lint (draft, not run)' || 'lint' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Static gates that need no test run: action pinning, cargo-deny and the
+    # Static gates that need no test run: action pinning, cargo-deny on the
+    # three lockfiles (renderer, native Studio, head-tracker helper) and the
     # clippy ratchet for the renderer workspace.
     #
     # Ubuntu 24.04, like build-and-test: clippy compiles the PipeWire -sys
-    # build scripts, and 24.04's stock PipeWire (1.0) already satisfies
-    # pipewire-rs 0.9, so this job needs no PPA.
+    # build scripts, and 24.04's stock PipeWire (1.0) already meets
+    # Omniphony's minimum (>= 0.3.65), so this job needs no PPA.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -1047,6 +1049,22 @@ jobs:
       # updating the crate, or ignore the advisory in deny.toml with a reason.
       - name: cargo-deny
         working-directory: omniphony-renderer
+        run: cargo deny --workspace --locked check
+
+      # The same for the two other lockfiles, each against its own deny.toml:
+      # the native Studio's (egui, wgpu, the update check's TLS stack) and the
+      # head-tracker helper's (btleplug, tokio). Nobody saw their advisories or
+      # yanked versions before (#1033). The Studio's pinned toolchain is not
+      # needed here: cargo-deny only reads the graph, and `--locked` makes any
+      # cargo resolve the same one, so stable spares installing it.
+      - name: cargo-deny (native Studio)
+        working-directory: omniphony-studio-egui
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo deny --workspace --locked check
+
+      - name: cargo-deny (head-tracker helper)
+        working-directory: omniphony-tracker
         run: cargo deny --workspace --locked check
 
       # The ratchet installs its toolchain after the cache is restored, so the

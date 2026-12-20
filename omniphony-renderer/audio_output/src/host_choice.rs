@@ -3,8 +3,9 @@
 //!
 //! The decision is a pure function of what the two hosts report, so it is
 //! compiled and tested on every platform; only the glue that asks cpal for
-//! those reports (`cpal_output.rs`) is Windows-specific. It runs once, when
-//! the output stream is opened, never on the audio path.
+//! those reports (`output_host` in `sync_output/device.rs`) is
+//! Windows-specific. It runs once, when the output stream is opened, never on
+//! the audio path.
 
 /// The host realtime output plays through on Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

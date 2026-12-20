@@ -1,6 +1,7 @@
 //! PipeWire plumbing shared by the output writer and the live-input sinks
-//! (`audio_input` builds on this crate): connecting a main loop to the daemon,
-//! taking a bounded registry snapshot, and reading the owner of a client.
+//! (`audio_input` builds on this crate): connecting a main loop or a thread
+//! loop to the daemon, taking a bounded registry snapshot, and reading the
+//! owner of a client.
 
 use anyhow::{Result, anyhow};
 use pipewire as pw;
@@ -8,26 +9,59 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// A main loop connected to the PipeWire daemon. The context is kept only to
-/// hold the connection open; drop the whole struct to disconnect.
-pub struct MainLoopConnection {
-    pub mainloop: pw::main_loop::MainLoopRc,
+/// A loop connected to the PipeWire daemon: the one bootstrap the renderer's
+/// PipeWire clients start from (the device list, the sync output, the input
+/// sinks). `mainloop` is the loop, a main loop or a thread loop. The context
+/// is kept only to hold the connection open; drop the whole struct to
+/// disconnect. The core keeps the context alive and the context the loop, so
+/// they go in that order however the handles are held.
+pub struct Connection<L> {
+    pub mainloop: L,
     pub context: pw::context::ContextRc,
     pub core: pw::core::CoreRc,
 }
+
+/// A connection on a main loop, which the caller runs on its own thread.
+pub type MainLoopConnection = Connection<pw::main_loop::MainLoopRc>;
+
+/// A connection on a thread loop, which runs on a thread of its own once
+/// started.
+pub type ThreadLoopConnection = Connection<pw::thread_loop::ThreadLoopRc>;
 
 /// `pw::init()`, then a main loop, a context and a core connection on it.
 pub fn connect_main_loop() -> Result<MainLoopConnection> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|e| anyhow!("Failed to create PipeWire main loop: {e:?}"))?;
-    let context = pw::context::ContextRc::new(&mainloop, None)
+    connect_on(mainloop)
+}
+
+/// `pw::init()`, then a thread loop named `name`, not yet started, and a
+/// context and a core connection on it.
+///
+/// # Safety
+///
+/// `ThreadLoopRc::new` is `unsafe` without a stated contract (pipewire
+/// 0.10). This one is ours, and what the callers rely on: the caller starts
+/// and stops the loop on the thread that called this, and keeps the returned
+/// connection alive for as long as any object made from its core.
+pub unsafe fn connect_thread_loop(name: &str) -> Result<ThreadLoopConnection> {
+    pw::init();
+    // SAFETY: the contract above, passed on to the caller.
+    let thread_loop = unsafe { pw::thread_loop::ThreadLoopRc::new(Some(name), None) }
+        .map_err(|e| anyhow!("Failed to create PipeWire thread loop: {e:?}"))?;
+    connect_on(thread_loop)
+}
+
+/// A context and a core connection on `event_loop`.
+fn connect_on<L: pw::loop_::IsLoopRc>(event_loop: L) -> Result<Connection<L>> {
+    let context = pw::context::ContextRc::new(&event_loop, None)
         .map_err(|e| anyhow!("Failed to create PipeWire context: {e:?}"))?;
     let core = context
         .connect_rc(None)
         .map_err(|e| anyhow!("Failed to connect to PipeWire core: {e:?}"))?;
-    Ok(MainLoopConnection {
-        mainloop,
+    Ok(Connection {
+        mainloop: event_loop,
         context,
         core,
     })
@@ -75,9 +109,9 @@ where
         if remaining.is_zero() {
             return Ok(false);
         }
-        let _ = mainloop
-            .loop_()
-            .iterate(remaining.min(Duration::from_millis(50)));
+        let _ = mainloop.loop_().iterate(pipewire::loop_::Timeout::Finite(
+            remaining.min(Duration::from_millis(50)),
+        ));
     }
     Ok(true)
 }

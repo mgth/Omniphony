@@ -31,15 +31,14 @@
 //! on Windows and macOS, or a file; the input is a pipe (a FIFO, a named pipe
 //! on Windows), a file, or, on Linux, the PipeWire sink.
 
-#[cfg(target_os = "linux")]
-mod carrier;
 mod controls;
-mod cycle_wait;
-#[cfg(target_os = "linux")]
-mod own_sink;
 mod pcm;
-mod reader;
 mod telemetry;
+
+use audio_input::cycle_wait;
+#[cfg(target_os = "linux")]
+use audio_input::own_sink;
+use audio_input::reader;
 
 use self::cycle_wait::paced_level;
 use std::cell::RefCell;

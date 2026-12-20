@@ -1056,7 +1056,7 @@ engine's own machine manages the pairings on the loopback transports:
 on `/omniphony/pair/reply [json s]` (`{ok, error?, code?, expiresSeconds?,
 fingerprint?, port?, clients?: [{name, role}], service?, listener?, instance?,
 withdrawn?}`). From any other client they are answered `{ok: false}`. Contract
-revision 15 adds `withdraw`, the `instance` argument below and the keys
+revision 16 adds `withdraw`, the `instance` argument below and the keys
 `service`, `listener`, `instance` and `withdrawn`: an older engine answers
 without them, ignores the argument, and does not know `withdraw`. `instance`
 is the engine's heartbeat epoch, in every answer: a client that asked one
@@ -1077,6 +1077,32 @@ address (`unconfigured`: `render.remote_control_port` is not set, or
 `fingerprint` is the digest of the engine's certificate with the name of its
 algorithm, `sha384:<hex>`; a client checks it with the digest it names
 (`sha384` or `sha512`) and refuses one it does not know.
+
+Contract revision 15 adds `/omniphony/relay/session [role s, name s]`, the
+first packet of a loopback stream connection that carries a remote client's
+session for a relay: an engine in standby keeps its authenticated listener
+and passes each admitted session on to the engine that holds the control
+port (`docs/remote-control.md`). From that packet on, the connection is held
+to `role` (`viewer`, `operator` or `admin`) exactly as a client of the
+authenticated listener paired with that role is: the same refusals, and no
+pairing requests. The engine answers it, before anything else on that
+connection, with `/omniphony/relay/session/ok [role s, session h,
+instance h]`: the role the connection is now held to, the engine's number
+for the session, and a number random to the engine's process. It only lowers a local connection's rights: sent
+later, or on the authenticated listener, it changes nothing and is not
+answered; a first packet that names no remote role, or no name, ends the
+connection. No credential crosses it: the relay has already admitted the
+client. An older engine does not know the address, answers nothing, and goes
+on treating the connection as the local client it is: so a relay sends nothing
+more on a connection until it has read the answer, with the role it asked for.
+When the relay's client is revoked, or paired again under its name, the relay
+opens a new loopback stream connection and sends
+`/omniphony/relay/session/revoked [session h, instance h]` as its only
+packet: the engine whose `instance` it names (another that took the port
+since ignores it) ends that session and drops what it sent and has not handled yet, as
+it does for a revoked client of its own, then closes the new connection
+without an answer. Said on a connection of its own, the revocation is not
+queued behind what the session sent.
 
 ## Address index
 
@@ -1329,7 +1355,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 
 </details>
 
-<details><summary>Session and streams (25)</summary>
+<details><summary>Session and streams (28)</summary>
 
 - `/omniphony/auth`
 - `/omniphony/auth/ok`
@@ -1351,6 +1377,9 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/playout/block`
 - `/omniphony/playout/heard`
 - `/omniphony/register`
+- `/omniphony/relay/session`
+- `/omniphony/relay/session/ok`
+- `/omniphony/relay/session/revoked`
 - `/omniphony/spatial/frame`
 - `/omniphony/sync`
 - `/omniphony/sync/ack`

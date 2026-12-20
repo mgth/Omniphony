@@ -162,7 +162,7 @@ pub(crate) struct Desk {
     next_follow: Option<Instant>,
     /// Until when the section showing the code is on screen ([`want_follow`]).
     follow_wanted_until: Option<Instant>,
-    /// The engine says its instance in every answer (contract revision 15
+    /// The engine says its instance in every answer (contract revision 16
     /// on): one that does not is another engine.
     checks_instance: bool,
     /// Something changed that whoever draws should see.
@@ -183,7 +183,7 @@ struct Current {
     key: EngineKey,
     /// A player's engine (its capabilities say `embedded`).
     embedded: bool,
-    /// Contract revision 15 on: it says its instance in every answer,
+    /// Contract revision 16 on: it says its instance in every answer,
     /// refuses a request meant for another, and takes back a code alone
     /// (`withdraw`).
     checks_instance: bool,
@@ -612,7 +612,7 @@ fn run(shared: &SharedDesk, engine: EngineKey, checks_instance: bool, ticket: Ti
             let request = Request::Revoke { name, instance };
             // Revoking cannot be taken back: asked of the instance whose list
             // the section showed, proven on the connection that carries it.
-            // An engine before revision 15 cannot say; Studio's own check
+            // An engine before revision 16 cannot say; Studio's own check
             // (the instance it heard last) is all there is.
             let answer = match instance.filter(|_| checks_instance) {
                 Some(instance) => wire::ask_of(target, instance, &request),
@@ -1097,7 +1097,7 @@ mod tests {
         )
     }
 
-    /// The state's engine is from before contract revision 15.
+    /// The state's engine is from before contract revision 16.
     fn older(state: &SharedState) {
         state.inner.lock().unwrap().app.producer_capabilities = Some(serde_json::json!({
             "contractRevision": osc_contract::PAIR_WITHDRAW_SINCE_REVISION - 1
@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(after.error, Some(Problem::CodeGone));
     }
 
-    /// An engine of revision 15 says its instance in every answer: one that
+    /// An engine of revision 16 says its instance in every answer: one that
     /// does not, an older engine that took the port, is another engine, and
     /// what it says is dropped.
     #[test]
@@ -1512,7 +1512,7 @@ mod tests {
         assert_eq!(shown.error, Some(Problem::EngineChanged));
         assert_eq!(shown.listener, Listener::Unknown);
 
-        // An engine before revision 15 never says it: its answer is its own.
+        // An engine before revision 16 never says it: its answer is its own.
         let (addr, engine) = fake_engine(vec![r#"{"ok":true,"clients":[]}"#.into()]);
         let state = connected(addr, 3);
         older(&state);
