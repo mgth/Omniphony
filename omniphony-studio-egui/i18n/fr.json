@@ -230,7 +230,7 @@
   "pairing.revokeHover": "Oublier cet appareil et mettre fin à ses connexions",
   "pairing.revokeConfirm": "Le révoquer",
   "pairing.cancel": "Annuler",
-  "pairing.notLocal": "Studio n'est connecté à aucun moteur sur cette machine. L'association se fait là : démarrez le moteur de rendu sur cette machine, ou connectez-y Studio, et cette section proposera un code.",
+  "pairing.notLocal": "Studio n'est connecté à aucun moteur sur cette machine. L'appairage se fait là : démarrez le moteur de rendu sur cette machine, ou connectez-y Studio, et cette section proposera un code.",
   "pairing.withdraw": "Retirer le code",
   "pairing.withdrawHover": "Le moteur oublie ce code : plus personne ne peut s'appairer avec",
   "pairing.doneHover": "Ne plus afficher le code. Il reste valable jusqu'à son utilisation ou son expiration.",

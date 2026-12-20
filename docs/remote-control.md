@@ -214,9 +214,8 @@ never writes that setting. The code and the link are held in Studio's memory
 while they are valid, and never logged or saved
 (`host::commands::pairing_desk`). *Copy* puts the link on the system
 clipboard, where a clipboard manager may keep it: the code in it is worthless
-once used, withdrawn or expired.
-On Windows the Start menu's *Omniphony - pair a device* opens Studio on
-that section (`--pair-device`).
+once used, withdrawn or expired. On Windows the Start menu's *Omniphony - pair
+a device* opens Studio on that section (`--pair-device`).
 
 **One account per config directory.** The identity and the client registry
 are private to the account that made them: an engine reads them only when
