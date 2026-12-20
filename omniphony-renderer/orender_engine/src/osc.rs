@@ -921,16 +921,20 @@ impl OscSender {
         });
         // What a pairing request is answered with: the desk, or why there is
         // none (the listener is not asked for, or could not be opened).
-        let pairing: Result<inbound::PairingDesk, String> = match &remote_listener {
+        let pairing: Result<inbound::PairingDesk, ListenerOff> = match &remote_listener {
             Some(Ok(listener)) => Ok(listener.desk()),
-            Some(Err(reason)) => Err(format!("the authenticated listener is off: {reason}")),
-            None => Err(
-                "the authenticated listener is off: set render.remote_control_port in \
-                 config.yaml and restart the engine (with the port set, \
-                 render.remote_control_bind must be an IPv4 address: the engine's log says \
-                 when it is not)"
+            Some(Err(reason)) => Err(ListenerOff {
+                unconfigured: false,
+                why: format!("the authenticated listener is off: {reason}"),
+            }),
+            None => Err(ListenerOff {
+                unconfigured: true,
+                why: "the authenticated listener is off: set render.remote_control_port in \
+                      config.yaml and restart the engine (with the port set, \
+                      render.remote_control_bind must be an IPv4 address: the engine's log \
+                      says when it is not)"
                     .to_string(),
-            ),
+            }),
         };
         let remote_listener = remote_listener.and_then(Result::ok);
         let stream_bound = tcp_listener.is_some();
@@ -1305,12 +1309,14 @@ impl OscSender {
                                         osc_contract::PAIR_BEGIN
                                             | osc_contract::PAIR_LIST
                                             | osc_contract::PAIR_REVOKE
+                                            | osc_contract::PAIR_WITHDRAW
                                     ) =>
                                 {
                                     let reply = pairing_reply(
                                         &msg,
                                         src.role(),
-                                        pairing.as_ref().map_err(String::as_str),
+                                        pairing.as_ref(),
+                                        instance_epoch,
                                     );
                                     let reply = OscMessage {
                                         addr: osc_contract::PAIR_REPLY.to_string(),
@@ -1982,15 +1988,55 @@ fn maybe_broadcast_head_pose(
     );
 }
 
-/// Scaffolding shared by the tests, here and in the submodules, that start a
-/// real listener or otherwise reach the process-wide port state.
+/// Why an engine has no pairing desk.
+struct ListenerOff {
+    /// The config gives the listener no address: `render.remote_control_port`
+    /// is not set, or `render.remote_control_bind` is not an IPv4 address.
+    /// Otherwise the listener was asked for and could not be opened.
+    unconfigured: bool,
+    why: String,
+}
+
 /// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke}`):
 /// from a client on this machine only, and only while the authenticated
-/// listener runs. `Err` is why it does not, told to the one who asks.
+/// listener runs. `Err` is why it does not, told to the one who asks. The
+/// answer names this engine's instance (the heartbeat's epoch): a client
+/// that asked one engine can tell an answer from the one that took the
+/// control port after it.
 fn pairing_reply(
     msg: &OscMessage,
     role: runtime_control::remote_policy::Role,
-    desk: Result<&inbound::PairingDesk, &str>,
+    desk: Result<&inbound::PairingDesk, &ListenerOff>,
+    instance_epoch: i32,
+) -> serde_json::Value {
+    // A request that names the instance it was meant for (an integer last
+    // argument) is refused by any other: a client that read one engine's
+    // list never revokes or withdraws on the engine that took the port
+    // since, however late its request arrives.
+    let meant_for = match msg.args.last() {
+        Some(rosc::OscType::Int(instance)) => Some(*instance),
+        _ => None,
+    };
+    let mut reply = match meant_for {
+        Some(meant_for)
+            if meant_for != instance_epoch
+                && role == runtime_control::remote_policy::Role::Local =>
+        {
+            serde_json::json!({
+                "ok": false,
+                "error": "another engine answers on this port now: nothing was changed",
+            })
+        }
+        _ => pairing_answer(msg, role, desk),
+    };
+    reply["instance"] = serde_json::json!(instance_epoch);
+    reply
+}
+
+fn pairing_answer(
+    msg: &OscMessage,
+    role: runtime_control::remote_policy::Role,
+    desk: Result<&inbound::PairingDesk, &ListenerOff>,
 ) -> serde_json::Value {
     use serde_json::json;
     let refuse = |error: &str| json!({ "ok": false, "error": error });
@@ -1999,7 +2045,15 @@ fn pairing_reply(
     }
     let desk = match desk {
         Ok(desk) => desk,
-        Err(why) => return refuse(why),
+        // `listener` says what a client may advise: give the listener an
+        // address in the config, or read why the engine could not open it.
+        Err(off) => {
+            return json!({
+                "ok": false,
+                "error": off.why,
+                "listener": if off.unconfigured { "unconfigured" } else { "failed" },
+            });
+        }
     };
     let text = |index: usize| match msg.args.get(index) {
         Some(rosc::OscType::String(text)) => text.trim().to_string(),
@@ -2017,10 +2071,14 @@ fn pairing_reply(
             let Some(role) = runtime_control::remote_policy::Role::parse_remote(&text(1)) else {
                 return refuse("role must be viewer, operator or admin");
             };
-            match desk.auth.begin_pairing(&text(0), role) {
-                Ok(code) => json!({
+            match desk.auth.begin_code(&text(0), role) {
+                Ok(issued) => json!({
                     "ok": true,
-                    "code": code,
+                    "code": issued.code,
+                    // Whether the name was paired when the code was made,
+                    // decided with it: the list a client read before may
+                    // be older.
+                    "replaces": issued.replaces,
                     "expiresSeconds": remote_auth::CODE_LIFETIME.as_secs(),
                     "fingerprint": desk.fingerprint,
                     "port": desk.port,
@@ -2028,6 +2086,13 @@ fn pairing_reply(
                 Err(error) => refuse(&error),
             }
         }
+        // The waiting code itself, never a paired client: what a code for a
+        // name already paired would replace stays.
+        osc_contract::PAIR_WITHDRAW => json!({
+            "ok": true,
+            "withdrawn": desk.auth.withdraw_code(&text(0), &text(1)),
+            "clients": clients(),
+        }),
         osc_contract::PAIR_REVOKE => match desk.revoke(&text(0)) {
             Ok(true) => json!({ "ok": true, "clients": clients() }),
             Ok(false) => refuse("no such client"),
@@ -2038,10 +2103,30 @@ fn pairing_reply(
             "clients": clients(),
             "fingerprint": desk.fingerprint,
             "port": desk.port,
+            // Which engine a client on this machine is pairing others with:
+            // Studio names it (#1048), since the service and a player's
+            // engine take the control port in turn.
+            "service": runs_as_service(),
         }),
     }
 }
 
+/// Whether this engine runs as the operating system's service: the Windows
+/// service, where the service manager started it. `false` anywhere else,
+/// a Linux unit included: nothing there tells the two runs apart.
+fn runs_as_service() -> bool {
+    #[cfg(windows)]
+    {
+        sys::windows::running_as_service()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Scaffolding shared by the tests, here and in the submodules, that start a
+/// real listener or otherwise reach the process-wide port state.
 #[cfg(test)]
 mod test_support {
     use super::*;
