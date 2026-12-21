@@ -113,7 +113,9 @@ pub fn negotiate(config: &SyncOutputConfig) -> Result<Negotiated> {
 }
 
 /// The devices an output can be opened on: the name to ask for, and a label
-/// to show.
+/// to show. Where there are several hosts (Windows: ASIO and WASAPI), every
+/// host's devices, each on the host an open of its name plays it on, and
+/// labelled with that host when the list spans both.
 pub fn list_output_devices() -> Vec<(String, String)> {
     imp::list_output_devices()
 }
@@ -121,9 +123,7 @@ pub fn list_output_devices() -> Vec<(String, String)> {
 /// The device an output opened for `target` (`None`: the host's default
 /// device) would play on, by name, as the open would choose it: `None` when
 /// there is none. A named device is listed on the host the open would choose
-/// for it (a client's list, [`list_output_devices`], is the default host's,
-/// which on Windows is ASIO whenever it has a device, and so misses a WASAPI
-/// endpoint the configuration names). With none named, the default
+/// for it. With none named, the default
 /// device's name, so a watcher sees the default change even when the list
 /// never empties; except on PipeWire, which moves such a stream to the
 /// default sink itself, and gives an empty name while any sink is there.
@@ -131,9 +131,11 @@ pub fn output_device_for(target: Option<&str>) -> Option<String> {
     imp::output_device_for(target)
 }
 
-/// The host those devices belong to, as a client shows it (`ASIO`,
-/// `WASAPI (fallback: …)`, `CoreAudio`); `None` where there is one host
-/// only and nothing to say, or when none can be opened.
+/// The host an output opened with no device named plays on, as a client
+/// shows it (`ASIO`, `WASAPI (fallback: …)`, `CoreAudio`); `None` where
+/// there is one host only and nothing to say, or when none can be opened. A
+/// named device can play on another host ([`list_output_devices`] says
+/// which); a running output's host is its [`Negotiated::host_label`].
 pub fn output_host_label() -> Option<&'static str> {
     imp::output_host_label()
 }
@@ -1020,10 +1022,30 @@ mod imp {
         Ok(())
     }
 
+    /// On Windows, every device an open can play, on the host the open would
+    /// choose for its name (`host_choice::pickable_devices`): the ASIO
+    /// drivers and the WASAPI endpoints, not the host an open with no device
+    /// named picks, which is ASIO whenever it has a driver.
     pub fn list_output_devices() -> Vec<(String, String)> {
         let _one_at_a_time = host_lock();
         // Names only: holding the devices would keep the first ASIO driver
         // loaded and hide every other one.
+        pickable_devices()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn pickable_devices() -> Vec<(String, String)> {
+        let asio_devices = cpal::host_from_id(cpal::HostId::Asio)
+            .map_err(|e| log::debug!("ASIO host not available: {e:?}"))
+            .ok()
+            .as_ref()
+            .and_then(device_names);
+        crate::host_choice::pickable_devices(asio_devices.as_deref(), wasapi_device_names)
+    }
+
+    /// One host elsewhere: the one every open plays on.
+    #[cfg(not(target_os = "windows"))]
+    fn pickable_devices() -> Vec<(String, String)> {
         output_host(None)
             .map_err(|e| log::debug!("listing the output devices: {e:#}"))
             .ok()
@@ -1034,6 +1056,17 @@ mod imp {
             .collect()
     }
 
+    /// The host an output opened with no device named plays on, without
+    /// [`output_host`]'s fallback warning: a listing is not an open.
+    #[cfg(target_os = "windows")]
+    pub fn output_host_label() -> Option<&'static str> {
+        let _one_at_a_time = host_lock();
+        choose_output_host(None)
+            .ok()
+            .map(|(_, choice)| choice.label())
+    }
+
+    #[cfg(not(target_os = "windows"))]
     pub fn output_host_label() -> Option<&'static str> {
         let _one_at_a_time = host_lock();
         output_host(None).ok().map(|opened| opened.label)

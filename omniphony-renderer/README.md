@@ -102,7 +102,7 @@ the smallest example for writing your own bridge ([BRIDGE_API.md](BRIDGE_API.md)
   else the config's, else the discovered ones) and report each one; it fails,
   with the reason, when none loads
 - `list-asio-devices`: list the realtime output devices on Windows builds — the
-  ASIO ones, or the WASAPI ones when output falls back to WASAPI
+  ASIO drivers and the WASAPI endpoints, each with the host it plays through
 
 Inspect the exact CLI supported by your build with:
 

@@ -199,13 +199,14 @@ Write to a file or pipe instead of a device (non-realtime):
   --output-backend file --output-file out.f32 --output-file-format raw-f32
 ```
 
-Windows / ASIO (`list-asio-devices` prints the exact device names; FlexASIO
-or ASIO4ALL work when the hardware has no ASIO driver of its own). With no ASIO
-driver at all, `--output-backend asio` falls back to WASAPI shared mode and says
-so in the log; `list-asio-devices` then names the WASAPI devices. WASAPI shared
-mode plays as many channels as the device's Windows speaker setup, and a layout
-wider than that is refused with an error rather than played with channels
-missing:
+Windows / ASIO (`list-asio-devices` prints the exact device names, the ASIO
+drivers and the WASAPI endpoints, each with its host; FlexASIO or ASIO4ALL work
+when the hardware has no ASIO driver of its own). A WASAPI endpoint named with
+`--output-device` plays in WASAPI shared mode, and with no ASIO driver at all,
+`--output-backend asio` falls back to WASAPI shared mode; both say so in the
+log. WASAPI shared mode plays as many channels as the device's Windows speaker
+setup, and a layout wider than that is refused with an error rather than played
+with channels missing:
 
 ```powershell
 .\target\release\orender.exe list-asio-devices
