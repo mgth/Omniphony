@@ -447,8 +447,9 @@ explicit setting:
   `AfterPush`, strict handling of an unsupported burst type, `log_level`,
   `input_codec` and `presentation`.
 - Three thin plugin crates (`harletty-{dolby,dts,iamf}-bridge`, in
-  `plugin-dolby/`, `plugin-dts/`, `plugin-iamf/`), each a cdylib exporting a root module with its family's `probe`,
-  `input_codecs` and `source_families`:
+  `plugin-dolby/`, `plugin-dts/`, `plugin-iamf/`), each a cdylib exporting a
+  root module with its family's `probe`, `input_codecs` and
+  `source_families`:
 
   | Library | Family crate | Raw probe | IEC burst types |
   |---|---|---|---|
@@ -461,8 +462,8 @@ explicit setting:
   (harletty/harletty-bridge#137), and stayed an rlib for the bench, the fuzz
   target and the tests until those moved to the plugins: `bridge_bench` per
   plugin and the `push_packet` fuzz target in `bridge-testkit`
-  (harletty/harletty-bridge#201), its integration tests into each family's
-  plugin crate (harletty/harletty-bridge#202). Its crate and its CI
+  (harletty/harletty-bridge#201), its tests into the plugin crates and
+  `bridge-common` (harletty/harletty-bridge#202). Its crate and its CI
   feature-matrix steps were then removed (harletty/harletty-bridge#203).
 - `release.yml` packages the three libraries in each platform archive. The
   IAMF library links libopus, which the Linux build takes from the system;
@@ -587,7 +588,7 @@ Built one step per pull request, each merged before the next built on it.
 | 7 | harletty-bridge | Release, build scripts, CI matrix, isolation check per plugin; the combined cdylib leaves the release. | harletty/harletty-bridge#137 |
 | 8 | Omniphony | Studio bridge list. | #788 |
 | 9 | Omniphony | Packaging, installers, install pages. | #789 |
-| 10 | harletty-bridge | The combined crate removed: bench and fuzz on the plugins, its tests in each plugin, then the crate and its CI steps. | harletty/harletty-bridge#201, #202, #203 |
+| 10 | harletty-bridge | The combined crate removed: bench and fuzz on the plugins, its tests in the plugins and `bridge-common`, then the crate and its CI steps. | harletty/harletty-bridge#201, #202, #203 |
 
 What remains of the transition is the rule for a configured path naming the
 combined library (Loading), which stays until such paths are rewritten on

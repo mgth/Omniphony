@@ -347,7 +347,8 @@ The installer writes **no `config.yaml`**.
   warns when they are not the bridges it installed; it does not edit it. A
   path naming the combined library of `bridge_api` 0.5 is not worth a
   warning when the family libraries sit in its folder: the engine loads them
-  in its place for one release, and the next Save writes them.
+  in its place until a release retires that rule (`docs/multi-bridge.md`,
+  "Loading"), and the next Save writes them.
 
 **MSVC runtime.** `orender.exe`, `orender.dll`, the Studio executable and the
 bridge are built with the MSVC toolchain and link its C runtime dynamically.
