@@ -73,8 +73,11 @@ kept decoding with the old bridge.
   `harletty_*_bridge` files found in the same folder, whether the old file
   is still there or not, in the old library's place in the load order, and
   logs the substitution. If that folder holds none, the host searches the
-  auto-discovery folders once, with a warning. The resolved list is recorded
-  as unsaved state, so the next Save writes it in place of the old path.
+  auto-discovery folders once, with a warning. For a path from the config,
+  the CLI or mpv, the resolved list is recorded as unsaved state, so the
+  next Save writes it in place of the old path. `ORENDER_BRIDGE_FILE` is
+  part of auto-discovery: it gets the same substitution, but nothing it
+  resolves is ever recorded or saved.
   When the combined library is all that was asked for and no family library
   is beside it, that is plain auto-discovery: the discovered bridges are
   never recorded, the old path is dropped as unsaved state, and the next
@@ -455,7 +458,7 @@ explicit setting:
   |---|---|---|---|
   | `harletty_dolby_bridge` | `bridge-family-dolby` | TrueHD major sync, E-AC-3/AC-3 sync | 0x01, 0x15, 0x16 |
   | `harletty_dts_bridge` | `bridge-family-dts` | DTS core / substream sync | 0x0B–0x0D, 0x11 |
-  | `harletty_iamf_bridge` | `bridge-family-iamf` | IAMF sequence header | none |
+  | `harletty_iamf_bridge` | `bridge-family-iamf` | IAMF sequence header | 0x1D, Omniphony's private IAMF carrier, not an IEC-assigned type (`docs/iamf-transport-plan.md`) |
 
 - The combined router is gone. It stopped being a cdylib with the family
   plugins (harletty/harletty-bridge#136), left the release
@@ -468,8 +471,10 @@ explicit setting:
 - `release.yml` packages the three libraries in each platform archive. The
   IAMF library links libopus, which the Linux build takes from the system;
   Windows and macOS build it from source and link it statically.
-- `check-crate-isolation.sh` checks each plugin's crate graph holds only its
-  own family's decoders.
+- `check-crate-isolation.sh` checks each plugin's normal dependencies hold
+  only its own family's decoders, so a shipped plugin library carries no
+  other family's. Tests may cross families through dev-dependencies, as
+  `plugin-iamf`'s `family_probes` test runs all three families' probes.
 
 ### Compatibility
 
@@ -479,9 +484,12 @@ explicit setting:
   the combined library (see Loading); a Save keeps one bridge as
   `bridge_path` and writes several as `bridge_paths`, which an older build
   keeps through its own saves.
-- Packaging and install: the AUR `harletty-bridge` package and the
-  installers install the three libraries and remove the old
-  `libharletty_bridge`; the install pages (`docs/install/`) list the three.
+- Packaging and install: the AUR `harletty-bridge` package installs the
+  three libraries and removes the old `libharletty_bridge` on upgrade. The
+  Linux and Windows installers install no bridge (`docs/installer.md`,
+  decision C): they check the bridges installed apart (`orender
+  check-bridges`), and the install pages (`docs/install/`) say how to put
+  the three in place and delete the old library by hand.
 - mpv hands its `ad-orender-bridge-path` string (or none) to liborender,
   which splits an explicit path as a path list, like
   `ORENDER_BRIDGE_FILE`.
@@ -553,22 +561,33 @@ What the tests hold, by area:
   folders; a refused bridge is reported and skipped.
 - Config: `bridge_path` read as a list; one bridge written as `bridge_path`,
   several as `bridge_paths`; `bridge_paths` wins when both are present.
-- harletty: each plugin's tests run against its own crate alone; the IAMF
-  plugin's crate graph holds no other decoder.
+- harletty: each shipped plugin's normal dependencies hold no other
+  family's decoder (`check-crate-isolation.sh`); dev-dependencies may cross families for tests such as
+  `plugin-iamf`'s `family_probes`.
 
 ### Verification
 
 How the split was verified when it landed, and how a change to it is:
 
-- **Bit-exactness**: the baseline corpus of the step-1 split (one or more
-  streams per family, raw and IEC 61937), located through
-  `HARLETTY_BASELINE_CORPUS` (a manifest of stream files and expected
-  hashes; not part of the repository), decoded through the host with the
-  three family bridges, against the combined bridge they replaced. Fragmented
-  replays of the same streams (fixed small reads) must give the same hashes.
-  Any difference is a bug.
-- **Hot path**: `bridge_bench` per family through `BridgeSet`; no regression
-  beyond the kit's noise floor.
+- **Bit-exactness**: harletty-bridge's `tools/host-baseline` decodes the
+  baseline corpus of the step-1 split (one or more streams per family, raw
+  and IEC 61937) through the host's own loader and `BridgeSet`. The corpus
+  is a manifest named by `HARLETTY_BASELINE_CORPUS`, one
+  `<family> <transport> <path>` line per stream, not part of the
+  repository. The tool prints hashes per stream, and `compare.py` checks
+  two runs against each other: the family plugins against the combined
+  bridge they replaced, and small reads (`--read N`, raw streams only)
+  against the default 64 KiB ones.
+  `pcm_hash`, `frame_hash` and `description_hash` must match whatever the
+  read size; `host_hash` depends on how the pushes are cut and is compared
+  only between runs cut alike (`--per-push`). Any difference is a bug.
+- **Hot path**: `bridge_bench_dolby`, `bridge_bench_dts` and
+  `bridge_bench_iamf` (examples in each plugin, through `bridge-testkit`)
+  time each plugin's decoding on its own, not the routing; no regression
+  beyond the kit's noise floor. `host-baseline`'s `decode_ms` is the wall
+  time of every push, decoding included; the routing's cost is the
+  difference between a run with the three plugins and one with a single
+  library, which is never probed.
 - **Listening**: mpv on one stream per family, and the live S/PDIF input
   switching codec mid-stream.
 
