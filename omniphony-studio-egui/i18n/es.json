@@ -220,6 +220,7 @@
   "pairing.howToUse": "En el otro dispositivo, pegue el enlace en el campo Enlace de emparejamiento de Studio (Ajustes avanzados, Configuración OSC) y pulse Emparejar. El campo aparece mientras ese Studio no esté emparejado con el motor al que apunta: ponga primero su Host en esta máquina y pulse Conectar o, para emparejarlo de nuevo, pulse allí Olvidar emparejamiento. Quien tenga el enlace antes de que se use puede emparejarse con él: envíelo solo a ese dispositivo.",
   "pairing.qrNote": "O escanee este código con el otro dispositivo: lleva el mismo enlace.",
   "pairing.qrHover": "El enlace de emparejamiento como código QR",
+  "pairing.qrTooSmall": "Demasiado pequeño para mostrar el código QR con este zoom: amplíe la vista o use el enlace.",
   "pairing.done": "Ocultar el código",
   "pairing.devices": "Dispositivos emparejados",
   "help.pairing.devices": "Los dispositivos que este motor admite, y sus roles. Revocar uno termina sus conexiones e invalida su token; también se retira un código que aún espera para ese nombre.",
