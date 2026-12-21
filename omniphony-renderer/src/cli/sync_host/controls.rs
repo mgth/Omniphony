@@ -104,12 +104,14 @@ fn output_devices() -> Vec<OutputDeviceOption> {
         .collect()
 }
 
-/// The names an output can be asked for, as [`output_devices`] lists them.
-pub fn output_device_names() -> Vec<String> {
-    output_devices()
-        .into_iter()
-        .map(|device| device.value)
-        .collect()
+/// The device an output opened for `target` would play on, by name, on the
+/// host the open would choose for it; with none named, the default device.
+/// (A unit test never asks the machine's audio system: nothing is there.)
+pub fn output_device_for(target: Option<&str>) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    audio_output::sync_output::output_device_for(target)
 }
 
 impl Controls {

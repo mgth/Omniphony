@@ -37,6 +37,7 @@ fn resolve(argv: &[&str]) -> (ParsedCli, ResolvedRun) {
 fn played(run: &ResolvedRun) -> ([f32; 5], f32) {
     let radius = start_layout(run.args.speaker_layout.as_deref(), Some(&run.render_cfg))
         .expect("a start plays")
+        .0
         .radius_m;
     (ratios(&run.render_cfg), radius)
 }
@@ -141,6 +142,7 @@ impl Files {
         let host_at_start = (source == "host at start").then_some(self.host.as_path());
         let embedded_radius = start_layout(host_at_start, Some(&saved))
             .expect("an embedded start plays")
+            .0
             .radius_m;
         Ok(Restarts {
             run: played(&run),

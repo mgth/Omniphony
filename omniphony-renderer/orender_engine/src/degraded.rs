@@ -173,13 +173,12 @@ impl NoBridgeRuntime {
     /// its own controls to [`control`](Self::control) first.
     pub fn build(setup: NoBridgeSetup) -> Result<Self> {
         let render_cfg = setup.render_cfg();
-        let layout = crate::start_layout::fit_to_room(
-            resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?,
-            render_cfg,
-        );
+        let mut resolved = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
+        // At the room's scale, a stand-in included.
+        resolved.layout = crate::start_layout::fit_to_room(resolved.layout, render_cfg);
         let renderer = build_spatial_renderer(
             &setup.renderer_params,
-            layout,
+            resolved.layout,
             setup.sample_rate,
             NO_BRIDGE_VBAP_DEFAULTS,
             NO_BRIDGE_PREFERRED_MODE,
@@ -207,6 +206,13 @@ impl NoBridgeRuntime {
             control.set_host_abi(major, minor);
         }
         control.set_bridge_error(Some(summarize_bridge_error(&setup.bridge_error)));
+        // What a real start refuses is noted: the layout shown in its place
+        // is a stand-in, never saved nor handed over as the section's.
+        if let Some(reason) = resolved.host_unavailable {
+            control.set_host_layout_unavailable(reason);
+        }
+        control.set_layout_substitute(resolved.substitute);
+        control.record_stand_in_room(render_cfg.is_some_and(|r| r.room_scale().is_some()));
 
         Ok(Self {
             osc: None,
@@ -261,48 +267,105 @@ impl NoBridgeRuntime {
     }
 }
 
+/// The layout the no-bridge runtime starts on ([`resolve_layout`]), and what
+/// it stands in for.
+struct ResolvedLayout {
+    layout: SpeakerLayout,
+    /// Set when the layout shown is not the section's: the explicit file did
+    /// not load and the section embeds no layout, so 7.1.4 stands in.
+    substitute: Option<renderer::live_params::SubstituteLayout>,
+    /// Why the host's own explicit file (not the section's `speaker_layout`
+    /// link, which the command line passes the same way) did not load.
+    host_unavailable: Option<String>,
+}
+
 /// The layout the real engine would start on: the host's explicit file, else
-/// the section's ([`section_start_layout`]). A file that does not load is logged and
-/// skipped rather than fatal: this runtime exists to report the bridge error,
+/// the section's. A file that does not load is logged and skipped rather than
+/// fatal: this runtime exists to report the bridge error,
 /// and the host's normal start reports the layout error once a bridge loads.
+/// The 7.1.4 shown for a file that did not load over a section that embeds
+/// no layout stands in for it (`SubstituteLayout`); a section's own layout
+/// playing instead is that section's, saved as ever. Without an explicit
+/// file, the section's layout is read as an embedded start reads it
+/// ([`section_start_layout`]).
 fn resolve_layout(
     explicit: Option<&Path>,
     render_cfg: Option<&RenderConfig>,
-) -> Result<SpeakerLayout> {
+) -> Result<ResolvedLayout> {
+    let mut failure = None;
     if let Some(path) = explicit {
         match SpeakerLayout::from_file(path) {
-            Ok(layout) => return Ok(layout),
-            Err(e) => log::warn!(
-                "speaker layout '{}' did not load ({e:#}); the no-bridge runtime uses the configured layout",
-                path.display()
-            ),
+            Ok(layout) => {
+                return Ok(ResolvedLayout {
+                    layout,
+                    substitute: None,
+                    host_unavailable: None,
+                });
+            }
+            Err(e) => {
+                log::warn!(
+                    "speaker layout '{}' did not load ({e:#}); the no-bridge runtime uses the configured layout",
+                    path.display()
+                );
+                failure = Some(format!(
+                    "speaker layout '{}' did not load: {e:#}",
+                    path.display()
+                ));
+            }
         }
     }
-    section_start_layout(render_cfg)
+    let link = render_cfg.and_then(|c| c.speaker_layout.clone());
+    let host_unavailable = failure
+        .clone()
+        .filter(|_| explicit.map(Path::to_path_buf) != link);
+    let (layout, substitute) = section_start_layout(render_cfg)?;
+    // A section with no layout at all shows 7.1.4 in place of the host's
+    // file; one that has a layout plays it, or stands in for its link.
+    let bare = render_cfg.is_none_or(|c| c.current_layout.is_none() && c.speaker_layout.is_none());
+    let substitute = substitute.or_else(|| {
+        failure
+            .filter(|_| bare)
+            .map(|reason| renderer::live_params::SubstituteLayout { link: None, reason })
+    });
+    Ok(ResolvedLayout {
+        layout,
+        substitute,
+        host_unavailable,
+    })
 }
 
 /// The layout a section configures, for a host start without a layout file
 /// of its own (the embedded host, mpv, passes none): its embedded layout,
 /// else its `speaker_layout` link, else 7.1.4, as a profile switch reads a
-/// section. A clean handoff restores a profile from the file's own section,
-/// which holds the link rather than the layout embedded, so the link must be
-/// read here as anywhere else. A link that does not load is not fatal (the
-/// embedded host comes up rather than not at all): it is logged, and 7.1.4
-/// plays.
-pub(crate) fn section_start_layout(render_cfg: Option<&RenderConfig>) -> Result<SpeakerLayout> {
+/// section. A link that does not load is not fatal — the embedded host
+/// comes up rather than not at all — and the 7.1.4 shown then stands in for
+/// it (`SubstituteLayout`), so no Save writes it over the link.
+pub(crate) fn section_start_layout(
+    render_cfg: Option<&RenderConfig>,
+) -> Result<(
+    SpeakerLayout,
+    Option<renderer::live_params::SubstituteLayout>,
+)> {
     if let Some(layout) = render_cfg.and_then(|c| c.current_layout.clone()) {
-        return Ok(layout);
+        return Ok((layout, None));
     }
-    if let Some(link) = render_cfg.and_then(|c| c.speaker_layout.as_ref()) {
-        match SpeakerLayout::from_file(link) {
-            Ok(layout) => return Ok(layout),
-            Err(e) => log::warn!(
-                "speaker layout '{}' did not load ({e:#}); 7.1.4 plays in its place",
-                link.display()
-            ),
+    if let Some(link) = render_cfg.and_then(|c| c.speaker_layout.clone()) {
+        match SpeakerLayout::from_file(&link) {
+            Ok(layout) => return Ok((layout, None)),
+            Err(e) => {
+                let reason = format!("speaker layout '{}' did not load: {e:#}", link.display());
+                log::warn!("{reason}; 7.1.4 stands in for it, and is not saved in its place");
+                return Ok((
+                    SpeakerLayout::preset("7.1.4")?,
+                    Some(renderer::live_params::SubstituteLayout {
+                        link: Some(link),
+                        reason,
+                    }),
+                ));
+            }
         }
     }
-    SpeakerLayout::preset("7.1.4")
+    Ok((SpeakerLayout::preset("7.1.4")?, None))
 }
 
 /// Upper bound of the bridge error text carried in the live state. abi_stable
@@ -721,7 +784,8 @@ mod handoff_tests {
     /// which links its layout rather than embedding it: the runtime plays the
     /// linked layout, as a profile switch and the command line do, not the
     /// 7.1.4 preset (which a Save would then write over the link). A link
-    /// that does not load still lets the runtime come up, on 7.1.4.
+    /// that does not load still lets the runtime come up, on 7.1.4, marked
+    /// as its stand-in.
     #[test]
     fn a_clean_handoff_of_a_linked_profile_plays_its_layout() {
         let (dir, path) = file_at_minus_3("linked");
@@ -753,7 +817,16 @@ mod handoff_tests {
             let (config, restored) = Config::load_or_default_with_live(&path);
             assert!(!restored, "a clean handoff restores a saved state");
             assert_eq!(config.active_profile_name(), "a");
-            let (renderer, _) = embedded(&path, config, restored).into_parts();
+            let runtime = embedded(&path, config, restored);
+            // A link that loads plays as the section's; one that does not
+            // leaves 7.1.4 as its stand-in, never saved over the link.
+            let substitute = runtime.control().layout_substitute();
+            if link == linked {
+                assert!(substitute.is_none(), "{substitute:?}");
+            } else {
+                assert_eq!(substitute.and_then(|s| s.link), Some(link.clone()));
+            }
+            let (renderer, _) = runtime.into_parts();
             assert_eq!(renderer.num_speakers(), speakers, "{}", link.display());
             renderer::config::clear_live_overlay_cache(&path);
         }

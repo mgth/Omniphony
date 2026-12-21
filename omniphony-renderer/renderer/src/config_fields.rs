@@ -559,12 +559,8 @@ pub mod room {
     /// Each value is brought within [`MIN_RATIO`, `MAX_RATIO`] first, one
     /// that is no number falling back to its default, as the live state
     /// always holds them: either form then reads back.
-    pub fn store(cfg: &mut RenderConfig, [w, l, h]: [f32; 3], rear: f32, lower: f32) {
-        let bounded = |value: f32, default: f32| {
-            if value.is_finite() { value } else { default }.clamp(MIN_RATIO, MAX_RATIO)
-        };
-        let [w, l, h] = [bounded(w, 1.0), bounded(l, 2.0), bounded(h, 1.0)];
-        let [rear, lower] = [bounded(rear, l), bounded(lower, DEFAULT_LOWER)];
+    pub fn store(cfg: &mut RenderConfig, room: [f32; 3], rear: f32, lower: f32) {
+        let ([w, l, h], [rear, lower]) = bounded(room, rear, lower);
         let radius = radius(cfg);
         if reloads_in_metres(radius, w, [l, h, rear, lower]) {
             cfg.room_width_m = Some(metres(w * 2.0, radius));
@@ -588,6 +584,34 @@ pub mod room {
             cfg.room_rear_m = None;
             cfg.room_lower_m = None;
         }
+    }
+
+    /// [`store`] for a section that stores no room scale and is to keep none:
+    /// the room in its ratio keys alone, without metres or `room_scale_m`,
+    /// so that each layout the section plays on keeps its own radius. For a
+    /// save made while the layout in use only stands in for the section's
+    /// (`SubstituteLayout`), whose radius is not the section's to keep.
+    pub fn store_unscaled(cfg: &mut RenderConfig, room: [f32; 3], rear: f32, lower: f32) {
+        let ([w, l, h], [rear, lower]) = bounded(room, rear, lower);
+        cfg.room_ratio = Some(format!("{w},{l},{h}"));
+        cfg.room_ratio_rear = Some(rear);
+        cfg.room_ratio_lower = Some(lower);
+        cfg.room_scale_m = None;
+        cfg.room_width_m = None;
+        cfg.room_front_m = None;
+        cfg.room_height_m = None;
+        cfg.room_rear_m = None;
+        cfg.room_lower_m = None;
+    }
+
+    /// Each value of a room within [`MIN_RATIO`, `MAX_RATIO`], one that is no
+    /// number falling back to its default, as the live state holds them.
+    fn bounded([w, l, h]: [f32; 3], rear: f32, lower: f32) -> ([f32; 3], [f32; 2]) {
+        let bounded = |value: f32, default: f32| {
+            if value.is_finite() { value } else { default }.clamp(MIN_RATIO, MAX_RATIO)
+        };
+        let [w, l, h] = [bounded(w, 1.0), bounded(l, 2.0), bounded(h, 1.0)];
+        ([w, l, h], [bounded(rear, l), bounded(lower, DEFAULT_LOWER)])
     }
 
     /// Whether a room stored in metres at `radius` loads back as it is: the

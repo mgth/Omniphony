@@ -538,6 +538,22 @@ icon!(
         stroke(Path("M15 12H3")),
     ]
 );
+// Pair a device: lucide `smartphone`.
+icon!(
+    SECTION_PAIRING,
+    24.0,
+    1.8,
+    [
+        stroke(R {
+            x: 5.0,
+            y: 2.0,
+            w: 14.0,
+            h: 20.0,
+            rx: 2.0
+        }),
+        stroke(Path("M12 18h.01")),
+    ]
+);
 // OSC / connection: lucide `network`.
 icon!(
     SECTION_CONNECTION,
@@ -1158,6 +1174,7 @@ mod tests {
             &SECTION_AUDIO_OUTPUT,
             &SECTION_AUDIO_INPUT,
             &SECTION_CONNECTION,
+            &SECTION_PAIRING,
         ] {
             for flat in geometry(icon) {
                 assert!(!flat.is_empty());
