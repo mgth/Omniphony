@@ -1262,17 +1262,23 @@ pub fn speaker_live_from_layout(
     let mut speakers = std::collections::HashMap::new();
     for (idx, spk) in layout.speakers.iter().enumerate() {
         if spk.delay_ms != 0.0 || spk.gain_db != 0.0 {
-            speakers.insert(
-                idx,
-                SpeakerLiveParams {
-                    delay_ms: spk.delay_ms.max(0.0),
-                    gain: speaker_gain_linear(spk.gain_db),
-                    ..Default::default()
-                },
-            );
+            speakers.insert(idx, speaker_live_seed(spk));
         }
     }
     speakers
+}
+
+/// The live params a layout's speaker seeds: its delay and output gain,
+/// unmuted. What the snapshot shows for a speaker without a live entry of
+/// its own, and what a Save writes for it; a live entry made for it starts
+/// from these, so that setting one of its params neither resets the others
+/// nor is compared with defaults the snapshot never showed.
+pub fn speaker_live_seed(speaker: &crate::speaker_layout::Speaker) -> SpeakerLiveParams {
+    SpeakerLiveParams {
+        delay_ms: speaker.delay_ms.max(0.0),
+        gain: speaker_gain_linear(speaker.gain_db),
+        ..Default::default()
+    }
 }
 
 /// Quietest output gain a layout stores, in dB: a speaker turned fully down
@@ -2067,6 +2073,65 @@ pub struct BridgeStatus {
     pub error: Option<String>,
 }
 
+/// The room a stand-in layout took the stage with: whether its section
+/// stores a room scale, and the room as it then played (its ratios and the
+/// stand-in's radius). The stand-in's radius is not the section's: over a
+/// section that stores no scale, a save writes the room back as the section
+/// stored it, in ratios alone, so the configured layout plays at its own
+/// radius once it loads; unless the user changed the room in metres
+/// meanwhile, a size that is theirs, written in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StandInRoom {
+    /// The section stores a room scale, which the stand-in was fitted to:
+    /// its room is written in metres, as for any layout.
+    pub scaled: bool,
+    pub ratios: [f32; 3],
+    pub rear: f32,
+    pub lower: f32,
+    pub radius_m: f32,
+}
+
+impl StandInRoom {
+    /// Whether a room (ratios at a radius) is this one in metres: width,
+    /// front, height, rear and lower each within a relative 1e-4. The
+    /// Studio's room form re-bases the ratios on the width and sends the
+    /// radius with them, which leaves the metres as they were.
+    pub fn same_metres(&self, ratios: [f32; 3], rear: f32, lower: f32, radius_m: f32) -> bool {
+        let metres = |[w, l, h]: [f32; 3], rear: f32, lower: f32, r: f32| {
+            [2.0 * w * r, l * r, h * r, rear * r, lower * r]
+        };
+        let shown = metres(self.ratios, self.rear, self.lower, self.radius_m);
+        let now = metres(ratios, rear, lower, radius_m);
+        shown
+            .iter()
+            .zip(now)
+            .all(|(a, b)| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1e-3))
+    }
+}
+
+/// The speaker layout a section is configured with, kept while the engine
+/// runs on another one because that one did not load: a runtime that only
+/// exists to report an error (`orender_engine::degraded`) comes up on the
+/// next layout it finds, down to 7.1.4, rather than not at all.
+///
+/// It is a stand-in only where no layout of the section's own plays: the
+/// 7.1.4 shown for a layout file that did not load over a section that
+/// embeds none (a section that embeds a layout plays that one).
+///
+/// While [`RendererControl::layout_substitute`] holds one, the layout in
+/// use is not configuration: whatever writes the live state (a Save, a
+/// profile created from it, the handoff to the next instance) writes `link`
+/// and no embedded layout in its place, so the configured layout is still
+/// the one the next start loads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubstituteLayout {
+    /// The running section's `speaker_layout`, as the runtime found it: the
+    /// file that did not load, or none (the host's own file did not).
+    pub link: Option<std::path::PathBuf>,
+    /// What did not load, and why, for the log.
+    pub reason: String,
+}
+
 pub struct RendererControl {
     /// Transient measurement lease and prepared signals; never persisted.
     pub measurement: crate::measurement::MeasurementControl,
@@ -2313,6 +2378,14 @@ pub struct RendererControl {
     /// `None` until a host sets it: a control nobody seeded runs no profile
     /// of its own ([`RendererControl::running_profile`]).
     profiles_info: Mutex<Option<ProfilesInfo>>,
+    /// Why the layout this host was given explicitly did not load, when a
+    /// runtime came up without it ([`Self::set_host_layout_unavailable`]).
+    host_layout_unavailable: Mutex<Option<String>>,
+    /// Set while the layout in use stands in for the configured one, which
+    /// did not load ([`SubstituteLayout`]).
+    layout_substitute: Mutex<Option<SubstituteLayout>>,
+    /// The room a stand-in took the stage with ([`Self::record_stand_in_room`]).
+    stand_in_room: Mutex<Option<StandInRoom>>,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2457,6 +2530,9 @@ impl RendererControl {
                     .to_string(),
             ),
             profiles_info: Mutex::new(None),
+            host_layout_unavailable: Mutex::new(None),
+            layout_substitute: Mutex::new(None),
+            stand_in_room: Mutex::new(None),
             grid: Default::default(),
         })
     }
@@ -2793,6 +2869,70 @@ impl RendererControl {
     pub fn set_diag_rate_hz(&self, hz: f32) {
         self.diag_rate_hz_bits
             .store(hz.clamp(1.0, 1000.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Record that the layout this host was given explicitly did not load
+    /// and that the runtime came up without it (only one that exists to
+    /// report an error does: a real start fails), with the reason. For as
+    /// long as the runtime lives, a profile that has no layout of its own
+    /// plays on a stand-in for that layout, not on a layout to save.
+    pub fn set_host_layout_unavailable(&self, reason: String) {
+        *self.host_layout_unavailable.lock() = Some(reason);
+    }
+
+    /// Why the host's explicit layout is not there, if it did not load.
+    pub fn host_layout_unavailable(&self) -> Option<String> {
+        self.host_layout_unavailable.lock().clone()
+    }
+
+    /// Mark the layout in use as a stand-in for the configured one, which
+    /// did not load, or (`None`) as the configured one again: a layout that
+    /// loaded (a reload, a profile switch).
+    pub fn set_layout_substitute(&self, substitute: Option<SubstituteLayout>) {
+        *self.layout_substitute.lock() = substitute;
+        *self.stand_in_room.lock() = None;
+    }
+
+    /// Record the room the layout in use took the stage with, once the
+    /// section it plays for is in place (its live room seeded, the layout
+    /// fitted): `scaled` says whether that section stores a room scale.
+    /// Nothing when the layout in use is the section's own.
+    pub fn record_stand_in_room(&self, scaled: bool) {
+        let standing_in = self.layout_substitute.lock().is_some();
+        let room = standing_in.then(|| {
+            let radius_m = self.editable_layout.lock().radius_m;
+            let live = self.live.read();
+            StandInRoom {
+                scaled,
+                ratios: live.room_ratio,
+                rear: live.room_ratio_rear,
+                lower: live.room_ratio_lower,
+                radius_m,
+            }
+        });
+        *self.stand_in_room.lock() = room;
+    }
+
+    /// The room the layout in use took the stage with, while it stands in
+    /// for the configured one ([`Self::record_stand_in_room`]).
+    pub fn stand_in_room(&self) -> Option<StandInRoom> {
+        let room = *self.stand_in_room.lock();
+        room.filter(|_| self.layout_substitute.lock().is_some())
+    }
+
+    /// The configured layout the one in use stands in for, if it is a
+    /// stand-in ([`SubstituteLayout`]).
+    pub fn layout_substitute(&self) -> Option<SubstituteLayout> {
+        self.layout_substitute.lock().clone()
+    }
+
+    /// The user made the layout in use their own (an edit of its speakers,
+    /// their trims or filters, another layout put in its place): it is no
+    /// stand-in any more, and is saved like any layout.
+    pub fn adopt_layout_in_use(&self) {
+        if self.layout_substitute.lock().take().is_some() {
+            log::info!("the stand-in speaker layout was edited: it is saved from here on");
+        }
     }
 
     /// Record this host's fallback cadences, once, at boot.
@@ -3874,5 +4014,39 @@ mod gain_ceiling_tests {
         assert!(speaker_gain_linear(60.0) <= MAX_LINEAR_GAIN);
         assert!(speaker_gain_linear(MAX_GAIN_DB) <= MAX_LINEAR_GAIN);
         assert!((speaker_gain_linear(6.0) - 1.995).abs() < 1e-2);
+    }
+}
+
+#[cfg(test)]
+mod stand_in_room_tests {
+    use super::StandInRoom;
+
+    /// The Studio's room form re-bases the ratios on the width and sends
+    /// the radius with them: the same room in metres. A depth, a height, a
+    /// rear or lower extent, or a radius changed alone is another.
+    #[test]
+    fn a_room_is_compared_in_metres() {
+        let room = StandInRoom {
+            scaled: false,
+            ratios: [2.0, 3.0, 1.0],
+            rear: 1.5,
+            lower: 0.5,
+            radius_m: 1.0,
+        };
+        assert!(room.same_metres([2.0, 3.0, 1.0], 1.5, 0.5, 1.0));
+        assert!(
+            room.same_metres([1.0, 1.5, 0.5], 0.75, 0.25, 2.0),
+            "re-based"
+        );
+        for (what, ratios, rear, lower, radius) in [
+            ("front", [2.0, 4.0, 1.0], 1.5, 0.5, 1.0),
+            ("height", [2.0, 3.0, 1.2], 1.5, 0.5, 1.0),
+            ("rear", [2.0, 3.0, 1.0], 2.0, 0.5, 1.0),
+            ("lower", [2.0, 3.0, 1.0], 1.5, 0.6, 1.0),
+            ("radius", [2.0, 3.0, 1.0], 1.5, 0.5, 1.5),
+            ("width", [1.0, 1.5, 0.5], 0.75, 0.25, 1.0),
+        ] {
+            assert!(!room.same_metres(ratios, rear, lower, radius), "{what}");
+        }
     }
 }

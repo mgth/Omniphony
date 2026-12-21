@@ -1632,14 +1632,38 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     // Each index makes an entry: one past the layout (a stale slider after
     // the layout shrank) is refused, and neither its gain nor its sequence
     // number is stored.
-    let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+    let (speakers, seed) = control.with_editable_layout(|layout| {
+        (
+            layout.speakers.len(),
+            layout
+                .speakers
+                .get(idx)
+                .map(renderer::live_params::speaker_live_seed),
+        )
+    });
     if idx >= speakers.min(MAX_SPEAKER_INDEX) {
         return ControlOutcome::invalid(format!(
             "speaker index {idx} out of range ({speakers} speakers)"
         ));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
-    control.live.write().speakers.entry(idx).or_default().gain = value;
+    let trimmed = {
+        // Compared with the gain the snapshot shows for the speaker and a
+        // Save writes: its live one, else its layout's (a speaker without a
+        // live entry of its own).
+        let mut live = control.live.write();
+        let params = live
+            .speakers
+            .entry(idx)
+            .or_insert_with(|| seed.unwrap_or_default());
+        let trimmed = params.gain != value;
+        params.gain = value;
+        trimmed
+    };
+    // A trim of a speaker of a stand-in layout makes it the user's own.
+    if trimmed {
+        control.adopt_layout_in_use();
+    }
     control.mark_speaker_params_dirty();
     notify_changed(control, host, socket, clients, Notify::CoalescedSnapshot);
     if let Ok(bytes) = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {

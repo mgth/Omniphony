@@ -714,8 +714,11 @@ impl Engine {
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
 
         // The host's own file, else the section's layout as a profile switch
-        // reads it (`section_start_layout`), at the room's scale.
-        let layout = crate::start_layout::start_layout(speaker_layout_path, render_cfg.as_ref())?;
+        // reads it (`section_start_layout`), at the room's scale; a link
+        // that does not load leaves a stand-in, never saved in its place
+        // (mgth/Omniphony#965).
+        let (layout, layout_substitute) =
+            crate::start_layout::start_layout(speaker_layout_path, render_cfg.as_ref())?;
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI
@@ -788,6 +791,7 @@ impl Engine {
         // Seed monitoring cadences from config (renderer is the source of
         // truth); embedded default is 10 Hz.
         let control = renderer.renderer_control();
+        control.set_layout_substitute(layout_substitute);
         // Propagate config_path + bridge_path so that the OSC SaveConfig
         // command can persist the live state (CLI bootstrap does this in
         // cli/decode/bootstrap.rs; any embedder of this engine — FFI,
@@ -863,6 +867,12 @@ impl Engine {
         // profile switch replays, so the embedded host cannot drift from
         // either (FFI/CLI parity by construction; see docs/config-profiles.md).
         crate::renderer_build::seed_runtime_state_from_render_config(&control, render_cfg.as_ref());
+        // The section's room is in place, the layout fitted to it.
+        control.record_stand_in_room(
+            render_cfg
+                .as_ref()
+                .is_some_and(|render| render.room_scale().is_some()),
+        );
 
         // Publish the bridge's supported DRC modes (so studio shows the DRC
         // control). The decode-side mode itself is pushed to the bridge lazily
