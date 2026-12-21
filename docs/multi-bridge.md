@@ -90,9 +90,12 @@ kept decoding with the old bridge.
   shipped the family libraries; it stays until saved configs no longer name
   the old library, that is until such paths are rewritten on save or a
   release note retires them. Every other path keeps the strict rule: it
-  must exist and load. A path on a network share, the combined library's
-  included, is refused unread, before any substitution; a requested one
-  stays in what a Save writes.
+  must exist and load. On Windows, a path on a network share (a UNC or
+  device path, or a mapped network drive: `sys::trust::is_network_path`),
+  the combined library's included, is refused unread, before any
+  substitution; a requested one stays in what a Save writes. Elsewhere no
+  path is recognised as remote, so a mounted share is treated as a local
+  folder.
 - **Partial failure**: a bridge that fails to load (missing file, ABI
   mismatch) is reported in `/omniphony/state/render/bridges` and skipped,
   and a missing path stays in what a Save writes; `bridge_error` is set only
