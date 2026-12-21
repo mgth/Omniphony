@@ -26,8 +26,10 @@ pub enum FallbackReason {
     /// none of the installed ones could be loaded or offers a sample format
     /// the ASIO host opens (cpal lists Float64 drivers and refuses them).
     NoAsioDevice,
-    /// The requested device is not an ASIO device but is a WASAPI one: a
-    /// device chosen while output was on WASAPI, kept in the config.
+    /// The requested device is not an ASIO device but is a WASAPI one: picked
+    /// from the device list ([`pickable_devices`] lists the WASAPI endpoints
+    /// beside the ASIO drivers), or chosen while output was on WASAPI and
+    /// kept in the config. Asked for, so not a fallback to warn about.
     DeviceOnlyUnderWasapi,
 }
 
@@ -41,7 +43,8 @@ impl HostChoice {
     }
 
     /// What Studio shows as the output host: the host, and why when it is
-    /// not the one asked for.
+    /// not the one asked for (a WASAPI device asked for by name plays in
+    /// shared mode, which is all there is to say).
     pub fn label(self) -> &'static str {
         match self {
             HostChoice::Asio => "ASIO",
@@ -52,13 +55,20 @@ impl HostChoice {
                 "WASAPI (fallback: no ASIO driver)"
             }
             HostChoice::WasapiFallback(FallbackReason::DeviceOnlyUnderWasapi) => {
-                "WASAPI (fallback: device is not an ASIO device)"
+                "WASAPI (shared mode)"
             }
         }
     }
 }
 
 impl FallbackReason {
+    /// Whether output left ASIO although ASIO was asked for (the default, or
+    /// an ASIO device), which the log warns about. A WASAPI device asked for
+    /// by name was not: it plays where it was asked to.
+    pub fn is_fallback(self) -> bool {
+        !matches!(self, FallbackReason::DeviceOnlyUnderWasapi)
+    }
+
     /// The reason in a sentence, for the log line that announces the fallback.
     pub fn describe(self) -> &'static str {
         match self {
@@ -472,12 +482,21 @@ mod tests {
         for reason in [
             FallbackReason::AsioUnavailable,
             FallbackReason::NoAsioDevice,
-            FallbackReason::DeviceOnlyUnderWasapi,
         ] {
             let label = HostChoice::WasapiFallback(reason).label();
             assert!(label.starts_with("WASAPI (fallback: "), "{label}");
             assert!(!reason.describe().is_empty());
+            assert!(reason.is_fallback());
         }
+        // A WASAPI device picked by name is no fallback: it plays where it
+        // was asked to, and its label says how.
+        let picked = FallbackReason::DeviceOnlyUnderWasapi;
+        assert!(!picked.is_fallback());
+        assert_eq!(
+            HostChoice::WasapiFallback(picked).label(),
+            "WASAPI (shared mode)"
+        );
+        assert!(!picked.describe().is_empty());
     }
 
     #[test]

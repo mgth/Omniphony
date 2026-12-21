@@ -123,9 +123,8 @@ pub fn list_output_devices() -> Vec<(String, String)> {
 /// The device an output opened for `target` (`None`: the host's default
 /// device) would play on, by name, as the open would choose it: `None` when
 /// there is none. A named device is listed on the host the open would choose
-/// for it. With none named, the default
-/// device's name, so a watcher sees the default change even when the list
-/// never empties; except on PipeWire, which moves such a stream to the
+/// for it. With none named, the default device's name, so a watcher sees the
+/// default change even when the list never empties; except on PipeWire, which moves such a stream to the
 /// default sink itself, and gives an empty name while any sink is there.
 pub fn output_device_for(target: Option<&str>) -> Option<String> {
     imp::output_device_for(target)
@@ -697,10 +696,17 @@ mod imp {
 
         let (host, choice) = choose_output_host(requested)?;
         if let HostChoice::WasapiFallback(reason) = choice {
-            log::warn!(
-                "ASIO output not used: {}; falling back to WASAPI (shared mode)",
-                reason.describe()
-            );
+            if reason.is_fallback() {
+                log::warn!(
+                    "ASIO output not used: {}; falling back to WASAPI (shared mode)",
+                    reason.describe()
+                );
+            } else {
+                log::info!(
+                    "{}: playing it through WASAPI (shared mode)",
+                    reason.describe()
+                );
+            }
         }
         Ok(OutputHost {
             host,
@@ -1033,6 +1039,12 @@ mod imp {
         pickable_devices()
     }
 
+    /// While an ASIO stream plays, [`device_names`] reads the drivers from
+    /// the registry, which can name a driver cpal would skip (input only,
+    /// Float64 only, failing to load); a WASAPI endpoint of the same name is
+    /// then listed as that driver until the stream stops. A name collision
+    /// only; the open, made once the stream is closed, still plays the
+    /// endpoint.
     #[cfg(target_os = "windows")]
     fn pickable_devices() -> Vec<(String, String)> {
         let asio_devices = cpal::host_from_id(cpal::HostId::Asio)
