@@ -2276,7 +2276,7 @@ mod nested_tests {
             max: 10.0,
             step: 0.1,
         };
-        let value = [1.234_567_89_f32, 2.0, 3.0];
+        let value = [1.234_567_9_f32, 2.0, 3.0];
         assert_eq!(value.stored(), [1.234_568, 2.0, 3.0]);
         assert!([1.000_05_f32, 2.0, 3.0].is_default([1.0, 2.0, 3.0]));
         assert!(![1.0_f32, 2.0, 3.001].is_default([1.0, 2.0, 3.0]));
