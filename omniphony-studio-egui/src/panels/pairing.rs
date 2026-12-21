@@ -413,9 +413,48 @@ impl PairingPanel {
                             ("role", &engine_role_label(&client.role)),
                         ],
                     );
-                    widgets::label_row(ui, label, |ui| {
-                        if self.revoke_confirm.as_deref() == Some(client.name.as_str()) {
-                            if ui.button(t("pairing.cancel")).clicked() {
+                    if self.revoke_confirm.as_deref() != Some(client.name.as_str()) {
+                        widgets::label_row(ui, label, |ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(t("pairing.revoke")))
+                                .on_hover_text(t("pairing.revokeHover"))
+                                .clicked()
+                            {
+                                self.revoke_confirm = Some(client.name.clone());
+                            }
+                        });
+                        continue;
+                    }
+                    // Confirming: the device named in full on its own row,
+                    // the buttons under it from the right edge, where Revoke
+                    // was. Beside them, at the narrowest panel in a longer
+                    // language, the name had no room left.
+                    ui.add(egui::Label::new(label).wrap());
+                    ui.with_layout(
+                        // Top, not centre: in a scroll area the height is unbounded.
+                        egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true),
+                        |ui| {
+                            // Cancel covers at least the place of Revoke:
+                            // the rows below moved down by this one, and a
+                            // second click where the next device's Revoke
+                            // was cancels rather than confirms.
+                            let revoke = egui::WidgetText::from(t("pairing.revoke"))
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    egui::TextStyle::Button,
+                                )
+                                .size()
+                                .x
+                                + 2.0 * ui.spacing().button_padding.x;
+                            if ui
+                                .add(
+                                    egui::Button::new(t("pairing.cancel"))
+                                        .min_size(egui::vec2(revoke, 0.0)),
+                                )
+                                .clicked()
+                            {
                                 self.revoke_confirm = None;
                             }
                             if let Some(on) = snapshot.shown_for
@@ -432,14 +471,8 @@ impl PairingPanel {
                                     name: client.name.clone(),
                                 });
                             }
-                        } else if ui
-                            .add_enabled(!busy, egui::Button::new(t("pairing.revoke")))
-                            .on_hover_text(t("pairing.revokeHover"))
-                            .clicked()
-                        {
-                            self.revoke_confirm = Some(client.name.clone());
-                        }
-                    });
+                        },
+                    );
                 }
             });
         if refresh {
@@ -571,9 +604,13 @@ mod tests {
         drawn(panel, snapshot).0
     }
 
-    /// The text a shape draws, one line per label.
+    /// The text a shape draws, one line per label; a label cut short is
+    /// not read whole, as it is not shown whole.
     fn collect_text(shape: &egui::Shape, into: &mut String) {
         match shape {
+            egui::Shape::Text(text) if text.galley.elided => {
+                into.push_str("(cut short)\n");
+            }
             egui::Shape::Text(text) => {
                 into.push_str(text.galley.text());
                 into.push('\n');
@@ -613,6 +650,8 @@ mod tests {
         zoom: f32,
     ) -> (f32, bool, String) {
         let ctx = egui::Context::default();
+        // The Studio's own fonts and spacing: egui's defaults are narrower.
+        crate::ui::theme::install(&ctx);
         ctx.set_zoom_factor(zoom);
         let mut drawn = 0.0;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -712,6 +751,116 @@ mod tests {
                 (qr_shown, qr_shown, !qr_shown),
                 "zoom {zoom}"
             );
+        }
+    }
+
+    /// Asked to confirm a revocation at the narrowest panel, the section
+    /// still names the device in full, and the buttons stay inside.
+    #[test]
+    fn a_revocation_names_the_device_at_the_narrowest_panel() {
+        let width = crate::ui::layout::MIN_WIDTH;
+        let name = "living-room-tablet-by-the-window";
+        let mut shown = snapshot(cmd::Listener::On);
+        shown.shown_for = Some(cmd::EngineId::unmatched());
+        shown.clients = vec![cmd::Client {
+            name: name.into(),
+            role: "operator".into(),
+        }];
+        let label = tf(
+            "pairing.device",
+            &[("name", name), ("role", &engine_role_label("operator"))],
+        );
+        let mut panel = PairingPanel {
+            revoke_confirm: Some(name.into()),
+            ..Default::default()
+        };
+        let (drawn, _, text) = width_drawn_at(&mut panel, &shown, width, 1.0);
+        assert!(drawn <= width, "{drawn} > {width}");
+        assert!(text.contains(&label), "{text}");
+        assert!(text.contains(t("pairing.revokeConfirm")), "{text}");
+        assert!(text.contains(t("pairing.cancel")), "{text}");
+    }
+
+    /// Arming Revoke moves the devices below it down by the confirmation
+    /// row: a second click where the next device's Revoke was cancels, and
+    /// never confirms the first device's revocation.
+    #[test]
+    fn a_second_click_where_revoke_was_does_not_confirm() {
+        let width = crate::ui::layout::MIN_WIDTH;
+        let mut shown = snapshot(cmd::Listener::On);
+        shown.shown_for = Some(cmd::EngineId::unmatched());
+        shown.clients = ["first", "second"]
+            .map(|name| cmd::Client {
+                name: name.into(),
+                role: "operator".into(),
+            })
+            .to_vec();
+        let ctx = egui::Context::default();
+        crate::ui::theme::install(&ctx);
+        let mut panel = PairingPanel::default();
+        let frame = |panel: &mut PairingPanel, events: Vec<egui::Event>| {
+            let mut action = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(width, f32::INFINITY), |ui| {
+                    ui.set_max_width(width);
+                    action = panel.show(ui, &shown);
+                });
+            });
+            output.textures_delta.clear();
+            let mut revokes = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.text() == t("pairing.revoke")
+                {
+                    revokes.push(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                }
+            }
+            (action, revokes)
+        };
+        let click = |at: egui::Pos2| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            })
+        };
+        let (_, revokes) = frame(&mut panel, Vec::new());
+        assert_eq!(revokes.len(), 2);
+        let (first, second) = (revokes[0], revokes[1]);
+        // Arm the first device's revocation.
+        let [down, up] = click(first.center());
+        frame(
+            &mut panel,
+            vec![egui::Event::PointerMoved(first.center()), down],
+        );
+        frame(&mut panel, vec![up]);
+        assert_eq!(panel.revoke_confirm.as_deref(), Some("first"));
+        // Anywhere along the second device's Revoke button, where it was:
+        // its label and the padding around it.
+        let pad = ctx.style_of(egui::Theme::Dark).spacing.button_padding.x;
+        for x in [
+            second.left() - pad + 1.0,
+            second.center().x,
+            second.right() + pad - 1.0,
+        ] {
+            let at = egui::pos2(x, second.center().y);
+            let mut armed = PairingPanel {
+                revoke_confirm: Some("first".into()),
+                ..Default::default()
+            };
+            // A frame drawn armed first: egui finds what a press is on
+            // from the frame before, as a hand moving there gives it.
+            frame(&mut armed, vec![egui::Event::PointerMoved(at)]);
+            let [down, up] = click(at);
+            let (a, _) = frame(&mut armed, vec![down]);
+            let (b, _) = frame(&mut armed, vec![up]);
+            assert_eq!((a, b), (None, None), "at x = {x}");
+            assert_eq!(armed.revoke_confirm, None, "at x = {x}: not cancelled");
         }
     }
 
