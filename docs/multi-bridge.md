@@ -29,9 +29,11 @@ kept decoding with the old bridge.
 
 1. **The host loads every configured bridge** and routes each stream to one
    of them. A `BridgeSet` in `orender_engine` owns the bridges and answers
-   the rest of the host as a single bridge would, so `Engine`,
-   `FramePipeline`, the CLI decoder thread, the live S/PDIF thread and
-   `sync-play` hold a set where they held a bridge.
+   the rest of the host as a single bridge would. `Engine` holds it in a
+   `LoadedBridge`, next to the loaded libraries (`BridgeLibs`); the CLI
+   renderer (`orender render`) and liborender (mpv) both build theirs
+   through `Engine::from_host`, and `FramePipeline` consumes the frames the
+   set decodes.
 2. **Each bridge says which packets it decodes** through a `probe` entry in
    its root module, and which `input_codec` names it answers to. Detection
    stays in the plugins: the host knows no sync word.
@@ -41,11 +43,12 @@ kept decoding with the old bridge.
 
 ### Loading
 
-- Each library is opened with `lib_header_from_path(path)?.init_root_module()`,
-  which checks the version and the layout exactly as `load_from` does but
-  bypasses abi_stable's process-wide cache. The loader keeps its own map from
-  canonical path to root module, so loading the same file twice reuses it and
-  loading a different file really loads it.
+- Each library is opened with `lib_header_from_path(path)?.init_root_module()`
+  (`load_bridge_library`), which checks the version and the layout as
+  `load_from` does but keeps the root module in that library's own header,
+  not in abi_stable's process-wide slot. The same file opened again is the
+  same library, whose header returns the module it already holds; a
+  different file is really loaded. The host keeps no map of its own.
 - **Config**: `render.bridge_paths: [path, …]`. A `render.bridge_path` is
   read as a one-element list. Save writes one bridge as `bridge_path`, which
   every build reads, and several as `bridge_paths` (and no `bridge_path`).
@@ -200,12 +203,20 @@ another minor of `bridge_api` is refused, as the policy requires.
 
 ```rust
 pub struct BridgeSet {
-    bridges: Vec<Slot>,          // load order; Slot = root module + instance + its declaration
-    active: Option<u8>,          // the bridge decoding the current stream
-    forced_codec: Option<u8>,    // the bridge named by input_codec, kept across resets
-    iec_route: [u8; 32],         // IEC data_type → bridge index, NONE when unknown
+    slots: Vec<Slot>,        // load order: each bridge's instance, probe and input_codecs
+    active: usize,           // the bridge that took the last packet
+    fed: bool,               // whether `active` took a packet since open or reset
+    fed_iec: bool,           // whether that packet was an IEC 61937 burst
+    raw: RawRoute,           // Undecided, Locked(bridge) or Probation(fallback)
+    forced: Option<usize>,   // the bridge input_codec named, kept across resets
+    iec_route: [u8; 256],    // burst type → bridge, unprobed or no bridge
+    undecided: Undecided,    // the undecided raw bytes and each bridge's scan
+    unrouted: Unrouted,      // bytes no bridge took, for the rate-limited warning
 }
 ```
+
+(Abridged from `orender_engine/src/bridge_set.rs`, which documents each
+field.)
 
 - **Raw transport**: raw input is a byte stream, not a packet stream: the
   CLI forwards each read as it comes, so a sync word or header can straddle
@@ -227,7 +238,10 @@ pub struct BridgeSet {
     were split into reads.
   - **Replay**: the chosen bridge receives the buffered bytes from its
     claimed offset in one push, then the live ones. Bytes before it belong
-    to no stream and are dropped, counted in a rate-limited warning.
+    to no stream and are dropped: while the route is undecided, the bytes
+    every bridge ruled out are counted in a rate-limited warning (the first
+    time in a stream, then at each doubling), and the decision logs the
+    bytes dropped since that warning, up to the start.
   - **Bounded work**: each bridge keeps a scan position. A `None` answer
     moves it to the returned offset, so the next probe sees only the new
     bytes plus the bridge's own overlap (at most its longest header). A
@@ -239,8 +253,13 @@ pub struct BridgeSet {
     received byte is thus presented a bounded number of times per bridge,
     whatever the read size.
   - **Overflow**: only a pending start can hold the buffer. If it reaches
-    the bound, that start is abandoned (the bridge's scan position moves past
-    it) with a rate-limited warning, an error in strict mode.
+    the bound, pending starts are abandoned, earliest first, until a claim
+    settles or room is freed (each bridge's scan position moves past its
+    start), with a warning for each, and probing goes on. If the buffer is still full with nothing pending, its first
+    half is dropped, counted with the dropped bytes above, and every bridge
+    scans again. After a reset, a candidate at a push's first byte that
+    reaches the bound is not a start: the held bytes, or that push, go to
+    the fallback bridge, with a warning.
 
   The route then holds until `reset`, as a bridge's own codec lock does.
 - **Resume after a seek**: `reset` (which a seek issues) resets the bridges
@@ -313,9 +332,10 @@ pub struct BridgeSet {
 - **Grid hints** (`vbap_cartesian_defaults`, `preferred_vbap_table_mode`) are
   per stream: they are read from the active bridge with its declaration, and
   the evaluation grid follows them unless the user forces one (next section).
-- **Instances for a second consumer** (the PipeWire live sink opens its own
-  instance): `BridgeSet::instantiate` opens a fresh instance of every
-  bridge from the already-loaded root modules.
+- **More instances**: `LoadedBridge::open` (through `open_bridges` and
+  `BridgeSet::open`) opens a fresh instance of every bridge from libraries
+  already loaded (`BridgeLibs`), so a host that needs another set loads
+  nothing again.
 
 ### Evaluation grid: follow the bridge, or forced
 
