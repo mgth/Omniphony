@@ -220,6 +220,7 @@
   "pairing.howToUse": "Sull'altro dispositivo, incolla il link nel campo Link di abbinamento di Studio (Impostazioni avanzate, Configurazione OSC) e premi Abbina. Il campo compare finché quello Studio non è abbinato al motore a cui punta: imposta prima il suo Host su questa macchina e premi Connetti oppure, per abbinarlo di nuovo, premi lì Dimentica abbinamento. Chiunque abbia il link prima che venga usato può abbinarsi: invialo solo a quel dispositivo.",
   "pairing.qrNote": "Oppure scansiona questo codice con l'altro dispositivo: contiene lo stesso link.",
   "pairing.qrHover": "Il link di abbinamento come codice QR",
+  "pairing.qrTooSmall": "Troppo piccolo per mostrare il codice QR con questo zoom: ingrandisci la vista o usa il link.",
   "pairing.done": "Nascondi il codice",
   "pairing.devices": "Dispositivi abbinati",
   "help.pairing.devices": "I dispositivi che questo motore accetta, e i loro ruoli. Revocarne uno chiude le sue connessioni e invalida il suo token; anche un codice ancora in attesa per quel nome viene ritirato.",

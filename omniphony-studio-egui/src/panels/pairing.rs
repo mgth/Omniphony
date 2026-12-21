@@ -330,8 +330,9 @@ impl PairingPanel {
                 .wrap(),
             );
             widgets::note(ui, t("pairing.howToUse"));
-            if let Some(qr) = &code.qr {
-                draw_qr(ui, qr);
+            if let Some(qr) = &code.qr
+                && draw_qr(ui, qr)
+            {
                 widgets::note(ui, t("pairing.qrNote"));
             }
             // Wrapped: at the narrowest panel, in a longer language, the two
@@ -429,13 +430,20 @@ impl PairingPanel {
 }
 
 /// The QR code, dark on light whatever the theme (a reader needs the
-/// contrast), its modules on whole pixels, with its quiet margin.
-fn draw_qr(ui: &mut Ui, qr: &cmd::Qr) {
+/// contrast), its modules on whole pixels, with its quiet margin, within the
+/// width there is. Where even one pixel per module does not fit (a narrow
+/// panel, zoomed far out), a note says so instead: a clipped code does not
+/// scan, and the link above it still works. Whether it drew the code.
+fn draw_qr(ui: &mut Ui, qr: &cmd::Qr) -> bool {
     let modules = qr.width() + 2 * cmd::Qr::QUIET;
     let ppp = ui.ctx().pixels_per_point();
     let wanted = ui.available_width().min(QR_SIDE);
     // Whole pixels per module: a module split across pixels blurs.
-    let module_px = ((wanted * ppp) / modules as f32).floor().max(2.0);
+    let module_px = ((wanted * ppp) / modules as f32).floor();
+    if module_px < 1.0 {
+        widgets::note(ui, t("pairing.qrTooSmall"));
+        return false;
+    }
     let module = module_px / ppp;
     let side = module * modules as f32;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
@@ -473,6 +481,7 @@ fn draw_qr(ui: &mut Ui, qr: &cmd::Qr) {
     }
     ui.painter_at(rect.expand(1.0)).add(egui::Shape::mesh(mesh));
     response.on_hover_text(t("pairing.qrHover"));
+    true
 }
 
 /// The QR code's side at most, in points: large enough for a phone held at
@@ -542,18 +551,20 @@ mod tests {
         drawn(panel, snapshot).0
     }
 
+    /// The text a shape draws, one line per label.
+    fn collect_text(shape: &egui::Shape, into: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                into.push_str(text.galley.text());
+                into.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_text(shape, into)),
+            _ => {}
+        }
+    }
+
     /// The intent of a frame, and the text it drew.
     fn drawn(panel: &mut PairingPanel, snapshot: &cmd::Snapshot) -> (Option<cmd::Action>, String) {
-        fn text_of(shape: &egui::Shape, into: &mut String) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    into.push_str(text.galley.text());
-                    into.push('\n');
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text_of(shape, into)),
-                _ => {}
-            }
-        }
         let ctx = egui::Context::default();
         let mut intent = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -562,7 +573,7 @@ mod tests {
         output.textures_delta.clear();
         let mut text = String::new();
         for clipped in &output.shapes {
-            text_of(&clipped.shape, &mut text);
+            collect_text(&clipped.shape, &mut text);
         }
         (intent, text)
     }
@@ -570,9 +581,22 @@ mod tests {
     /// How wide the panel draws `snapshot` in a column `width` points wide:
     /// wider than `width` when something in it does not wrap.
     fn width_drawn(panel: &mut PairingPanel, snapshot: &cmd::Snapshot, width: f32) -> f32 {
+        width_drawn_at(panel, snapshot, width, 1.0).0
+    }
+
+    /// The width a frame drew in a ui of `width` points at `zoom`, whether it
+    /// drew a mesh (the QR code), and the text it drew.
+    fn width_drawn_at(
+        panel: &mut PairingPanel,
+        snapshot: &cmd::Snapshot,
+        width: f32,
+        zoom: f32,
+    ) -> (f32, bool, String) {
         let ctx = egui::Context::default();
+        ctx.set_zoom_factor(zoom);
         let mut drawn = 0.0;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(ui.ctx().pixels_per_point(), zoom);
             ui.allocate_ui(egui::vec2(width, f32::INFINITY), |ui| {
                 ui.set_max_width(width);
                 panel.show(ui, snapshot);
@@ -580,7 +604,13 @@ mod tests {
             });
         });
         output.textures_delta.clear();
-        drawn
+        let mut text = String::new();
+        let mut mesh = false;
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut text);
+            mesh |= matches!(clipped.shape, egui::Shape::Mesh(_));
+        }
+        (drawn, mesh, text)
     }
 
     /// A code on show, for the tests.
@@ -626,6 +656,42 @@ mod tests {
             };
             let drawn = width_drawn(&mut panel, shown, width);
             assert!(drawn <= width, "{what}: {drawn} > {width}");
+        }
+    }
+
+    /// The longest link a code can have (an IPv4 address of full length, the
+    /// highest port, a SHA-512 fingerprint): its QR code stays inside the
+    /// narrowest panel zoomed out, down to one pixel per module, and gives
+    /// way to a note where even that does not fit.
+    #[test]
+    fn the_qr_code_fits_the_narrowest_panel_zoomed_out() {
+        let width = crate::ui::layout::MIN_WIDTH;
+        let link = format!(
+            "omniphony://192.168.100.200:65535/?fp=sha512:{}&code=ABCD-EFGH-JKLM",
+            "f".repeat(128)
+        );
+        let mut shown = snapshot(cmd::Listener::On);
+        shown.shown_for = Some(cmd::EngineId::unmatched());
+        let qr = cmd::Qr::of(&link).expect("a QR code for the longest link");
+        shown.code = Some(cmd::CodeView {
+            qr: Some(std::sync::Arc::new(qr)),
+            link,
+            ..code_view()
+        });
+        for (zoom, qr_shown) in [(1.0, true), (0.5, true), (0.25, false)] {
+            let mut panel = PairingPanel::default();
+            let (drawn, mesh, text) = width_drawn_at(&mut panel, &shown, width, zoom);
+            assert!(drawn <= width, "zoom {zoom}: {drawn} > {width}");
+            // The code and its "scan" note, or the note that replaces both.
+            assert_eq!(
+                (
+                    mesh,
+                    text.contains(t("pairing.qrNote")),
+                    text.contains(t("pairing.qrTooSmall"))
+                ),
+                (qr_shown, qr_shown, !qr_shown),
+                "zoom {zoom}"
+            );
         }
     }
 

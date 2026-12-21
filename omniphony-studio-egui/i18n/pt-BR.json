@@ -220,6 +220,7 @@
   "pairing.howToUse": "No outro dispositivo, cole o link no campo Link de pareamento do Studio (Configurações avançadas, Configuração OSC) e pressione Parear. O campo aparece enquanto esse Studio não estiver pareado com o motor para o qual aponta: defina antes o Host dele para esta máquina e pressione Conectar ou, para pareá-lo de novo, pressione lá Esquecer pareamento. Quem tiver o link antes de ele ser usado pode parear com ele: envie-o só para esse dispositivo.",
   "pairing.qrNote": "Ou escaneie este código com o outro dispositivo: ele contém o mesmo link.",
   "pairing.qrHover": "O link de pareamento como código QR",
+  "pairing.qrTooSmall": "Pequeno demais para mostrar o código QR com este zoom: aumente o zoom ou use o link.",
   "pairing.done": "Ocultar o código",
   "pairing.devices": "Dispositivos pareados",
   "help.pairing.devices": "Os dispositivos que este motor aceita, e suas funções. Revogar um encerra suas conexões e invalida seu token; um código ainda pendente para esse nome também é retirado.",

@@ -220,6 +220,7 @@
   "pairing.howToUse": "Fügen Sie den Link auf dem anderen Gerät in Studios Feld Kopplungslink (Erweiterte Einstellungen, OSC-Konfiguration) ein und drücken Sie Koppeln. Das Feld erscheint, solange das Studio dort nicht mit der Engine gekoppelt ist, auf die es zeigt: Stellen Sie dort zuerst Host auf diesen Rechner und drücken Sie Verbinden, oder drücken Sie dort, um es erneut zu koppeln, Kopplung vergessen. Wer den Link vor seiner Verwendung hat, kann sich damit koppeln: Schicken Sie ihn nur an dieses Gerät.",
   "pairing.qrNote": "Oder scannen Sie diesen Code mit dem anderen Gerät: Er trägt denselben Link.",
   "pairing.qrHover": "Der Kopplungslink als QR-Code",
+  "pairing.qrTooSmall": "Zu klein für den QR-Code bei diesem Zoom: Vergrößern Sie die Ansicht oder verwenden Sie den Link.",
   "pairing.done": "Code ausblenden",
   "pairing.devices": "Gekoppelte Geräte",
   "help.pairing.devices": "Die Geräte, die diese Engine einlässt, und ihre Rollen. Einen zu widerrufen beendet seine Verbindungen und macht sein Token wertlos; ein noch wartender Code für diesen Namen wird ebenfalls zurückgezogen.",

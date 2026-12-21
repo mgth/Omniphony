@@ -220,6 +220,7 @@
   "pairing.howToUse": "On the other device, paste the link into Studio's Pairing link field (Advanced settings, OSC Configuration) and press Pair. The field shows while that Studio is not paired with the engine it points at: set its Host to this machine and press Connect first, or, to pair it again, press Forget pairing there. Whoever has the link before it is used can pair with it: send it only to that device.",
   "pairing.qrNote": "Or scan this code with the other device: it carries the same link.",
   "pairing.qrHover": "The pairing link as a QR code",
+  "pairing.qrTooSmall": "Too small to show the QR code at this zoom: zoom in, or use the link.",
   "pairing.done": "Hide the code",
   "pairing.devices": "Paired devices",
   "help.pairing.devices": "The devices this engine lets in, and their roles. Revoking one ends its connections and makes its token worthless; a code still waiting for that name is withdrawn too.",

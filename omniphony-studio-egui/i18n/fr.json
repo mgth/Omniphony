@@ -220,6 +220,7 @@
   "pairing.howToUse": "Sur l'autre appareil, collez le lien dans le champ Lien d'appairage de Studio (Réglages avancés, Configuration OSC) et appuyez sur Appairer. Le champ s'affiche tant que ce Studio n'est pas appairé au moteur qu'il vise : réglez d'abord son Hôte sur cette machine et appuyez sur Connecter ou, pour l'appairer à nouveau, appuyez là-bas sur Oublier l'appairage. Quiconque a le lien avant qu'il serve peut s'appairer avec : ne l'envoyez qu'à cet appareil.",
   "pairing.qrNote": "Ou scannez ce code avec l'autre appareil : il porte le même lien.",
   "pairing.qrHover": "Le lien d'appairage en code QR",
+  "pairing.qrTooSmall": "Trop petit pour afficher le code QR à ce zoom : zoomez, ou utilisez le lien.",
   "pairing.done": "Masquer le code",
   "pairing.devices": "Appareils appairés",
   "help.pairing.devices": "Les appareils que ce moteur accepte, et leurs rôles. En révoquer un met fin à ses connexions et invalide son jeton ; un code encore en attente pour ce nom est retiré aussi.",
