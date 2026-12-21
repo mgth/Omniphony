@@ -90,6 +90,21 @@ impl SyncOutput {
     pub fn refusal(&self) -> Option<String> {
         self.0.refusal()
     }
+
+    /// Whether the stream keeps its device loaded and its host from listing
+    /// the others (ASIO, one driver per process) for as long as it lives,
+    /// failed or not.
+    pub fn holds_device(&self) -> bool {
+        self.0.holds_device()
+    }
+
+    /// Whether the stream must be built again on the same device (cpal: an
+    /// ASIO reset or resync request, a rate changed under the stream, a
+    /// WASAPI default endpoint change). The owner closes the output and
+    /// opens it again.
+    pub fn invalidated(&self) -> bool {
+        self.0.invalidated()
+    }
 }
 
 /// Find the device `config` names and agree on a format with it.
@@ -101,6 +116,19 @@ pub fn negotiate(config: &SyncOutputConfig) -> Result<Negotiated> {
 /// to show.
 pub fn list_output_devices() -> Vec<(String, String)> {
     imp::list_output_devices()
+}
+
+/// The device an output opened for `target` (`None`: the host's default
+/// device) would play on, by name, as the open would choose it: `None` when
+/// there is none. A named device is listed on the host the open would choose
+/// for it (a client's list, [`list_output_devices`], is the default host's,
+/// which on Windows is ASIO whenever it has a device, and so misses a WASAPI
+/// endpoint the configuration names). With none named, the default
+/// device's name, so a watcher sees the default change even when the list
+/// never empties; except on PipeWire, which moves such a stream to the
+/// default sink itself, and gives an empty name while any sink is there.
+pub fn output_device_for(target: Option<&str>) -> Option<String> {
+    imp::output_device_for(target)
 }
 
 /// The host those devices belong to, as a client shows it (`ASIO`,
@@ -146,9 +174,45 @@ fn names_one_at_a_time<D>(
     devices.filter_map(|device| name(&device)).collect()
 }
 
+/// `names` with `open` added when it is missing: the device an output plays
+/// on, which a host may fail to list while that output holds it.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", feature = "cpal-check")),
+    allow(dead_code)
+)]
+fn with_open_device(mut names: Vec<String>, open: Option<&str>) -> Vec<String> {
+    if let Some(open) = open
+        && !names.iter().any(|name| name == open)
+    {
+        names.push(open.to_owned());
+    }
+    names
+}
+
 #[cfg(test)]
 mod device_name_tests {
-    use super::names_one_at_a_time;
+    use super::{names_one_at_a_time, with_open_device};
+
+    /// The device an output plays on is listed once, whatever the host
+    /// listed.
+    #[test]
+    fn the_open_device_is_listed() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            with_open_device(names(&[]), Some("JackRouter")),
+            names(&["JackRouter"])
+        );
+        assert_eq!(
+            with_open_device(names(&["JackRouter"]), Some("JackRouter")),
+            names(&["JackRouter"])
+        );
+        assert_eq!(
+            with_open_device(names(&["A", "B"]), Some("C")),
+            names(&["A", "B", "C"])
+        );
+        assert_eq!(with_open_device(names(&["A"]), None), names(&["A"]));
+    }
+
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -335,6 +399,15 @@ mod imp {
             self.0.is_streaming()
         }
 
+        /// A PipeWire stream follows its sink's changes by itself.
+        pub fn invalidated(&self) -> bool {
+            false
+        }
+
+        pub fn holds_device(&self) -> bool {
+            false
+        }
+
         pub fn refusal(&self) -> Option<String> {
             self.0.refusal()
         }
@@ -381,6 +454,17 @@ mod imp {
 
     pub fn list_output_devices() -> Vec<(String, String)> {
         crate::pipewire::list_pipewire_output_devices().unwrap_or_default()
+    }
+
+    /// PipeWire moves a stream with no target to the default sink itself:
+    /// with none named, any sink will do, and the name is empty.
+    pub fn output_device_for(target: Option<&str>) -> Option<String> {
+        let names: Vec<String> = list_output_devices()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        crate::host_choice::device_listed(target, &names)
+            .then(|| target.unwrap_or_default().to_owned())
     }
 
     pub fn output_host_label() -> Option<&'static str> {
@@ -446,8 +530,7 @@ mod imp {
 
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "cpal-check"))]
 mod imp {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     use anyhow::{Result, anyhow};
     use cpal::traits::{DeviceTrait, HostTrait};
@@ -455,7 +538,7 @@ mod imp {
     use super::SyncOutputConfig;
     use crate::host_choice::too_few_channels_message;
     use crate::sync_output::core::OutputCore;
-    use crate::sync_output::cpal_adapter::CpalSyncOutput;
+    use crate::sync_output::cpal_adapter::{CpalSyncOutput, StreamWatch, fill_silence, opens};
 
     /// One thread at a time opens a host and walks its devices: the engine
     /// thread opens outputs while the control thread lists the devices for a
@@ -486,13 +569,121 @@ mod imp {
         narrows_streams: bool,
     }
 
+    /// A device's name, the one configs and clients name it by: the WASAPI
+    /// endpoint's friendly name, the ASIO driver's name, the CoreAudio
+    /// device's name (cpal 0.18's `description().name()`, the strings
+    /// cpal 0.15's `name()` returned).
+    fn device_name(device: &cpal::Device) -> Option<String> {
+        device.description().ok().map(|d| d.name().to_owned())
+    }
+
+    /// The device a running [`Output`] holds loaded, on a host that loads
+    /// one at a time (ASIO).
+    struct OpenOutput {
+        host: cpal::HostId,
+        name: String,
+        /// The stream's [`StreamWatch::failed`]: a failed one is not listed.
+        failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    static OPEN_OUTPUT: std::sync::Mutex<Option<OpenOutput>> = std::sync::Mutex::new(None);
+
+    fn open_output() -> std::sync::MutexGuard<'static, Option<OpenOutput>> {
+        OPEN_OUTPUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a stream on `host` keeps its device loaded and the host from
+    /// listing the others: ASIO, one driver per process.
+    fn holds_device(host: cpal::HostId) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            host == cpal::HostId::Asio
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = host;
+            false
+        }
+    }
+
+    /// Whether `host` can open `device`'s output in a format the adapter
+    /// plays ([`opens`]): not an ASIO driver that offers Float64 only, which
+    /// cpal lists and then refuses to open. Other hosts list what they open,
+    /// and their devices are not asked for their formats again (the lists
+    /// are polled). A device that cannot say what it offers is let through:
+    /// opening it says why it cannot play.
+    fn host_opens(host: cpal::HostId, device: &cpal::Device) -> bool {
+        #[cfg(target_os = "windows")]
+        if host == cpal::HostId::Asio {
+            return device
+                .supported_output_configs()
+                .map(|mut ranges| ranges.any(|range| opens(host, range.sample_format())))
+                .unwrap_or(true);
+        }
+        let _ = (host, device);
+        true
+    }
+
+    /// The device an output with none named opens: the host's default, and
+    /// on ASIO, which has none (cpal takes the first driver), the first
+    /// driver it can open, as [`device_names`] lists them. One driver is
+    /// loaded at a time: `find` drops each refused one before the next.
+    fn default_device(host: &cpal::Host) -> Option<cpal::Device> {
+        #[cfg(target_os = "windows")]
+        if host.id() == cpal::HostId::Asio {
+            return host
+                .output_devices()
+                .ok()?
+                .find(|device| host_opens(cpal::HostId::Asio, device));
+        }
+        host.default_output_device()
+    }
+
     /// The host's output devices by name, one device alive at a time
-    /// ([`super::names_one_at_a_time`]: ASIO loads one driver at a time).
+    /// ([`super::names_one_at_a_time`]: ASIO loads one driver at a time),
+    /// with the ASIO driver an output is playing on.
+    ///
+    /// While a stream holds an ASIO driver loaded, cpal 0.18 stops listing
+    /// at the first other driver (0.15 skipped it and went on): the list is
+    /// empty unless the open driver sorts first, and an empty ASIO list falls
+    /// back to WASAPI. The drivers are then read from the registry, and the
+    /// open one is added back. Not once its stream has failed: the device's
+    /// return is then told by the list.
     fn device_names(host: &cpal::Host) -> Option<Vec<String>> {
-        host.output_devices()
-            .map(|devices| super::names_one_at_a_time(devices, |d| d.name().ok()))
+        let host_id = host.id();
+        let names = host
+            .output_devices()
+            .map(|devices| {
+                super::names_one_at_a_time(devices, |device| {
+                    device_name(device).filter(|_| host_opens(host_id, device))
+                })
+            })
             .map_err(|e| log::debug!("{:?} host cannot list output devices: {e}", host.id()))
-            .ok()
+            .ok()?;
+        let open = open_output();
+        let playing = open
+            .as_ref()
+            .filter(|open| open.host == host.id() && !open.failed.load(Ordering::Relaxed))
+            .map(|open| open.name.as_str());
+        // cpal cannot list the other ASIO drivers while one is loaded (with
+        // 0.15 it could): their names come from the registry then, which
+        // loads none. Those cpal would have skipped (no output, or failing
+        // to load) are listed too; opening one says why it cannot play.
+        #[cfg(target_os = "windows")]
+        let names = if playing.is_some() {
+            let mut all = asio_sys::Asio::new().driver_names();
+            for name in names {
+                if !all.contains(&name) {
+                    all.push(name);
+                }
+            }
+            all
+        } else {
+            names
+        };
+        Some(super::with_open_device(names, playing))
     }
 
     /// The ASIO host when it has an output device, else WASAPI in shared
@@ -500,31 +691,15 @@ mod imp {
     /// only WASAPI lists selects WASAPI.
     #[cfg(target_os = "windows")]
     fn output_host(requested: Option<&str>) -> Result<OutputHost> {
-        use crate::host_choice::{HostChoice, choose_host};
+        use crate::host_choice::HostChoice;
 
-        let asio = cpal::host_from_id(cpal::HostId::Asio)
-            .map_err(|e| log::debug!("ASIO host not available: {e:?}"))
-            .ok();
-        let asio_devices = asio.as_ref().and_then(device_names);
-        let choice = choose_host(asio_devices.as_deref(), requested, || {
-            cpal::host_from_id(cpal::HostId::Wasapi)
-                .ok()
-                .as_ref()
-                .and_then(device_names)
-                .unwrap_or_default()
-        });
-        let host = match (choice, asio) {
-            (HostChoice::Asio, Some(host)) => host,
-            (HostChoice::Asio, None) => return Err(anyhow!("ASIO host not available")),
-            (HostChoice::WasapiFallback(reason), _) => {
-                log::warn!(
-                    "ASIO output not used: {}; falling back to WASAPI (shared mode)",
-                    reason.describe()
-                );
-                cpal::host_from_id(cpal::HostId::Wasapi)
-                    .map_err(|e| anyhow!("WASAPI host not available either: {e:?}"))?
-            }
-        };
+        let (host, choice) = choose_output_host(requested)?;
+        if let HostChoice::WasapiFallback(reason) = choice {
+            log::warn!(
+                "ASIO output not used: {}; falling back to WASAPI (shared mode)",
+                reason.describe()
+            );
+        }
         Ok(OutputHost {
             host,
             name: choice.host_name(),
@@ -532,6 +707,37 @@ mod imp {
             shared_mode: matches!(choice, HostChoice::WasapiFallback(_)),
             narrows_streams: false,
         })
+    }
+
+    /// [`output_host`]'s choice, and the host it opens, without its log.
+    #[cfg(target_os = "windows")]
+    fn choose_output_host(
+        requested: Option<&str>,
+    ) -> Result<(cpal::Host, crate::host_choice::HostChoice)> {
+        use crate::host_choice::{HostChoice, choose_host};
+
+        let asio = cpal::host_from_id(cpal::HostId::Asio)
+            .map_err(|e| log::debug!("ASIO host not available: {e:?}"))
+            .ok();
+        let asio_devices = asio.as_ref().and_then(device_names);
+        let choice = choose_host(asio_devices.as_deref(), requested, wasapi_device_names);
+        let host = match (choice, asio) {
+            (HostChoice::Asio, Some(host)) => host,
+            (HostChoice::Asio, None) => return Err(anyhow!("ASIO host not available")),
+            (HostChoice::WasapiFallback(_), _) => cpal::host_from_id(cpal::HostId::Wasapi)
+                .map_err(|e| anyhow!("WASAPI host not available either: {e:?}"))?,
+        };
+        Ok((host, choice))
+    }
+
+    /// The WASAPI host's output device names; none when it cannot be opened.
+    #[cfg(target_os = "windows")]
+    fn wasapi_device_names() -> Vec<String> {
+        cpal::host_from_id(cpal::HostId::Wasapi)
+            .ok()
+            .as_ref()
+            .and_then(device_names)
+            .unwrap_or_default()
     }
 
     #[cfg(target_os = "macos")]
@@ -562,11 +768,14 @@ mod imp {
         config: cpal::StreamConfig,
         format: cpal::SampleFormat,
         label: &'static str,
+        host: cpal::HostId,
+        /// The device's name ([`device_name`]).
+        name: String,
     }
 
     impl Negotiated {
         pub fn rate(&self) -> u32 {
-            self.config.sample_rate.0
+            self.config.sample_rate
         }
 
         pub fn host_label(&self) -> Option<&'static str> {
@@ -575,30 +784,69 @@ mod imp {
 
         pub fn start(self, core: OutputCore) -> Result<Output> {
             let _one_at_a_time = host_lock();
-            let failed = Arc::new(AtomicBool::new(false));
+            let watch = StreamWatch::default();
             let stream = CpalSyncOutput::start_watched(
                 &self.device,
-                &self.config,
+                self.config,
                 self.format,
                 core,
-                Arc::clone(&failed),
+                watch.clone(),
             )?;
+            let holds = holds_device(self.host);
+            if holds {
+                *open_output() = Some(OpenOutput {
+                    host: self.host,
+                    name: self.name,
+                    failed: std::sync::Arc::clone(&watch.failed),
+                });
+            }
             Ok(Output {
-                _stream: stream,
-                failed,
+                stream: Some(stream),
+                watch,
+                holds,
             })
         }
     }
 
     pub struct Output {
-        _stream: CpalSyncOutput,
-        /// Set by the stream's error callback (a device that went away).
-        failed: Arc<AtomicBool>,
+        /// Always `Some` until dropped.
+        stream: Option<CpalSyncOutput>,
+        /// What the stream's error callback reported.
+        watch: StreamWatch,
+        /// The stream holds its device loaded and is in [`OPEN_OUTPUT`].
+        holds: bool,
+    }
+
+    impl Drop for Output {
+        /// The stream is stopped under the host lock, and only then taken out
+        /// of [`OPEN_OUTPUT`]: a listing in between would find the driver
+        /// still loaded and not listed.
+        fn drop(&mut self) {
+            let _one_at_a_time = host_lock();
+            drop(self.stream.take());
+            if self.holds {
+                let mut open = open_output();
+                if open
+                    .as_ref()
+                    .is_some_and(|open| std::sync::Arc::ptr_eq(&open.failed, &self.watch.failed))
+                {
+                    *open = None;
+                }
+            }
+        }
     }
 
     impl Output {
         pub fn is_streaming(&self) -> bool {
-            !self.failed.load(Ordering::Relaxed)
+            !self.watch.failed.load(Ordering::Relaxed)
+        }
+
+        pub fn invalidated(&self) -> bool {
+            self.watch.invalidated.load(Ordering::Relaxed)
+        }
+
+        pub fn holds_device(&self) -> bool {
+            self.holds
         }
 
         /// (A cpal device that cannot be opened fails at `negotiate`.)
@@ -615,14 +863,16 @@ mod imp {
         pub min_rate: u32,
         pub max_rate: u32,
         pub f32: bool,
+        /// The sample format's resolution.
+        pub bits: u32,
     }
 
     /// The offer to open and the rate to open it at, for `channels` at
     /// `rate`: among the offers wide enough, the rate asked for when one
     /// has it, else the device's own (`default_rate`) when one has that,
     /// else the nearest one the first of them has; then the narrowest
-    /// offer at that rate, in `f32` when there is a choice. `None` when no
-    /// offer is wide enough.
+    /// offer at that rate, in `f32` when there is a choice, else in the
+    /// finest resolution. `None` when no offer is wide enough.
     pub(super) fn choose_offer(
         offers: &[Offer],
         channels: u32,
@@ -644,7 +894,7 @@ mod imp {
             .iter()
             .enumerate()
             .filter(|(_, o)| wide(o) && has(o, rate))
-            .min_by_key(|(_, o)| (o.channels, !o.f32))
+            .min_by_key(|(_, o)| (o.channels, !o.f32, std::cmp::Reverse(o.bits)))
             .map(|(index, _)| (index, rate))
     }
 
@@ -660,28 +910,47 @@ mod imp {
         let device = match config.target.as_deref() {
             Some(target) => host
                 .output_devices()?
-                .find(|device| device.name().is_ok_and(|n| n == target))
+                .find(|device| device_name(device).is_some_and(|n| n == target))
                 .ok_or_else(|| anyhow!("{name} output device '{target}' not found"))?,
-            None => host
-                .default_output_device()
-                .ok_or_else(|| anyhow!("no default {name} output device"))?,
+            None => {
+                default_device(&host).ok_or_else(|| anyhow!("no default {name} output device"))?
+            }
         };
-        let device_name = device.name().unwrap_or_default();
-        let ranges: Vec<cpal::SupportedStreamConfigRange> =
+        let device_name = device_name(&device).unwrap_or_default();
+        let host_id = host.id();
+        let offered: Vec<cpal::SupportedStreamConfigRange> =
             device.supported_output_configs()?.collect();
+        // Only formats the adapter plays and the host opens (DSD is not PCM;
+        // ASIO refuses Float64): a device whose other ranges are wide enough
+        // is played in those.
+        let ranges: Vec<_> = offered
+            .iter()
+            .filter(|r| opens(host_id, r.sample_format()))
+            .cloned()
+            .collect();
+        if ranges.is_empty() && !offered.is_empty() {
+            // Each format once: a device lists one range per rate and width.
+            let mut formats: Vec<cpal::SampleFormat> = Vec::new();
+            for format in offered.iter().map(|r| r.sample_format()) {
+                if !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
+            return Err(anyhow!(
+                "{name} device '{device_name}' offers no format {name} can play: {formats:?}"
+            ));
+        }
         let offers: Vec<Offer> = ranges
             .iter()
             .map(|r| Offer {
                 channels: r.channels(),
-                min_rate: r.min_sample_rate().0,
-                max_rate: r.max_sample_rate().0,
+                min_rate: r.min_sample_rate(),
+                max_rate: r.max_sample_rate(),
                 f32: r.sample_format() == cpal::SampleFormat::F32,
+                bits: r.sample_format().bits_per_sample(),
             })
             .collect();
-        let default_rate = device
-            .default_output_config()
-            .ok()
-            .map(|c| c.sample_rate().0);
+        let default_rate = device.default_output_config().ok().map(|c| c.sample_rate());
         let Some((index, rate)) = choose_offer(&offers, config.channels, config.rate, default_rate)
         else {
             // A device with fewer channels than the output is refused, never
@@ -703,7 +972,7 @@ mod imp {
             );
         }
         let format = range.sample_format();
-        let mut stream_config = range.with_sample_rate(cpal::SampleRate(rate)).config();
+        let mut stream_config = range.with_sample_rate(rate).config();
         let narrow = super::stream_channels(range.channels(), config.channels, narrows_streams);
         if narrow < stream_config.channels {
             // Open no more ports than the layout uses (#886). A device that
@@ -711,9 +980,9 @@ mod imp {
             // output core zeroes every channel past the layout's.
             let narrowed = cpal::StreamConfig {
                 channels: narrow,
-                ..stream_config.clone()
+                ..stream_config
             };
-            match accepts(&device, &narrowed, format) {
+            match accepts(&device, narrowed, format) {
                 Ok(()) => stream_config = narrowed,
                 Err(e) => log::warn!(
                     "{name} device '{device_name}' refused a {narrow}-channel stream ({e}): \
@@ -732,6 +1001,8 @@ mod imp {
             config: stream_config,
             device,
             label,
+            host: host_id,
+            name: device_name,
         })
     }
 
@@ -740,20 +1011,10 @@ mod imp {
     /// not list (see `OutputHost::narrows_streams`).
     fn accepts(
         device: &cpal::Device,
-        config: &cpal::StreamConfig,
+        config: cpal::StreamConfig,
         format: cpal::SampleFormat,
-    ) -> Result<(), cpal::BuildStreamError> {
-        let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {
-            // All-zero bytes are silence in every signed and float format;
-            // an unsigned one is mid-scale, written as such.
-            if format == cpal::SampleFormat::U16
-                && let Some(samples) = data.as_slice_mut::<u16>()
-            {
-                samples.fill(u16::MAX / 2 + 1);
-                return;
-            }
-            data.bytes_mut().fill(0);
-        };
+    ) -> Result<(), cpal::Error> {
+        let silent = move |data: &mut cpal::Data, _: &cpal::OutputCallbackInfo| fill_silence(data);
         let probe = device.build_output_stream_raw(config, format, silent, |_| {}, None)?;
         drop(probe);
         Ok(())
@@ -778,6 +1039,44 @@ mod imp {
         output_host(None).ok().map(|opened| opened.label)
     }
 
+    /// Asked on every poll of a lost output: the host is chosen as
+    /// [`output_host`] chooses it, from the same reports, without its
+    /// fallback warning. With no device named, the default device's name, as
+    /// [`negotiate`] takes it: a WASAPI default endpoint that changes is seen
+    /// changing.
+    pub fn output_device_for(target: Option<&str>) -> Option<String> {
+        let _one_at_a_time = host_lock();
+        match target {
+            Some(name) => {
+                #[cfg(target_os = "windows")]
+                let listed = {
+                    let asio_devices = cpal::host_from_id(cpal::HostId::Asio)
+                        .ok()
+                        .as_ref()
+                        .and_then(device_names);
+                    crate::host_choice::listed_on_chosen_host(
+                        asio_devices.as_deref(),
+                        target,
+                        wasapi_device_names,
+                    )
+                };
+                #[cfg(not(target_os = "windows"))]
+                let listed = output_host(target)
+                    .ok()
+                    .and_then(|opened| device_names(&opened.host))
+                    .is_some_and(|names| crate::host_choice::device_listed(target, &names));
+                listed.then(|| name.to_owned())
+            }
+            None => {
+                #[cfg(target_os = "windows")]
+                let host = choose_output_host(None).ok()?.0;
+                #[cfg(not(target_os = "windows"))]
+                let host = output_host(None).ok()?.host;
+                default_device(&host).and_then(|device| device_name(&device))
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -788,7 +1087,25 @@ mod imp {
                 min_rate,
                 max_rate,
                 f32,
+                bits: if f32 { 32 } else { 16 },
             }
+        }
+
+        /// With no `f32` offer, the finest integer one, whatever the order
+        /// the device lists them in (an 8-bit one is playable too).
+        #[test]
+        fn without_f32_the_finest_resolution_is_chosen() {
+            let at = |bits| Offer {
+                bits,
+                ..offer(8, 48_000, 48_000, false)
+            };
+            let offers = [at(8), at(16), at(24), at(32)];
+            assert_eq!(choose_offer(&offers, 8, 48_000, None), Some((3, 48_000)));
+            let offers = [at(24), at(8), at(16)];
+            assert_eq!(choose_offer(&offers, 8, 48_000, None), Some((0, 48_000)));
+            // A float offer still comes first.
+            let offers = [at(32), offer(8, 48_000, 48_000, true)];
+            assert_eq!(choose_offer(&offers, 8, 48_000, None), Some((1, 48_000)));
         }
 
         /// The rate asked for when the device has it, on the narrowest

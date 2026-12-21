@@ -45,7 +45,7 @@ const CALLBACKS: &[(&str, &str)] = &[
     ),
     (
         "src/sync_output/cpal_adapter.rs",
-        "fn cycle(&mut self, buf: &mut [f32], info: &cpal::OutputCallbackInfo) {",
+        "fn cycle(&mut self, buf: &mut [f32]) {",
     ),
     (
         "src/sync_output/cpal_adapter.rs",
@@ -53,7 +53,7 @@ const CALLBACKS: &[(&str, &str)] = &[
     ),
     (
         "src/sync_output/cpal_adapter.rs",
-        "move |data: &mut [T], info: &cpal::OutputCallbackInfo| {",
+        "move |data: &mut [T], _: &cpal::OutputCallbackInfo| {",
     ),
 ];
 
