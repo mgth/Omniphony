@@ -242,9 +242,10 @@ field.)
     drops (those every bridge ruled out, abandoned starts included, or the
     older half of a buffer that filled undecided) to the stream's count of
     input no bridge took, which also counts unclaimed IEC 61937 bursts and
-    restarts at `reset`. A rate-limited warning reports it (the first time
-    in a stream, then each time it doubles); the push that decides logs the
-    bytes dropped within it plus those before the claimed start.
+    restarts at `reset`. A rate-limited warning reports it the first time in
+    a stream, then whenever it exceeds twice the count last reported; the
+    push that decides logs the bytes dropped within it plus those before the
+    claimed start.
   - **Bounded work**: each bridge keeps a scan position. A `None` answer
     moves it to the returned offset, so the next probe sees only the new
     bytes plus the bridge's own overlap (at most its longest header). A
