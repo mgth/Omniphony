@@ -238,10 +238,13 @@ field.)
     were split into reads.
   - **Replay**: the chosen bridge receives the buffered bytes from its
     claimed offset in one push, then the live ones. Bytes before it belong
-    to no stream and are dropped: while the route is undecided, the bytes
-    every bridge ruled out are counted in a rate-limited warning (the first
-    time in a stream, then at each doubling), and the decision logs the
-    bytes dropped since that warning, up to the start.
+    to no stream and are dropped. Each undecided push adds the bytes it
+    drops (those every bridge ruled out, abandoned starts included, or the
+    older half of a buffer that filled undecided) to the stream's count of
+    input no bridge took, which also counts unclaimed IEC 61937 bursts and
+    restarts at `reset`. A rate-limited warning reports it (the first time
+    in a stream, then each time it doubles); the push that decides logs the
+    bytes dropped within it plus those before the claimed start.
   - **Bounded work**: each bridge keeps a scan position. A `None` answer
     moves it to the returned offset, so the next probe sees only the new
     bytes plus the bridge's own overlap (at most its longest header). A
