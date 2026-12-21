@@ -63,8 +63,8 @@ pub(super) fn apply_render_cfg_overrides(
 /// render config, over whatever the file says.
 ///
 /// The renderer is built from the result by
-/// [`SpatialRendererParams::from_render_config`], the resolution the embedded
-/// engine runs too (both go through `Engine`), so a config key one host
+/// [`orender_engine::renderer_build::build_spatial_renderer`], which the
+/// embedded engine runs too (both go through `Engine`), so a config key one host
 /// honours cannot be missed by the other, nor defaulted differently. Only explicit flags are written: a flag
 /// left at its clap default must not mask the file. Values go to the raw
 /// fields (never through the skip-if-default `store`), so an explicit default
@@ -733,9 +733,7 @@ mod tests {
         super::apply_explicit_renderer_args(&mut render, &args, &cli.render_sources());
 
         let renderer = orender_engine::renderer_build::build_spatial_renderer(
-            &orender_engine::renderer_build::SpatialRendererParams::from_render_config(Some(
-                &render,
-            )),
+            &orender_engine::renderer_build::HostBuildOptions::default(),
             renderer::speaker_layout::SpeakerLayout::preset("7.1.4").expect("preset"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -753,11 +751,12 @@ mod tests {
         assert_eq!(bag["vbap"].get("spread_max"), Some(&ParamValue::Float(0.5)));
     }
 
-    /// The renderer params are the shared config resolution, of the render
-    /// section with the explicit flags written over it, and nothing else:
-    /// with no flags, the two hosts build the same renderer.
+    /// The renderer is built from the render section with the explicit flags
+    /// written over it, and nothing else: with no flags, the section is the
+    /// file's, so the two hosts build the same renderer (the build reads
+    /// nothing but the section, `build_spatial_renderer`).
     #[test]
-    fn renderer_params_are_the_engine_resolution_plus_explicit_flags() {
+    fn the_renderer_is_built_from_the_section_with_the_explicit_flags() {
         let file = renderer::config::RenderConfig {
             master_gain: Some(-6.0),
             room_ratio: Some("1.0,1.5,0.8".to_string()),
@@ -778,12 +777,10 @@ mod tests {
             )
             .expect("valid flags");
             super::apply_explicit_renderer_args(&mut render, &args, &cli.render_sources());
-            orender_engine::renderer_build::SpatialRendererParams::from_render_config(Some(&render))
+            render
         };
 
-        let engine =
-            orender_engine::renderer_build::SpatialRendererParams::from_render_config(Some(&file));
-        assert_eq!(format!("{:?}", resolve(&[])), format!("{engine:?}"));
+        assert_eq!(format!("{:?}", resolve(&[])), format!("{file:?}"));
 
         let cli = resolve(&[
             "--master-gain",
@@ -792,16 +789,22 @@ mod tests {
             "--render-evaluation-mode",
             "precomputed_polar",
         ]);
-        // An explicit default still beats the file.
-        assert_eq!(cli.master_gain, 0.0);
-        assert!(!cli.auto_gain);
+        // An explicit default still beats the file (a registry option at its
+        // default is stored as its absence, which the build reads as the
+        // default).
+        assert_eq!(cli.master_gain, Some(0.0));
+        assert!(
+            !cli.options
+                .auto_gain
+                .unwrap_or(renderer::options::defaults::auto_gain)
+        );
         assert_eq!(
-            cli.render_evaluation_mode,
-            Some(orender_engine::renderer_build::EvalMode::Polar)
+            cli.render_evaluation_mode.as_deref(),
+            Some("precomputed_polar")
         );
         // Untouched by the flags: the file's.
-        assert_eq!(cli.room_ratio, "1.0,1.5,0.8");
-        assert_eq!(cli.vbap_distance_model, "linear");
+        assert_eq!(cli.room_ratio.as_deref(), Some("1.0,1.5,0.8"));
+        assert_eq!(cli.vbap_distance_model.as_deref(), Some("linear"));
     }
 
     /// Room flags reach the renderer as given, a width other than 1 and
@@ -835,14 +838,15 @@ mod tests {
             )
             .expect("valid flags");
             super::apply_explicit_renderer_args(&mut render, &args, &cli.render_sources());
-            let params = orender_engine::renderer_build::SpatialRendererParams::from_render_config(
-                Some(&render),
-            );
+            // The room the build reads: the ratio keys, as given.
             let room = renderer::config_fields::room::parse(
-                &params.room_ratio,
-                params.room_ratio_rear,
-                params.room_ratio_lower,
-                params.room_ratio_center_blend,
+                render
+                    .room_ratio
+                    .as_deref()
+                    .unwrap_or(renderer::config_fields::room::DEFAULT_RATIO),
+                render.room_ratio_rear,
+                render.room_ratio_lower,
+                render.room_ratio_center_blend,
             )
             .expect("room parses");
             assert_eq!(room.ratio, [2.0, 6.0, 2.0], "{file:?}");

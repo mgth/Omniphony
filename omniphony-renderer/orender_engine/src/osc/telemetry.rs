@@ -947,7 +947,7 @@ mod tests {
 
     fn fixture_control() -> Arc<RendererControl> {
         crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             renderer::speaker_layout::SpeakerLayout::preset_stereo().expect("preset"),
             48_000,
             bridge_api::RVbapCartesianDefaults {

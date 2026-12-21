@@ -463,7 +463,7 @@ fn overlay_positions(objects: &[ObjectMeta]) -> Vec<(u32, f64, f64, f64, String)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer_build::{SpatialRendererParams, build_spatial_renderer};
+    use crate::renderer_build::{HostBuildOptions, build_spatial_renderer};
     use abi_stable::std_types::{ROption, RVec};
     use bridge_api::{REvent, RMetadataFrame, RObjectChannel};
     use renderer::live_params::ChannelRenderMode;
@@ -483,7 +483,7 @@ mod tests {
 
     fn renderer() -> SpatialRenderer {
         build_spatial_renderer(
-            &SpatialRendererParams::from_render_config(None),
+            &HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {

@@ -1,10 +1,10 @@
-//! Construction of a [`SpatialRenderer`] from neutral, host-agnostic parameters.
+//! Construction of a [`SpatialRenderer`] from a render section.
 //!
 //! Both the `orender` CLI and `orender_ffi` build the renderer through this one
-//! function so that, given the same parameters, they produce an identical
-//! renderer (and therefore bit-identical audio). The CLI fills
-//! [`SpatialRendererParams`] from its parsed args; the FFI fills it from a YAML
-//! [`RenderConfig`].
+//! function so that, given the same render section, they produce an identical
+//! renderer (and therefore bit-identical audio). The CLI writes its explicit
+//! flags into the section first; what is not a setting of the section (the
+//! CLI's debug switches) is a [`HostBuildOptions`].
 
 use anyhow::{Result, anyhow, bail};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
@@ -46,59 +46,72 @@ pub fn parse_eval_mode(value: &str) -> Option<EvalMode> {
     }
 }
 
-/// Host-neutral inputs to [`build_spatial_renderer`]. Field names and semantics
-/// mirror the `render` CLI args / config keys.
-#[derive(Debug, Clone)]
-pub struct SpatialRendererParams {
+/// What a host asks of a build beside its render section: the CLI's
+/// switches that the build reads apart from the section. The embedded
+/// engine and liborender take the default (so they ignore a `vbap_table`
+/// key in the file, which only the CLI reads into its flag).
+#[derive(Debug, Clone, Default)]
+pub struct HostBuildOptions {
+    /// A precomputed renderer state file: refused (no longer supported).
     pub vbap_table: Option<PathBuf>,
-    pub evaluation_polar_azimuth_resolution: i32,
-    pub evaluation_polar_elevation_resolution: i32,
-    pub evaluation_polar_distance_res: i32,
-    pub evaluation_polar_distance_max: f32,
+    /// Log every object's position.
+    pub log_object_positions: bool,
+}
+
+/// The build's own reading of a render section, the values the renderer is
+/// constructed with ([`build_spatial_renderer`]). Field names and semantics
+/// mirror the config keys. The registry seed that follows construction reads
+/// the same keys into the live state (`renderer::options`); where the two
+/// readings differ (a stale or out-of-range file), the seed corrects the live
+/// state and the topology is rebuilt.
+#[derive(Debug, Clone)]
+struct ConfiguredBuild {
+    evaluation_polar_azimuth_resolution: i32,
+    evaluation_polar_elevation_resolution: i32,
+    evaluation_polar_distance_res: i32,
+    evaluation_polar_distance_max: f32,
     /// Evaluation table mode chosen by the user (CLI flag or config YAML).
     /// `None` means "no explicit choice" — the engine then follows the
     /// `preferred_evaluation_mode` advertised by the format bridge and the
     /// live evaluation mode starts at `Auto`; a choice also starts the live
     /// mode on it.
-    pub render_evaluation_mode: Option<EvalMode>,
-    pub evaluation_cartesian_x_size: Option<usize>,
-    pub evaluation_cartesian_y_size: Option<usize>,
-    pub evaluation_cartesian_z_size: Option<usize>,
-    pub evaluation_cartesian_z_neg_size: Option<usize>,
-    pub vbap_allow_negative_z: bool,
-    pub no_vbap_allow_negative_z: bool,
+    render_evaluation_mode: Option<EvalMode>,
+    evaluation_cartesian_x_size: Option<usize>,
+    evaluation_cartesian_y_size: Option<usize>,
+    evaluation_cartesian_z_size: Option<usize>,
+    evaluation_cartesian_z_neg_size: Option<usize>,
+    vbap_allow_negative_z: bool,
+    no_vbap_allow_negative_z: bool,
     /// Where the evaluation grid comes from (`render.evaluation_grid`). In
     /// `bridge` the grid fields above are left unset: the build takes the
     /// bridge's hint.
-    pub evaluation_grid: EvaluationGridSource,
-    pub render_evaluation_position_interpolation: bool,
-    pub vbap_distance_model: String,
-    pub spread_from_distance: bool,
-    pub spread_distance_range: f32,
-    pub spread_distance_curve: f32,
-    pub vbap_spread_min: f32,
-    pub vbap_spread_max: f32,
-    pub log_object_positions: bool,
-    pub room_ratio: String,
-    pub room_ratio_rear: Option<f32>,
-    pub room_ratio_lower: Option<f32>,
-    pub room_ratio_center_blend: Option<f32>,
-    pub master_gain: f32,
-    pub auto_gain: bool,
-    pub use_loudness: bool,
-    pub distance_diffuse: bool,
-    pub distance_diffuse_threshold: f32,
-    pub distance_diffuse_curve: f32,
+    evaluation_grid: EvaluationGridSource,
+    render_evaluation_position_interpolation: bool,
+    vbap_distance_model: String,
+    spread_from_distance: bool,
+    spread_distance_range: f32,
+    spread_distance_curve: f32,
+    vbap_spread_min: f32,
+    vbap_spread_max: f32,
+    room_ratio: String,
+    room_ratio_rear: Option<f32>,
+    room_ratio_lower: Option<f32>,
+    room_ratio_center_blend: Option<f32>,
+    master_gain: f32,
+    auto_gain: bool,
+    use_loudness: bool,
+    distance_diffuse: bool,
+    distance_diffuse_threshold: f32,
+    distance_diffuse_curve: f32,
 }
 
-impl SpatialRendererParams {
-    /// Resolve renderer params from a YAML render config, applying the
-    /// built-in defaults for absent keys. This is the one config→params
-    /// resolution: the embedded engine uses it as is, the CLI lays its
-    /// explicit flags over it.
+impl ConfiguredBuild {
+    /// Read the build values from a render section, applying the built-in
+    /// defaults for absent keys. This is the build's one reading of a
+    /// section, for every host (the CLI writes its explicit flags into the
+    /// section first).
     ///
-    /// `log_object_positions` and precomputed `vbap_table` loading are CLI-only
-    /// and stay off here. `render_evaluation_mode` is `None` when the config
+    /// `render_evaluation_mode` is `None` when the config
     /// doesn't pick a precomputed table — the engine then defers to the
     /// bridge's preferred mode (cartesian for OAMD/spatial sources). A
     /// config-set table mode is an explicit choice: the live evaluation mode
@@ -110,7 +123,7 @@ impl SpatialRendererParams {
     /// keys: the bridge's hint is the grid. A host settles the config
     /// against its bridges' hint first
     /// ([`renderer::evaluation_grid::settle_config`]).
-    pub fn from_render_config(cfg: Option<&RenderConfig>) -> Self {
+    fn from_render_config(cfg: Option<&RenderConfig>) -> Self {
         let evaluation_grid = cfg
             .map(|c| renderer::evaluation_grid::resolve_config(c, None).source)
             .unwrap_or_default();
@@ -119,7 +132,6 @@ impl SpatialRendererParams {
             .and_then(|c| c.render_evaluation_mode.as_deref())
             .and_then(parse_eval_mode);
         Self {
-            vbap_table: None,
             evaluation_polar_azimuth_resolution: cfg
                 .and_then(renderer::config_fields::vbap_azimuth_resolution::get)
                 .unwrap_or(renderer::config_fields::vbap_azimuth_resolution::DEFAULT),
@@ -172,7 +184,6 @@ impl SpatialRendererParams {
             vbap_spread_max: cfg
                 .and_then(renderer::config_fields::vbap_spread_max::get)
                 .unwrap_or(renderer::config_fields::vbap_spread_max::DEFAULT),
-            log_object_positions: false,
             room_ratio: cfg
                 .and_then(|c| c.room_ratio.clone())
                 .unwrap_or_else(|| DEFAULT_ROOM_RATIO.to_string()),
@@ -203,7 +214,7 @@ impl SpatialRendererParams {
 
 /// The room `params` describe, read by the same rule as the live seed
 /// (`renderer::config_fields::room`).
-fn parse_room_ratio(params: &SpatialRendererParams) -> Result<([f32; 3], f32, f32, f32)> {
+fn parse_room_ratio(params: &ConfiguredBuild) -> Result<([f32; 3], f32, f32, f32)> {
     let room = renderer::config_fields::room::parse(
         &params.room_ratio,
         params.room_ratio_rear,
@@ -215,7 +226,7 @@ fn parse_room_ratio(params: &SpatialRendererParams) -> Result<([f32; 3], f32, f3
 }
 
 fn resolve_evaluation_table_mode(
-    params: &SpatialRendererParams,
+    params: &ConfiguredBuild,
     vbap_cartesian_defaults: RVbapCartesianDefaults,
     preferred_evaluation_mode: RVbapTableMode,
 ) -> Result<(VbapTableMode, bool)> {
@@ -278,11 +289,35 @@ fn check_cartesian_cells(x_cells: usize, y_cells: usize, z_cells: usize) -> Resu
     Ok(())
 }
 
-/// Build a fully-configured [`SpatialRenderer`] from `params` and the bridge's
-/// suggested defaults, applying any backend/evaluation/experimental-distance
-/// overrides from `render_cfg`.
+/// Build a fully-configured [`SpatialRenderer`] from a render section (`None`:
+/// the built-in defaults) and the bridge's suggested defaults: constructed
+/// from the section's values ([`ConfiguredBuild`]), then seeded from it
+/// (backend, evaluation and plugin settings, the registry's topology rows),
+/// rebuilt if the seed asks for it.
 pub fn build_spatial_renderer(
-    params: &SpatialRendererParams,
+    host: &HostBuildOptions,
+    layout: SpeakerLayout,
+    sample_rate: u32,
+    vbap_cartesian_defaults: RVbapCartesianDefaults,
+    preferred_evaluation_mode: RVbapTableMode,
+    render_cfg: Option<&RenderConfig>,
+) -> Result<SpatialRenderer> {
+    build_from(
+        &ConfiguredBuild::from_render_config(render_cfg),
+        host,
+        layout,
+        sample_rate,
+        vbap_cartesian_defaults,
+        preferred_evaluation_mode,
+        render_cfg,
+    )
+}
+
+/// [`build_spatial_renderer`] constructed from `params`, which a test may
+/// read from another section than the one seeded (or none).
+fn build_from(
+    params: &ConfiguredBuild,
+    host: &HostBuildOptions,
     layout: SpeakerLayout,
     sample_rate: u32,
     vbap_cartesian_defaults: RVbapCartesianDefaults,
@@ -299,7 +334,7 @@ pub fn build_spatial_renderer(
 
     log::info!("VBAP allow_negative_z: {}", vbap_allow_negative_z);
 
-    if let Some(ref vbap_table_path) = params.vbap_table {
+    if let Some(ref vbap_table_path) = host.vbap_table {
         bail!(
             "loading precomputed renderer state from file is no longer supported ({})",
             vbap_table_path.display()
@@ -340,7 +375,7 @@ pub fn build_spatial_renderer(
             spread_distance_curve: params.spread_distance_curve,
             spread_min: params.vbap_spread_min,
             spread_max: params.vbap_spread_max,
-            log_object_positions: params.log_object_positions,
+            log_object_positions: host.log_object_positions,
             room_ratio,
             room_ratio_rear,
             room_ratio_lower,
@@ -781,7 +816,7 @@ pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
 /// is refused whole rather than half-applied under its name, or committed as
 /// the profile the next start fails on.
 pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
-    let params = SpatialRendererParams::from_render_config(Some(render_cfg));
+    let params = ConfiguredBuild::from_render_config(Some(render_cfg));
     parse_room_ratio(&params)?;
     DistanceModel::from_str(&params.vbap_distance_model)
         .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
@@ -902,7 +937,7 @@ mod tests {
                     evaluation_cartesian_z_neg_size: Some(z_neg),
                     ..RenderConfig::default()
                 };
-                let params = SpatialRendererParams::from_render_config(Some(&section));
+                let params = ConfiguredBuild::from_render_config(Some(&section));
                 let starts = resolve_evaluation_table_mode(
                     &params,
                     defaults,
@@ -931,16 +966,17 @@ mod tests {
             ..RenderConfig::default()
         };
         check_render_config(&bridge).expect("a grid that follows the bridge");
-        let params = SpatialRendererParams::from_render_config(Some(&bridge));
+        let params = ConfiguredBuild::from_render_config(Some(&bridge));
         resolve_evaluation_table_mode(&params, defaults, bridge_api::RVbapTableMode::Cartesian)
             .expect("its start");
     }
 
     fn test_renderer() -> renderer::spatial_renderer::SpatialRenderer {
-        let params = SpatialRendererParams::from_render_config(None);
+        let params = ConfiguredBuild::from_render_config(None);
         let layout = SpeakerLayout::preset("7.1.4").expect("preset layout");
-        build_spatial_renderer(
+        build_from(
             &params,
+            &HostBuildOptions::default(),
             layout,
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -954,6 +990,69 @@ mod tests {
             None,
         )
         .expect("renderer")
+    }
+
+    /// The build constructs the renderer from the section it is given, not
+    /// only seeds it: the panner's grid is the section's, and the seed that
+    /// follows construction finds the model already built as configured
+    /// (no geometry change, so no second model build).
+    #[test]
+    fn the_build_constructs_from_the_section() {
+        let cfg = RenderConfig {
+            vbap_azimuth_resolution: Some(24),
+            vbap_distance_model: Some("linear".to_string()),
+            room_ratio: Some("1.0,1.5,0.8".to_string()),
+            ..Default::default()
+        };
+        let build = |cfg: Option<&RenderConfig>| {
+            build_spatial_renderer(
+                &HostBuildOptions::default(),
+                SpeakerLayout::preset("7.1.4").expect("preset layout"),
+                48_000,
+                bridge_api::RVbapCartesianDefaults::BALANCED,
+                bridge_api::RVbapTableMode::Cartesian,
+                cfg,
+            )
+            .expect("renderer")
+        };
+        let configured = build(Some(&cfg));
+        let unconfigured = build(None);
+        let az_res = |renderer: &renderer::spatial_renderer::SpatialRenderer| {
+            renderer
+                .renderer_control()
+                .backend_rebuild_params()
+                .and_then(|params| params.vbap)
+                .expect("a VBAP build")
+                .az_res_deg
+        };
+        assert_eq!(az_res(&configured), 15, "360 / 24 cells");
+        assert_ne!(az_res(&unconfigured), 15);
+        assert_eq!(
+            configured.renderer_control().geometry_generation(),
+            unconfigured.renderer_control().geometry_generation(),
+            "the seed found the configured model already built"
+        );
+    }
+
+    /// The CLI's precomputed-table flag still refuses the build, whatever
+    /// the section says: it is a host option, not a setting.
+    #[test]
+    fn a_precomputed_table_file_is_refused() {
+        let host = HostBuildOptions {
+            vbap_table: Some(PathBuf::from("table.bin")),
+            log_object_positions: false,
+        };
+        let error = build_spatial_renderer(
+            &host,
+            SpeakerLayout::preset("7.1.4").expect("preset layout"),
+            48_000,
+            bridge_api::RVbapCartesianDefaults::BALANCED,
+            bridge_api::RVbapTableMode::Cartesian,
+            None,
+        )
+        .err()
+        .expect("refused");
+        assert!(error.to_string().contains("no longer supported"), "{error}");
     }
 
     /// A live profile switch leaves nothing of the outgoing profile in the
@@ -1067,9 +1166,10 @@ mod tests {
         fn boot(yaml: &str) -> Option<Vec<String>> {
             let config = serde_yaml_ng::from_str::<renderer::config::Config>(yaml).ok()?;
             let render = config.render.unwrap_or_default();
-            let params = SpatialRendererParams::from_render_config(Some(&render));
-            let renderer = build_spatial_renderer(
+            let params = ConfiguredBuild::from_render_config(Some(&render));
+            let renderer = build_from(
                 &params,
+                &HostBuildOptions::default(),
                 SpeakerLayout::preset("7.1.4").expect("preset layout"),
                 48_000,
                 bridge_api::RVbapCartesianDefaults::BALANCED,
@@ -1147,9 +1247,10 @@ mod tests {
             render_evaluation_mode: Some("precomputed_cartesian".to_string()),
             ..Default::default()
         };
-        let params = SpatialRendererParams::from_render_config(Some(&cfg));
-        let renderer = build_spatial_renderer(
+        let params = ConfiguredBuild::from_render_config(Some(&cfg));
+        let renderer = build_from(
             &params,
+            &HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -1317,9 +1418,10 @@ mod tests {
     }
 
     fn built_with(cfg: Option<&RenderConfig>) -> renderer::spatial_renderer::SpatialRenderer {
-        let params = SpatialRendererParams::from_render_config(cfg);
-        build_spatial_renderer(
+        let params = ConfiguredBuild::from_render_config(cfg);
+        build_from(
             &params,
+            &HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -1346,7 +1448,7 @@ mod tests {
             z_neg_size: 4,
             allow_negative_z: true,
         };
-        let z_neg = |params: &SpatialRendererParams| match resolve_evaluation_table_mode(
+        let z_neg = |params: &ConfiguredBuild| match resolve_evaluation_table_mode(
             params,
             hint,
             RVbapTableMode::Cartesian,
@@ -1357,7 +1459,7 @@ mod tests {
             VbapTableMode::Cartesian { z_neg_size, .. } => z_neg_size,
             other => panic!("expected a Cartesian table, got {other:?}"),
         };
-        let mut params = SpatialRendererParams::from_render_config(None);
+        let mut params = ConfiguredBuild::from_render_config(None);
         assert_eq!(z_neg(&params), 4);
         params.evaluation_cartesian_z_neg_size = Some(2);
         assert_eq!(z_neg(&params), 2);
@@ -1371,10 +1473,11 @@ mod tests {
     #[test]
     fn the_seed_rebuilds_only_for_what_the_construction_left_out() {
         for (name, cfg) in option_configs() {
-            let params = SpatialRendererParams::from_render_config(Some(&cfg));
+            let params = ConfiguredBuild::from_render_config(Some(&cfg));
             // Constructed without the config seed…
-            let renderer = build_spatial_renderer(
+            let renderer = build_from(
                 &params,
+                &HostBuildOptions::default(),
                 SpeakerLayout::preset("7.1.4").expect("preset layout"),
                 48_000,
                 bridge_api::RVbapCartesianDefaults {
@@ -1477,9 +1580,10 @@ mod tests {
         for (speaker, cutoff) in layout.speakers.iter_mut().zip([80.0, 200.0, 500.0]) {
             speaker.freq_low = Some(cutoff);
         }
-        let params = SpatialRendererParams::from_render_config(Some(&cfg));
-        let mut renderer = build_spatial_renderer(
+        let params = ConfiguredBuild::from_render_config(Some(&cfg));
+        let mut renderer = build_from(
             &params,
+            &HostBuildOptions::default(),
             layout,
             48_000,
             bridge_api::RVbapCartesianDefaults {

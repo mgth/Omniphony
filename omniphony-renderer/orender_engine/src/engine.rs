@@ -16,7 +16,7 @@ use crate::frame_pipeline::{FrameOutput, FramePipeline};
 use crate::object_gen;
 use crate::osc::OscSender;
 use crate::overlay;
-use crate::renderer_build::{SpatialRendererParams, build_spatial_renderer};
+use crate::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use anyhow::{Result, anyhow, bail};
 use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
@@ -776,11 +776,12 @@ impl Engine {
             .migrated
         });
 
-        let mut params = SpatialRendererParams::from_render_config(render_cfg.as_ref());
-        params.vbap_table = vbap_table;
-        params.log_object_positions = log_object_positions;
+        let host_build = HostBuildOptions {
+            vbap_table,
+            log_object_positions,
+        };
         let mut renderer = build_spatial_renderer(
-            &params,
+            &host_build,
             layout,
             sample_rate,
             vbap_defaults,
