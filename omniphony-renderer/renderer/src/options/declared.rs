@@ -27,9 +27,10 @@
 use super::{
     BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND, HEAD_RADIUS_KIND,
     LegacyAddr, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND,
-    REVERB_SIZE_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND,
-    binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to, non_negative, positive, raw_bool,
-    raw_float, raw_float_if, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
+    REVERB_SIZE_KIND, ROOM, ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND,
+    RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND, binaural_cfg,
+    binaural_cfg_mut, bool_canonical, clamp_to, configured_room, non_negative, positive, raw_bool,
+    raw_float, raw_float_if, raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
@@ -128,6 +129,41 @@ impl DeclaredValue for f32 {
     }
     fn seeded(self, kind: OptionKind, accept: fn(f32) -> bool) -> Option<Self> {
         (self.is_finite() && accept(self)).then(|| clamp_to(kind, self))
+    }
+}
+
+/// A fixed number of floats set together (the room's width, length and
+/// height): each bounded like a [`f32`], saved to six decimals; within 1e-4
+/// of the default on every axis is the default.
+impl<const N: usize> DeclaredValue for [f32; N] {
+    type Default = [f32; N];
+    fn from_default(default: [f32; N]) -> Self {
+        default
+    }
+    fn is_default(&self, default: [f32; N]) -> bool {
+        self.iter()
+            .zip(default)
+            .all(|(value, default)| value.is_default(default))
+    }
+    fn from_raw(raw: &RawOptionValue, kind: OptionKind) -> Option<Self> {
+        raw_floats::<N>(raw, kind)
+    }
+    fn canonical(&self) -> String {
+        self.map(|value| value.canonical()).join(",")
+    }
+    fn to_json(&self) -> serde_json::Value {
+        self.as_slice().into()
+    }
+    fn stored(&self) -> Self {
+        self.map(round6)
+    }
+    fn bounded(self, kind: OptionKind) -> Self {
+        self.map(|value| clamp_to(kind, value))
+    }
+    fn seeded(self, kind: OptionKind, _accept: fn(f32) -> bool) -> Option<Self> {
+        self.iter()
+            .all(|value| value.is_finite())
+            .then(|| self.bounded(kind))
     }
 }
 
@@ -264,6 +300,9 @@ macro_rules! declared_ty {
     (Enum($ty:ty)) => {
         $ty
     };
+    (FloatArray($ty:ty)) => {
+        $ty
+    };
 }
 
 /// A declared row's published default, by category (a const: the row is).
@@ -282,6 +321,9 @@ macro_rules! declared_default {
     };
     (Enum($ty:ty), $value:expr) => {
         OptionDefault::Str(<$ty>::as_str($value))
+    };
+    (FloatArray($ty:ty), $value:expr) => {
+        OptionDefault::FloatArray(&$value)
     };
 }
 
@@ -352,11 +394,26 @@ macro_rules! nested_saved {
     };
 }
 
+/// Nothing for a row whose value is saved and read on its own; a
+/// compile error for a `joint` row, which must give its own seed.
+macro_rules! nested_generated_seed {
+    (joint) => {
+        compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
+    };
+    ($save:ident) => {};
+}
+
 /// Write a nested row's value into the config. `always`: the live value as
 /// it is, its section created when absent (the binaural sections' rows).
 /// `unless_default`: as a flat declared row, rounded, absent at the default;
-/// an absent section is not created to hold nothing.
+/// an absent section is not created to hold nothing. `joint`: the row gives
+/// its own `store:` and `seed:`, because it is saved or seeded with other
+/// rows as a whole (the room); nothing is generated from its `config:`,
+/// which only names the key that holds it in the ratio form of the file.
 macro_rules! nested_store {
+    (joint, $render:ident, $value:expr, $default:expr ; $($config:tt)+) => {
+        compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
+    };
     (always, $render:ident, $value:expr, $default:expr ; $field:ident) => {
         $render.$field = Some($value.clone())
     };
@@ -382,14 +439,15 @@ macro_rules! declared_options {
     // * `live:` the field's path in `LiveParams`;
     // * `config:` where it is saved, `(field)` of `RenderConfig` or
     //   `(section / section_mut . field)` (see `nested_saved!`);
-    // * `save:` `always` or `unless_default` (see `nested_store!`);
+    // * `save:` `always`, `unless_default` or `joint` (see `nested_store!`);
     // * `accept:` (a `Float` row, optional) a predicate a value must pass,
     //   from a client or the config, before it is bounded by the kind.
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
     // default and the section are the structure's, so `$default` must be
-    // the structure's default (the conformance net checks it). One
-    // invocation per module: it defines the module `nested`.
+    // the structure's default, or for the room, which the structure only
+    // holds once seeded, the room an empty section seeds (the tests check
+    // it). One invocation per module: it defines the module `nested`.
     //
     // The generated seed bounds a float to its kind after `accept:`; a row
     // whose saved value is taken unbounded keeps its own `seed:`, and one
@@ -445,6 +503,7 @@ macro_rules! declared_options {
                         nested_store!($save, render, value, $default ; $($config)+);
                     }),
                     config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+                        nested_generated_seed!($save);
                         if let Some(value) = nested_saved!(render ; $($config)+).and_then(|value| {
                             <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
                                 value,
@@ -903,12 +962,16 @@ declared_options! {
 // The registry rows declared at a nested path (`@nested`), listed in
 // `HAND_WIRED_ROWS` at the place each row had. Their defaults must be the
 // live structure's (`BinauralReverb`, `BrirLiveParams` and
-// `BinauralLiveParams::default`): the conformance tests check it.
+// `BinauralLiveParams::default`), and for the room the room an empty
+// section seeds (`config_fields::room`): the tests check it.
 //
-// All are saved always, as the hand-written rows were: the binaural late
-// reverb in `binaural.reverb`, the binaural scalars in `binaural`. A client
-// value is bounded by its kind, a saved one too after its predicate, except
-// where a row's `seed:` takes it unbounded as before.
+// The binaural rows are saved always, as the hand-written rows were: the
+// binaural late reverb in `binaural.reverb`, the binaural scalars in
+// `binaural`. A client value is bounded by its kind, a saved one too after
+// its predicate, except where a row's `seed:` takes it unbounded as before.
+// The room rows give their own store and seed (`save: joint`): the room is
+// saved whole by `room_ratio`'s row (the centre blend on its own) and every
+// room row is seeded from the room as the renderer build reads it.
 declared_options! { @nested
     /// A switch.
     reverb_enabled: Bool = false => {
@@ -1119,6 +1182,95 @@ declared_options! { @nested
         i18n: "binaural.sphereCoordinates",
         help: Some("help.binaural.sphereCoordinates"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_SPHERE_COORDINATES),
+    }
+    /// The room every position is scaled by before panning:
+    /// `[width, length (front), height]`. Saved whole (rear and lower
+    /// included) by this row, in metres or in ratios next to their scale
+    /// (`config_fields::room::store`), and seeded as the renderer build reads
+    /// the room (`config_fields::room::resolve`), each ratio bounded as a
+    /// client write is.
+    room_ratio: FloatArray([f32; 3]) = [1.0, 2.0, 1.0] => {
+        live: room_ratio,
+        config: (room_ratio),
+        save: joint,
+        kind: ROOM_RATIO_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&ROOM),
+        i18n: "room.summary.ratio",
+        help: None,
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO),
+        store: |render, live, _env| {
+            crate::config_fields::room::store(
+                render,
+                live.room_ratio,
+                live.room_ratio_rear,
+                live.room_ratio_lower,
+            )
+        },
+        seed: |live, render, _env| {
+            if let Some(room) = configured_room(render) {
+                live.room_ratio = room.ratio;
+            }
+        },
+    }
+    /// The rear extent: saved with the room by `room_ratio`; an absent one
+    /// follows the configured length.
+    room_ratio_rear: Float = 2.0 => {
+        live: room_ratio_rear,
+        config: (room_ratio_rear),
+        save: joint,
+        kind: ROOM_EXTENT_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&ROOM),
+        i18n: "room.axis.rear",
+        help: Some("help.room.rear"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_REAR),
+        store: |_render, _live, _env| {},
+        seed: |live, render, _env| {
+            if let Some(room) = configured_room(render) {
+                live.room_ratio_rear = room.rear;
+            }
+        },
+    }
+    /// The lower extent: saved with the room by `room_ratio`.
+    room_ratio_lower: Float = crate::config_fields::room::DEFAULT_LOWER => {
+        live: room_ratio_lower,
+        config: (room_ratio_lower),
+        save: joint,
+        kind: ROOM_EXTENT_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&ROOM),
+        i18n: "room.axis.lower",
+        help: Some("help.room.lower"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_LOWER),
+        store: |_render, _live, _env| {},
+        seed: |live, render, _env| {
+            if let Some(room) = configured_room(render) {
+                live.room_ratio_lower = room.lower;
+            }
+        },
+    }
+    /// The front/rear depth-scale blend at the listener: saved on its own,
+    /// always, to six decimals; seeded with the room (none when the room is
+    /// malformed).
+    room_ratio_center_blend: Float = crate::config_fields::room::DEFAULT_CENTER_BLEND => {
+        live: room_ratio_center_blend,
+        config: (room_ratio_center_blend),
+        save: joint,
+        kind: ROOM_CENTER_BLEND_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&ROOM),
+        i18n: "room.centerBlend",
+        help: Some("help.room.centerBlend"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_CENTER_BLEND),
+        store: |render, live, _env| {
+            crate::config_fields::room::store_center_blend(render, live.room_ratio_center_blend)
+        },
+        seed: |live, render, _env| {
+            if let Some(room) = configured_room(render) {
+                live.room_ratio_center_blend = room.center_blend;
+            }
+        },
     }
 }
 
@@ -1708,6 +1860,116 @@ mod nested_tests {
                     }
                 },
             },
+            OptionSpec {
+                key: "room_ratio",
+                kind: ROOM_RATIO_KIND,
+                default: OptionDefault::FloatArray(&[1.0, 2.0, 1.0]),
+                flags: OptionFlags::NONE,
+                group: Some(&ROOM),
+                i18n_key: "room.summary.ratio",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO),
+                set: |live, raw, _env| {
+                    let ratio = raw_floats::<3>(raw, ROOM_RATIO_KIND)?;
+                    live.room_ratio = ratio;
+                    Some(format!("{},{},{}", ratio[0], ratio[1], ratio[2]))
+                },
+                get_json: |live| live.room_ratio.as_slice().into(),
+                // The whole room, rear and lower included: written against the
+                // scale the section stores, so once.
+                config_store: |render, live, _env| {
+                    crate::config_fields::room::store(
+                        render,
+                        live.room_ratio,
+                        live.room_ratio_rear,
+                        live.room_ratio_lower,
+                    )
+                },
+                // Seeded as configured, exactly as the renderer build reads it
+                // (`config_fields::room::parse`, which bounds every ratio as a client
+                // write is bounded). The same holds for the other room rows.
+                config_seed: |live, render, _env| {
+                    if let Some(room) = configured_room(render) {
+                        live.room_ratio = room.ratio;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "room_ratio_rear",
+                kind: ROOM_EXTENT_KIND,
+                default: OptionDefault::Float(2.0),
+                flags: OptionFlags::NONE,
+                group: Some(&ROOM),
+                i18n_key: "room.axis.rear",
+                help_i18n_key: Some("help.room.rear"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_REAR),
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, ROOM_EXTENT_KIND)?;
+                    live.room_ratio_rear = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.room_ratio_rear.into(),
+                // Stored with the whole room by `room_ratio`'s row.
+                config_store: |_render, _live, _env| {},
+                // An absent rear follows the configured length (`room::parse`).
+                config_seed: |live, render, _env| {
+                    if let Some(room) = configured_room(render) {
+                        live.room_ratio_rear = room.rear;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "room_ratio_lower",
+                kind: ROOM_EXTENT_KIND,
+                default: OptionDefault::Float(crate::config_fields::room::DEFAULT_LOWER),
+                flags: OptionFlags::NONE,
+                group: Some(&ROOM),
+                i18n_key: "room.axis.lower",
+                help_i18n_key: Some("help.room.lower"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_LOWER),
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, ROOM_EXTENT_KIND)?;
+                    live.room_ratio_lower = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.room_ratio_lower.into(),
+                // Stored with the whole room by `room_ratio`'s row.
+                config_store: |_render, _live, _env| {},
+                config_seed: |live, render, _env| {
+                    if let Some(room) = configured_room(render) {
+                        live.room_ratio_lower = room.lower;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "room_ratio_center_blend",
+                kind: ROOM_CENTER_BLEND_KIND,
+                default: OptionDefault::Float(crate::config_fields::room::DEFAULT_CENTER_BLEND),
+                flags: OptionFlags::NONE,
+                group: Some(&ROOM),
+                i18n_key: "room.centerBlend",
+                help_i18n_key: Some("help.room.centerBlend"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_ROOM_RATIO_CENTER_BLEND,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, ROOM_CENTER_BLEND_KIND)?;
+                    live.room_ratio_center_blend = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.room_ratio_center_blend.into(),
+                config_store: |render, live, _env| {
+                    crate::config_fields::room::store_center_blend(
+                        render,
+                        live.room_ratio_center_blend,
+                    )
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(room) = configured_room(render) {
+                        live.room_ratio_center_blend = room.center_blend;
+                    }
+                },
+            },
         ];
     }
 
@@ -1761,6 +2023,11 @@ mod nested_tests {
             RawOptionValue::Bool(false),
             RawOptionValue::Null,
             RawOptionValue::Numbers(&[1.0]),
+            RawOptionValue::Numbers(&[0.5, 2.5, 150.0]),
+            RawOptionValue::Numbers(&[1e-6, 0.123_456_789, 3e9]),
+            RawOptionValue::Numbers(&[1.0, f64::NAN, 1.0]),
+            RawOptionValue::Numbers(&[1.0, 2.0, f64::INFINITY]),
+            RawOptionValue::Numbers(&[1.0, 2.0, 1.0, 1.0]),
         ]);
         raws
     }
@@ -1794,6 +2061,12 @@ mod nested_tests {
             "binaural_sphere_coordinates" => {
                 binaural_cfg_mut(render).sphere_coordinates = Some(value > 0.0)
             }
+            // A room saved in ratios: every axis the same value. The rear
+            // and lower alone, over the default length.
+            "room_ratio" => render.room_ratio = Some(format!("{value},{value},{value}")),
+            "room_ratio_rear" => render.room_ratio_rear = Some(value as f32),
+            "room_ratio_lower" => render.room_ratio_lower = Some(value as f32),
+            "room_ratio_center_blend" => render.room_ratio_center_blend = Some(value as f32),
             "head_tracking_invert" => head_tracking_cfg_mut(render).invert = Some(value > 0.0),
             "evaluation_object_size_intervals" => {
                 render.evaluation_object_size_intervals = Some(value as usize)
@@ -1853,6 +2126,7 @@ mod nested_tests {
     const GROUPS: &[(&str, usize, &str)] = &[
         ("reflections_room_height_m", 7, "head_tracking_smoothing"),
         ("brir_head_tracking", 8, "reflections_enabled"),
+        ("hrir_update_lattice", 4, "vbap_distance_model"),
     ];
 
     /// The folded rows: each behaves as the row it replaced, and the
@@ -1892,10 +2166,21 @@ mod nested_tests {
                 format!("{:?}", hand.legacy_control_addr),
                 "{key}: alias"
             );
-            // Its default is the structure's.
+            // Its default is the structure's, or for the room, which
+            // `LiveParams` only holds once seeded, the room an empty section
+            // resolves to. Seeding an empty section changes no other row.
+            let mut unconfigured = LiveParams::default();
+            (hand.config_seed)(&mut unconfigured, &RenderConfig::default(), &env);
+            if generated.group.is_none_or(|group| group.key != ROOM.key) {
+                assert_eq!(
+                    (generated.get_json)(&unconfigured),
+                    (generated.get_json)(&LiveParams::default()),
+                    "{key}: an empty section seeds nothing"
+                );
+            }
             assert_eq!(
                 generated.default.to_json(),
-                (generated.get_json)(&LiveParams::default()),
+                (generated.get_json)(&unconfigured),
                 "{key}: default"
             );
             for raw in raws() {
@@ -1978,6 +2263,36 @@ mod nested_tests {
                 }
             }
         }
+    }
+
+    /// A row of floats (`[f32; N]`) on the layers the room's joint rows do
+    /// not use: rounded when saved, at its default within 1e-4 on every axis,
+    /// bounded when seeded, and not seeded when an axis is no number.
+    #[test]
+    fn a_float_array_value_saves_bounds_and_seeds_each_axis() {
+        let kind = OptionKind::FloatArray {
+            len: 3,
+            min: 0.5,
+            max: 10.0,
+            step: 0.1,
+        };
+        let value = [1.234_567_9_f32, 2.0, 3.0];
+        assert_eq!(value.stored(), [1.234_568, 2.0, 3.0]);
+        assert!([1.000_05_f32, 2.0, 3.0].is_default([1.0, 2.0, 3.0]));
+        assert!(![1.0_f32, 2.0, 3.001].is_default([1.0, 2.0, 3.0]));
+        assert_eq!([0.1_f32, 5.0, 20.0].bounded(kind), [0.5, 5.0, 10.0]);
+        let any = |_: f32| true;
+        assert_eq!(
+            [0.1_f32, 5.0, 20.0].seeded(kind, any),
+            Some([0.5, 5.0, 10.0])
+        );
+        assert_eq!([1.0_f32, f32::NAN, 1.0].seeded(kind, any), None);
+        assert_eq!([1.0_f32, 1.0, f32::INFINITY].seeded(kind, any), None);
+        assert_eq!(value.canonical(), "1.2345679,2,3");
+        assert_eq!(
+            value.to_json(),
+            serde_json::json!([1.2345679_f32, 2.0, 3.0])
+        );
     }
 
     #[test]

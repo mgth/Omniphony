@@ -551,6 +551,10 @@ mod registry {
         "binaural_air_absorption",
         "binaural_diffuse_field_eq",
         "binaural_sphere_coordinates",
+        "room_ratio",
+        "room_ratio_rear",
+        "room_ratio_lower",
+        "room_ratio_center_blend",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a
