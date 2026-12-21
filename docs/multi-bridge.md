@@ -73,21 +73,24 @@ kept decoding with the old bridge.
   `harletty_*_bridge` files found in the same folder, whether the old file
   is still there or not, in the old library's place in the load order, and
   logs the substitution. If that folder holds none, the host searches the
-  auto-discovery folders once, with a warning; when the combined library is
-  all that was asked for, that is plain auto-discovery, and nothing is
-  recorded. The resolved list is recorded as unsaved state, so the next Save
-  writes it in place of the old path. This is a transition rule, the only
-  place where the host knows a plugin's file name, and it stays while a
-  saved config may still name the old library; a release retires it with a
-  release note. Every other path keeps the strict rule: it must exist and
-  load.
+  auto-discovery folders once, with a warning. The resolved list is recorded
+  as unsaved state, so the next Save writes it in place of the old path.
+  When the combined library is all that was asked for and no family library
+  is beside it, that is plain auto-discovery: the discovered bridges are
+  never recorded, the old path is dropped as unsaved state, and the next
+  Save removes it, so later starts auto-discover. This is a transition rule,
+  the only place where the host knows a plugin's file name. It was planned
+  to go in the minor release after the one that shipped the family
+  libraries; it stays until saved configs no longer name the old library,
+  that is until such paths are rewritten on save or a release note retires
+  them. Every other path keeps the strict rule: it must exist and load.
 - **Partial failure**: a bridge that fails to load (missing file, ABI
   mismatch) is reported in `/omniphony/state/render/bridges` and skipped,
   and a missing path stays in what a Save writes; `bridge_error` is set only
   when no bridge loads, as Studio reads it as "no decoder"; the host runs if at
   least one bridge loaded. A leftover `libharletty_bridge.so` from 0.5 in a
-  discovery folder is therefore refused by its header and skipped, not
-  fatal.
+  discovery folder is therefore refused by the `bridge_api` version in its
+  header and skipped, not fatal.
 - **The same family twice**: when two loaded bridges both accept a packet, the
   one earlier in the list wins. This is the documented way to override one
   family with another bridge.
@@ -443,8 +446,8 @@ explicit setting:
   family. The plugin-level logic lives there once: the panic guard, reset on
   `AfterPush`, strict handling of an unsupported burst type, `log_level`,
   `input_codec` and `presentation`.
-- Three thin plugin crates (`plugin-dolby`, `plugin-dts`, `plugin-iamf`),
-  each a cdylib exporting a root module with its family's `probe`,
+- Three thin plugin crates (`harletty-{dolby,dts,iamf}-bridge`, in
+  `plugin-dolby/`, `plugin-dts/`, `plugin-iamf/`), each a cdylib exporting a root module with its family's `probe`,
   `input_codecs` and `source_families`:
 
   | Library | Family crate | Raw probe | IEC burst types |
@@ -453,12 +456,13 @@ explicit setting:
   | `harletty_dts_bridge` | `bridge-family-dts` | DTS core / substream sync | 0x0B–0x0D, 0x11 |
   | `harletty_iamf_bridge` | `bridge-family-iamf` | IAMF sequence header | none |
 
-- The combined router is gone. It stopped being a cdylib when the family
-  plugins shipped (harletty/harletty-bridge#137) and stayed an rlib for the
-  bench, the fuzz target and the tests until those moved to the plugins:
-  `bridge_bench` per plugin and the `push_packet` fuzz target in
-  `bridge-testkit` (harletty/harletty-bridge#201), the DTS tests into their
-  family crate (harletty/harletty-bridge#202). Its crate and its CI
+- The combined router is gone. It stopped being a cdylib with the family
+  plugins (harletty/harletty-bridge#136), left the release
+  (harletty/harletty-bridge#137), and stayed an rlib for the bench, the fuzz
+  target and the tests until those moved to the plugins: `bridge_bench` per
+  plugin and the `push_packet` fuzz target in `bridge-testkit`
+  (harletty/harletty-bridge#201), its integration tests into each family's
+  plugin crate (harletty/harletty-bridge#202). Its crate and its CI
   feature-matrix steps were then removed (harletty/harletty-bridge#203).
 - `release.yml` packages the three libraries in each platform archive. The
   IAMF library links libopus, which the Linux build takes from the system;
@@ -468,7 +472,8 @@ explicit setting:
 
 ### Compatibility
 
-- A 0.6 host refuses a 0.5 bridge, and the reverse, by name.
+- A 0.6 host refuses a 0.5 bridge, and the reverse, by the `bridge_api`
+  version in its header.
 - Configs with `render.bridge_path` keep working, including one that names
   the combined library (see Loading); a Save keeps one bridge as
   `bridge_path` and writes several as `bridge_paths`, which an older build
@@ -582,11 +587,11 @@ Built one step per pull request, each merged before the next built on it.
 | 7 | harletty-bridge | Release, build scripts, CI matrix, isolation check per plugin; the combined cdylib leaves the release. | harletty/harletty-bridge#137 |
 | 8 | Omniphony | Studio bridge list. | #788 |
 | 9 | Omniphony | Packaging, installers, install pages. | #789 |
-| 10 | harletty-bridge | The combined crate removed: bench and fuzz on the plugins, DTS tests in their family, then the crate and its CI steps. | harletty/harletty-bridge#201, #202, #203 |
+| 10 | harletty-bridge | The combined crate removed: bench and fuzz on the plugins, its tests in each plugin, then the crate and its CI steps. | harletty/harletty-bridge#201, #202, #203 |
 
 What remains of the transition is the rule for a configured path naming the
-combined library (Loading), which stays while a saved config may still name
-it, until a release retires it with a release note.
+combined library (Loading), which stays until such paths are rewritten on
+save or a release note retires them.
 
 ## Decisions
 

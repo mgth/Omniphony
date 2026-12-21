@@ -171,8 +171,8 @@ treats them as one piece:
   in `installed.txt` / the NSIS log;
 - an upgrade deletes a combined `libharletty_bridge.so` /
   `harletty_bridge.dll` left in that folder by an earlier install or by the
-  user. The engine already refuses it by name and loads the others, so this
-  is cleanup, not a fix;
+  user. The engine already refuses it by the `bridge_api` version in its
+  header and loads the others, so this is cleanup, not a fix;
 - the pairing check of step 4 covers each library.
 
 Three ways to get it onto the machine. The choice is the maintainer's.
