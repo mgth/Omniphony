@@ -237,9 +237,11 @@ What the implementation settled on, where it differs from the proposal below:
   or a value always written. The other options sit inside a larger structure
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
   declared through the macro's `@nested` form, which names the live field
-  and the saved field (the binaural late reverb and scalars so far), or
-  still written by hand there; `LIVE_OPTIONS` is the declared rows, then
-  those.
+  and the saved field (the binaural late reverb and scalars, and the room,
+  so far), or still written by hand there. A row saved or seeded with
+  others as a whole (the room) is `save: joint` and gives its own `store:`
+  and `seed:`.
+  `LIVE_OPTIONS` is the declared rows, then those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.
 - **Profile switch**: `reset_live_to_defaults` puts every declared option (and
@@ -390,7 +392,8 @@ The schema entry of a grouped option carries its group:
 `"group": {"key", "mode", "effect", "i18nKey"}` — enough for Studio to draw a
 generic group header or, for a `Staged` group, an Apply button.
 
-The room keeps its file representation: `config_fields::room::store` writes
+The room keeps its file representation. Its four rows are declared once
+(`declared::nested`, `save: joint`); `config_fields::room::store` writes
 the whole room once, from `room_ratio`'s row (the rear and lower rows store
 nothing of their own), in metres against the layout radius, or in its ratio
 keys next to `room_scale_m` when a load would not read the metres back within

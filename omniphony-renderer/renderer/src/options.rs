@@ -1110,115 +1110,14 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // ── Room ────────────────────────────────────────────────────────────
     //
     // The room group: the proportions every position is scaled by before
-    // panning. The file stores them in metres, or in ratios next to their
-    // scale when the metres would not read back (`config_fields::room`); the
-    // dedicated addresses stay as aliases and the snapshot's `roomRatio`
-    // block is still emitted.
-    OptionSpec {
-        key: "room_ratio",
-        kind: ROOM_RATIO_KIND,
-        default: OptionDefault::FloatArray(&[1.0, 2.0, 1.0]),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.summary.ratio",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO),
-        set: |live, raw, _env| {
-            let ratio = raw_floats::<3>(raw, ROOM_RATIO_KIND)?;
-            live.room_ratio = ratio;
-            Some(format!("{},{},{}", ratio[0], ratio[1], ratio[2]))
-        },
-        get_json: |live| live.room_ratio.as_slice().into(),
-        // The whole room, rear and lower included: written against the
-        // scale the section stores, so once.
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store(
-                render,
-                live.room_ratio,
-                live.room_ratio_rear,
-                live.room_ratio_lower,
-            )
-        },
-        // Seeded as configured, exactly as the renderer build reads it
-        // (`config_fields::room::parse`, which bounds every ratio as a client
-        // write is bounded). The same holds for the other room rows.
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio = room.ratio;
-            }
-        },
-    },
-    OptionSpec {
-        key: "room_ratio_rear",
-        kind: ROOM_EXTENT_KIND,
-        default: OptionDefault::Float(2.0),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.axis.rear",
-        help_i18n_key: Some("help.room.rear"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_REAR),
-        set: |live, raw, _env| {
-            let v = raw_float(raw, ROOM_EXTENT_KIND)?;
-            live.room_ratio_rear = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.room_ratio_rear.into(),
-        // Stored with the whole room by `room_ratio`'s row.
-        config_store: |_render, _live, _env| {},
-        // An absent rear follows the configured length (`room::parse`).
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio_rear = room.rear;
-            }
-        },
-    },
-    OptionSpec {
-        key: "room_ratio_lower",
-        kind: ROOM_EXTENT_KIND,
-        default: OptionDefault::Float(crate::config_fields::room::DEFAULT_LOWER),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.axis.lower",
-        help_i18n_key: Some("help.room.lower"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_LOWER),
-        set: |live, raw, _env| {
-            let v = raw_float(raw, ROOM_EXTENT_KIND)?;
-            live.room_ratio_lower = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.room_ratio_lower.into(),
-        // Stored with the whole room by `room_ratio`'s row.
-        config_store: |_render, _live, _env| {},
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio_lower = room.lower;
-            }
-        },
-    },
-    OptionSpec {
-        key: "room_ratio_center_blend",
-        kind: ROOM_CENTER_BLEND_KIND,
-        default: OptionDefault::Float(crate::config_fields::room::DEFAULT_CENTER_BLEND),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.centerBlend",
-        help_i18n_key: Some("help.room.centerBlend"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_CENTER_BLEND),
-        set: |live, raw, _env| {
-            let v = raw_float(raw, ROOM_CENTER_BLEND_KIND)?;
-            live.room_ratio_center_blend = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.room_ratio_center_blend.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_center_blend(render, live.room_ratio_center_blend)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio_center_blend = room.center_blend;
-            }
-        },
-    },
+    // panning, declared once (`declared::nested`). The file stores them in
+    // metres, or in ratios next to their scale when the metres would not
+    // read back (`config_fields::room`); the dedicated addresses stay as
+    // aliases and the snapshot's `roomRatio` block is still emitted.
+    declared::nested::room_ratio,
+    declared::nested::room_ratio_rear,
+    declared::nested::room_ratio_lower,
+    declared::nested::room_ratio_center_blend,
     // ── Distance ────────────────────────────────────────────────────────
     //
     // The distance model and the distance diffuse: both baked into the
