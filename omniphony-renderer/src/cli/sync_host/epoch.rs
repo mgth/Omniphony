@@ -1,8 +1,8 @@
 //! An epoch: one stream's playback (or the idle feed's), with its ring,
-//! clock tap and output, and the count of its frames. Rendered blocks are
-//! played here: into the file the run writes, or into the device's ring
-//! ([`push_blocks`]); [`super::feed`] says what goes in, [`super::device`]
-//! opens what they play on.
+//! clock tap and output, and the frames it pushed and dropped. Rendered
+//! blocks are played here: into the file the run writes, or into the
+//! device's ring ([`push_blocks`]); [`super::feed`] says what goes in,
+//! [`super::device`] opens what they play on.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,12 +16,11 @@ use audio_output::{CafChannelDesc, FileAudioWriter, FileSinkFormat};
 use audio_rt::Producer;
 use audio_sync::{Accounting, DiscontinuityEvent, DiscontinuityReason, InFlightAudit, Stage};
 use orender_engine::engine::{Engine, RenderedAudio};
-use spdif::SpdifParser;
 
 use super::cycle_wait::{self, paced_level};
 use super::device::{Device, OutputReport};
-use super::feed::{Coverage, transport};
-use super::reader::{self, Transport};
+use super::feed::{Coverage, Feed, transport};
+use super::reader;
 use super::telemetry::HostTelemetry;
 use super::{Controls, HostConfig, OutputKind, OutputSettings, Source};
 
@@ -188,40 +187,11 @@ pub(super) struct Epoch {
     /// The stream is over: the epoch closes once `pending` is empty and what
     /// is in the ring has played.
     pub(super) finishing: bool,
-    pub(super) hold: u64,
-    pub(super) parser: SpdifParser,
-    pub(super) is_spdif: Option<bool>,
+    /// What the feed keeps of the stream: its deframer and the count of
+    /// its frames on the transport ([`Feed`]).
+    pub(super) feed: Feed,
     pub(super) pushed_frames: u64,
     pub(super) dropped_frames: u64,
-    /// Where the transport count starts: a byte offset and the source frames
-    /// counted up to it. The first burst the parser found is frame 0 of the
-    /// epoch; a pipe's carrier change rebases it.
-    pub(super) transport_base: Option<(u64, f64)>,
-    pub(super) last_transport: Option<Transport>,
-    /// The capture's byte count where this epoch's first chunk started: 0
-    /// for a stream the epoch saw open, more for one picked up on the way.
-    pub(super) transport_origin: Option<u64>,
-    /// `follow` source on a pipe: the carrier (frame rate, channels) its
-    /// bytes are counted on, set from the data type of its bursts. `None`
-    /// counts decoded frames instead.
-    pub(super) pipe_carrier: Option<(u32, u32)>,
-    pub(super) pipe_carrier_known: bool,
-    /// IEC 61937 data type of the last burst: a change is a new stream.
-    pub(super) data_type: Option<u8>,
-    /// A burst has given audio since the count last started: what
-    /// [`counts_from`] asks.
-    pub(super) burst_decoded: bool,
-    pub(super) parser_bytes: u64,
-    /// Where on the transport the bytes the parser was last reset on start:
-    /// a burst's place is this plus the parser's own count.
-    pub(super) parser_origin: u64,
-    /// How far the stream is covered on its transport, to find its gaps.
-    pub(super) coverage: Coverage,
-    /// The fraction of a frame the last gap fill left over.
-    pub(super) fill_carry: f64,
-    /// Frames to drop from what the decoder delivers next: what a burst cut
-    /// short holds beyond the time it was given on the transport.
-    pub(super) trim_frames: u64,
     /// Frames the full ring refused since the device was opened: delivered
     /// by the decoder all the same.
     pub(super) refused_frames: u64,
@@ -251,13 +221,6 @@ pub(super) struct Epoch {
     /// played. The engine thread never waits for it.
     pub(super) ending_at: Option<Instant>,
     write_error_logged: bool,
-    /// A PCM chunk on another channel count than the fixed input map's was
-    /// refused, and said so.
-    pub(super) pcm_shape_logged: bool,
-    /// `ORENDER_SYNC_TRACE`: one stderr line per chunk (arrival time, bytes
-    /// so far, frames pushed so far), for studying a source's delivery.
-    pub(super) trace: bool,
-    pub(super) bytes_in: u64,
 }
 
 /// An epoch is over: its counts, and those of the devices it closed on the
@@ -289,23 +252,9 @@ impl Epoch {
             reported_pace_limit: 0,
             pending: VecDeque::new(),
             finishing: false,
-            hold: 0,
-            parser: SpdifParser::new(),
-            is_spdif: None,
+            feed: Feed::new(),
             pushed_frames: 0,
             dropped_frames: 0,
-            transport_base: None,
-            last_transport: None,
-            transport_origin: None,
-            pipe_carrier: None,
-            pipe_carrier_known: false,
-            data_type: None,
-            burst_decoded: false,
-            parser_bytes: 0,
-            parser_origin: 0,
-            coverage: Coverage::default(),
-            fill_carry: 0.0,
-            trim_frames: 0,
             refused_frames: 0,
             audit: InFlightAudit::new(AUDIT_WINDOW_S, AUDIT_TOLERANCE_FRAMES),
             accounting: Accounting::new(),
@@ -319,9 +268,6 @@ impl Epoch {
             output_report: OutputReport::Pending,
             ending_at: None,
             write_error_logged: false,
-            pcm_shape_logged: false,
-            trace: std::env::var_os("ORENDER_SYNC_TRACE").is_some(),
-            bytes_in: 0,
         }
     }
 
@@ -339,7 +285,8 @@ impl Epoch {
             .sum();
         self.dropped_frames += waiting;
         let gone = (self.pushed_frames + waiting) as f64;
-        self.transport_base = self
+        self.feed.transport_base = self
+            .feed
             .transport_base
             .map(|(bytes, frames)| (bytes, frames - gone));
         self.pushed_frames = 0;
@@ -360,7 +307,7 @@ impl Epoch {
     /// the way to the ring then have to be said; counted as what the decoder
     /// delivered, they never were in the count.
     pub(super) fn counts_transport(&self) -> bool {
-        self.transport_base.is_some() && transport(self).is_some()
+        self.feed.transport_base.is_some() && transport(self).is_some()
     }
 
     /// The count of the source's frames starts over at the next burst (a
@@ -368,11 +315,11 @@ impl Epoch {
     /// What was lost before is behind the new origin; the render's own
     /// delay is not.
     pub(super) fn restart_transport(&mut self) {
-        self.transport_base = None;
-        self.burst_decoded = false;
-        self.coverage = Coverage::default();
-        self.fill_carry = 0.0;
-        self.trim_frames = 0;
+        self.feed.transport_base = None;
+        self.feed.burst_decoded = false;
+        self.feed.coverage = Coverage::default();
+        self.feed.fill_carry = 0.0;
+        self.feed.trim_frames = 0;
         self.audit.reset();
         self.tap
             .account(self.render_delay.unwrap_or(0) as i64 - self.tap.offset() as i64);
@@ -678,7 +625,7 @@ pub(super) fn push_blocks(
         let trim = if block.sample_pos == FILL_POS {
             0
         } else {
-            ep.trim_frames.min(frames)
+            ep.feed.trim_frames.min(frames)
         };
         let frames = frames - trim;
         let from = trim as usize * format.channels;
@@ -688,7 +635,7 @@ pub(super) fn push_blocks(
             ep.anchor = Some((ep.pushed_frames, block.sample_pos + trim + pushed));
         }
         if trim > 0 {
-            ep.trim_frames -= trim;
+            ep.feed.trim_frames -= trim;
             ep.dropped_frames += trim;
             ep.note(
                 Stage::Deframer,
@@ -746,7 +693,7 @@ pub(super) fn describe(ep: &Epoch, stats: &reader::ReaderStats) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audio_input::reader::CarrierFormat;
+    use audio_input::reader::{CarrierFormat, Transport};
     use audio_output::sync_output::OutputCoreConfig;
     use audio_rt::frame_ring;
 
@@ -975,8 +922,8 @@ mod tests {
         ep.output_report = OutputReport::Missing;
         assert!(ep.output_lost());
         // Counted on the transport: the frames were counted in.
-        ep.transport_base = Some((0, 0.0));
-        ep.last_transport = Some(Transport {
+        ep.feed.transport_base = Some((0, 0.0));
+        ep.feed.last_transport = Some(Transport {
             rate: 48_000,
             channels: 8,
             format: CarrierFormat::PcmF32,
@@ -1003,7 +950,7 @@ mod tests {
         let mut ep = Epoch::new(EpochKind::Stream, None);
         // 2048 frames of hold before the first block, then 48000 pushed and
         // a block of 300 with 100 already in the ring.
-        ep.transport_base = Some((4096, 0.0));
+        ep.feed.transport_base = Some((4096, 0.0));
         ep.pushed_frames = 48_000;
         ep.pending.push_back((block(300, 0.0), 100));
         ep.note(
@@ -1021,7 +968,7 @@ mod tests {
         assert_eq!(ep.dropped_frames, 200);
         // 50248 received when 48200 had gone to the old ring: 2048 ahead of
         // the new ring's frame 0, the same hold as before.
-        assert_eq!(ep.transport_base, Some((4096, -48_200.0)));
+        assert_eq!(ep.feed.transport_base, Some((4096, -48_200.0)));
         assert!(!Arc::ptr_eq(&tap, &ep.tap), "the new servo reads a new tap");
         assert_eq!(ep.tap.offset(), -1_536.0, "what was lost is still lost");
     }
@@ -1057,7 +1004,7 @@ mod tests {
         ep.follow_render_delay(2_048);
         ep.restart_transport();
         assert_eq!(ep.tap.offset(), 2_048.0);
-        assert_eq!(ep.transport_base, None);
+        assert_eq!(ep.feed.transport_base, None);
     }
 
     /// A file holds one format: a block in another starts it over, so the

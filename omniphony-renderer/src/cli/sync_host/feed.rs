@@ -1,14 +1,16 @@
 //! What goes into an epoch: the capture's chunks deframed (IEC 61937),
 //! decoded and rendered, the source's frames counted on the transport, the
 //! gaps in a stream found ([`Coverage`]) and filled with silence, and the
-//! clock published from that count. Linear PCM and the idle feed's silence
-//! come in here too.
+//! clock published from that count ([`Feed`] holds that state). Linear PCM
+//! and the idle feed's silence come in here too, and so does the end of a
+//! stream: what the decoder still holds, drained ([`finish_stream`]).
 
 use std::time::Instant;
 
 use audio_sync::{DiscontinuityReason, Stage};
 use bridge_api::RInputTransport;
 use orender_engine::engine::{Engine, RenderedAudio};
+use spdif::SpdifParser;
 
 use super::device::QUANTUM_RATE;
 use super::epoch::{Epoch, FILL_POS, PlayCtx, push_blocks};
@@ -35,7 +37,7 @@ fn decoder_hold_frames(data_type: u8) -> u64 {
 /// one, for the log: the count goes by [`content_per_carrier_frame`]. DTS-HD
 /// (17) is left out: HRA rides 2 channels and MA 8, which the burst alone
 /// does not tell.
-pub(super) fn pipe_carrier(data_type: u8) -> Option<(u32, u32)> {
+fn pipe_carrier(data_type: u8) -> Option<(u32, u32)> {
     match data_type {
         1 | 11..=13 => Some((48_000, 2)), // AC-3, DTS core
         21 => Some((192_000, 2)),         // E-AC-3
@@ -147,8 +149,8 @@ pub(super) fn feed_silence(
 /// is published by the caller, from the transport, as for a bitstream.
 fn feed_pcm(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, tr: Transport, bytes: &[u8]) {
     if tr.channels as usize != pcm::INPUT_MAP.len() {
-        if !ep.pcm_shape_logged {
-            ep.pcm_shape_logged = true;
+        if !ep.feed.pcm_shape_logged {
+            ep.feed.pcm_shape_logged = true;
             log::warn!(
                 "sync host: linear PCM on {} channels dropped: the input map has {}",
                 tr.channels,
@@ -158,7 +160,7 @@ fn feed_pcm(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, tr: Transpor
         return;
     }
     // The count starts with the stream: there is no burst to find first.
-    ep.transport_base.get_or_insert((0, 0.0));
+    ep.feed.transport_base.get_or_insert((0, 0.0));
     match engine.render_host_pcm(&pcm::frame(bytes, tr.rate)) {
         Ok(Some(block)) => push_blocks(engine, ep, ctx, vec![block]),
         Ok(None) => {}
@@ -180,6 +182,7 @@ pub(super) fn feed_chunk(
     skipped: u64,
 ) {
     let pcm_transport = ep
+        .feed
         .last_transport
         .filter(|tr| tr.format == CarrierFormat::PcmF32);
     if let Some(tr) = pcm_transport {
@@ -194,94 +197,98 @@ pub(super) fn feed_chunk(
         return;
     }
     let has_sync = spdif::contains_sync(bytes);
-    if ep.is_spdif.is_none() && bytes.len() >= 4 {
-        ep.is_spdif = Some(has_sync);
-    } else if ep.is_spdif == Some(false) && has_sync {
-        ep.is_spdif = Some(true);
+    if ep.feed.is_spdif.is_none() && bytes.len() >= 4 {
+        ep.feed.is_spdif = Some(has_sync);
+    } else if ep.feed.is_spdif == Some(false) && has_sync {
+        ep.feed.is_spdif = Some(true);
         ep.restart_transport();
     }
-    if ep.is_spdif == Some(true) {
+    if ep.feed.is_spdif == Some(true) {
         // Where these bytes start on the transport: the capture's count
         // when it has one, else what was fed plus what the reader skipped.
         // Bytes that never reached the parser cut a burst: it starts again
         // from here, on the same count. The time they spanned is a gap like
         // any other, filled when the next burst shows where it ends.
-        let starts_at = match ep.last_transport {
+        let starts_at = match ep.feed.last_transport {
             Some(tr) => tr.bytes_end.saturating_sub(bytes.len() as u64),
-            None => ep.parser_bytes + skipped,
+            None => ep.feed.parser_bytes + skipped,
         };
-        let idled = ep.last_transport.is_some() && skipped > 0;
-        if idled && starts_at == ep.parser_bytes + skipped {
+        let idled = ep.feed.last_transport.is_some() && skipped > 0;
+        if idled && starts_at == ep.feed.parser_bytes + skipped {
             // The carrier idled: every byte is here, and what follows sits
             // that much later on it. A burst in the making is not cut; the
             // gap is filled when the next one shows where it ends.
-            ep.parser_origin += skipped;
-        } else if starts_at != ep.parser_bytes {
-            if starts_at > ep.parser_bytes && ep.parser_bytes > ep.parser_origin {
+            ep.feed.parser_origin += skipped;
+        } else if starts_at != ep.feed.parser_bytes {
+            if starts_at > ep.feed.parser_bytes && ep.feed.parser_bytes > ep.feed.parser_origin {
                 log::warn!(
                     "sync host: {} bytes of the input never reached the deframer",
-                    starts_at - ep.parser_bytes
+                    starts_at - ep.feed.parser_bytes
                 );
             }
-            ep.parser.reset();
-            ep.parser_origin = starts_at;
+            ep.feed.parser.reset();
+            ep.feed.parser_origin = starts_at;
         }
-        ep.parser.push_bytes(bytes);
-        ep.parser_bytes = starts_at + bytes.len() as u64;
-        while let Some(packet) = ep.parser.get_next_packet() {
-            let at = ep.parser_origin + packet.start_byte;
+        ep.feed.parser.push_bytes(bytes);
+        ep.feed.parser_bytes = starts_at + bytes.len() as u64;
+        while let Some(packet) = ep.feed.parser.get_next_packet() {
+            let at = ep.feed.parser_origin + packet.start_byte;
             if spdif::is_pause(packet.data_type) {
                 // No audio, and the time passes: silence up to here, and
                 // from here at the next burst.
                 fill_gap(engine, ep, ctx, at);
-                ep.coverage.pause_burst();
+                ep.feed.coverage.pause_burst();
                 continue;
             }
-            ep.hold = decoder_hold_frames(packet.data_type);
-            if ep.data_type.is_some_and(|d| d != packet.data_type) {
+            ep.feed.hold = decoder_hold_frames(packet.data_type);
+            if ep.feed.data_type.is_some_and(|d| d != packet.data_type) {
                 // A track change: the content and its timing start over. The
                 // count restarts from where the ring is, as at the start of an
                 // epoch: what the old stream's decoder never delivered must
                 // not stay counted (it would raise the floor at every change).
                 log::info!(
                     "sync host: IEC 61937 data type {} -> {}, new phase",
-                    ep.data_type.unwrap_or_default(),
+                    ep.feed.data_type.unwrap_or_default(),
                     packet.data_type
                 );
                 ep.restart_transport();
                 ep.tap.mark_break();
             }
-            ep.data_type = Some(packet.data_type);
-            if ep.last_transport.is_none() {
+            ep.feed.data_type = Some(packet.data_type);
+            if ep.feed.last_transport.is_none() {
                 follow_pipe_carrier(ep, packet.data_type);
             }
             if log::log_enabled!(log::Level::Debug)
                 && let (Some(last), Some(spacing)) =
-                    (ep.coverage.last_burst_at, ep.coverage.spacing)
+                    (ep.feed.coverage.last_burst_at, ep.feed.coverage.spacing)
                 && at.saturating_sub(last) != spacing
             {
                 log::debug!(
                     "sync host: burst at byte {at}, {} after the last one ({spacing} expected), \
                      covered to {:?}, in flight {:?}",
                     at.saturating_sub(last),
-                    ep.coverage.covered_to,
+                    ep.feed.coverage.covered_to,
                     ep.audit.baseline(),
                 );
             }
             fill_gap(engine, ep, ctx, at);
             trim_overlap(ep, at);
-            ep.coverage.audio_burst(at, packet.payload.len());
+            ep.feed.coverage.audio_burst(at, packet.payload.len());
             // The first burst is the count's origin, whether or not the
             // carrier it is counted on is known yet.
-            if counts_from(ep.transport_base, packet.data_type, ep.burst_decoded) {
-                ep.transport_base = Some((at, ep.pushed_frames as f64));
+            if counts_from(
+                ep.feed.transport_base,
+                packet.data_type,
+                ep.feed.burst_decoded,
+            ) {
+                ep.feed.transport_base = Some((at, ep.pushed_frames as f64));
                 ep.audit.reset();
             }
             // Everything before this burst has been through the decoder.
             audit_in_flight(ep, t, at);
             match engine.process(&packet.payload, RInputTransport::Iec61937, packet.data_type) {
                 Ok(blocks) => {
-                    ep.burst_decoded |= blocks.iter().any(|block| block.n_frames > 0);
+                    ep.feed.burst_decoded |= blocks.iter().any(|block| block.n_frames > 0);
                     push_blocks(engine, ep, ctx, blocks)
                 }
                 Err(e) => log::debug!("sync host: decode error: {e:#}"),
@@ -308,7 +315,7 @@ pub(super) fn feed_chunk(
 /// latency this stream needs, and the target was raised to it for good.
 /// The codecs whose decoders do hold their first frames (AC-3, DTS) keep
 /// the first burst as their origin: that hold is latency.
-pub(super) fn counts_from(base: Option<(u64, f64)>, data_type: u8, burst_decoded: bool) -> bool {
+fn counts_from(base: Option<(u64, f64)>, data_type: u8, burst_decoded: bool) -> bool {
     base.is_none() || (data_type == spdif::DATA_TYPE_IAMF_PRIVATE && !burst_decoded)
 }
 
@@ -316,6 +323,76 @@ pub(super) fn counts_from(base: Option<(u64, f64)>, data_type: u8, burst_decoded
 const IEC61937_PREAMBLE_BYTES: u64 = 8;
 /// How many equal steps from one audio burst to the next make the spacing.
 const SPACING_STEPS: u32 = 3;
+
+/// What the feed keeps of an epoch's stream: the deframer, where the
+/// bytes fed so far sit on the transport, the carrier they are counted on,
+/// and how far the stream is covered.
+pub(super) struct Feed {
+    hold: u64,
+    parser: SpdifParser,
+    is_spdif: Option<bool>,
+    /// Where the transport count starts: a byte offset and the source frames
+    /// counted up to it. The first burst the parser found is frame 0 of the
+    /// epoch; a pipe's carrier change rebases it.
+    pub(super) transport_base: Option<(u64, f64)>,
+    pub(super) last_transport: Option<Transport>,
+    /// The capture's byte count where this epoch's first chunk started: 0
+    /// for a stream the epoch saw open, more for one picked up on the way.
+    pub(super) transport_origin: Option<u64>,
+    /// `follow` source on a pipe: the carrier (frame rate, channels) its
+    /// bytes are counted on, set from the data type of its bursts. `None`
+    /// counts decoded frames instead.
+    pipe_carrier: Option<(u32, u32)>,
+    pipe_carrier_known: bool,
+    /// IEC 61937 data type of the last burst: a change is a new stream.
+    data_type: Option<u8>,
+    /// A burst has given audio since the count last started: what
+    /// [`counts_from`] asks.
+    pub(super) burst_decoded: bool,
+    parser_bytes: u64,
+    /// Where on the transport the bytes the parser was last reset on start:
+    /// a burst's place is this plus the parser's own count.
+    parser_origin: u64,
+    /// How far the stream is covered on its transport, to find its gaps.
+    pub(super) coverage: Coverage,
+    /// The fraction of a frame the last gap fill left over.
+    pub(super) fill_carry: f64,
+    /// Frames to drop from what the decoder delivers next: what a burst cut
+    /// short holds beyond the time it was given on the transport.
+    pub(super) trim_frames: u64,
+    /// A PCM chunk on another channel count than the fixed input map's was
+    /// refused, and said so.
+    pcm_shape_logged: bool,
+    /// `ORENDER_SYNC_TRACE`: one stderr line per chunk (arrival time, bytes
+    /// so far, frames pushed so far), for studying a source's delivery.
+    trace: bool,
+    bytes_in: u64,
+}
+
+impl Feed {
+    pub(super) fn new() -> Self {
+        Self {
+            hold: 0,
+            parser: SpdifParser::new(),
+            is_spdif: None,
+            transport_base: None,
+            last_transport: None,
+            transport_origin: None,
+            pipe_carrier: None,
+            pipe_carrier_known: false,
+            data_type: None,
+            burst_decoded: false,
+            parser_bytes: 0,
+            parser_origin: 0,
+            coverage: Coverage::default(),
+            fill_carry: 0.0,
+            trim_frames: 0,
+            pcm_shape_logged: false,
+            trace: std::env::var_os("ORENDER_SYNC_TRACE").is_some(),
+            bytes_in: 0,
+        }
+    }
+}
 
 /// How far a stream is covered on its transport (bytes), by its audio
 /// bursts and by the silence that filled its gaps.
@@ -410,18 +487,18 @@ impl Coverage {
 /// nothing rendered yet to fill it in, is a new phase: the count starts at
 /// the burst that follows.
 fn fill_gap(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, at: u64) {
-    let gap = ep.coverage.gap_before(at);
+    let gap = ep.feed.coverage.gap_before(at);
     if gap == 0 {
         return;
     }
     let frames = transport(ep)
-        .and_then(|tr| transport_frames(gap, tr, ep.data_type, ep.stream_rate))
-        .filter(|_| ep.transport_base.is_some());
+        .and_then(|tr| transport_frames(gap, tr, ep.feed.data_type, ep.stream_rate))
+        .filter(|_| ep.feed.transport_base.is_some());
     let format = ep.device.as_ref().map(|d| d.format);
     match (frames, format) {
         (Some(frames), Some(format)) if frames <= MAX_GAP_FILL_S * f64::from(format.rate) => {
-            let whole = (frames + ep.fill_carry).floor();
-            ep.fill_carry = frames + ep.fill_carry - whole;
+            let whole = (frames + ep.feed.fill_carry).floor();
+            ep.feed.fill_carry = frames + ep.feed.fill_carry - whole;
             push_fill(engine, ep, ctx, whole as usize);
             ep.note(
                 Stage::Deframer,
@@ -429,7 +506,7 @@ fn fill_gap(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, at: u64) {
                 DiscontinuityReason::GapFill,
                 false,
             );
-            ep.coverage.filled_to(at);
+            ep.feed.coverage.filled_to(at);
         }
         _ => {
             ep.restart_transport();
@@ -445,15 +522,15 @@ fn fill_gap(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, at: u64) {
 /// it was given. That many frames are dropped from what it delivers next, so
 /// the frames that follow keep their place.
 fn trim_overlap(ep: &mut Epoch, at: u64) {
-    let overlap = ep.coverage.overlap_before(at);
+    let overlap = ep.feed.coverage.overlap_before(at);
     // A paced source holds no latency: nothing to keep in place.
-    if overlap == 0 || ep.paced || ep.transport_base.is_none() {
+    if overlap == 0 || ep.paced || ep.feed.transport_base.is_none() {
         return;
     }
-    let frames =
-        transport(ep).and_then(|tr| transport_frames(overlap, tr, ep.data_type, ep.stream_rate));
+    let frames = transport(ep)
+        .and_then(|tr| transport_frames(overlap, tr, ep.feed.data_type, ep.stream_rate));
     if let Some(frames) = frames {
-        ep.trim_frames += frames.round() as u64;
+        ep.feed.trim_frames += frames.round() as u64;
     }
 }
 
@@ -488,13 +565,14 @@ fn audit_in_flight(ep: &mut Epoch, t: f64, at: u64) {
     if ep.paced || ep.device.is_none() {
         return;
     }
-    let (Some(tr), Some((base_bytes, base_frames))) = (transport(ep), ep.transport_base) else {
+    let (Some(tr), Some((base_bytes, base_frames))) = (transport(ep), ep.feed.transport_base)
+    else {
         return;
     };
     let received = transport_frames(
         at.saturating_sub(base_bytes),
         tr,
-        ep.data_type,
+        ep.feed.data_type,
         ep.stream_rate,
     );
     let Some(received) = received else {
@@ -513,7 +591,7 @@ fn audit_in_flight(ep: &mut Epoch, t: f64, at: u64) {
 
 /// Publish where the source stood when the chunk that ends at `t` arrived.
 fn publish_clock(ep: &mut Epoch, t: f64, chunk_bytes: usize) {
-    match (transport(ep), ep.transport_base) {
+    match (transport(ep), ep.feed.transport_base) {
         // The exact transport position, counted from the first burst: from
         // the `own` sink, or from the bytes of a pipe whose carrier is known
         // (rebased where a track change moved it to another carrier).
@@ -525,7 +603,7 @@ fn publish_clock(ep: &mut Epoch, t: f64, chunk_bytes: usize) {
             // (Nothing to say while the count's scale waits for the stream's
             // rate: nothing has been rendered yet.)
             let bytes = tr.bytes_end.saturating_sub(base_bytes);
-            if let Some(frames) = transport_frames(bytes, tr, ep.data_type, ep.stream_rate) {
+            if let Some(frames) = transport_frames(bytes, tr, ep.feed.data_type, ep.stream_rate) {
                 let received = base_frames + frames;
                 if received > 0.0 {
                     ep.tap.publish(t, received.round() as u64);
@@ -536,13 +614,16 @@ fn publish_clock(ep: &mut Epoch, t: f64, chunk_bytes: usize) {
         // A pipe of unknown carrier: what was decoded, plus the codec's hold.
         (None, _) => {
             if ep.pushed_frames > 0 {
-                ep.tap.publish(t, ep.pushed_frames + ep.hold);
+                ep.tap.publish(t, ep.pushed_frames + ep.feed.hold);
             }
         }
     }
-    ep.bytes_in += chunk_bytes as u64;
-    if ep.trace {
-        eprintln!("SYNC_TRACE {t:.6} {} {}", ep.bytes_in, ep.pushed_frames);
+    ep.feed.bytes_in += chunk_bytes as u64;
+    if ep.feed.trace {
+        eprintln!(
+            "SYNC_TRACE {t:.6} {} {}",
+            ep.feed.bytes_in, ep.pushed_frames
+        );
     }
 }
 
@@ -551,10 +632,10 @@ fn publish_clock(ep: &mut Epoch, t: f64, chunk_bytes: usize) {
 /// on 48 kHz). The count restarts with it (a data type change is a break).
 fn follow_pipe_carrier(ep: &mut Epoch, data_type: u8) {
     let carrier = pipe_carrier(data_type);
-    if carrier == ep.pipe_carrier && (carrier.is_some() || ep.pipe_carrier_known) {
+    if carrier == ep.feed.pipe_carrier && (carrier.is_some() || ep.feed.pipe_carrier_known) {
         return;
     }
-    if ep.pipe_carrier_known {
+    if ep.feed.pipe_carrier_known {
         log::info!("sync host: IEC 61937 data type {data_type}, carrier now {carrier:?}");
     } else if carrier.is_none() {
         log::info!(
@@ -562,18 +643,18 @@ fn follow_pipe_carrier(ep: &mut Epoch, data_type: u8) {
              counting decoded frames"
         );
     }
-    ep.pipe_carrier = carrier;
-    ep.pipe_carrier_known = true;
+    ep.feed.pipe_carrier = carrier;
+    ep.feed.pipe_carrier_known = true;
 }
 
 /// Where the bytes fed so far end on the carrier's timeline, if known.
 pub(super) fn transport(ep: &Epoch) -> Option<Transport> {
-    ep.last_transport.or_else(|| {
-        ep.pipe_carrier.map(|(rate, channels)| Transport {
+    ep.feed.last_transport.or_else(|| {
+        ep.feed.pipe_carrier.map(|(rate, channels)| Transport {
             rate,
             channels,
             format: CarrierFormat::Iec958,
-            bytes_end: ep.parser_bytes,
+            bytes_end: ep.feed.parser_bytes,
         })
     })
 }

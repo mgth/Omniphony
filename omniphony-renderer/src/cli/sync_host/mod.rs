@@ -696,8 +696,8 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 }
                 idle_feeder.note_real_frame(Instant::now());
                 if let Some(ep) = epoch.as_mut() {
-                    ep.last_transport =
-                        transport_in_epoch(&mut ep.transport_origin, transport, bytes.len());
+                    ep.feed.last_transport =
+                        transport_in_epoch(&mut ep.feed.transport_origin, transport, bytes.len());
                     feed_chunk(&mut engine, ep, &ctx, t, &bytes, skipped);
                 }
             }
