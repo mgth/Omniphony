@@ -72,21 +72,27 @@ kept decoding with the old bridge.
   `orender_engine/src/bridge_loader.rs`): the host loads the
   `harletty_*_bridge` files found in the same folder, whether the old file
   is still there or not, in the old library's place in the load order, and
-  logs the substitution. If that folder holds none, the host searches the
-  auto-discovery folders once, with a warning. For a path from the config,
-  the CLI or mpv, the resolved list is recorded as unsaved state, so the
-  next Save writes it in place of the old path. `ORENDER_BRIDGE_FILE` is
-  part of auto-discovery: it gets the same substitution, but nothing it
-  resolves is ever recorded or saved.
-  When the combined library is all that was asked for and no family library
-  is beside it, that is plain auto-discovery: the discovered bridges are
-  never recorded, the old path is dropped as unsaved state, and the next
-  Save removes it, so later starts auto-discover. This is a transition rule,
-  the only place where the host knows a plugin's file name. It was planned
-  to go in the minor release after the one that shipped the family
-  libraries; it stays until saved configs no longer name the old library,
-  that is until such paths are rewritten on save or a release note retires
-  them. Every other path keeps the strict rule: it must exist and load.
+  logs the substitution. If that folder holds none, the host searches once,
+  with a warning: as auto-discovery does (`ORENDER_BRIDGE_FILE`, then the
+  discovery folders) for a path from the config, the CLI or mpv, and only
+  the discovery folders for one from `ORENDER_BRIDGE_FILE`.
+  For a path from the config, the CLI or mpv, the resolved list is
+  recorded as unsaved state, so the next Save writes it in place of the old
+  path; that includes what the fallback search found when the old path sits
+  among other requested paths. When the combined library is all that was
+  asked for and no family library is beside it, that is plain
+  auto-discovery: the discovered bridges are never recorded, the old path
+  is dropped as unsaved state, and the next Save removes it, so later
+  starts auto-discover. Auto-discovery records nothing, and that includes
+  what `ORENDER_BRIDGE_FILE` resolves, substituted or not.
+  This is a transition rule, the only place where the host knows a plugin's
+  file name. It was planned to go in the minor release after the one that
+  shipped the family libraries; it stays until saved configs no longer name
+  the old library, that is until such paths are rewritten on save or a
+  release note retires them. Every other path keeps the strict rule: it
+  must exist and load. A path on a network share, the combined library's
+  included, is refused unread, before any substitution; a requested one
+  stays in what a Save writes.
 - **Partial failure**: a bridge that fails to load (missing file, ABI
   mismatch) is reported in `/omniphony/state/render/bridges` and skipped,
   and a missing path stays in what a Save writes; `bridge_error` is set only
