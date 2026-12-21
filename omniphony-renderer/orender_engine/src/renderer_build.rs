@@ -807,8 +807,11 @@ pub fn apply_render_config_live(
     render_cfg: &RenderConfig,
 ) -> Result<()> {
     check_render_config(render_cfg)?;
-    let params = SpatialRendererParams::from_render_config(Some(render_cfg));
     {
+        use renderer::config_fields::{
+            spread_distance_curve, spread_distance_range, spread_from_distance, vbap_spread_max,
+            vbap_spread_min,
+        };
         let mut live = control.live.write();
         // Absent-means-default first: the shared seeds below only assign the
         // fields the config pins. That is correct at construction, where the
@@ -816,29 +819,41 @@ pub fn apply_render_config_live(
         // absent key would silently keep the OUTGOING profile's value (the
         // persist layer deliberately stores defaults as absence), and the
         // next profile op would then commit that leak into the incoming
-        // profile. Return every profile-covered field to its default before
-        // seeding.
+        // profile. First the profile-covered state that is no registry row,
+        // then every registry row (`reset_live_to_defaults`, last: the
+        // binaural rows' defaults land on the fresh binaural state).
+        //
+        // The hybrid backend's curve (a point list, seeded below): back to
+        // the default first, so the seed finds the model changed only when
+        // the incoming profile's curve differs from it.
         live.hybrid.curve = renderer::live_params::HybridLiveParams::default().curve;
+        // Seeded below only when the config pins it.
         live.size_to_spread_mode = Default::default();
-        live.options.auto_gain_ceiling_db = renderer::options::defaults::auto_gain_ceiling_db;
+        // The binaural stage's state beside its registry rows (the ear mutes,
+        // the head-tracking reference and axes), seeded below from the
+        // config when it holds them.
         live.binaural = renderer::live_params::BinauralLiveParams::default();
-        renderer::options::reset_live_to_defaults(
-            &mut live,
-            &renderer::options::OptionEnv::of(control),
-        );
-
-        // Construction-time scalars that also exist as live params: the same
-        // values `SpatialRenderer::new` would receive for this config
-        // (`params` already encodes the config defaults for absent keys).
-        live.options.auto_gain = params.auto_gain;
-        live.options.use_loudness = params.use_loudness;
-        // Spread fallbacks (used when the vbap param bag has no entry) —
-        // construction seeds these from the same params.
-        live.spread_min = params.vbap_spread_min;
-        live.spread_max = params.vbap_spread_max;
-        live.spread_from_distance = params.spread_from_distance;
-        live.spread_distance_range = params.spread_distance_range;
-        live.spread_distance_curve = params.spread_distance_curve;
+        let env = renderer::options::OptionEnv::of(control);
+        renderer::options::reset_live_to_defaults(&mut live, &env);
+        // The two rows the render thread reads every frame to scale its
+        // output, seeded under the same lock as the reset, so that no frame
+        // rendered during the switch sees them at their defaults instead of
+        // the incoming profile's (the full seed below seeds them again).
+        for key in ["auto_gain", "use_loudness"] {
+            let spec = renderer::options::find(key).expect("a registry row");
+            (spec.config_seed)(&mut live, render_cfg, &env);
+        }
+        // The spread fallbacks (used when the vbap param bag has no entry),
+        // as construction seeds them: the config's legacy keys, else their
+        // defaults.
+        live.spread_min = vbap_spread_min::get(render_cfg).unwrap_or(vbap_spread_min::DEFAULT);
+        live.spread_max = vbap_spread_max::get(render_cfg).unwrap_or(vbap_spread_max::DEFAULT);
+        live.spread_from_distance =
+            spread_from_distance::get(render_cfg).unwrap_or(spread_from_distance::DEFAULT);
+        live.spread_distance_range =
+            spread_distance_range::get(render_cfg).unwrap_or(spread_distance_range::DEFAULT);
+        live.spread_distance_curve =
+            spread_distance_curve::get(render_cfg).unwrap_or(spread_distance_curve::DEFAULT);
     }
     // The replay in `seed_control_from_render_config` only inserts; without
     // the clear, the outgoing profile's plugin params would survive the
@@ -939,6 +954,102 @@ mod tests {
             None,
         )
         .expect("renderer")
+    }
+
+    /// A live profile switch leaves nothing of the outgoing profile in the
+    /// profile-covered state that is no registry row: the spread fallbacks
+    /// take the incoming section's legacy keys or their defaults, and the
+    /// hybrid curve and the size-to-spread mode go back to their defaults
+    /// unless it pins them. The registry rows it also resets (`auto_gain`,
+    /// the auto-gain ceiling) read the incoming section as well.
+    #[test]
+    fn a_profile_switch_keeps_nothing_of_the_outgoing_profile() {
+        use renderer::render_backend::SizeToSpreadMode;
+        let renderer = test_renderer();
+        let control = renderer.renderer_control();
+        let outgoing = |control: &RendererControl| {
+            let mut live = control.live.write();
+            live.spread_min = 0.3;
+            live.spread_max = 0.4;
+            live.spread_from_distance = true;
+            live.spread_distance_range = 7.0;
+            live.spread_distance_curve = 3.0;
+            live.hybrid.curve = vec![[0.0, 0.5], [1.0, 0.5]];
+            live.size_to_spread_mode = SizeToSpreadMode::Mean;
+            live.options.auto_gain = true;
+            live.options.use_loudness = false;
+            live.options.auto_gain_ceiling_db = -6.0;
+        };
+        use renderer::config_fields::{
+            spread_distance_curve, spread_distance_range, spread_from_distance, vbap_spread_max,
+            vbap_spread_min,
+        };
+
+        // An incoming section that pins none of them: every default, and the
+        // gain models kept (the curve is back at the default before its seed
+        // compares, so it is no model change).
+        outgoing(&control);
+        let generation = control.geometry_generation();
+        apply_render_config_live(&control, &RenderConfig::default()).expect("switch");
+        assert_eq!(control.geometry_generation(), generation, "models kept");
+        {
+            let live = control.live.read();
+            assert_eq!(live.spread_min, vbap_spread_min::DEFAULT);
+            assert_eq!(live.spread_max, vbap_spread_max::DEFAULT);
+            assert_eq!(live.spread_from_distance, spread_from_distance::DEFAULT);
+            assert_eq!(live.spread_distance_range, spread_distance_range::DEFAULT);
+            assert_eq!(live.spread_distance_curve, spread_distance_curve::DEFAULT);
+            assert_eq!(
+                live.hybrid.curve,
+                renderer::live_params::HybridLiveParams::default().curve
+            );
+            assert_eq!(live.size_to_spread_mode, SizeToSpreadMode::default());
+            assert_eq!(
+                live.options.auto_gain,
+                renderer::options::defaults::auto_gain
+            );
+            assert_eq!(
+                live.options.use_loudness,
+                renderer::options::defaults::use_loudness
+            );
+            assert_eq!(
+                live.options.auto_gain_ceiling_db,
+                renderer::options::defaults::auto_gain_ceiling_db
+            );
+        }
+
+        // An incoming section that pins them: its values.
+        outgoing(&control);
+        let mut section = RenderConfig {
+            hybrid_curve: Some(vec![[0.0, 1.0], [2.0, 0.0]]),
+            size_to_spread_mode: Some(SizeToSpreadMode::Mean),
+            ..RenderConfig::default()
+        };
+        section.vbap_spread_min = Some(0.1);
+        section.vbap_spread_max = Some(0.9);
+        section.spread_from_distance = Some(true);
+        section.spread_distance_range = Some(4.0);
+        section.spread_distance_curve = Some(2.0);
+        section.options.auto_gain = Some(true);
+        section.options.use_loudness = Some(true);
+        section.options.auto_gain_ceiling_db = Some(-3.0);
+        apply_render_config_live(&control, &section).expect("switch");
+        let live = control.live.read();
+        assert_eq!(
+            (
+                live.spread_min,
+                live.spread_max,
+                live.spread_from_distance,
+                live.spread_distance_range,
+                live.spread_distance_curve,
+            ),
+            (0.1, 0.9, true, 4.0, 2.0)
+        );
+        assert_eq!(live.hybrid.curve, vec![[0.0, 1.0], [2.0, 0.0]]);
+        assert_eq!(live.size_to_spread_mode, SizeToSpreadMode::Mean);
+        assert!(live.options.auto_gain);
+        assert!(live.options.use_loudness);
+        assert_eq!(live.options.auto_gain_ceiling_db, -3.0);
     }
 
     /// The boot path a host takes, end to end: a float option written into
