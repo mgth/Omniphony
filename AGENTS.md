@@ -288,15 +288,3 @@ is accepted, and what would close it.
   device's command format, and a longer `--secs` settles the doubt. Closed
   by a verdict based on the measured cadence, saying "inconclusive" when
   the observation is too short.
-- **Decoder-less runtime: the diagnostic layout can be saved** (accepted
-  2026-12-07, mgth/Omniphony#914). When the configured speaker-layout file
-  cannot be loaded at an embedded start, the decoder-less runtime shows a
-  7.1.4 layout to report the error; a Save, a save-and-switch, a profile
-  creation or a handoff from that runtime then stores those twelve speakers
-  in place of the configured link. Accepted because it predates #914 (on
-  main the decoder-less runtime already played 7.1.4 and Save embedded it),
-  needs a layout file missing at start and a save before the next restart,
-  and is repaired by restoring the link. Closed by mgth/Omniphony#949,
-  stacked on #914: a substituted layout is marked as such and is kept out
-  of saves, profile copies and handoffs until the configured layout loads
-  or one is chosen explicitly.

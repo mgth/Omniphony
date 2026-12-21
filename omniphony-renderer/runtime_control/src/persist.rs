@@ -456,6 +456,41 @@ pub fn store_live_into_render(
     if let Some(h) = host {
         h.amend_saved_config(render);
     }
+
+    // The layout in use stands in for the configured one, which did not
+    // load (`SubstituteLayout`): the configured one is written, as the
+    // runtime found it, never the stand-in. The room above is written in
+    // metres against the layout in use, as it plays, where the section the
+    // stand-in plays for stores a scale (the stand-in was fitted to it) or
+    // the user changed the room in metres meanwhile (that size is theirs:
+    // the configured layout is fitted to it once it loads). Over a section
+    // that stores none, a room left as it was goes back as the section
+    // stored it, in ratios alone, or the stand-in's radius would become the
+    // scale the configured layout is fitted to (`StandInRoom`).
+    if let Some(configured) = control.layout_substitute() {
+        render.speaker_layout = configured.link;
+        render.current_layout = None;
+        if let Some(room) = control.stand_in_room().filter(|room| !room.scaled) {
+            let radius_m = control.with_editable_layout(|layout| layout.radius_m);
+            let unchanged = {
+                let live = control.live.read();
+                room.same_metres(
+                    live.room_ratio,
+                    live.room_ratio_rear,
+                    live.room_ratio_lower,
+                    radius_m,
+                )
+            };
+            if unchanged {
+                renderer::config_fields::room::store_unscaled(
+                    render,
+                    room.ratios,
+                    room.rear,
+                    room.lower,
+                );
+            }
+        }
+    }
 }
 
 /// Write `config` to `path` as the new persistent config, then drop the

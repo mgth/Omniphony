@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use renderer::config::RenderConfig;
+use renderer::live_params::SubstituteLayout;
 use renderer::speaker_layout::SpeakerLayout;
 use std::path::Path;
 
@@ -10,16 +11,17 @@ use std::path::Path;
 /// own ([`crate::degraded::section_start_layout`]: the layout it embeds,
 /// else its link, else the 7.1.4 preset); whichever it is, at the radius the
 /// section's room stores ([`fit_to_room`]). An explicit file that does not
-/// load is an error.
+/// load is an error. With it, the stand-in mark of a section's link that did
+/// not load (`SubstituteLayout`), which no Save writes in its place.
 pub fn start_layout(
     explicit: Option<&Path>,
     render_cfg: Option<&RenderConfig>,
-) -> Result<SpeakerLayout> {
-    let layout = match explicit {
-        Some(path) => SpeakerLayout::from_file(path)?,
+) -> Result<(SpeakerLayout, Option<SubstituteLayout>)> {
+    let (layout, substitute) = match explicit {
+        Some(path) => (SpeakerLayout::from_file(path)?, None),
         None => crate::degraded::section_start_layout(render_cfg)?,
     };
-    Ok(fit_to_room(layout, render_cfg))
+    Ok((fit_to_room(layout, render_cfg), substitute))
 }
 
 /// `layout` at the room scale `render_cfg` stores
@@ -114,8 +116,12 @@ mod tests {
                 // As `Config::load` hands it over.
                 render.normalize_room_meters();
                 let expected = scale.unwrap_or(own_radius);
-                let started = start_layout(explicit, Some(&render)).expect("a start");
+                let (started, substitute) = start_layout(explicit, Some(&render)).expect("a start");
                 assert_eq!(started.radius_m, expected, "{cell}: engine start");
+                // The 7.1.4 shown for a link that does not load stands in
+                // for it, at the room's scale all the same.
+                let stand_in = source == "missing link";
+                assert_eq!(substitute.is_some(), stand_in, "{cell}: engine start");
 
                 let runtime = NoBridgeRuntime::build(NoBridgeSetup::embedded(
                     None,
@@ -136,12 +142,17 @@ mod tests {
                     expected,
                     "{cell}: decoder-less runtime"
                 );
+                assert_eq!(
+                    runtime.control().layout_substitute().is_some(),
+                    stand_in,
+                    "{cell}: decoder-less runtime"
+                );
             }
         }
         assert_eq!(cells, 15);
         // No section: the layout's own radius.
         assert_eq!(
-            start_layout(Some(&host), None).unwrap().radius_m,
+            start_layout(Some(&host), None).unwrap().0.radius_m,
             1.5,
             "no section"
         );

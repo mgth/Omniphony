@@ -596,6 +596,8 @@ fn apply_switched_profile(
     // it for, not the outgoing profile's settings left in place. Its layout
     // is the exception, as for any section that names none: the running one
     // is kept (`resolve_profile_layout`).
+    // The defaults a missing or broken file falls back to change nothing
+    // running, the stand-in mark on the layout included.
     let defaults;
     let render = match config.render.as_ref() {
         Some(render) => render,
@@ -609,16 +611,33 @@ fn apply_switched_profile(
     // the running profile, its live state and its save flag.
     crate::renderer_build::check_render_config(render)?;
 
-    // A switch preflighted the layout, so a load failure is unexpected there;
-    // a reload and a resume did not, and a link that does not load keeps the
-    // running layout, as for a section that names none.
-    let new_layout = match resolve_profile_layout(Some(render)) {
-        Ok(layout) => layout,
+    // Preflighted by the handler, so a load failure here is unexpected — but
+    // still keep the current layout rather than half-applying. A reload and a
+    // resume are not preflighted: the layout kept then stands in for the
+    // section's, which did not load, and is not saved in its place
+    // (`SubstituteLayout`). A section without a layout of its own keeps the
+    // one playing, which stands in for the host's own file where that did
+    // not load; a layout that loads is the section's again.
+    let (new_layout, substitute) = match resolve_profile_layout(Some(render)) {
+        Ok(Some(layout)) => (Some(layout), None),
+        Ok(None) => (
+            None,
+            control
+                .host_layout_unavailable()
+                .map(|reason| renderer::live_params::SubstituteLayout { link: None, reason }),
+        ),
         Err(e) => {
-            log::warn!("{e}; the running layout is kept");
-            None
+            log::warn!("profile switch: layout resolution failed after preflight: {e}");
+            (
+                None,
+                Some(renderer::live_params::SubstituteLayout {
+                    link: render.speaker_layout.clone(),
+                    reason: e.to_string(),
+                }),
+            )
         }
     };
+    control.set_layout_substitute(substitute);
     // Whichever layout plays, it plays at the scale the section's room
     // stores (a profile without a layout keeps the current one, fitted).
     let new_layout =
@@ -652,6 +671,8 @@ fn apply_switched_profile(
     if let Err(e) = crate::renderer_build::apply_render_config_live(control, render) {
         log::warn!("profile switch: live re-seed failed: {e}");
     }
+    // The section's room is in place, the layout fitted to it.
+    control.record_stand_in_room(render.room_scale().is_some());
 
     // Synthesized-object plans key on the options epoch; the wholesale
     // re-seed above may have changed any of them without going through
@@ -878,6 +899,22 @@ osc_port: 9000
                 adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
             }
             assert_eq!(control.meter_rate_hz(), 17.0, "no file (reload: {reload})");
+            // Nor does it touch the stand-in mark on the layout playing.
+            let stand_in = renderer::live_params::SubstituteLayout {
+                link: Some("room.yaml".into()),
+                reason: "did not load".into(),
+            };
+            control.set_layout_substitute(Some(stand_in.clone()));
+            if reload {
+                reload_config_in_place(&control, None, &socket, &clients, &gaintable_cache);
+            } else {
+                adopt_handoff_live_state(&control, &socket, &clients, &gaintable_cache);
+            }
+            assert_eq!(
+                control.layout_substitute(),
+                Some(stand_in),
+                "no file (reload: {reload})"
+            );
         }
     }
 
@@ -2163,6 +2200,697 @@ osc_port: 9000
         }
     }
 
+    /// mgth/Omniphony#965: the 7.1.4 a decoder-less runtime shows for a
+    /// layout that did not load is a stand-in, never saved, handed over or
+    /// copied as the section's layout, until the user makes it theirs or a
+    /// configured layout loads again.
+    mod stand_in_layout {
+        use super::*;
+        use renderer::live_params::SubstituteLayout;
+
+        /// A config file whose section is `render`, and the decoder-less
+        /// runtime an embedded host builds on it with `explicit` as its own
+        /// layout file, kept alive with the test.
+        fn runtime_on(
+            tag: &str,
+            render: RenderConfig,
+            explicit: Option<std::path::PathBuf>,
+        ) -> (TempDir, std::path::PathBuf, crate::NoBridgeRuntime) {
+            let dir = TempDir::new(&format!("orender-stand-in-{tag}"));
+            let path = dir.join("config.yaml");
+            let mut config = Config {
+                render: Some(render),
+                ..Default::default()
+            };
+            for (name, preset) in [("c", "5.1"), ("d", "")] {
+                let mut section = RenderConfig::default();
+                if !preset.is_empty() {
+                    section.current_layout = Some(SpeakerLayout::preset(preset).unwrap());
+                }
+                config.profiles.insert(name.into(), section);
+            }
+            config.save(&path).unwrap();
+            let _ = std::fs::remove_file(renderer::config::backup_path(&path));
+            let loaded = Config::load(&path).unwrap();
+            let runtime = crate::NoBridgeRuntime::build(crate::NoBridgeSetup::embedded(
+                Some(path.clone()),
+                Some(loaded),
+                false,
+                explicit,
+                vec![],
+                48_000,
+                "no bridge".into(),
+                None,
+            ))
+            .expect("runtime");
+            (dir, path, runtime)
+        }
+
+        fn missing(dir: &TempDir, name: &str) -> std::path::PathBuf {
+            dir.join(name)
+        }
+
+        fn linked(link: &std::path::Path) -> RenderConfig {
+            RenderConfig {
+                speaker_layout: Some(link.to_path_buf()),
+                ..Default::default()
+            }
+        }
+
+        /// The layout fields of profile `name`'s section in the file.
+        fn layout_of(path: &std::path::Path, name: &str) -> (Option<std::path::PathBuf>, usize) {
+            let config = Config::load(path).unwrap();
+            let section = config.profile_render(name).cloned().expect("section");
+            (
+                section.speaker_layout,
+                section.current_layout.map_or(0, |l| l.speakers.len()),
+            )
+        }
+
+        fn save(control: &Arc<RendererControl>) {
+            runtime_control::persist::save_live_config(control, None).expect("save");
+        }
+
+        /// The command line passes the section's link as its own layout
+        /// file: when it does not load, the 7.1.4 shown stands in for it,
+        /// and a Save writes the link back, not twelve speakers.
+        #[test]
+        fn a_link_that_did_not_load_is_saved_as_the_link() {
+            let dir = TempDir::new("orender-stand-in-link-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("link", linked(&link), Some(link.clone()));
+            let control = runtime.control();
+            assert_eq!(control.editable_layout().speakers.len(), 12, "7.1.4 shown");
+            assert_eq!(
+                control.layout_substitute().map(|s| s.link),
+                Some(Some(link.clone()))
+            );
+            assert_eq!(
+                control.host_layout_unavailable(),
+                None,
+                "the section's link"
+            );
+
+            save(&control);
+
+            assert_eq!(layout_of(&path, "default"), (Some(link.clone()), 0));
+            assert!(control.layout_substitute().is_some(), "still a stand-in");
+        }
+
+        /// The embedded host's own file that did not load, over a section
+        /// that embeds no layout: the 7.1.4 is a stand-in for it, and the
+        /// section keeps what it had (here a link the embedded start does
+        /// not read).
+        #[test]
+        fn the_hosts_own_file_over_a_section_without_layout_is_not_saved() {
+            let dir = TempDir::new("orender-stand-in-host-path");
+            let host_file = missing(&dir, "host.yaml");
+            for (tag, render, link) in [
+                ("host-bare", RenderConfig::default(), None),
+                (
+                    "host-linked",
+                    linked(&missing(&dir, "section.yaml")),
+                    Some(missing(&dir, "section.yaml")),
+                ),
+            ] {
+                let (_d, path, runtime) = runtime_on(tag, render, Some(host_file.clone()));
+                let control = runtime.control();
+                assert!(control.host_layout_unavailable().is_some(), "{tag}");
+
+                save(&control);
+
+                assert_eq!(layout_of(&path, "default"), (link, 0), "{tag}");
+            }
+        }
+
+        /// A section's own layout playing because the host's file did not
+        /// load is the section's, saved as ever; so is the 7.1.4 default a
+        /// start without any layout plays.
+        #[test]
+        fn a_sections_own_layout_and_the_default_are_saved_as_ever() {
+            let dir = TempDir::new("orender-stand-in-own-path");
+            let (_d, path, runtime) = runtime_on(
+                "own",
+                config_with_layout("5.1").render.unwrap(),
+                Some(missing(&dir, "host.yaml")),
+            );
+            assert_eq!(runtime.control().layout_substitute(), None);
+            save(&runtime.control());
+            assert_eq!(layout_of(&path, "default"), (None, 6));
+
+            let (_d, path, runtime) = runtime_on("default", RenderConfig::default(), None);
+            assert_eq!(runtime.control().layout_substitute(), None);
+            save(&runtime.control());
+            assert_eq!(layout_of(&path, "default"), (None, 12));
+        }
+
+        /// Every other writer of the live state writes the link too: the
+        /// handoff to the next instance, a profile created from the live
+        /// state, the Save of a save-and-switch; a targeted write leaves
+        /// the layout alone.
+        #[test]
+        fn no_writer_of_the_live_state_saves_the_stand_in() {
+            let dir = TempDir::new("orender-stand-in-writers-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("writers", linked(&link), Some(link.clone()));
+            let control = runtime.control();
+
+            let sidecar = renderer::config::live_sidecar_path(&path);
+            runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+                .expect("handoff");
+            let handed = Config::load(&sidecar).unwrap().render.unwrap();
+            assert_eq!(
+                (handed.speaker_layout, handed.current_layout.is_none()),
+                (Some(link.clone()), true),
+                "handoff"
+            );
+            renderer::config::discard_live_sidecar(&path);
+
+            control.set_meter_rate_hz(7.0);
+            runtime_control::persist::persist_ops(
+                &control,
+                &[runtime_control::persist::PersistOp::METER_RATE],
+            );
+            assert_eq!(
+                layout_of(&path, "default"),
+                (Some(link.clone()), 0),
+                "view write"
+            );
+
+            run(&control, osc_contract::CONTROL_PROFILE_CREATE, &["copy"]);
+            assert_eq!(layout_of(&path, "copy"), (Some(link.clone()), 0), "create");
+
+            control.mark_dirty();
+            run(
+                &control,
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["c", "save"],
+            );
+            assert_eq!(
+                layout_of(&path, "default"),
+                (Some(link.clone()), 0),
+                "save-and-switch"
+            );
+            assert_eq!(control.layout_substitute(), None, "c's own layout loaded");
+            assert_eq!(control.editable_layout().speakers.len(), 6);
+        }
+
+        fn send(control: &Arc<RendererControl>, addr: &str, args: Vec<OscType>) {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            crate::osc::dispatch::handle_control_message(
+                &OscMessage {
+                    addr: addr.into(),
+                    args,
+                },
+                &crate::osc::peer::Peer::Udp(client.local_addr().unwrap()),
+                control,
+                None,
+                &mut crate::osc::dispatch::RealtimeSeqState::default(),
+                &mut crate::osc::hrtf_upload::HrtfUpload::default(),
+                &mut runtime_control::file_upload::FileUpload::default(),
+                &Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+                &Arc::new(OscClientRegistry::new(Duration::from_secs(5))),
+                &Arc::new(GaintableCache::new()),
+            );
+        }
+
+        /// An edit of the speakers in use, their delays, filters or trims
+        /// makes the layout the user's: saved from then on. The room's size,
+        /// a mute, and a value sent unchanged do not.
+        #[test]
+        fn the_users_own_edit_makes_the_layout_theirs() {
+            let json = |v: &str| vec![OscType::String(v.into())];
+            let edits: Vec<(&str, &str, Vec<OscType>, bool)> = vec![
+                (
+                    "radius",
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    json(r#"{"radiusM":3.0}"#),
+                    false,
+                ),
+                (
+                    "mute",
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    json(r#"{"speakerEdits":[{"id":0,"muted":true}]}"#),
+                    false,
+                ),
+                (
+                    "same-gain",
+                    osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                    vec![OscType::Int(0), OscType::Float(1.0), OscType::Int(1)],
+                    false,
+                ),
+                (
+                    "same-delay",
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    json(r#"{"speakerEdits":[{"id":0,"delayMs":0.0}]}"#),
+                    false,
+                ),
+                (
+                    "move",
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    json(r#"{"speakerEdits":[{"id":0,"azimuth":-35.0}]}"#),
+                    true,
+                ),
+                (
+                    "remove",
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    json(r#"{"removeSpeaker":11}"#),
+                    true,
+                ),
+                (
+                    "delay",
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    json(r#"{"speakerEdits":[{"id":0,"delayMs":2.5}]}"#),
+                    true,
+                ),
+                (
+                    "filter",
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    json(r#"{"speakerEdits":[{"id":0,"correctionFilter":"/f/a.wav"}]}"#),
+                    true,
+                ),
+                (
+                    "gain",
+                    osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                    vec![OscType::Int(0), OscType::Float(0.5), OscType::Int(1)],
+                    true,
+                ),
+            ];
+            for (tag, addr, args, adopts) in edits {
+                let dir = TempDir::new(&format!("orender-stand-in-edit-path-{tag}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) =
+                    runtime_on(&format!("edit-{tag}"), linked(&link), Some(link.clone()));
+                let control = runtime.control();
+                assert_eq!(
+                    control.live.read().speakers.get(&0).map_or(1.0, |p| p.gain),
+                    1.0
+                );
+
+                send(&control, addr, args);
+
+                assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+                save(&control);
+                let (saved_link, speakers) = layout_of(&path, "default");
+                if adopts {
+                    assert_eq!(saved_link, None, "{tag}");
+                    assert!(speakers >= 11, "{tag}: the layout in use saved");
+                } else {
+                    assert_eq!((saved_link, speakers), (Some(link), 0), "{tag}");
+                }
+            }
+        }
+
+        /// mgth/Omniphony#1088, review round 1: a speaker's position sent
+        /// again as the layout has it, in either coordinate system, is no
+        /// edit, although the other representation derived from it need not
+        /// come back bit-identical.
+        #[test]
+        fn a_position_sent_again_unchanged_keeps_the_stand_in() {
+            for system in ["polar", "cartesian"] {
+                let dir = TempDir::new(&format!("orender-stand-in-same-pos-path-{system}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) = runtime_on(
+                    &format!("same-pos-{system}"),
+                    linked(&link),
+                    Some(link.clone()),
+                );
+                let control = runtime.control();
+                for id in 0..control.editable_layout().speakers.len() {
+                    let speaker = control.editable_layout().speakers[id].clone();
+                    let edit = match system {
+                        "polar" => serde_json::json!({
+                            "id": id,
+                            "azimuth": speaker.azimuth,
+                            "elevation": speaker.elevation,
+                            "distance": speaker.distance,
+                        }),
+                        _ => serde_json::json!({
+                            "id": id, "x": speaker.x, "y": speaker.y, "z": speaker.z,
+                        }),
+                    };
+                    let patch = serde_json::json!({ "speakerEdits": [edit] }).to_string();
+                    send(
+                        &control,
+                        osc_contract::CONTROL_CONFIG_LAYOUT,
+                        vec![OscType::String(patch)],
+                    );
+                    assert!(
+                        control.layout_substitute().is_some(),
+                        "{system}: speaker {id} sent as it is"
+                    );
+                }
+                save(&control);
+                assert_eq!(layout_of(&path, "default"), (Some(link), 0), "{system}");
+            }
+        }
+
+        /// mgth/Omniphony#1088, review round 1: a delay is compared with
+        /// the one the speaker plays, its live one, which a reload whose
+        /// layout did not load keeps over the layout standing in (here
+        /// 2.5 ms over the layout's 0): sent again, it is no edit; brought
+        /// to the layout's value, it is one.
+        #[test]
+        fn a_delay_is_compared_with_the_one_playing() {
+            for (tag, sent, adopts) in [("same", 2.5_f32, false), ("back", 0.0, true)] {
+                let dir = TempDir::new(&format!("orender-stand-in-live-delay-path-{tag}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) = runtime_on(
+                    &format!("live-delay-{tag}"),
+                    linked(&link),
+                    Some(link.clone()),
+                );
+                let control = runtime.control();
+                assert_eq!(control.editable_layout().speakers[0].delay_ms, 0.0);
+                control.live.write().speakers.entry(0).or_default().delay_ms = 2.5;
+
+                let patch = format!(r#"{{"speakerEdits":[{{"id":0,"delayMs":{sent}}}]}}"#);
+                send(
+                    &control,
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    vec![OscType::String(patch)],
+                );
+
+                assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+                assert_eq!(control.live.read().speakers[&0].delay_ms, sent, "{tag}");
+                save(&control);
+                let (saved_link, speakers) = layout_of(&path, "default");
+                if adopts {
+                    assert_eq!(saved_link, None, "{tag}");
+                    assert_eq!(speakers, 12, "{tag}: the layout in use saved");
+                } else {
+                    assert_eq!((saved_link, speakers), (Some(link), 0), "{tag}");
+                }
+            }
+        }
+
+        /// mgth/Omniphony#1088, review round 3: a speaker without a live
+        /// entry plays its layout's gain (here -6 dB on speaker 0, as a
+        /// speaker added with a gain, or kept over a layout that did not
+        /// load, has it): that gain sent again is no edit, compared with
+        /// the gain it plays and not with unity; another is one. Either way
+        /// its delay is kept, and a mute keeps both.
+        #[test]
+        fn a_gain_is_compared_with_the_one_playing() {
+            let minus_six = renderer::live_params::speaker_gain_linear(-6.0);
+            for (tag, sent, adopts) in [("same", minus_six, false), ("unity", 1.0, true)] {
+                let dir = TempDir::new(&format!("orender-stand-in-live-gain-path-{tag}"));
+                let link = missing(&dir, "room.yaml");
+                let (_d, path, runtime) = runtime_on(
+                    &format!("live-gain-{tag}"),
+                    linked(&link),
+                    Some(link.clone()),
+                );
+                let control = runtime.control();
+                control.with_editable_layout(|layout| {
+                    layout.speakers[0].gain_db = -6.0;
+                    layout.speakers[0].delay_ms = 2.0;
+                    layout.speakers[1].gain_db = -6.0;
+                    layout.speakers[1].delay_ms = 2.0;
+                });
+                control.live.write().speakers.clear();
+
+                send(
+                    &control,
+                    osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+                    vec![OscType::Int(0), OscType::Float(sent), OscType::Int(1)],
+                );
+                assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+                send(
+                    &control,
+                    osc_contract::CONTROL_CONFIG_SPEAKERS,
+                    vec![OscType::String(
+                        r#"{"speakerEdits":[{"id":1,"muted":true}]}"#.into(),
+                    )],
+                );
+                {
+                    let live = control.live.read();
+                    let zero = &live.speakers[&0];
+                    assert_eq!((zero.gain, zero.delay_ms), (sent, 2.0), "{tag}: speaker 0");
+                    let one = &live.speakers[&1];
+                    assert_eq!(
+                        (one.gain, one.delay_ms, one.muted),
+                        (minus_six, 2.0, true),
+                        "{tag}: a mute keeps the rest"
+                    );
+                }
+                save(&control);
+                let (saved_link, speakers) = layout_of(&path, "default");
+                // A speaker added with a gain plays it from the start, as a
+                // layout's speaker does: the live entry seeded with it.
+                send(
+                    &control,
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    vec![OscType::String(
+                        r#"{"addSpeaker":{"name":"extra","gainDb":-6.0}}"#.into(),
+                    )],
+                );
+                assert_eq!(
+                    control.live.read().speakers.get(&12).map(|p| p.gain),
+                    Some(minus_six),
+                    "{tag}: the added speaker's gain"
+                );
+                if adopts {
+                    assert_eq!((saved_link, speakers), (None, 12), "{tag}");
+                } else {
+                    assert_eq!((saved_link, speakers), (Some(link), 0), "{tag}");
+                }
+            }
+        }
+
+        /// A room changed in metres on a stand-in is the user's size, which
+        /// the configured layout is fitted to once it loads, although the
+        /// stand-in is not saved: over a section that stores no room scale
+        /// a Save then writes the room in metres, by a new radius or a new
+        /// depth at the same width (mgth/Omniphony#1088, review round 4),
+        /// and so does a Save in the instance a handoff of that state
+        /// starts. Left as it was, the room goes back in ratios alone (see
+        /// `a_stored_room_scale_is_played_and_saved_back_on_every_layout`).
+        #[test]
+        fn a_room_changed_on_a_stand_in_is_saved_at_its_size() {
+            let floats = |values: &[f32]| values.iter().map(|v| OscType::Float(*v)).collect();
+            for (tag, addr, args) in [
+                (
+                    "layout radius",
+                    osc_contract::CONTROL_CONFIG_LAYOUT,
+                    vec![OscType::String(r#"{"radiusM":3.0}"#.into())],
+                ),
+                (
+                    "radius",
+                    osc_contract::CONTROL_LAYOUT_RADIUS_M,
+                    floats(&[3.0]),
+                ),
+                (
+                    "front",
+                    osc_contract::CONTROL_ROOM_RATIO,
+                    floats(&[2.0, 4.0, 1.0]),
+                ),
+                ("none", "", vec![]),
+            ] {
+                let dir = TempDir::new("orender-stand-in-resized-path");
+                let link = missing(&dir, "room.yaml");
+                let section = RenderConfig {
+                    room_ratio: Some("2,3,1".into()),
+                    ..linked(&link)
+                };
+                let (_d, path, runtime) =
+                    runtime_on(&format!("resized-{tag}"), section, Some(link.clone()));
+                let control = runtime.control();
+                if !addr.is_empty() {
+                    send(&control, addr, args);
+                }
+                assert!(control.layout_substitute().is_some(), "{tag}: no edit");
+                let changed = !addr.is_empty();
+                // The room as it plays, in metres: the width is 2 × the
+                // width ratio × the radius, half of it the scale.
+                let scale = control.live.read().room_ratio[0]
+                    * control.with_editable_layout(|layout| layout.radius_m);
+                let check = |written: &RenderConfig, what: &str| {
+                    assert_eq!(written.speaker_layout, Some(link.clone()), "{tag}: {what}");
+                    if changed {
+                        assert_eq!(written.room_scale(), Some(scale), "{tag}: {what}");
+                    } else {
+                        assert_eq!(written.room_scale(), None, "{tag}: {what}");
+                        assert_eq!(
+                            written.room_ratio.as_deref(),
+                            Some("2,3,1"),
+                            "{tag}: {what}"
+                        );
+                    }
+                };
+
+                // The handoff a quit leaves, then the instance it starts,
+                // its link still missing, and that instance's Save.
+                control.mark_dirty();
+                let sidecar = renderer::config::live_sidecar_path(&path);
+                runtime_control::persist::save_live_config_to_path(&control, None, &path, &sidecar)
+                    .expect("handoff");
+                let (handed_over, restored) = Config::load_or_default_with_live(&path);
+                assert!(restored, "{tag}");
+                check(handed_over.render.as_ref().unwrap(), "the handoff");
+                drop(runtime);
+                let next = crate::NoBridgeRuntime::build(crate::NoBridgeSetup::embedded(
+                    Some(path.clone()),
+                    Some(handed_over),
+                    true,
+                    Some(link.clone()),
+                    vec![],
+                    48_000,
+                    "no bridge".into(),
+                    None,
+                ))
+                .expect("runtime");
+                let next = next.control();
+                assert!(next.layout_substitute().is_some(), "{tag}: next instance");
+                save(&next);
+                let saved = Config::load(&path).unwrap().render.unwrap();
+                check(&saved, "the next instance's Save");
+                // The link back, at a radius of its own: it plays at the
+                // user's room, or at its own radius where that is left.
+                let mut back = SpeakerLayout::preset("7.1.4").unwrap();
+                back.radius_m = 2.0;
+                back.save_to_file(&link).unwrap();
+                let plays =
+                    crate::start_layout::start_layout(None, Some(&saved)).expect("the link loads");
+                assert!(plays.1.is_none(), "{tag}: the link is the section's");
+                let expected = if changed { scale } else { 2.0 };
+                assert_eq!(plays.0.radius_m, expected, "{tag}: the link plays");
+            }
+        }
+
+        /// A profile switch, a reload and a resume settle the mark from the
+        /// section they bring in: one with a layout that loads is the
+        /// section's again; one without a layout keeps the layout playing,
+        /// a stand-in only for a host file that did not load; one whose link
+        /// does not load keeps the layout playing as a stand-in for it.
+        #[test]
+        fn a_switch_or_a_reload_settles_the_mark() {
+            let dir = TempDir::new("orender-stand-in-switch-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("switch", linked(&link), Some(link.clone()));
+            let control = runtime.control();
+
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["d"]);
+            assert_eq!(control.layout_substitute(), None, "no host file missing");
+
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["default"]);
+            assert_eq!(running(&control), "d", "the link is refused at the switch");
+
+            let mut config = Config::load(&path).unwrap();
+            config.render.as_mut().unwrap().speaker_layout = Some(link.clone());
+            config.save(&path).unwrap();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            reload_config_in_place(
+                &control,
+                None,
+                &socket,
+                &clients,
+                &Arc::new(GaintableCache::new()),
+            );
+            assert_eq!(
+                control.layout_substitute().map(|s| s.link),
+                Some(Some(link.clone())),
+                "a reload whose link does not load"
+            );
+            save(&control);
+            assert_eq!(layout_of(&path, "d"), (Some(link.clone()), 0));
+
+            let host_file = missing(&dir, "host.yaml");
+            let (_d, _path, runtime) =
+                runtime_on("switch-host", RenderConfig::default(), Some(host_file));
+            let control = runtime.control();
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["c"]);
+            assert_eq!(control.layout_substitute(), None, "c's own layout");
+            run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["d"]);
+            assert_eq!(
+                control.layout_substitute(),
+                Some(SubstituteLayout {
+                    link: None,
+                    reason: control.host_layout_unavailable().unwrap(),
+                }),
+                "d has no layout of its own: the host's file stands in"
+            );
+        }
+
+        fn running(control: &RendererControl) -> String {
+            control.profiles_info().active
+        }
+
+        /// The embedded host (mpv) passes no layout file of its own: its
+        /// start reads the section's link, as a profile switch does. One
+        /// that does not load leaves a stand-in, saved as the link; one that
+        /// loads plays. The same reading serves its real engine start
+        /// (`Engine::from_host`).
+        #[test]
+        fn an_embedded_start_reads_the_sections_link() {
+            let dir = TempDir::new("orender-stand-in-embedded-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("embedded-missing", linked(&link), None);
+            let control = runtime.control();
+            assert_eq!(control.editable_layout().speakers.len(), 12);
+            assert_eq!(
+                control.layout_substitute().map(|s| s.link),
+                Some(Some(link.clone()))
+            );
+            assert_eq!(control.host_layout_unavailable(), None);
+            save(&control);
+            assert_eq!(layout_of(&path, "default"), (Some(link.clone()), 0));
+
+            SpeakerLayout::preset("5.1")
+                .unwrap()
+                .save_to_file(&link)
+                .unwrap();
+            let (_d, _path, runtime) = runtime_on("embedded-present", linked(&link), None);
+            assert_eq!(
+                runtime.control().editable_layout().speakers.len(),
+                6,
+                "the link plays"
+            );
+            assert_eq!(runtime.control().layout_substitute(), None);
+
+            let section = |render: RenderConfig| {
+                crate::degraded::section_start_layout(Some(&render))
+                    .map(|(layout, substitute)| (layout.speakers.len(), substitute.is_some()))
+                    .unwrap()
+            };
+            assert_eq!(section(linked(&link)), (6, false));
+            assert_eq!(section(linked(&missing(&dir, "gone.yaml"))), (12, true));
+            let mut both = linked(&missing(&dir, "gone.yaml"));
+            both.current_layout = Some(SpeakerLayout::preset("stereo").unwrap());
+            assert_eq!(section(both), (3, false), "the embedded layout wins");
+            assert_eq!(section(RenderConfig::default()), (12, false));
+            assert_eq!(
+                crate::degraded::section_start_layout(None)
+                    .map(|(l, s)| (l.speakers.len(), s.is_some()))
+                    .unwrap(),
+                (12, false)
+            );
+        }
+
+        /// A reload of a file with no `render:` section brings no layout of
+        /// its own: a stand-in for the previous link is not kept.
+        #[test]
+        fn a_reload_without_a_section_drops_the_mark() {
+            let dir = TempDir::new("orender-stand-in-bare-reload-path");
+            let link = missing(&dir, "room.yaml");
+            let (_d, path, runtime) = runtime_on("bare-reload", linked(&link), Some(link));
+            let control = runtime.control();
+            assert!(control.layout_substitute().is_some());
+            std::fs::write(&path, "active_profile: default\n").unwrap();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+            reload_config_in_place(
+                &control,
+                None,
+                &socket,
+                &clients,
+                &Arc::new(GaintableCache::new()),
+            );
+            assert_eq!(control.layout_substitute(), None);
+        }
+    }
+
     /// The decoder-less fallback of an embedded start that made another
     /// instance yield (mgth/Omniphony#967): the instance ran profile `a`,
     /// unsaved, over a file active on `b`, and handed it over; the start
@@ -2272,6 +3000,61 @@ osc_port: 9000
             assert_eq!(control.profiles_info().active, "b");
             drop(runtime);
         }
+
+        /// mgth/Omniphony#965 and #967 together: the handed-over profile
+        /// links a layout file that does not load. The fallback's stand-in
+        /// is marked against that profile's link, and a Save writes the link
+        /// into that profile, never the stand-in nor another profile's.
+        #[test]
+        fn its_stand_in_layout_is_the_handed_over_profiles() {
+            let dir = TempDir::new("orender-fallback-after-yield-stand-in");
+            let path = dir.join("config.yaml");
+            std::fs::write(&path, file("b", -3.0, "a", -6.0)).unwrap();
+            let gone = dir.join("gone-layout.yaml");
+            let sidecar = renderer::config::live_sidecar_path(&path);
+            std::fs::write(
+                &sidecar,
+                file("a", -9.0, "b", -3.0).replacen(
+                    "render:\n",
+                    &format!("render:\n  speaker_layout: {}\n", gone.display()),
+                    1,
+                ),
+            )
+            .unwrap();
+
+            let error = match crate::Engine::from_paths(Some(&path), None, &[], None, 48_000) {
+                Ok(_) => panic!("the start was expected to fail"),
+                Err(e) => format!("{e:#}"),
+            };
+            let runtime = crate::degraded::NoBridgeRuntime::build(
+                crate::degraded::NoBridgeSetup::embedded_after_failed_start(
+                    Some(path.clone()),
+                    None,
+                    Vec::new(),
+                    48_000,
+                    error,
+                    None,
+                ),
+            )
+            .expect("no-bridge runtime");
+            let control = runtime.control();
+            assert_eq!(control.profiles_info().active, "a");
+            let stand_in = control.layout_substitute().expect("a stand-in");
+            assert_eq!(stand_in.link.as_deref(), Some(gone.as_path()));
+
+            runtime_control::persist::save_live_config(&control, None).expect("save");
+            let saved = Config::load(&path).unwrap();
+            let a = saved.profile_render("a").expect("a's section");
+            assert_eq!(a.speaker_layout.as_deref(), Some(gone.as_path()));
+            assert!(a.current_layout.is_none(), "not the stand-in");
+            let b = saved.profile_render("b").expect("b's section");
+            assert!(
+                b.speaker_layout.is_none() && b.current_layout.is_none(),
+                "b untouched"
+            );
+            assert_eq!(saved.active_profile_name(), "b");
+            drop(runtime);
+        }
     }
 }
 
@@ -2304,6 +3087,7 @@ mod room_scale_tests {
     fn started_dimensions(render: &RenderConfig) -> [f32; 5] {
         let radius = crate::start_layout::start_layout(None, Some(render))
             .expect("a start plays")
+            .0
             .radius_m;
         let room = renderer::config_fields::room::resolve(render).unwrap();
         dimensions(room.ratio, room.rear, room.lower, radius)
@@ -2415,7 +3199,10 @@ mod room_scale_tests {
     /// a start on the saved file plays it again. A room in ratios without a
     /// scale (a file from before the key) plays at the layout's own radius,
     /// as before. The Save, a profile created from the live state and the
-    /// handoff sidecar each write the room played, in metres.
+    /// handoff sidecar each write the room played, in metres, except over a
+    /// stand-in for a link that does not load, where a room without a scale
+    /// is written in its ratios alone and the link plays at its own radius
+    /// once it loads.
     #[test]
     fn a_stored_room_scale_is_played_and_saved_back_on_every_layout() {
         let mut embedded = SpeakerLayout::preset("5.1").unwrap();
@@ -2459,6 +3246,12 @@ mod room_scale_tests {
                     apply(op, &control);
 
                     let radius = scale.unwrap_or(own_radius);
+                    // The running layout kept in place of a link that does
+                    // not load stands in for it (mgth/Omniphony#1088).
+                    let stand_in = control.layout_substitute().is_some();
+                    if stand_in != (source == "missing link") {
+                        failed.push(format!("{cell}: stand-in {stand_in}"));
+                    }
                     let mut expected_section = section;
                     expected_section.normalize_room_meters();
                     let room_ratios = renderer::config_fields::room::resolve(&expected_section)
@@ -2504,11 +3297,48 @@ mod room_scale_tests {
                     created.normalize_room_meters();
                     runtime_control::persist::save_live_config(&control, None).expect("save");
                     let saved = Config::load(&path).unwrap().render.unwrap();
+                    // The link comes back for the starts below.
+                    linked.save_to_file(dir.join("missing.yaml")).unwrap();
                     for (what, written) in [
                         ("the Save", saved),
                         ("the created profile", created),
                         ("the handoff", handed_over.render.unwrap()),
                     ] {
+                        // A stand-in over a room that stores no scale leaves
+                        // none: the room in its ratios alone, and the link,
+                        // once it loads, plays at its own radius, not the
+                        // stand-in's.
+                        if stand_in && scale.is_none() {
+                            if written.room_scale().is_some() {
+                                failed.push(format!("{cell}: {what} stores a room scale"));
+                            }
+                            let ratios = renderer::config_fields::room::resolve(&written)
+                                .expect("the room parses");
+                            let written_room =
+                                dimensions(ratios.ratio, ratios.rear, ratios.lower, 1.0);
+                            let section_room = dimensions(
+                                room_ratios.ratio,
+                                room_ratios.rear,
+                                room_ratios.lower,
+                                1.0,
+                            );
+                            if !close(written_room, section_room) {
+                                failed.push(format!(
+                                    "{cell}: {what} writes the room {written_room:?}, expected {section_room:?}"
+                                ));
+                            }
+                            let back = crate::start_layout::start_layout(None, Some(&written))
+                                .expect("the link loads")
+                                .0
+                                .radius_m;
+                            if back != linked.radius_m {
+                                failed.push(format!(
+                                    "{cell}: a start on {what} plays the link at {back}, expected {}",
+                                    linked.radius_m
+                                ));
+                            }
+                            continue;
+                        }
                         let metres = [
                             written.room_width_m,
                             written.room_front_m,
