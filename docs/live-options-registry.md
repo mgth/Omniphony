@@ -238,11 +238,16 @@ What the implementation settled on, where it differs from the proposal below:
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
   declared through the macro's `@nested` form, which names the live field
   and the saved field (the binaural late reverb, scalars and HRIR lattice,
-  the room and the distance group, so far), or still written by hand there.
+  the room, the distance group and the evaluation grid, so far), or still
+  written by hand there.
   An enum may be saved in a `String` field, and `options::nested_defaults`
   names these rows' defaults for the renderer build. A row saved or seeded with
   others as a whole (the room) is `save: joint` and gives its own `store:`
-  and `seed:`.
+  and `seed:`. A value of the evaluation grid is `save: grid`: written only
+  while the grid is forced, by a renderer that settled its grid against a
+  bridge, and seeded as the grid the config says
+  (`evaluation_grid::resolve_config`). A row without `= default` has none of
+  its own: its value is the one the renderer was built with.
   `LIVE_OPTIONS` is the declared rows, then those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.
