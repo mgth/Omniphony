@@ -28,17 +28,19 @@ use super::{
     BACKEND, BACKENDS, BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND,
     DISTANCE_DIFFUSE, DISTANCE_DIFFUSE_CURVE_KIND, DISTANCE_DIFFUSE_THRESHOLD_KIND,
     DISTANCE_METRICS, DISTANCE_MODEL, DISTANCE_MODELS, EAR_GAINS_KIND, EVALUATION,
-    EVALUATION_MODES, GRID_CELLS_KIND, GRID_CELLS_OR_NONE_KIND, HEAD_RADIUS_KIND, HRIR_SOURCE,
-    HYBRID_CURVE_SMOOTHING_KIND, LegacyAddr, MASTER_GAIN_KIND, MIRROR_AXES, NEGATIVE_Z,
-    OBJECT_SIZE_INTERVALS_KIND, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec,
-    POLAR_DISTANCE_MAX_KIND, PREDELAY_KIND, REVERB_SIZE_KIND, ROOM, ROOM_CENTER_BLEND_KIND,
-    ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND,
-    UNIT_SCALE_KIND, binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to,
-    configured_hybrid_leg, configured_polar_grid, configured_room, ear_gains, grid_is_forced,
-    non_negative, positive, raw_bool, raw_float, raw_float_if, raw_floats, raw_int, raw_str,
-    resolve_backend, resolve_hybrid_leg, reverb_cfg, reverb_cfg_mut, round6, seeded_grid,
-    set_ear_gains,
+    EVALUATION_MODES, GRID_CELLS_KIND, GRID_CELLS_OR_NONE_KIND, HEAD_RADIUS_KIND, HEAD_TRACKING,
+    HRIR_SOURCE, HYBRID_CURVE_SMOOTHING_KIND, LegacyAddr, MASTER_GAIN_KIND, MIRROR_AXES,
+    NEGATIVE_Z, OBJECT_SIZE_INTERVALS_KIND, OptionDefault, OptionEnv, OptionFlags, OptionKind,
+    OptionSpec, POLAR_DISTANCE_MAX_KIND, PREDELAY_KIND, REVERB_SIZE_KIND, ROOM,
+    ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND,
+    RawOptionValue, SONY_PORT_KIND, TRACKING_SMOOTHING_KIND, UNIT_LEVEL_KIND, UNIT_SCALE_KIND,
+    binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to, configured_hybrid_leg,
+    configured_polar_grid, configured_room, ear_gains, grid_is_forced, head_tracking_cfg,
+    head_tracking_cfg_mut, non_negative, positive, raw_bool, raw_float, raw_float_if, raw_floats,
+    raw_int, raw_str, resolve_backend, resolve_hybrid_leg, reverb_cfg, reverb_cfg_mut, round6,
+    seeded_grid, set_ear_gains, set_tracking_address, tracking_address,
 };
+use crate::binaural::{DEFAULT_SONY_PORT, HeadTrackingFormat, HeadTrackingSource};
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
 use crate::dsp::db::{db_to_linear, linear_to_db};
@@ -203,32 +205,39 @@ impl DeclaredValue for usize {
     }
 }
 
-impl DeclaredValue for i32 {
-    type Default = i32;
-    fn from_default(default: i32) -> Self {
-        default
-    }
-    fn is_default(&self, default: i32) -> bool {
-        *self == default
-    }
-    fn from_raw(raw: &RawOptionValue, kind: OptionKind) -> Option<Self> {
-        i32::try_from(raw_int(raw, kind)?).ok()
-    }
-    fn canonical(&self) -> String {
-        self.to_string()
-    }
-    fn to_json(&self) -> serde_json::Value {
-        (*self).into()
-    }
-    fn bounded(self, kind: OptionKind) -> Self {
-        match kind {
-            OptionKind::Int { min, max } => {
-                i32::try_from(i64::from(self).clamp(min, max)).unwrap_or(self)
+/// [`DeclaredValue`] for an integer type narrower than `i64`.
+macro_rules! narrow_int_value {
+    ($($ty:ty),* $(,)?) => {$(
+        impl DeclaredValue for $ty {
+            type Default = $ty;
+            fn from_default(default: $ty) -> Self {
+                default
             }
-            _ => self,
+            fn is_default(&self, default: $ty) -> bool {
+                *self == default
+            }
+            fn from_raw(raw: &RawOptionValue, kind: OptionKind) -> Option<Self> {
+                <$ty>::try_from(raw_int(raw, kind)?).ok()
+            }
+            fn canonical(&self) -> String {
+                self.to_string()
+            }
+            fn to_json(&self) -> serde_json::Value {
+                (*self).into()
+            }
+            fn bounded(self, kind: OptionKind) -> Self {
+                match kind {
+                    OptionKind::Int { min, max } => {
+                        <$ty>::try_from(i64::from(self).clamp(min, max)).unwrap_or(self)
+                    }
+                    _ => self,
+                }
+            }
         }
-    }
+    )*};
 }
+
+narrow_int_value!(i32, u16);
 
 impl DeclaredValue for String {
     type Default = &'static str;
@@ -306,8 +315,9 @@ declared_enum!(
     RampMode,
 );
 
-/// How a nested row's value is held by its config field: as itself, or an
-/// enum as its canonical spelling, in a `String` field.
+/// How a nested row's value is held by its config field: as itself, an enum
+/// as its canonical spelling in a `String` field, or a port in an `i64` one,
+/// which takes a number out of its range.
 trait SavedAs<Saved>: Sized {
     fn to_saved(&self) -> Saved;
     /// The value a saved one names; `None` for a string the type refuses,
@@ -321,6 +331,17 @@ impl<T: DeclaredValue> SavedAs<T> for T {
     }
     fn from_saved(saved: T) -> Option<T> {
         Some(saved)
+    }
+}
+
+/// A port saved in an `i64`, so that one out of range does not fail the file:
+/// it is brought into a port's, then into the row's kind.
+impl SavedAs<i64> for u16 {
+    fn to_saved(&self) -> i64 {
+        i64::from(*self)
+    }
+    fn from_saved(saved: i64) -> Option<Self> {
+        u16::try_from(saved.clamp(0, i64::from(u16::MAX))).ok()
     }
 }
 
@@ -347,6 +368,8 @@ text_enum!(
     MirrorAxes: parsed,
     EvaluationGridSource: EvaluationGridSource::parse,
     LiveEvaluationMode: LiveEvaluationMode::from_str,
+    HeadTrackingFormat: HeadTrackingFormat::from_str,
+    HeadTrackingSource: HeadTrackingSource::parse,
 );
 
 /// A string read by the type's own `FromStr`, aliases included.
@@ -628,11 +651,14 @@ macro_rules! nested_seed {
 /// it is, its section created when absent (the binaural sections' rows).
 /// `unless_default`: as a flat declared row, rounded, absent at the default;
 /// an absent section is not created to hold nothing.
+/// `unless_default_in_section`: the same, but the section is created whatever
+/// the value, as `always` creates it (a field of a section only).
 /// `unless_default_unrounded`: the same without the rounding, for a float
 /// always saved as it is (a field of the config only). `joint`: the row gives
 /// its own `store:` and `seed:`, because it is saved or seeded with other
 /// rows as a whole (the room), or in another unit (the master gain, in
-/// decibels); nothing is generated from its `config:`, which only names the
+/// decibels), or with a state of its own (the tracker source, of which the
+/// file may hold an unknown one); nothing is generated from its `config:`, which only names the
 /// key that holds it (the room's, in the ratio form of the file).
 /// `grid`: a value of the evaluation grid (a field of the config only),
 /// written while the grid is forced and absent while it follows the bridge
@@ -675,6 +701,10 @@ macro_rules! nested_store {
             $section_mut($render).$field = None;
         }
     };
+    (unless_default_in_section, $render:ident, $value:expr, $default:expr, $context:tt ; $section:ident / $section_mut:ident . $field:ident) => {
+        $section_mut($render).$field =
+            (!$value.is_default($default)).then(|| SavedAs::to_saved(&$value.stored()))
+    };
 }
 
 macro_rules! declared_options {
@@ -686,16 +716,17 @@ macro_rules! declared_options {
     // * `config:` where it is saved, `(field)` of `RenderConfig` or
     //   `(section / section_mut . field)` (see `nested_saved!`);
     // * `save:` `always`, `unless_default`, `unless_default_unrounded`,
-    //   `joint`, `grid` or `polar` (see `nested_store!` and `nested_seed!`);
+    //   `unless_default_in_section`, `joint`, `grid` or `polar` (see `nested_store!` and `nested_seed!`);
     // * `accept:` (a `Float` row, optional) a predicate a value must pass,
     //   from a client or the config, before it is bounded by the kind. A
     //   `grid` or `polar` row's seed does not consult it.
     //
-    // A saved enum may be a `String` field (see `SavedAs`). A row without
-    // `= $default` has no fixed default: the value is the one the renderer was
-    // built with (`OptionDefault::Build`). `published:` (optional) is the default
-    // the schema gives when it is not `$default`: a row the build reads and a
-    // save omits at `$default`, yet whose value the build derives.
+    // A saved enum may be a `String` field, and a port an `i64` one (see
+    // `SavedAs`). A row without `= $default` has no fixed default: the value
+    // is the one the renderer was built with (`OptionDefault::Build`).
+    // `published:` (optional) is the default the schema gives when it is not
+    // `$default`: a row the build reads and a save omits at `$default`, yet
+    // whose value the build derives.
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
     // default and the section are the structure's, so `$default` must be the
@@ -1240,10 +1271,13 @@ declared_options! {
 // and the master gain are filled by the renderer build, from
 // `nested_defaults`; the backend, by the one it starts on.
 //
-// The binaural rows are saved always, as the hand-written rows were: the
+// Most binaural rows are saved always, as the hand-written rows were: the
 // binaural late reverb in `binaural.reverb`, the binaural scalars in
 // `binaural`. A client value is bounded by its kind, a saved one too after
 // its predicate, except where a row's `seed:` takes it unbounded as before.
+// The tracker's OSC address and port are absent at their default, in a section
+// written all the same; its source gives its own store and seed, for the
+// unknown one a file may hold.
 // The room rows give their own store and seed (`save: joint`): the room is
 // saved whole by `room_ratio`'s row (the centre blend on its own) and every
 // room row is seeded from the room as the renderer build reads it.
@@ -2058,6 +2092,125 @@ declared_options! { @nested
                 .unwrap_or(nested_defaults::hybrid_metric);
         },
     }
+    /// The smoothing of the tracked orientation: 0 follows it at once.
+    head_tracking_smoothing: Float = 0.2 => {
+        live: binaural.tracking.smoothing,
+        config: (head_tracking_cfg / head_tracking_cfg_mut . smoothing),
+        save: always,
+        kind: TRACKING_SMOOTHING_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n: "binaural.trackSmoothing",
+        help: Some("help.binaural.trackSmoothing"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SMOOTHING),
+    }
+    /// Flips the applied rotation, for a sensor whose motion comes out mirrored.
+    head_tracking_invert: Bool = false => {
+        live: binaural.tracking.invert,
+        config: (head_tracking_cfg / head_tracking_cfg_mut . invert),
+        save: always,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n: "binaural.invertRotation",
+        help: Some("help.binaural.invertRotation"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
+    }
+    /// The OSC address the `osc` source listens on; empty disables tracking with
+    /// it. The helper sources leave it and the format alone: they are what the
+    /// user set for the OSC source, and come back with it.
+    head_tracking_osc_address: Str = "" => {
+        live: (tracking_address / set_tracking_address),
+        config: (head_tracking_cfg / head_tracking_cfg_mut . osc_address),
+        save: unless_default_in_section,
+        kind: OptionKind::Str,
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n: "binaural.oscAddressLabel",
+        help: Some("help.binaural.oscAddress"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_ADDRESS),
+        // Trimmed; a saved one is taken as written.
+        set: |live, raw, _env| {
+            let address = raw_str(raw)?.trim();
+            set_tracking_address(live, address.to_string());
+            Some(address.to_string())
+        },
+    }
+    /// How the OSC message's values are read as an orientation.
+    head_tracking_format: Enum(HeadTrackingFormat) = HeadTrackingFormat::Auto => {
+        live: binaural.tracking.format,
+        config: (head_tracking_cfg / head_tracking_cfg_mut . format),
+        save: always,
+        kind: OptionKind::Enum(&["auto", "quat", "rotvec", "euler"]),
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n: "binaural.trackFormatLabel",
+        help: Some("help.binaural.trackFormat"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_FORMAT),
+    }
+    /// Where the orientation comes from: OSC, or a tracker read by the helper.
+    head_tracking_source: Enum(HeadTrackingSource) = HeadTrackingSource::Osc => {
+        live: binaural.tracking.source,
+        config: (head_tracking_cfg / head_tracking_cfg_mut . source),
+        save: joint,
+        kind: OptionKind::Enum(&HeadTrackingSource::ALL),
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n: "binaural.trackSourceLabel",
+        help: Some("help.binaural.trackSource"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SOURCE),
+        set: |live, raw, _env| {
+            let source = HeadTrackingSource::parse(raw_str(raw)?)?;
+            live.binaural.tracking.source = source;
+            // A choice, the default included: it replaces whatever the
+            // config held.
+            live.binaural.tracking.unknown_source_kept = false;
+            Some(source.as_str().to_string())
+        },
+        // Omitted at the default, except that a value this build does not
+        // know (a newer build's source) is kept for as long as no source was
+        // chosen: a save about something else must not lose it, while the
+        // default chosen explicitly replaces it like any other source.
+        store: |render, live, _env| {
+            let tracking = &live.binaural.tracking;
+            let ht = head_tracking_cfg_mut(render);
+            if tracking.source.uses_helper() {
+                ht.source = Some(tracking.source.as_str().to_string());
+            } else if !tracking.unknown_source_kept
+                || ht
+                    .source
+                    .as_deref()
+                    .is_none_or(|s| HeadTrackingSource::parse(s).is_some())
+            {
+                ht.source = None;
+            }
+        },
+        seed: |live, render, _env| {
+            let stored = head_tracking_cfg(render).and_then(|h| h.source.as_deref());
+            let known = stored.map(HeadTrackingSource::parse);
+            live.binaural.tracking.unknown_source_kept = known == Some(None);
+            match (stored, known) {
+                (_, Some(Some(source))) => live.binaural.tracking.source = source,
+                (Some(raw), _) => log::warn!(
+                    "render.binaural.head_tracking.source: unknown value '{raw}', \
+                     using osc (the value is kept in the file until a source is chosen)"
+                ),
+                _ => {}
+            }
+        },
+    }
+    /// The UDP port of the `sony` source.
+    head_tracking_sony_port: Int(u16) = DEFAULT_SONY_PORT => {
+        live: binaural.tracking.sony_port,
+        config: (head_tracking_cfg / head_tracking_cfg_mut . sony_port),
+        save: unless_default_in_section,
+        kind: SONY_PORT_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&HEAD_TRACKING),
+        i18n: "binaural.trackSonyPortLabel",
+        help: Some("help.binaural.trackSonyPort"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT),
+    }
     /// The linear gain of each ear, left then right. The pre-registry address
     /// sets one ear by index and stays hand-wired; this row has no address of
     /// its own.
@@ -2204,52 +2357,29 @@ mod nested_tests {
     //!
     //! * the registry's folded rows behave as the hand-written rows they
     //!   replaced, kept here as they were (`replaced`);
-    //! * proof rows, declared here under test, behave as the rows of the same
-    //!   key still written by hand, so that a shape is covered before a row
-    //!   of that shape is folded.
+    //! * a save mode no folded row uses with a float of a section is proven by
+    //!   a row declared here under test (`sparse`).
 
     use super::*;
-    use crate::options::{
-        HEAD_TRACKING, LIVE_OPTIONS, any_value, head_tracking_cfg, head_tracking_cfg_mut,
-        schema_entry, set_from_json,
-    };
+    use crate::options::{LIVE_OPTIONS, any_value, schema_entry, set_from_json};
 
-    mod proof {
+    /// A float of a section, absent at its default (no registry row saves this
+    /// way: proven on its own below).
+    mod sparse {
         use super::*;
 
         declared_options! { @nested
-            /// A switch of another section, in a group.
-            head_tracking_invert: Bool = false => {
-                live: binaural.tracking.invert,
-                config: (head_tracking_cfg / head_tracking_cfg_mut . invert),
-                save: always,
-                kind: OptionKind::Bool,
+            reverb_size: Float = 1.0 => {
+                live: binaural.reverb.size,
+                config: (reverb_cfg / reverb_cfg_mut . size),
+                save: unless_default,
+                accept: positive,
+                kind: REVERB_SIZE_KIND,
                 flags: OptionFlags::NONE,
-                group: Some(&HEAD_TRACKING),
-                i18n: "binaural.invertRotation",
-                help: Some("help.binaural.invertRotation"),
-                alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
-            }
-        }
-
-        /// A float of a section, absent at its default (no hand-written row
-        /// saves this way: proven on its own below).
-        pub(super) mod sparse {
-            use super::*;
-
-            declared_options! { @nested
-                reverb_size: Float = 1.0 => {
-                    live: binaural.reverb.size,
-                    config: (reverb_cfg / reverb_cfg_mut . size),
-                    save: unless_default,
-                    accept: positive,
-                    kind: REVERB_SIZE_KIND,
-                    flags: OptionFlags::NONE,
-                    group: None,
-                    i18n: "binaural.reverbSize",
-                    help: Some("help.binaural.reverbSize"),
-                    alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_SIZE),
-                }
+                group: None,
+                i18n: "binaural.reverbSize",
+                help: Some("help.binaural.reverbSize"),
+                alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_SIZE),
             }
         }
     }
@@ -3665,6 +3795,210 @@ mod nested_tests {
                 },
             },
             OptionSpec {
+                key: "head_tracking_smoothing",
+                kind: TRACKING_SMOOTHING_KIND,
+                default: OptionDefault::Float(0.2),
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n_key: "binaural.trackSmoothing",
+                help_i18n_key: Some("help.binaural.trackSmoothing"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_HEAD_TRACKING_SMOOTHING,
+                ),
+                set: |live, raw, _env| {
+                    let v = raw_float_if(raw, TRACKING_SMOOTHING_KIND, any_value)?;
+                    live.binaural.tracking.smoothing = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.binaural.tracking.smoothing.into(),
+                config_store: |render, live, _env| {
+                    head_tracking_cfg_mut(render).smoothing =
+                        Some(live.binaural.tracking.smoothing);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = head_tracking_cfg(render).and_then(|h| h.smoothing)
+                        && v.is_finite()
+                        && true
+                    {
+                        live.binaural.tracking.smoothing = v.clamp(0.0, 0.999);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "head_tracking_invert",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(false),
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n_key: "binaural.invertRotation",
+                help_i18n_key: Some("help.binaural.invertRotation"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.binaural.tracking.invert = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.binaural.tracking.invert.into(),
+                config_store: |render, live, _env| {
+                    head_tracking_cfg_mut(render).invert = Some(live.binaural.tracking.invert);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = head_tracking_cfg(render).and_then(|h| h.invert) {
+                        live.binaural.tracking.invert = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "head_tracking_osc_address",
+                kind: OptionKind::Str,
+                default: OptionDefault::Str(""),
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n_key: "binaural.oscAddressLabel",
+                help_i18n_key: Some("help.binaural.oscAddress"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_ADDRESS),
+                // Empty disables tracking with the `osc` source (a helper source
+                // ignores the address).
+                set: |live, raw, _env| {
+                    let address = raw_str(raw)?.trim();
+                    live.binaural.tracking.address = (!address.is_empty()).then(|| address.into());
+                    Some(address.to_string())
+                },
+                get_json: |live| {
+                    live.binaural
+                        .tracking
+                        .address
+                        .as_deref()
+                        .unwrap_or("")
+                        .into()
+                },
+                config_store: |render, live, _env| {
+                    head_tracking_cfg_mut(render).osc_address = live
+                        .binaural
+                        .tracking
+                        .address
+                        .as_deref()
+                        .map(str::to_string);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(address) =
+                        head_tracking_cfg(render).and_then(|h| h.osc_address.as_ref())
+                    {
+                        live.binaural.tracking.address =
+                            (!address.is_empty()).then(|| address.as_str().into());
+                    }
+                },
+            },
+            OptionSpec {
+                key: "head_tracking_format",
+                kind: OptionKind::Enum(&["auto", "quat", "rotvec", "euler"]),
+                default: OptionDefault::Str("auto"),
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n_key: "binaural.trackFormatLabel",
+                help_i18n_key: Some("help.binaural.trackFormat"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_FORMAT),
+                set: |live, raw, _env| {
+                    let format =
+                        crate::binaural::HeadTrackingFormat::from_str(raw_str(raw)?.trim())?;
+                    live.binaural.tracking.format = format;
+                    Some(format.as_str().to_string())
+                },
+                get_json: |live| live.binaural.tracking.format.as_str().into(),
+                config_store: |render, live, _env| {
+                    head_tracking_cfg_mut(render).format =
+                        Some(live.binaural.tracking.format.as_str().to_string());
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(format) = head_tracking_cfg(render)
+                        .and_then(|h| h.format.as_deref())
+                        .and_then(crate::binaural::HeadTrackingFormat::from_str)
+                    {
+                        live.binaural.tracking.format = format;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "head_tracking_source",
+                kind: OptionKind::Enum(&crate::binaural::HeadTrackingSource::ALL),
+                default: OptionDefault::Str("osc"),
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n_key: "binaural.trackSourceLabel",
+                help_i18n_key: Some("help.binaural.trackSource"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SOURCE),
+                set: |live, raw, _env| {
+                    let source = crate::binaural::HeadTrackingSource::parse(raw_str(raw)?)?;
+                    live.binaural.tracking.source = source;
+                    // A choice, the default included: it replaces whatever the
+                    // config held.
+                    live.binaural.tracking.unknown_source_kept = false;
+                    Some(source.as_str().to_string())
+                },
+                get_json: |live| live.binaural.tracking.source.as_str().into(),
+                // Omitted at the default, except that a value this build does not
+                // know (a newer build's source) is kept for as long as no source was
+                // chosen: a save about something else must not lose it, while the
+                // default chosen explicitly replaces it like any other source.
+                config_store: |render, live, _env| {
+                    let tracking = &live.binaural.tracking;
+                    let ht = head_tracking_cfg_mut(render);
+                    if tracking.source.uses_helper() {
+                        ht.source = Some(tracking.source.as_str().to_string());
+                    } else if !tracking.unknown_source_kept
+                        || ht
+                            .source
+                            .as_deref()
+                            .is_none_or(|s| crate::binaural::HeadTrackingSource::parse(s).is_some())
+                    {
+                        ht.source = None;
+                    }
+                },
+                config_seed: |live, render, _env| {
+                    let stored = head_tracking_cfg(render).and_then(|h| h.source.as_deref());
+                    let known = stored.map(crate::binaural::HeadTrackingSource::parse);
+                    live.binaural.tracking.unknown_source_kept = known == Some(None);
+                    match (stored, known) {
+                        (_, Some(Some(source))) => live.binaural.tracking.source = source,
+                        (Some(raw), _) => log::warn!(
+                            "render.binaural.head_tracking.source: unknown value '{raw}', \
+                             using osc (the value is kept in the file until a source is chosen)"
+                        ),
+                        _ => {}
+                    }
+                },
+            },
+            OptionSpec {
+                key: "head_tracking_sony_port",
+                kind: SONY_PORT_KIND,
+                default: OptionDefault::Int(crate::binaural::DEFAULT_SONY_PORT as i64),
+                flags: OptionFlags::NONE,
+                group: Some(&HEAD_TRACKING),
+                i18n_key: "binaural.trackSonyPortLabel",
+                help_i18n_key: Some("help.binaural.trackSonyPort"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT,
+                ),
+                set: |live, raw, _env| {
+                    let port = raw_int(raw, SONY_PORT_KIND)? as u16;
+                    live.binaural.tracking.sony_port = port;
+                    Some(port.to_string())
+                },
+                get_json: |live| live.binaural.tracking.sony_port.into(),
+                // Omitted at the default.
+                config_store: |render, live, _env| {
+                    let port = live.binaural.tracking.sony_port;
+                    head_tracking_cfg_mut(render).sony_port =
+                        (port != crate::binaural::DEFAULT_SONY_PORT).then_some(i64::from(port));
+                },
+                // Brought into the option's range like a client's value.
+                config_seed: |live, render, _env| {
+                    if let Some(port) = head_tracking_cfg(render).and_then(|h| h.sony_port) {
+                        live.binaural.tracking.sony_port = port.clamp(1, u16::MAX as i64) as u16;
+                    }
+                },
+            },
+            OptionSpec {
                 key: "binaural_ear_gains",
                 kind: EAR_GAINS_KIND,
                 default: OptionDefault::FloatArray(&[1.0, 1.0]),
@@ -3733,13 +4067,6 @@ mod nested_tests {
                 },
             },
         ];
-    }
-
-    fn hand_written(key: &str) -> &'static OptionSpec {
-        LIVE_OPTIONS
-            .iter()
-            .find(|spec| spec.key == key)
-            .unwrap_or_else(|| panic!("`{key}` is a registry row"))
     }
 
     fn schema(spec: &OptionSpec) -> serde_json::Value {
@@ -3828,6 +4155,13 @@ mod nested_tests {
         "hybrid",
         "plugin_backend",
         "Plugin_Backend",
+        "quat",
+        " Rotation_Vector ",
+        "ypr",
+        "osc",
+        "nx",
+        " Sony ",
+        " /head ",
         "x",
         "Z",
         "y+x",
@@ -3862,6 +4196,8 @@ mod nested_tests {
         Some(RawOptionValue::Str("realtime")),
         Some(RawOptionValue::Str("experimental_distance")),
         Some(RawOptionValue::Str("spherical")),
+        Some(RawOptionValue::Str("euler")),
+        Some(RawOptionValue::Str("sony")),
         Some(RawOptionValue::Numbers(&[0.5, 3.0])),
     ];
 
@@ -3900,6 +4236,12 @@ mod nested_tests {
             "room_ratio_rear" => render.room_ratio_rear = Some(value as f32),
             "room_ratio_lower" => render.room_ratio_lower = Some(value as f32),
             "room_ratio_center_blend" => render.room_ratio_center_blend = Some(value as f32),
+            "head_tracking_smoothing" => {
+                head_tracking_cfg_mut(render).smoothing = Some(value as f32)
+            }
+            "head_tracking_sony_port" => {
+                head_tracking_cfg_mut(render).sony_port = Some(value as i64)
+            }
             "head_tracking_invert" => head_tracking_cfg_mut(render).invert = Some(value > 0.0),
             "evaluation_object_size_intervals" => {
                 render.evaluation_object_size_intervals = Some(value as usize)
@@ -3950,6 +4292,9 @@ mod nested_tests {
             "hybrid_external_backend" => &mut render.hybrid_external_backend,
             "hybrid_internal_backend" => &mut render.hybrid_internal_backend,
             "hybrid_metric" => &mut render.hybrid_metric,
+            "head_tracking_osc_address" => &mut head_tracking_cfg_mut(render).osc_address,
+            "head_tracking_format" => &mut head_tracking_cfg_mut(render).format,
+            "head_tracking_source" => &mut head_tracking_cfg_mut(render).source,
             _ => return false,
         };
         *field = Some(text.to_owned());
@@ -3979,20 +4324,12 @@ mod nested_tests {
         f64::NEG_INFINITY,
     ];
 
-    /// The hand-written rows every compared row is checked against.
-    fn references() -> impl Iterator<Item = &'static OptionSpec> {
-        proof::nested::ROWS
-            .iter()
-            .map(|spec| hand_written(spec.key))
-            .chain(replaced::ROWS)
-    }
-
     /// A config holding the sections a save may write into, filled by the
     /// hand-written rows from a live state of their own.
     fn populated() -> RenderConfig {
         let mut live = LiveParams::default();
         let env = OptionEnv::detached();
-        for spec in references() {
+        for spec in replaced::ROWS {
             let default = (spec.get_json)(&LiveParams::default());
             for start in STARTS.iter().flatten() {
                 let mut started = live.clone();
@@ -4013,22 +4350,10 @@ mod nested_tests {
             }
         }
         let mut render = RenderConfig::default();
-        for spec in references() {
+        for spec in replaced::ROWS {
             (spec.config_store)(&mut render, &live, &env);
         }
         render
-    }
-
-    #[test]
-    fn a_nested_row_behaves_as_the_hand_written_row_of_its_key() {
-        assert_eq!(proof::nested::ROWS.len(), 1);
-        for generated in proof::nested::ROWS {
-            assert_behaves_as(
-                generated,
-                hand_written(generated.key),
-                &OptionEnv::detached(),
-            );
-        }
     }
 
     /// The folded groups, as runs of [`replaced::ROWS`]: the registry row
@@ -4043,6 +4368,7 @@ mod nested_tests {
         ("distance_diffuse_mirror_axes", 8, "vbap_azimuth_resolution"),
         ("vbap_allow_negative_z", 5, "render_backend"),
         ("render_evaluation_position_interpolation", 5, "output_mode"),
+        ("reverb_rt60_high_ratio", 6, "binaural_ear_gains"),
         ("head_tracking_sony_port", 2, ""),
     ];
 
@@ -4255,6 +4581,86 @@ mod nested_tests {
         binaural_cfg_mut(&mut render).ear_gains = Some([4.5, 3.0]);
         (row.config_seed)(&mut live, &render, &env);
         assert_eq!(ears(&live), [(0.5, false), (3.0, true)]);
+    }
+
+    /// The tracker source reads and writes more than its own value: a source
+    /// this build does not know is kept in the file until one is chosen. In each
+    /// of these states the folded row sets, saves and seeds as the row it
+    /// replaced, the mark of the kept source included.
+    #[test]
+    fn the_folded_tracker_source_keeps_an_unknown_one_as_the_row_it_replaced() {
+        let env = OptionEnv::detached();
+        let row = |rows: &'static [OptionSpec]| {
+            let key = "head_tracking_source";
+            rows.iter().find(|spec| spec.key == key).expect("a row")
+        };
+        let (generated, hand) = (row(nested::ROWS), row(replaced::ROWS));
+        let state = |live: &LiveParams| {
+            let tracking = &live.binaural.tracking;
+            (tracking.source, tracking.unknown_source_kept)
+        };
+        let mut configs = vec![RenderConfig::default()];
+        for saved in [None, Some("osc"), Some(" NX "), Some("sony"), Some("newer")] {
+            let mut render = RenderConfig::default();
+            head_tracking_cfg_mut(&mut render).source = saved.map(str::to_owned);
+            configs.push(render);
+        }
+        for source in ["osc", "nx", "sony"] {
+            for kept in [false, true] {
+                let mut live = LiveParams::default();
+                live.binaural.tracking.source = HeadTrackingSource::parse(source).expect("known");
+                live.binaural.tracking.unknown_source_kept = kept;
+                for raw in raws() {
+                    let (mut by_generated, mut by_hand) = (live.clone(), live.clone());
+                    assert_eq!(
+                        (generated.set)(&mut by_generated, &raw, &env),
+                        (hand.set)(&mut by_hand, &raw, &env),
+                        "set {raw:?}"
+                    );
+                    assert_eq!(state(&by_generated), state(&by_hand), "set {raw:?}");
+                }
+                for render in &configs {
+                    let (mut by_generated, mut by_hand) = (render.clone(), render.clone());
+                    (generated.config_store)(&mut by_generated, &live, &env);
+                    (hand.config_store)(&mut by_hand, &live, &env);
+                    assert_eq!(format!("{by_generated:?}"), format!("{by_hand:?}"));
+                    let (mut by_generated, mut by_hand) = (live.clone(), live.clone());
+                    (generated.config_seed)(&mut by_generated, render, &env);
+                    (hand.config_seed)(&mut by_hand, render, &env);
+                    assert_eq!(state(&by_generated), state(&by_hand), "seed");
+                }
+            }
+        }
+        // In words: kept through a save, until the default itself is chosen.
+        let mut render = configs.pop().expect("the unknown one");
+        let saved =
+            |render: &RenderConfig| head_tracking_cfg(render).and_then(|h| h.source.clone());
+        let mut live = LiveParams::default();
+        (generated.config_seed)(&mut live, &render, &env);
+        (generated.config_store)(&mut render, &live, &env);
+        assert_eq!(saved(&render).as_deref(), Some("newer"));
+        (generated.set)(&mut live, &RawOptionValue::Str("osc"), &env).expect("accepted");
+        (generated.config_store)(&mut render, &live, &env);
+        assert_eq!(saved(&render), None);
+    }
+
+    /// An empty OSC address is no address at all, whether a client sends it or
+    /// the file holds it: the published value does not tell the two apart.
+    #[test]
+    fn an_empty_tracking_address_is_none() {
+        let env = OptionEnv::detached();
+        let row = &nested::head_tracking_osc_address;
+        let mut live = LiveParams::default();
+        let sent = RawOptionValue::Str(" /head ");
+        (row.set)(&mut live, &sent, &env).expect("accepted");
+        assert_eq!(live.binaural.tracking.address.as_deref(), Some("/head"));
+        (row.set)(&mut live, &RawOptionValue::Str("  "), &env).expect("accepted");
+        assert_eq!(live.binaural.tracking.address, None);
+        (row.set)(&mut live, &sent, &env).expect("accepted");
+        let mut render = RenderConfig::default();
+        head_tracking_cfg_mut(&mut render).osc_address = Some(String::new());
+        (row.config_seed)(&mut live, &render, &env);
+        assert_eq!(live.binaural.tracking.address, None);
     }
 
     const GRID_KEYS: &[&str] = &[
@@ -4513,7 +4919,7 @@ mod nested_tests {
     #[test]
     fn a_sparse_nested_row_is_absent_at_its_default_and_creates_no_section() {
         let env = OptionEnv::detached();
-        let row = &proof::sparse::nested::reverb_size;
+        let row = &sparse::nested::reverb_size;
         let mut live = LiveParams::default();
         // At the default: nothing written, no section created.
         let mut render = RenderConfig::default();

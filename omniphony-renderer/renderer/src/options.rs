@@ -897,6 +897,17 @@ fn set_ear_gains(live: &mut LiveParams, gains: [f32; 2]) {
     }
 }
 
+/// The OSC address the head tracking listens on, empty for none: the live
+/// value of `head_tracking_osc_address`.
+fn tracking_address(live: &LiveParams) -> String {
+    let address = live.binaural.tracking.address.as_deref();
+    address.unwrap_or_default().to_string()
+}
+
+fn set_tracking_address(live: &mut LiveParams, address: String) {
+    live.binaural.tracking.address = (!address.is_empty()).then(|| address.into());
+}
+
 /// Keep the file a `sofa:` / `brir:` source names, for a later bare
 /// selector and for the config (`last_sofa_path`, `last_brir_path`).
 pub fn remember_hrir_file(
@@ -1545,204 +1556,13 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     declared::nested::reverb_size,
     declared::nested::reverb_rt60_low_ratio,
     declared::nested::reverb_rt60_high_ratio,
-    OptionSpec {
-        key: "head_tracking_smoothing",
-        kind: TRACKING_SMOOTHING_KIND,
-        default: OptionDefault::Float(0.2),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackSmoothing",
-        help_i18n_key: Some("help.binaural.trackSmoothing"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SMOOTHING),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, TRACKING_SMOOTHING_KIND, any_value)?;
-            live.binaural.tracking.smoothing = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.tracking.smoothing.into(),
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).smoothing = Some(live.binaural.tracking.smoothing);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = head_tracking_cfg(render).and_then(|h| h.smoothing)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.tracking.smoothing = v.clamp(0.0, 0.999);
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_invert",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.invertRotation",
-        help_i18n_key: Some("help.binaural.invertRotation"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.binaural.tracking.invert = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.binaural.tracking.invert.into(),
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).invert = Some(live.binaural.tracking.invert);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = head_tracking_cfg(render).and_then(|h| h.invert) {
-                live.binaural.tracking.invert = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_osc_address",
-        kind: OptionKind::Str,
-        default: OptionDefault::Str(""),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.oscAddressLabel",
-        help_i18n_key: Some("help.binaural.oscAddress"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_ADDRESS),
-        // Empty disables tracking with the `osc` source (a helper source
-        // ignores the address).
-        set: |live, raw, _env| {
-            let address = raw_str(raw)?.trim();
-            live.binaural.tracking.address = (!address.is_empty()).then(|| address.into());
-            Some(address.to_string())
-        },
-        get_json: |live| {
-            live.binaural
-                .tracking
-                .address
-                .as_deref()
-                .unwrap_or("")
-                .into()
-        },
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).osc_address = live
-                .binaural
-                .tracking
-                .address
-                .as_deref()
-                .map(str::to_string);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(address) = head_tracking_cfg(render).and_then(|h| h.osc_address.as_ref()) {
-                live.binaural.tracking.address =
-                    (!address.is_empty()).then(|| address.as_str().into());
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_format",
-        kind: OptionKind::Enum(&["auto", "quat", "rotvec", "euler"]),
-        default: OptionDefault::Str("auto"),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackFormatLabel",
-        help_i18n_key: Some("help.binaural.trackFormat"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_FORMAT),
-        set: |live, raw, _env| {
-            let format = crate::binaural::HeadTrackingFormat::from_str(raw_str(raw)?.trim())?;
-            live.binaural.tracking.format = format;
-            Some(format.as_str().to_string())
-        },
-        get_json: |live| live.binaural.tracking.format.as_str().into(),
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).format =
-                Some(live.binaural.tracking.format.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(format) = head_tracking_cfg(render)
-                .and_then(|h| h.format.as_deref())
-                .and_then(crate::binaural::HeadTrackingFormat::from_str)
-            {
-                live.binaural.tracking.format = format;
-            }
-        },
-    },
-    // The helper sources leave the OSC address and format alone: they are
-    // what the user set for the OSC source, and come back with it.
-    OptionSpec {
-        key: "head_tracking_source",
-        kind: OptionKind::Enum(&crate::binaural::HeadTrackingSource::ALL),
-        default: OptionDefault::Str("osc"),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackSourceLabel",
-        help_i18n_key: Some("help.binaural.trackSource"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SOURCE),
-        set: |live, raw, _env| {
-            let source = crate::binaural::HeadTrackingSource::parse(raw_str(raw)?)?;
-            live.binaural.tracking.source = source;
-            // A choice, the default included: it replaces whatever the
-            // config held.
-            live.binaural.tracking.unknown_source_kept = false;
-            Some(source.as_str().to_string())
-        },
-        get_json: |live| live.binaural.tracking.source.as_str().into(),
-        // Omitted at the default, except that a value this build does not
-        // know (a newer build's source) is kept for as long as no source was
-        // chosen: a save about something else must not lose it, while the
-        // default chosen explicitly replaces it like any other source.
-        config_store: |render, live, _env| {
-            let tracking = &live.binaural.tracking;
-            let ht = head_tracking_cfg_mut(render);
-            if tracking.source.uses_helper() {
-                ht.source = Some(tracking.source.as_str().to_string());
-            } else if !tracking.unknown_source_kept
-                || ht
-                    .source
-                    .as_deref()
-                    .is_none_or(|s| crate::binaural::HeadTrackingSource::parse(s).is_some())
-            {
-                ht.source = None;
-            }
-        },
-        config_seed: |live, render, _env| {
-            let stored = head_tracking_cfg(render).and_then(|h| h.source.as_deref());
-            let known = stored.map(crate::binaural::HeadTrackingSource::parse);
-            live.binaural.tracking.unknown_source_kept = known == Some(None);
-            match (stored, known) {
-                (_, Some(Some(source))) => live.binaural.tracking.source = source,
-                (Some(raw), _) => log::warn!(
-                    "render.binaural.head_tracking.source: unknown value '{raw}', \
-                     using osc (the value is kept in the file until a source is chosen)"
-                ),
-                _ => {}
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_sony_port",
-        kind: SONY_PORT_KIND,
-        default: OptionDefault::Int(crate::binaural::DEFAULT_SONY_PORT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackSonyPortLabel",
-        help_i18n_key: Some("help.binaural.trackSonyPort"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT),
-        set: |live, raw, _env| {
-            let port = raw_int(raw, SONY_PORT_KIND)? as u16;
-            live.binaural.tracking.sony_port = port;
-            Some(port.to_string())
-        },
-        get_json: |live| live.binaural.tracking.sony_port.into(),
-        // Omitted at the default.
-        config_store: |render, live, _env| {
-            let port = live.binaural.tracking.sony_port;
-            head_tracking_cfg_mut(render).sony_port =
-                (port != crate::binaural::DEFAULT_SONY_PORT).then_some(i64::from(port));
-        },
-        // Brought into the option's range like a client's value.
-        config_seed: |live, render, _env| {
-            if let Some(port) = head_tracking_cfg(render).and_then(|h| h.sony_port) {
-                live.binaural.tracking.sony_port = port.clamp(1, u16::MAX as i64) as u16;
-            }
-        },
-    },
+    // The head-tracking input: declared once (`declared::nested`).
+    declared::nested::head_tracking_smoothing,
+    declared::nested::head_tracking_invert,
+    declared::nested::head_tracking_osc_address,
+    declared::nested::head_tracking_format,
+    declared::nested::head_tracking_source,
+    declared::nested::head_tracking_sony_port,
     // Both ears at once. The pre-registry address sets one ear by index and
     // stays hand-wired; this row has no dedicated address of its own.
     declared::nested::binaural_ear_gains,
