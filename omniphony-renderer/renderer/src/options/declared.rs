@@ -660,7 +660,8 @@ macro_rules! declared_options {
     // * `save:` `always`, `unless_default`, `unless_default_unrounded`,
     //   `joint`, `grid` or `polar` (see `nested_store!` and `nested_seed!`);
     // * `accept:` (a `Float` row, optional) a predicate a value must pass,
-    //   from a client or the config, before it is bounded by the kind.
+    //   from a client or the config, before it is bounded by the kind. A
+    //   `grid` or `polar` row's seed does not consult it.
     //
     // A saved enum may be a `String` field (see `SavedAs`). A row without
     // `= $default` has no fixed default: the value is the one the renderer was
@@ -672,12 +673,15 @@ macro_rules! declared_options {
     // default and the section are the structure's, so `$default` must be
     // the structure's default, or for the room, which the structure only
     // holds once seeded, the room an empty section seeds (the tests check
-    // it), or for the distance diffuse's threshold and curve, which the
-    // renderer build fills from `nested_defaults`. One invocation per
+    // it), or for the values the renderer build fills from `nested_defaults`:
+    // the distance diffuse's threshold and curve, the polar grid and the
+    // position interpolation. One invocation per
     // module: it defines the modules `nested` and `nested_defaults` (each
     // row's `$default`, which the renderer build reads).
     //
-    // The generated seed bounds a float to its kind after `accept:`; a row
+    // The generated seed bounds a float to its kind after `accept:` (a `grid`
+    // or `polar` one only raises it to the kind's least: `seed_option` bounds
+    // it above, and says so); a row
     // whose saved value is taken unbounded keeps its own `seed:`, and one
     // whose live value is no plain field path (an array element) stays
     // written by hand.
@@ -702,7 +706,8 @@ macro_rules! declared_options {
     )*) => {
         /// The declared defaults of the options that live in a larger
         /// structure, for the readers outside the registry (the renderer
-        /// build). The structure's own `Default` must agree with them.
+        /// build). The structure's own `Default` must agree with them, but
+        /// for the values the build fills from here.
         #[allow(non_upper_case_globals, dead_code)]
         pub mod nested_defaults {
             use super::*;
@@ -1204,8 +1209,8 @@ declared_options! {
 // live structure's (`BinauralReverb`, `BrirLiveParams` and
 // `BinauralLiveParams::default`), and for the room the room an empty
 // section seeds (`config_fields::room`): the tests check it. The distance
-// diffuse's threshold and curve are filled by the renderer build, from
-// `nested_defaults`.
+// diffuse's threshold and curve, the polar grid and the position
+// interpolation are filled by the renderer build, from `nested_defaults`.
 //
 // The binaural rows are saved always, as the hand-written rows were: the
 // binaural late reverb in `binaural.reverb`, the binaural scalars in
@@ -3218,7 +3223,11 @@ mod nested_tests {
                 get_json: |live| live.evaluation.polar.distance_max.into(),
                 config_store: |render, live, _env| {
                     let value = live.evaluation.polar.distance_max.max(0.01);
-                    render.vbap_distance_max = (!((value - 2.0).abs() < 1e-4)).then_some(value);
+                    render.vbap_distance_max = if (value - 2.0).abs() < 1e-4 {
+                        None
+                    } else {
+                        Some(value)
+                    };
                 },
                 config_seed: |live, render, _env| {
                     live.evaluation.polar.distance_max =
