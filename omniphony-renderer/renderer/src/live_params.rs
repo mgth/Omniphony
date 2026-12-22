@@ -456,7 +456,7 @@ pub enum HrirUpdateLattice {
 }
 
 impl HrirUpdateLattice {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Exact => "exact",
             Self::Fine => "fine",

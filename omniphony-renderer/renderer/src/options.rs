@@ -47,7 +47,7 @@
 //! rebuild never starts on a half-written group.
 
 use crate::config::RenderConfig;
-use crate::live_params::{HrirUpdateLattice, LiveParams, PhantomExtractMode};
+use crate::live_params::{LiveParams, PhantomExtractMode};
 use omniphony_osc_contract as osc_contract;
 
 mod declared;
@@ -55,7 +55,8 @@ pub mod doc_table;
 mod schema_kind;
 pub(crate) use declared::DECLARED_ENUM_KEYS;
 pub use declared::{
-    DeclaredEnum, DeclaredOptions, DeclaredOptionsConfig, DeclaredValue, defaults, store,
+    DeclaredEnum, DeclaredOptions, DeclaredOptionsConfig, DeclaredValue, defaults, nested_defaults,
+    store,
 };
 pub use schema_kind::{SchemaChoice, SchemaKind};
 
@@ -1027,7 +1028,7 @@ fn resolve_hybrid_leg(raw: &str, env: &OptionEnv) -> Option<String> {
 }
 
 /// A string value parsed by the type's own `FromStr`, which accepts its
-/// aliases (`euclidean`, `inversesquare`, `x+y`, …); the setters report the
+/// aliases (`euclidean`, `cube`, …); the setters report the
 /// canonical `Display` spelling back.
 fn raw_parse<T: std::str::FromStr>(raw: &RawOptionValue) -> Option<T> {
     raw_str(raw)?.parse().ok()
@@ -1078,35 +1079,7 @@ const fn concat_rows<const N: usize>(a: &[OptionSpec], b: &[OptionSpec]) -> [Opt
 /// (`declared::nested`, the `@nested` form of [`declared`]) and listed here
 /// by name, where the hand-written row was.
 const HAND_WIRED_ROWS: &[OptionSpec] = &[
-    OptionSpec {
-        key: "hrir_update_lattice",
-        kind: OptionKind::Enum(&["exact", "fine", "balanced", "coarse"]),
-        default: OptionDefault::Str("exact"),
-        // No REPLAN: the lattice only gates a per-block cache in the binaural
-        // stage, it does not change any synthesized-object topology.
-        flags: OptionFlags::NONE,
-        group: Some(&HRIR_SOURCE),
-        i18n_key: "binaural.hrirUpdateLatticeLabel",
-        help_i18n_key: Some("help.hrirUpdateLattice"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HRIR_UPDATE_LATTICE),
-        set: |live, raw, _env| {
-            let lattice = HrirUpdateLattice::from_str(raw_str(raw)?)?;
-            live.binaural.hrir_update_lattice = lattice;
-            Some(lattice.as_str().to_string())
-        },
-        get_json: |live| live.binaural.hrir_update_lattice.as_str().into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::hrir_update_lattice::store(
-                render,
-                live.binaural.hrir_update_lattice,
-            )
-        },
-        config_seed: |live, render, _env| {
-            if let Some(lattice) = crate::config_fields::hrir_update_lattice::get(render) {
-                live.binaural.hrir_update_lattice = lattice;
-            }
-        },
-    },
+    declared::nested::hrir_update_lattice,
     // ── Room ────────────────────────────────────────────────────────────
     //
     // The room group: the proportions every position is scaled by before
@@ -1124,207 +1097,14 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // backend at a topology build. Their dedicated addresses stay as aliases
     // (the diffuse ones under `CONTROL_DISTANCE_DIFFUSE_PREFIX`) and the
     // snapshot keeps `distanceModel`, `distanceModelMetric` and the
-    // `distanceDiffuse` block.
-    OptionSpec {
-        key: "vbap_distance_model",
-        kind: OptionKind::Enum(DISTANCE_MODELS),
-        default: OptionDefault::Str(crate::config_fields::vbap_distance_model::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_MODEL),
-        i18n_key: "distance.model",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL),
-        set: |live, raw, _env| {
-            let model: crate::spatial_vbap::DistanceModel = raw_parse(raw)?;
-            live.distance_model = model;
-            Some(model.to_string())
-        },
-        get_json: |live| live.distance_model.to_string().into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_model::store(
-                render,
-                live.distance_model.to_string(),
-            )
-        },
-        // A malformed model fails the renderer build and the profile switch
-        // before any seed runs; here it is left alone.
-        config_seed: |live, render, _env| {
-            if let Some(model) =
-                config_parse(crate::config_fields::vbap_distance_model::get(render).as_deref())
-            {
-                live.distance_model = model;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_model_metric",
-        kind: OptionKind::Enum(DISTANCE_METRICS),
-        default: OptionDefault::Str("spherical"),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_MODEL),
-        i18n_key: "distance.metric",
-        help_i18n_key: Some("help.distanceModel.metric"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL_METRIC),
-        set: |live, raw, _env| {
-            let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
-            live.distance_model_metric = metric;
-            Some(metric.to_string())
-        },
-        get_json: |live| live.distance_model_metric.to_string().into(),
-        config_store: |render, live, _env| {
-            render.distance_model_metric = (live.distance_model_metric
-                != crate::spatial_vbap::DistanceMetric::default())
-            .then(|| live.distance_model_metric.to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(metric) = config_parse(render.distance_model_metric.as_deref()) {
-                live.distance_model_metric = metric;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(crate::config_fields::distance_diffuse::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.enable",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "enabled",
-        },
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.use_distance_diffuse = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.use_distance_diffuse.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::distance_diffuse::store(render, live.use_distance_diffuse)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(enabled) = crate::config_fields::distance_diffuse::get(render) {
-                live.use_distance_diffuse = enabled;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_threshold",
-        kind: DISTANCE_DIFFUSE_THRESHOLD_KIND,
-        default: OptionDefault::Float(crate::config_fields::distance_diffuse_threshold::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.threshold",
-        help_i18n_key: Some("help.distanceDiffuse.threshold"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "threshold",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, DISTANCE_DIFFUSE_THRESHOLD_KIND)?;
-            live.distance_diffuse_threshold = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.distance_diffuse_threshold.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::distance_diffuse_threshold::store(
-                render,
-                live.distance_diffuse_threshold,
-            )
-        },
-        // Seeded as configured, as the renderer build reads it.
-        config_seed: |live, render, _env| {
-            if let Some(v) = crate::config_fields::distance_diffuse_threshold::get(render) {
-                live.distance_diffuse_threshold = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_curve",
-        kind: DISTANCE_DIFFUSE_CURVE_KIND,
-        default: OptionDefault::Float(crate::config_fields::distance_diffuse_curve::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.curve",
-        help_i18n_key: Some("help.distanceDiffuse.curve"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "curve",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, DISTANCE_DIFFUSE_CURVE_KIND)?;
-            live.distance_diffuse_curve = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.distance_diffuse_curve.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::distance_diffuse_curve::store(render, live.distance_diffuse_curve)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = crate::config_fields::distance_diffuse_curve::get(render) {
-                live.distance_diffuse_curve = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_metric",
-        kind: OptionKind::Enum(DISTANCE_METRICS),
-        default: OptionDefault::Str("spherical"),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.metric",
-        help_i18n_key: Some("help.distanceDiffuse.metric"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "metric",
-        },
-        set: |live, raw, _env| {
-            let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
-            live.distance_diffuse_metric = metric;
-            Some(metric.to_string())
-        },
-        get_json: |live| live.distance_diffuse_metric.to_string().into(),
-        config_store: |render, live, _env| {
-            render.distance_diffuse_metric = (live.distance_diffuse_metric
-                != crate::spatial_vbap::DistanceMetric::default())
-            .then(|| live.distance_diffuse_metric.to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(metric) = config_parse(render.distance_diffuse_metric.as_deref()) {
-                live.distance_diffuse_metric = metric;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_mirror_axes",
-        kind: OptionKind::Enum(MIRROR_AXES),
-        default: OptionDefault::Str("xy"),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.mirrorAxes",
-        help_i18n_key: Some("help.distanceDiffuse.mirrorAxes"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "mirror_axes",
-        },
-        set: |live, raw, _env| {
-            let axes: crate::spatial_vbap::MirrorAxes = raw_parse(raw)?;
-            live.distance_diffuse_mirror_axes = axes;
-            Some(axes.to_string())
-        },
-        get_json: |live| live.distance_diffuse_mirror_axes.to_string().into(),
-        config_store: |render, live, _env| {
-            render.distance_diffuse_mirror_axes = (live.distance_diffuse_mirror_axes
-                != crate::spatial_vbap::MirrorAxes::default())
-            .then(|| live.distance_diffuse_mirror_axes.to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(axes) = config_parse(render.distance_diffuse_mirror_axes.as_deref()) {
-                live.distance_diffuse_mirror_axes = axes;
-            }
-        },
-    },
+    // `distanceDiffuse` block. Declared once (`declared::nested`).
+    declared::nested::vbap_distance_model,
+    declared::nested::distance_model_metric,
+    declared::nested::distance_diffuse,
+    declared::nested::distance_diffuse_threshold,
+    declared::nested::distance_diffuse_curve,
+    declared::nested::distance_diffuse_metric,
+    declared::nested::distance_diffuse_mirror_axes,
     // ── Evaluation ──────────────────────────────────────────────────────
     //
     // The evaluation layer: the table mode, the cartesian and polar grids,

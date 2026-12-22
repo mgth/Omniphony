@@ -163,7 +163,7 @@ fn fixture_control() -> Arc<RendererControl> {
             z_size: 3,
             z_neg_size: 3,
         },
-        // The declared default (`config_fields::vbap_distance_model`).
+        // The declared default (`options::nested_defaults::vbap_distance_model`).
         distance_model: DistanceModel::None,
         // The declared room defaults (`renderer::config_fields::room`), so
         // the snapshot-vs-schema default net holds for the room rows.
@@ -555,6 +555,14 @@ mod registry {
         "room_ratio_rear",
         "room_ratio_lower",
         "room_ratio_center_blend",
+        "vbap_distance_model",
+        "distance_model_metric",
+        "distance_diffuse",
+        "distance_diffuse_threshold",
+        "distance_diffuse_curve",
+        "distance_diffuse_metric",
+        "distance_diffuse_mirror_axes",
+        "hrir_update_lattice",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a

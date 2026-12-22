@@ -157,7 +157,7 @@ render_field! {
     eq = bool::eq
 }
 
-// ── Lot 2: distance / spread ──
+// ── Lot 2: spread ──
 
 render_field! {
     /// Distance at which distance-based spread reaches 0.0
@@ -173,36 +173,6 @@ render_field! {
     pub spread_distance_curve: f32 = 1.0,
     field = spread_distance_curve,
     eq = |a: &f32, b: &f32| (a - b).abs() < 1e-4
-}
-
-render_field! {
-    /// Enable distance-based antipodal diffuse blending (`render.distance_diffuse`).
-    pub distance_diffuse: bool = false,
-    field = distance_diffuse,
-    eq = bool::eq
-}
-
-render_field! {
-    /// ADM distance at which the distance-diffuse blend reaches 100% direct
-    /// (`render.distance_diffuse_threshold`).
-    pub distance_diffuse_threshold: f32 = 1.0,
-    field = distance_diffuse_threshold,
-    eq = |a: &f32, b: &f32| (a - b).abs() < 1e-4
-}
-
-render_field! {
-    /// Curve exponent for the distance-diffuse blend weight
-    /// (`render.distance_diffuse_curve`).
-    pub distance_diffuse_curve: f32 = 1.0,
-    field = distance_diffuse_curve,
-    eq = |a: &f32, b: &f32| (a - b).abs() < 1e-4
-}
-
-render_field_str! {
-    /// Distance attenuation model id (`render.vbap_distance_model`), e.g.
-    /// "none", "linear", "quadratic", "inverse-square".
-    pub vbap_distance_model = "none",
-    field = vbap_distance_model
 }
 
 // ── Lot 3: gain / loudness ──
@@ -369,36 +339,6 @@ pub mod presentation {
         } else {
             value.parse::<u8>().ok()
         };
-    }
-}
-
-/// HRIR update lattice (`render.binaural.hrir_update_lattice`). Bespoke: it
-/// lives in the nested `binaural` section rather than among the `render.*`
-/// scalars the generic macros cover, next to the other binaural settings.
-pub mod hrir_update_lattice {
-    use super::RenderConfig;
-    use crate::live_params::HrirUpdateLattice;
-
-    /// Canonical default — the single copy of this field's default.
-    pub const DEFAULT: HrirUpdateLattice = HrirUpdateLattice::Exact;
-
-    pub fn get(cfg: &RenderConfig) -> Option<HrirUpdateLattice> {
-        cfg.binaural
-            .as_ref()?
-            .hrir_update_lattice
-            .as_deref()
-            .and_then(HrirUpdateLattice::from_str)
-    }
-
-    /// Skip-if-default: the key stays out of the file at `exact`.
-    pub fn store(cfg: &mut RenderConfig, value: HrirUpdateLattice) {
-        let stored = (value != DEFAULT).then(|| value.as_str().to_string());
-        if stored.is_none() && cfg.binaural.is_none() {
-            return; // don't materialise the section just to omit a key
-        }
-        cfg.binaural
-            .get_or_insert_with(Default::default)
-            .hrir_update_lattice = stored;
     }
 }
 
@@ -666,34 +606,6 @@ mod tests {
             assert_eq!(cfg.osc, Some(false), "the environment's port");
         });
     }
-    use crate::live_params::HrirUpdateLattice;
-
-    #[test]
-    fn hrir_lattice_round_trips_and_omits_the_default() {
-        let mut cfg = RenderConfig::default();
-        super::hrir_update_lattice::store(&mut cfg, HrirUpdateLattice::Coarse);
-        assert_eq!(
-            super::hrir_update_lattice::get(&cfg),
-            Some(HrirUpdateLattice::Coarse)
-        );
-        super::hrir_update_lattice::store(&mut cfg, HrirUpdateLattice::Exact);
-        assert_eq!(super::hrir_update_lattice::get(&cfg), None);
-        assert!(
-            cfg.binaural
-                .as_ref()
-                .is_none_or(|b| b.hrir_update_lattice.is_none()),
-            "the default must not be written to the file"
-        );
-    }
-
-    /// Storing the default into a config with no binaural section must not
-    /// create one — an empty `binaural: {}` block in every saved file.
-    #[test]
-    fn hrir_lattice_default_does_not_materialise_the_section() {
-        let mut cfg = RenderConfig::default();
-        super::hrir_update_lattice::store(&mut cfg, HrirUpdateLattice::Exact);
-        assert!(cfg.binaural.is_none());
-    }
 
     #[test]
     fn store_non_default_sets_some() {
@@ -759,13 +671,10 @@ mod tests {
     #[test]
     fn string_field_skips_default_and_accepts_str_or_string() {
         let mut cfg = RenderConfig::default();
-        super::vbap_distance_model::store(&mut cfg, "none"); // &str, == default
-        assert_eq!(cfg.vbap_distance_model, None);
-        super::vbap_distance_model::store(&mut cfg, "inverse-square".to_string()); // String
-        assert_eq!(cfg.vbap_distance_model.as_deref(), Some("inverse-square"));
-        assert_eq!(
-            super::vbap_distance_model::get(&cfg).as_deref(),
-            Some("inverse-square")
-        );
+        super::osc_host::store(&mut cfg, "127.0.0.1"); // &str, == default
+        assert_eq!(cfg.osc_host, None);
+        super::osc_host::store(&mut cfg, "localhost".to_string()); // String
+        assert_eq!(cfg.osc_host.as_deref(), Some("localhost"));
+        assert_eq!(super::osc_host::get(&cfg).as_deref(), Some("localhost"));
     }
 }

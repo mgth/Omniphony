@@ -165,9 +165,9 @@ impl ConfiguredBuild {
                     renderer::config_fields::render_evaluation_position_interpolation::DEFAULT,
                 ),
             vbap_distance_model: cfg
-                .and_then(renderer::config_fields::vbap_distance_model::get)
+                .and_then(|c| c.vbap_distance_model.clone())
                 .unwrap_or_else(|| {
-                    renderer::config_fields::vbap_distance_model::DEFAULT.to_string()
+                    renderer::options::nested_defaults::vbap_distance_model.to_string()
                 }),
             spread_from_distance: cfg
                 .and_then(renderer::config_fields::spread_from_distance::get)
@@ -200,14 +200,14 @@ impl ConfiguredBuild {
                 .and_then(|c| c.options.use_loudness)
                 .unwrap_or(renderer::options::defaults::use_loudness),
             distance_diffuse: cfg
-                .and_then(renderer::config_fields::distance_diffuse::get)
-                .unwrap_or(renderer::config_fields::distance_diffuse::DEFAULT),
+                .and_then(|c| c.distance_diffuse)
+                .unwrap_or(renderer::options::nested_defaults::distance_diffuse),
             distance_diffuse_threshold: cfg
-                .and_then(renderer::config_fields::distance_diffuse_threshold::get)
-                .unwrap_or(renderer::config_fields::distance_diffuse_threshold::DEFAULT),
+                .and_then(|c| c.distance_diffuse_threshold)
+                .unwrap_or(renderer::options::nested_defaults::distance_diffuse_threshold),
             distance_diffuse_curve: cfg
-                .and_then(renderer::config_fields::distance_diffuse_curve::get)
-                .unwrap_or(renderer::config_fields::distance_diffuse_curve::DEFAULT),
+                .and_then(|c| c.distance_diffuse_curve)
+                .unwrap_or(renderer::options::nested_defaults::distance_diffuse_curve),
         }
     }
 }
