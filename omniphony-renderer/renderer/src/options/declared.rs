@@ -25,19 +25,22 @@
 //! written by hand there.
 
 use super::{
-    BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND, HEAD_RADIUS_KIND,
-    LegacyAddr, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND,
-    REVERB_SIZE_KIND, ROOM, ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND,
-    RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND, binaural_cfg,
-    binaural_cfg_mut, bool_canonical, clamp_to, configured_room, non_negative, positive, raw_bool,
-    raw_float, raw_float_if, raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
+    BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND, DISTANCE_DIFFUSE,
+    DISTANCE_DIFFUSE_CURVE_KIND, DISTANCE_DIFFUSE_THRESHOLD_KIND, DISTANCE_METRICS, DISTANCE_MODEL,
+    DISTANCE_MODELS, HEAD_RADIUS_KIND, HRIR_SOURCE, LegacyAddr, MIRROR_AXES, OptionDefault,
+    OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND, REVERB_SIZE_KIND, ROOM,
+    ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND,
+    RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND, binaural_cfg, binaural_cfg_mut,
+    bool_canonical, clamp_to, configured_room, non_negative, positive, raw_bool, raw_float,
+    raw_float_if, raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
 use crate::live_params::{
-    CrossoverType, LiveParams, OutputChannelMapping, PhantomExtractMode, RampMode,
-    SurroundPlacement,
+    CrossoverType, HrirUpdateLattice, LiveParams, OutputChannelMapping, PhantomExtractMode,
+    RampMode, SurroundPlacement,
 };
+use crate::spatial_vbap::{DistanceMetric, DistanceModel, MirrorAxes};
 use omniphony_osc_contract as osc_contract;
 
 /// How a value type declared here behaves on each layer.
@@ -220,6 +223,31 @@ pub trait DeclaredEnum: Copy + PartialEq + serde::Serialize + 'static {
     fn from_str(value: &str) -> Option<Self>;
 }
 
+/// [`DeclaredValue`] for an enum: read by `$parse` (`fn(&str) -> Option<_>`),
+/// published in its canonical spelling (`as_str`).
+macro_rules! enum_value {
+    ($ty:ty, $parse:expr) => {
+        impl DeclaredValue for $ty {
+            type Default = $ty;
+            fn from_default(default: $ty) -> Self {
+                default
+            }
+            fn is_default(&self, default: $ty) -> bool {
+                *self == default
+            }
+            fn from_raw(raw: &RawOptionValue, _kind: OptionKind) -> Option<Self> {
+                ($parse)(raw_str(raw)?)
+            }
+            fn canonical(&self) -> String {
+                self.as_str().to_owned()
+            }
+            fn to_json(&self) -> serde_json::Value {
+                self.as_str().into()
+            }
+        }
+    };
+}
+
 macro_rules! declared_enum {
     ($($ty:ty),* $(,)?) => {$(
         impl DeclaredEnum for $ty {
@@ -231,24 +259,7 @@ macro_rules! declared_enum {
             }
         }
 
-        impl DeclaredValue for $ty {
-            type Default = $ty;
-            fn from_default(default: $ty) -> Self {
-                default
-            }
-            fn is_default(&self, default: $ty) -> bool {
-                *self == default
-            }
-            fn from_raw(raw: &RawOptionValue, _kind: OptionKind) -> Option<Self> {
-                <$ty>::from_str(raw_str(raw)?)
-            }
-            fn canonical(&self) -> String {
-                self.as_str().to_owned()
-            }
-            fn to_json(&self) -> serde_json::Value {
-                self.as_str().into()
-            }
-        }
+        enum_value!($ty, <$ty>::from_str);
     )*};
 }
 
@@ -259,6 +270,52 @@ declared_enum!(
     CrossoverType,
     RampMode,
 );
+
+/// How a nested row's value is held by its config field: as itself, or an
+/// enum as its canonical spelling, in a `String` field.
+trait SavedAs<Saved>: Sized {
+    fn to_saved(&self) -> Saved;
+    /// The value a saved one names; `None` for a string the type refuses,
+    /// which leaves the live value alone.
+    fn from_saved(saved: Saved) -> Option<Self>;
+}
+
+impl<T: DeclaredValue> SavedAs<T> for T {
+    fn to_saved(&self) -> T {
+        self.clone()
+    }
+    fn from_saved(saved: T) -> Option<T> {
+        Some(saved)
+    }
+}
+
+/// An enum of a nested row whose config field is a `String`.
+macro_rules! text_enum {
+    ($($ty:ty: $parse:expr),* $(,)?) => {$(
+        enum_value!($ty, $parse);
+
+        impl SavedAs<String> for $ty {
+            fn to_saved(&self) -> String {
+                self.as_str().to_owned()
+            }
+            fn from_saved(saved: String) -> Option<Self> {
+                ($parse)(saved.as_str())
+            }
+        }
+    )*};
+}
+
+text_enum!(
+    HrirUpdateLattice: HrirUpdateLattice::from_str,
+    DistanceModel: parsed,
+    DistanceMetric: parsed,
+    MirrorAxes: parsed,
+);
+
+/// A string read by the type's own `FromStr`, aliases included.
+fn parsed<T: std::str::FromStr>(value: &str) -> Option<T> {
+    value.parse().ok()
+}
 
 /// Reads an enum-typed config value through [`DeclaredEnum::from_str`]; a
 /// value it refuses is kept for the section's `extra` ([`keep_unknown`]).
@@ -406,7 +463,9 @@ macro_rules! nested_generated_seed {
 /// Write a nested row's value into the config. `always`: the live value as
 /// it is, its section created when absent (the binaural sections' rows).
 /// `unless_default`: as a flat declared row, rounded, absent at the default;
-/// an absent section is not created to hold nothing. `joint`: the row gives
+/// an absent section is not created to hold nothing.
+/// `unless_default_unrounded`: the same without the rounding, for a float
+/// always saved as it is (a field of the config only). `joint`: the row gives
 /// its own `store:` and `seed:`, because it is saved or seeded with other
 /// rows as a whole (the room); nothing is generated from its `config:`,
 /// which only names the key that holds it in the ratio form of the file.
@@ -415,17 +474,20 @@ macro_rules! nested_store {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
     };
     (always, $render:ident, $value:expr, $default:expr ; $field:ident) => {
-        $render.$field = Some($value.clone())
+        $render.$field = Some(SavedAs::to_saved($value))
     };
     (always, $render:ident, $value:expr, $default:expr ; $section:ident / $section_mut:ident . $field:ident) => {
-        $section_mut($render).$field = Some($value.clone())
+        $section_mut($render).$field = Some(SavedAs::to_saved($value))
     };
     (unless_default, $render:ident, $value:expr, $default:expr ; $field:ident) => {
-        $render.$field = (!$value.is_default($default)).then(|| $value.stored())
+        $render.$field = (!$value.is_default($default)).then(|| SavedAs::to_saved(&$value.stored()))
+    };
+    (unless_default_unrounded, $render:ident, $value:expr, $default:expr ; $field:ident) => {
+        $render.$field = (!$value.is_default($default)).then(|| SavedAs::to_saved($value))
     };
     (unless_default, $render:ident, $value:expr, $default:expr ; $section:ident / $section_mut:ident . $field:ident) => {
         if !$value.is_default($default) {
-            $section_mut($render).$field = Some($value.stored());
+            $section_mut($render).$field = Some(SavedAs::to_saved(&$value.stored()));
         } else if $section($render).is_some_and(|section| section.$field.is_some()) {
             $section_mut($render).$field = None;
         }
@@ -439,15 +501,21 @@ macro_rules! declared_options {
     // * `live:` the field's path in `LiveParams`;
     // * `config:` where it is saved, `(field)` of `RenderConfig` or
     //   `(section / section_mut . field)` (see `nested_saved!`);
-    // * `save:` `always`, `unless_default` or `joint` (see `nested_store!`);
+    // * `save:` `always`, `unless_default`, `unless_default_unrounded` or
+    //   `joint` (see `nested_store!`);
     // * `accept:` (a `Float` row, optional) a predicate a value must pass,
     //   from a client or the config, before it is bounded by the kind.
+    //
+    // A saved enum may be a `String` field (see `SavedAs`).
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
     // default and the section are the structure's, so `$default` must be
     // the structure's default, or for the room, which the structure only
     // holds once seeded, the room an empty section seeds (the tests check
-    // it). One invocation per module: it defines the module `nested`.
+    // it), or for the distance diffuse's threshold and curve, which the
+    // renderer build fills from `nested_defaults`. One invocation per
+    // module: it defines the modules `nested` and `nested_defaults` (each
+    // row's `$default`, which the renderer build reads).
     //
     // The generated seed bounds a float to its kind after `accept:`; a row
     // whose saved value is taken unbounded keeps its own `seed:`, and one
@@ -471,6 +539,17 @@ macro_rules! declared_options {
             $(seed: $seed:expr,)?
         }
     )*) => {
+        /// The declared defaults of the options that live in a larger
+        /// structure, for the readers outside the registry (the renderer
+        /// build). The structure's own `Default` must agree with them.
+        #[allow(non_upper_case_globals, dead_code)]
+        pub mod nested_defaults {
+            use super::*;
+            $(
+                pub const $name: <declared_ty!($cat $(($ety))?) as DeclaredValue>::Default = $default;
+            )*
+        }
+
         /// The registry rows of the declared options that live in a larger
         /// structure, one constant each.
         #[allow(non_upper_case_globals)]
@@ -481,7 +560,7 @@ macro_rules! declared_options {
                 pub(in crate::options) const $name: OptionSpec = OptionSpec {
                     key: stringify!($name),
                     kind: $kind,
-                    default: declared_default!($cat $(($ety))?, $default),
+                    default: declared_default!($cat $(($ety))?, nested_defaults::$name),
                     flags: $flags,
                     group: $group,
                     i18n_key: $i18n,
@@ -500,11 +579,13 @@ macro_rules! declared_options {
                     get_json: |live: &LiveParams| live.$($live).+.to_json(),
                     config_store: given_or!($($store)? ; |render: &mut RenderConfig, live: &LiveParams, _env: &OptionEnv| {
                         let value = &live.$($live).+;
-                        nested_store!($save, render, value, $default ; $($config)+);
+                        nested_store!($save, render, value, nested_defaults::$name ; $($config)+);
                     }),
                     config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
                         nested_generated_seed!($save);
-                        if let Some(value) = nested_saved!(render ; $($config)+).and_then(|value| {
+                        if let Some(value) = nested_saved!(render ; $($config)+)
+                            .and_then(<declared_ty!($cat $(($ety))?) as SavedAs<_>>::from_saved)
+                            .and_then(|value| {
                             <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
                                 value,
                                 $kind,
@@ -963,7 +1044,9 @@ declared_options! {
 // `HAND_WIRED_ROWS` at the place each row had. Their defaults must be the
 // live structure's (`BinauralReverb`, `BrirLiveParams` and
 // `BinauralLiveParams::default`), and for the room the room an empty
-// section seeds (`config_fields::room`): the tests check it.
+// section seeds (`config_fields::room`): the tests check it. The distance
+// diffuse's threshold and curve are filled by the renderer build, from
+// `nested_defaults`.
 //
 // The binaural rows are saved always, as the hand-written rows were: the
 // binaural late reverb in `binaural.reverb`, the binaural scalars in
@@ -972,6 +1055,8 @@ declared_options! {
 // The room rows give their own store and seed (`save: joint`): the room is
 // saved whole by `room_ratio`'s row (the centre blend on its own) and every
 // room row is seeded from the room as the renderer build reads it.
+// The distance rows and the HRIR lattice are absent at their default; their
+// enums are strings in the file.
 declared_options! { @nested
     /// A switch.
     reverb_enabled: Bool = false => {
@@ -1272,6 +1357,135 @@ declared_options! { @nested
             }
         },
     }
+    /// The distance attenuation model. A malformed one fails the renderer
+    /// build and the profile switch before any seed runs; the seed leaves the
+    /// live one alone.
+    vbap_distance_model: Enum(DistanceModel) = DistanceModel::None => {
+        live: distance_model,
+        config: (vbap_distance_model),
+        save: unless_default,
+        kind: OptionKind::Enum(DISTANCE_MODELS),
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_MODEL),
+        i18n: "distance.model",
+        help: None,
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL),
+    }
+    /// The metric it reads a position with.
+    distance_model_metric: Enum(DistanceMetric) = DistanceMetric::Spherical => {
+        live: distance_model_metric,
+        config: (distance_model_metric),
+        save: unless_default,
+        kind: OptionKind::Enum(DISTANCE_METRICS),
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_MODEL),
+        i18n: "distance.metric",
+        help: Some("help.distanceModel.metric"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL_METRIC),
+    }
+    /// The distance diffuse: each object blended with a mirror image of itself.
+    distance_diffuse: Bool = false => {
+        live: use_distance_diffuse,
+        config: (distance_diffuse),
+        save: unless_default,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_DIFFUSE),
+        i18n: "distance.enable",
+        help: None,
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+            tail: "enabled",
+        },
+    }
+    /// The distance from which the blend is all direct.
+    distance_diffuse_threshold: Float = 1.0 => {
+        live: distance_diffuse_threshold,
+        config: (distance_diffuse_threshold),
+        save: unless_default_unrounded,
+        kind: DISTANCE_DIFFUSE_THRESHOLD_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_DIFFUSE),
+        i18n: "distance.threshold",
+        help: Some("help.distanceDiffuse.threshold"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+            tail: "threshold",
+        },
+        // Seeded as configured, as the renderer build reads it: `seed_option`
+        // bounds it, and says so.
+        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+            if let Some(v) = render.distance_diffuse_threshold {
+                live.distance_diffuse_threshold = v;
+            }
+        },
+    }
+    /// The curve exponent of the blend.
+    distance_diffuse_curve: Float = 1.0 => {
+        live: distance_diffuse_curve,
+        config: (distance_diffuse_curve),
+        save: unless_default_unrounded,
+        kind: DISTANCE_DIFFUSE_CURVE_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_DIFFUSE),
+        i18n: "distance.curve",
+        help: Some("help.distanceDiffuse.curve"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+            tail: "curve",
+        },
+        // Seeded as configured, as the renderer build reads it: `seed_option`
+        // bounds it, and says so.
+        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+            if let Some(v) = render.distance_diffuse_curve {
+                live.distance_diffuse_curve = v;
+            }
+        },
+    }
+    /// The metric the diffuse reads a position with.
+    distance_diffuse_metric: Enum(DistanceMetric) = DistanceMetric::Spherical => {
+        live: distance_diffuse_metric,
+        config: (distance_diffuse_metric),
+        save: unless_default,
+        kind: OptionKind::Enum(DISTANCE_METRICS),
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_DIFFUSE),
+        i18n: "distance.metric",
+        help: Some("help.distanceDiffuse.metric"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+            tail: "metric",
+        },
+    }
+    /// The axes the mirror image negates.
+    distance_diffuse_mirror_axes: Enum(MirrorAxes) = MirrorAxes::VERTICAL_AXIS => {
+        live: distance_diffuse_mirror_axes,
+        config: (distance_diffuse_mirror_axes),
+        save: unless_default,
+        kind: OptionKind::Enum(MIRROR_AXES),
+        flags: OptionFlags::NONE,
+        group: Some(&DISTANCE_DIFFUSE),
+        i18n: "distance.mirrorAxes",
+        help: Some("help.distanceDiffuse.mirrorAxes"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+            tail: "mirror_axes",
+        },
+    }
+    /// How finely the HRIR set follows a direction. No REPLAN: the lattice only
+    /// gates a per-block cache in the binaural stage, it does not change any
+    /// synthesized-object topology.
+    hrir_update_lattice: Enum(HrirUpdateLattice) = HrirUpdateLattice::Exact => {
+        live: binaural.hrir_update_lattice,
+        config: (binaural_cfg / binaural_cfg_mut . hrir_update_lattice),
+        save: unless_default,
+        kind: OptionKind::Enum(&["exact", "fine", "balanced", "coarse"]),
+        flags: OptionFlags::NONE,
+        group: Some(&HRIR_SOURCE),
+        i18n: "binaural.hrirUpdateLatticeLabel",
+        help: Some("help.hrirUpdateLattice"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HRIR_UPDATE_LATTICE),
+    }
 }
 
 #[cfg(test)]
@@ -1370,7 +1584,7 @@ mod nested_tests {
     use super::*;
     use crate::options::{
         EVALUATION, HEAD_TRACKING, LIVE_OPTIONS, OBJECT_SIZE_INTERVALS_KIND, any_value,
-        head_tracking_cfg, head_tracking_cfg_mut, schema_entry,
+        config_parse, head_tracking_cfg, head_tracking_cfg_mut, raw_parse, schema_entry,
     };
 
     mod proof {
@@ -1970,6 +2184,250 @@ mod nested_tests {
                     }
                 },
             },
+            OptionSpec {
+                key: "vbap_distance_model",
+                kind: OptionKind::Enum(DISTANCE_MODELS),
+                default: OptionDefault::Str("none"),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_MODEL),
+                i18n_key: "distance.model",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL),
+                set: |live, raw, _env| {
+                    let model: crate::spatial_vbap::DistanceModel = raw_parse(raw)?;
+                    live.distance_model = model;
+                    Some(model.to_string())
+                },
+                get_json: |live| live.distance_model.to_string().into(),
+                config_store: |render, live, _env| {
+                    let model = live.distance_model.to_string();
+                    render.vbap_distance_model = (model != "none").then_some(model);
+                },
+                // A malformed model fails the renderer build and the profile switch
+                // before any seed runs; here it is left alone.
+                config_seed: |live, render, _env| {
+                    if let Some(model) = config_parse(render.vbap_distance_model.clone().as_deref())
+                    {
+                        live.distance_model = model;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "distance_model_metric",
+                kind: OptionKind::Enum(DISTANCE_METRICS),
+                default: OptionDefault::Str("spherical"),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_MODEL),
+                i18n_key: "distance.metric",
+                help_i18n_key: Some("help.distanceModel.metric"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL_METRIC),
+                set: |live, raw, _env| {
+                    let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
+                    live.distance_model_metric = metric;
+                    Some(metric.to_string())
+                },
+                get_json: |live| live.distance_model_metric.to_string().into(),
+                config_store: |render, live, _env| {
+                    render.distance_model_metric = (live.distance_model_metric
+                        != crate::spatial_vbap::DistanceMetric::default())
+                    .then(|| live.distance_model_metric.to_string());
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(metric) = config_parse(render.distance_model_metric.as_deref()) {
+                        live.distance_model_metric = metric;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "distance_diffuse",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(false),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_DIFFUSE),
+                i18n_key: "distance.enable",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                    tail: "enabled",
+                },
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.use_distance_diffuse = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.use_distance_diffuse.into(),
+                config_store: |render, live, _env| {
+                    render.distance_diffuse = live
+                        .use_distance_diffuse
+                        .then_some(live.use_distance_diffuse);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(enabled) = render.distance_diffuse {
+                        live.use_distance_diffuse = enabled;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "distance_diffuse_threshold",
+                kind: DISTANCE_DIFFUSE_THRESHOLD_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_DIFFUSE),
+                i18n_key: "distance.threshold",
+                help_i18n_key: Some("help.distanceDiffuse.threshold"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                    tail: "threshold",
+                },
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, DISTANCE_DIFFUSE_THRESHOLD_KIND)?;
+                    live.distance_diffuse_threshold = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.distance_diffuse_threshold.into(),
+                config_store: |render, live, _env| {
+                    let v = live.distance_diffuse_threshold;
+                    render.distance_diffuse_threshold = if (v - 1.0).abs() < 1e-4 {
+                        None
+                    } else {
+                        Some(v)
+                    };
+                },
+                // Seeded as configured, as the renderer build reads it.
+                config_seed: |live, render, _env| {
+                    if let Some(v) = render.distance_diffuse_threshold {
+                        live.distance_diffuse_threshold = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "distance_diffuse_curve",
+                kind: DISTANCE_DIFFUSE_CURVE_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_DIFFUSE),
+                i18n_key: "distance.curve",
+                help_i18n_key: Some("help.distanceDiffuse.curve"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                    tail: "curve",
+                },
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, DISTANCE_DIFFUSE_CURVE_KIND)?;
+                    live.distance_diffuse_curve = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.distance_diffuse_curve.into(),
+                config_store: |render, live, _env| {
+                    let v = live.distance_diffuse_curve;
+                    render.distance_diffuse_curve = if (v - 1.0).abs() < 1e-4 {
+                        None
+                    } else {
+                        Some(v)
+                    };
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(v) = render.distance_diffuse_curve {
+                        live.distance_diffuse_curve = v;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "distance_diffuse_metric",
+                kind: OptionKind::Enum(DISTANCE_METRICS),
+                default: OptionDefault::Str("spherical"),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_DIFFUSE),
+                i18n_key: "distance.metric",
+                help_i18n_key: Some("help.distanceDiffuse.metric"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                    tail: "metric",
+                },
+                set: |live, raw, _env| {
+                    let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
+                    live.distance_diffuse_metric = metric;
+                    Some(metric.to_string())
+                },
+                get_json: |live| live.distance_diffuse_metric.to_string().into(),
+                config_store: |render, live, _env| {
+                    render.distance_diffuse_metric = (live.distance_diffuse_metric
+                        != crate::spatial_vbap::DistanceMetric::default())
+                    .then(|| live.distance_diffuse_metric.to_string());
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(metric) = config_parse(render.distance_diffuse_metric.as_deref()) {
+                        live.distance_diffuse_metric = metric;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "distance_diffuse_mirror_axes",
+                kind: OptionKind::Enum(MIRROR_AXES),
+                default: OptionDefault::Str("xy"),
+                flags: OptionFlags::NONE,
+                group: Some(&DISTANCE_DIFFUSE),
+                i18n_key: "distance.mirrorAxes",
+                help_i18n_key: Some("help.distanceDiffuse.mirrorAxes"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
+                    tail: "mirror_axes",
+                },
+                set: |live, raw, _env| {
+                    let axes: crate::spatial_vbap::MirrorAxes = raw_parse(raw)?;
+                    live.distance_diffuse_mirror_axes = axes;
+                    Some(axes.to_string())
+                },
+                get_json: |live| live.distance_diffuse_mirror_axes.to_string().into(),
+                config_store: |render, live, _env| {
+                    render.distance_diffuse_mirror_axes = (live.distance_diffuse_mirror_axes
+                        != crate::spatial_vbap::MirrorAxes::default())
+                    .then(|| live.distance_diffuse_mirror_axes.to_string());
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(axes) = config_parse(render.distance_diffuse_mirror_axes.as_deref())
+                    {
+                        live.distance_diffuse_mirror_axes = axes;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "hrir_update_lattice",
+                kind: OptionKind::Enum(&["exact", "fine", "balanced", "coarse"]),
+                default: OptionDefault::Str("exact"),
+                // No REPLAN: the lattice only gates a per-block cache in the binaural
+                // stage, it does not change any synthesized-object topology.
+                flags: OptionFlags::NONE,
+                group: Some(&HRIR_SOURCE),
+                i18n_key: "binaural.hrirUpdateLatticeLabel",
+                help_i18n_key: Some("help.hrirUpdateLattice"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_BINAURAL_HRIR_UPDATE_LATTICE,
+                ),
+                set: |live, raw, _env| {
+                    let lattice = HrirUpdateLattice::from_str(raw_str(raw)?)?;
+                    live.binaural.hrir_update_lattice = lattice;
+                    Some(lattice.as_str().to_string())
+                },
+                get_json: |live| live.binaural.hrir_update_lattice.as_str().into(),
+                config_store: |render, live, _env| {
+                    let value = live.binaural.hrir_update_lattice;
+                    let stored =
+                        (value != HrirUpdateLattice::Exact).then(|| value.as_str().to_string());
+                    if stored.is_none() && render.binaural.is_none() {
+                        return;
+                    }
+                    binaural_cfg_mut(render).hrir_update_lattice = stored;
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(lattice) = binaural_cfg(render)
+                        .and_then(|b| b.hrir_update_lattice.as_deref())
+                        .and_then(HrirUpdateLattice::from_str)
+                    {
+                        live.binaural.hrir_update_lattice = lattice;
+                    }
+                },
+            },
         ];
     }
 
@@ -2029,8 +2487,48 @@ mod nested_tests {
             RawOptionValue::Numbers(&[1.0, 2.0, f64::INFINITY]),
             RawOptionValue::Numbers(&[1.0, 2.0, 1.0, 1.0]),
         ]);
+        raws.extend(TEXTS.iter().map(|text| RawOptionValue::Str(text)));
         raws
     }
+
+    /// What an enum row may be sent or find in a file: canonical spellings,
+    /// aliases, other cases, spaces, and strings no row knows.
+    const TEXTS: &[&str] = &[
+        "none",
+        "linear",
+        "Quadratic",
+        "inverse-square",
+        "inversesquare",
+        " linear ",
+        "spherical",
+        "euclidean",
+        "Chebyshev",
+        "cube",
+        "x",
+        "Z",
+        "y+x",
+        "xz",
+        "zy",
+        "xyz",
+        "exact",
+        "off",
+        "fine",
+        " Medium ",
+        "coarse",
+        "",
+        "bogus",
+    ];
+
+    /// Client values to start from, one at least off each enum row's default.
+    const STARTS: &[Option<RawOptionValue<'static>>] = &[
+        None,
+        Some(RawOptionValue::Number(1.0)),
+        Some(RawOptionValue::Number(2.5)),
+        Some(RawOptionValue::Str("linear")),
+        Some(RawOptionValue::Str("chebyshev")),
+        Some(RawOptionValue::Str("z")),
+        Some(RawOptionValue::Str("coarse")),
+    ];
 
     /// Write `value` into a compared row's saved field as a hand-edited file
     /// would, bypassing every check.
@@ -2071,8 +2569,34 @@ mod nested_tests {
             "evaluation_object_size_intervals" => {
                 render.evaluation_object_size_intervals = Some(value as usize)
             }
+            "distance_diffuse" => render.distance_diffuse = Some(value > 0.0),
+            "distance_diffuse_threshold" => render.distance_diffuse_threshold = Some(value as f32),
+            "distance_diffuse_curve" => render.distance_diffuse_curve = Some(value as f32),
             other => panic!("no poke for `{other}`"),
         }
+    }
+
+    /// As [`poke`], a string into an enum row's saved field; `false` for a row
+    /// that is not one.
+    fn poke_text(key: &str, render: &mut RenderConfig, text: &str) -> bool {
+        let field = match key {
+            "vbap_distance_model" => &mut render.vbap_distance_model,
+            "distance_model_metric" => &mut render.distance_model_metric,
+            "distance_diffuse_metric" => &mut render.distance_diffuse_metric,
+            "distance_diffuse_mirror_axes" => &mut render.distance_diffuse_mirror_axes,
+            "hrir_update_lattice" => &mut binaural_cfg_mut(render).hrir_update_lattice,
+            _ => return false,
+        };
+        *field = Some(text.to_owned());
+        true
+    }
+
+    /// A saved value of a compared row.
+    #[derive(Debug, Clone, Copy)]
+    enum Saved {
+        Absent,
+        Number(f64),
+        Text(&'static str),
     }
 
     const SAVED: [f64; 12] = [
@@ -2104,7 +2628,19 @@ mod nested_tests {
         let mut live = LiveParams::default();
         let env = OptionEnv::detached();
         for spec in references() {
-            (spec.set)(&mut live, &RawOptionValue::Number(2.5), &env);
+            for start in STARTS.iter().flatten() {
+                (spec.set)(&mut live, start, &env);
+            }
+            // An enum row is off its default, so that a save writes it. (A
+            // number may be bounded onto its default.)
+            if poke_text(spec.key, &mut RenderConfig::default(), "") {
+                assert_ne!(
+                    (spec.get_json)(&live),
+                    (spec.get_json)(&LiveParams::default()),
+                    "{}: no start is off its default",
+                    spec.key
+                );
+            }
         }
         let mut render = RenderConfig::default();
         for spec in references() {
@@ -2127,6 +2663,8 @@ mod nested_tests {
         ("reflections_room_height_m", 7, "head_tracking_smoothing"),
         ("brir_head_tracking", 8, "reflections_enabled"),
         ("hrir_update_lattice", 4, "vbap_distance_model"),
+        ("room_ratio_center_blend", 7, "evaluation_grid"),
+        ("binaural_lfe_gain_db", 1, "room_ratio"),
     ];
 
     /// The folded rows: each behaves as the row it replaced, and the
@@ -2153,6 +2691,9 @@ mod nested_tests {
         assert!(rows.is_empty(), "a folded row in no group");
     }
 
+    /// Rows whose live field is zero until the renderer build sets it.
+    const SET_BY_THE_BUILD: &[&str] = &["distance_diffuse_threshold", "distance_diffuse_curve"];
+
     /// `generated` behaves as `hand` on every layer.
     fn assert_behaves_as(generated: &OptionSpec, hand: &OptionSpec) {
         let env = OptionEnv::detached();
@@ -2178,6 +2719,13 @@ mod nested_tests {
                     "{key}: an empty section seeds nothing"
                 );
             }
+            // The diffuse blend's floats are zero in `LiveParams` until the
+            // renderer build fills them from the same declared default: a
+            // reset (the setter given the default) must land on it.
+            if SET_BY_THE_BUILD.contains(&key) {
+                let default = generated.default.to_json().as_f64().expect("a float");
+                (generated.set)(&mut unconfigured, &RawOptionValue::Number(default), &env);
+            }
             assert_eq!(
                 generated.default.to_json(),
                 (generated.get_json)(&unconfigured),
@@ -2185,10 +2733,10 @@ mod nested_tests {
             );
             for raw in raws() {
                 // A client write, from the default and from another value.
-                for start in [None, Some(RawOptionValue::Number(1.0))] {
+                for start in STARTS {
                     let mut by_generated = LiveParams::default();
                     let mut by_hand = LiveParams::default();
-                    if let Some(start) = &start {
+                    if let Some(start) = start {
                         (hand.set)(&mut by_generated, start, &env);
                         (hand.set)(&mut by_hand, start, &env);
                     }
@@ -2217,16 +2765,23 @@ mod nested_tests {
             }
             // Seeded alike from what a file may hold, onto the default and
             // onto another value; nothing saved keeps the live value.
-            for value in SAVED.iter().map(|v| Some(*v)).chain([None]) {
+            let is_text = poke_text(key, &mut RenderConfig::default(), "");
+            let values: Vec<Saved> = if is_text {
+                TEXTS.iter().map(|text| Saved::Text(text)).collect()
+            } else {
+                SAVED.iter().map(|value| Saved::Number(*value)).collect()
+            };
+            for value in values.into_iter().chain([Saved::Absent]) {
                 let mut render = populated();
                 match value {
-                    Some(value) => poke(key, &mut render, value),
-                    None => render = RenderConfig::default(),
+                    Saved::Number(value) => poke(key, &mut render, value),
+                    Saved::Text(text) => assert!(poke_text(key, &mut render, text)),
+                    Saved::Absent => render = RenderConfig::default(),
                 }
-                for start in [None, Some(RawOptionValue::Number(1.0))] {
+                for start in STARTS {
                     let mut by_generated = LiveParams::default();
                     let mut by_hand = LiveParams::default();
-                    if let Some(start) = &start {
+                    if let Some(start) = start {
                         (hand.set)(&mut by_generated, start, &env);
                         (hand.set)(&mut by_hand, start, &env);
                     }
@@ -2243,7 +2798,7 @@ mod nested_tests {
                     // wraps to the kind's minimum: a defect of the flat
                     // rows, kept here and reported, not fixed in passing.
                     if key == "evaluation_object_size_intervals"
-                        && let Some(value) = value
+                        && let Saved::Number(value) = value
                         && value > i32::MAX as f64
                     {
                         let by_the_form = if value >= 2f64.powi(63) {
@@ -2293,6 +2848,44 @@ mod nested_tests {
             value.to_json(),
             serde_json::json!([1.2345679_f32, 2.0, 3.0])
         );
+    }
+
+    /// Every value an enum row publishes is applied, echoed and read back in
+    /// that same spelling. (The rows replaced spell through the same types,
+    /// so the comparison above cannot see a spelling change.)
+    #[test]
+    fn a_published_enum_value_is_its_own_canonical_spelling() {
+        let env = OptionEnv::detached();
+        for spec in nested::ROWS {
+            let OptionKind::Enum(values) = spec.kind else {
+                continue;
+            };
+            for value in values {
+                let mut live = LiveParams::default();
+                let echoed = (spec.set)(&mut live, &RawOptionValue::Str(value), &env);
+                assert_eq!(echoed.as_deref(), Some(*value), "{}", spec.key);
+                assert_eq!((spec.get_json)(&live), serde_json::json!(value));
+            }
+        }
+    }
+
+    /// An unrounded row keeps every digit in the file, and is absent within
+    /// 1e-4 of its default.
+    #[test]
+    fn an_unrounded_nested_row_is_saved_as_it_is() {
+        let env = OptionEnv::detached();
+        let row = &nested::distance_diffuse_curve;
+        let mut live = LiveParams::default();
+        let mut render = RenderConfig::default();
+        for (value, saved) in [
+            (0.123_456_79_f32, Some(0.123_456_79_f32)),
+            (1.000_05, None),
+            (1.000_2, Some(1.000_2)),
+        ] {
+            live.distance_diffuse_curve = value;
+            (row.config_store)(&mut render, &live, &env);
+            assert_eq!(render.distance_diffuse_curve, saved, "{value}");
+        }
     }
 
     #[test]

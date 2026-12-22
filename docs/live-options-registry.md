@@ -237,8 +237,10 @@ What the implementation settled on, where it differs from the proposal below:
   or a value always written. The other options sit inside a larger structure
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
   declared through the macro's `@nested` form, which names the live field
-  and the saved field (the binaural late reverb and scalars, and the room,
-  so far), or still written by hand there. A row saved or seeded with
+  and the saved field (the binaural late reverb, scalars and HRIR lattice,
+  the room and the distance group, so far), or still written by hand there.
+  An enum may be saved in a `String` field, and `options::nested_defaults`
+  names these rows' defaults for the renderer build. A row saved or seeded with
   others as a whole (the room) is `save: joint` and gives its own `store:`
   and `seed:`.
   `LIVE_OPTIONS` is the declared rows, then those.
