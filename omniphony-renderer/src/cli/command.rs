@@ -358,7 +358,9 @@ pub struct RenderArgs {
     #[arg(
         long,
         value_name = "DB",
-        default_value_t = renderer::config_fields::master_gain::DEFAULT,
+        default_value_t = renderer::dsp::db::linear_to_db(
+            renderer::options::nested_defaults::master_gain
+        ),
         allow_hyphen_values = true
     )]
     pub master_gain: f32,

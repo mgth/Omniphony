@@ -576,6 +576,13 @@ mod registry {
         "vbap_distance_res",
         "vbap_distance_max",
         "render_evaluation_position_interpolation",
+        "render_backend",
+        "hybrid_external_backend",
+        "hybrid_internal_backend",
+        "hybrid_curve_smoothing",
+        "hybrid_metric",
+        "binaural_ear_gains",
+        "master_gain",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a

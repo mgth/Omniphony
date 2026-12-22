@@ -130,17 +130,6 @@ render_field! {
     eq = |a: &f32, b: &f32| (a - b).abs() < 1e-4
 }
 
-// ── Lot 3: gain / loudness ──
-
-render_field! {
-    /// Master output gain in dB (`render.master_gain`). The CLI writer used
-    /// exact `!= 0.0`, the live writer a 0.01 dB tolerance (it derives dB from
-    /// the linear live gain); unified on 0.01 dB (sub-0.01 dB is inaudible).
-    pub master_gain: f32 = 0.0,
-    field = master_gain,
-    eq = |a: &f32, b: &f32| (a - b).abs() <= 0.01
-}
-
 // ── Lot 4: OSC ──
 
 render_field! {

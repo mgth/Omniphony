@@ -190,9 +190,9 @@ impl ConfiguredBuild {
             room_ratio_rear: cfg.and_then(|c| c.room_ratio_rear),
             room_ratio_lower: cfg.and_then(|c| c.room_ratio_lower),
             room_ratio_center_blend: cfg.and_then(|c| c.room_ratio_center_blend),
-            master_gain: cfg
-                .and_then(renderer::config_fields::master_gain::get)
-                .unwrap_or(renderer::config_fields::master_gain::DEFAULT),
+            master_gain: cfg.and_then(|c| c.master_gain).unwrap_or_else(|| {
+                renderer::dsp::db::linear_to_db(renderer::options::nested_defaults::master_gain)
+            }),
             auto_gain: cfg
                 .and_then(|c| c.options.auto_gain)
                 .unwrap_or(renderer::options::defaults::auto_gain),

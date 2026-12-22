@@ -25,23 +25,27 @@
 //! written by hand there.
 
 use super::{
-    BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND, DISTANCE_DIFFUSE,
-    DISTANCE_DIFFUSE_CURVE_KIND, DISTANCE_DIFFUSE_THRESHOLD_KIND, DISTANCE_METRICS, DISTANCE_MODEL,
-    DISTANCE_MODELS, EVALUATION, EVALUATION_MODES, GRID_CELLS_KIND, GRID_CELLS_OR_NONE_KIND,
-    HEAD_RADIUS_KIND, HRIR_SOURCE, LegacyAddr, MIRROR_AXES, NEGATIVE_Z, OBJECT_SIZE_INTERVALS_KIND,
-    OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, POLAR_DISTANCE_MAX_KIND,
-    PREDELAY_KIND, REVERB_SIZE_KIND, ROOM, ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND,
-    ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND,
-    binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to, configured_polar_grid,
-    configured_room, grid_is_forced, non_negative, positive, raw_bool, raw_float, raw_float_if,
-    raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6, seeded_grid,
+    BACKEND, BACKENDS, BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND,
+    DISTANCE_DIFFUSE, DISTANCE_DIFFUSE_CURVE_KIND, DISTANCE_DIFFUSE_THRESHOLD_KIND,
+    DISTANCE_METRICS, DISTANCE_MODEL, DISTANCE_MODELS, EAR_GAINS_KIND, EVALUATION,
+    EVALUATION_MODES, GRID_CELLS_KIND, GRID_CELLS_OR_NONE_KIND, HEAD_RADIUS_KIND, HRIR_SOURCE,
+    HYBRID_CURVE_SMOOTHING_KIND, LegacyAddr, MASTER_GAIN_KIND, MIRROR_AXES, NEGATIVE_Z,
+    OBJECT_SIZE_INTERVALS_KIND, OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec,
+    POLAR_DISTANCE_MAX_KIND, PREDELAY_KIND, REVERB_SIZE_KIND, ROOM, ROOM_CENTER_BLEND_KIND,
+    ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND,
+    UNIT_SCALE_KIND, binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to,
+    configured_hybrid_leg, configured_polar_grid, configured_room, ear_gains, grid_is_forced,
+    non_negative, positive, raw_bool, raw_float, raw_float_if, raw_floats, raw_int, raw_str,
+    resolve_backend, resolve_hybrid_leg, reverb_cfg, reverb_cfg_mut, round6, seeded_grid,
+    set_ear_gains,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
+use crate::dsp::db::{db_to_linear, linear_to_db};
 use crate::evaluation_grid::{EVALUATION_GRID_SOURCES, EvaluationGrid, EvaluationGridSource};
 use crate::live_params::{
     CrossoverType, HrirUpdateLattice, LiveEvaluationMode, LiveParams, OutputChannelMapping,
-    PhantomExtractMode, RampMode, SurroundPlacement,
+    PhantomExtractMode, RampMode, SurroundPlacement, is_settable_gain,
 };
 use crate::spatial_vbap::{DistanceMetric, DistanceModel, MirrorAxes};
 use omniphony_osc_contract as osc_contract;
@@ -561,6 +565,28 @@ macro_rules! nested_saved {
     };
 }
 
+/// A nested row's live value: the field at a path of `LiveParams`
+/// (`live . a . b`), or a value read by a function and written by another
+/// (`live . (read / write)`), for one that is no single field.
+macro_rules! nested_live {
+    ($live:ident . ($read:ident / $write:ident)) => {
+        $read($live)
+    };
+    ($live:ident . $($field:ident).+) => {
+        $live.$($field).+
+    };
+}
+
+/// Write a nested row's live value (see [`nested_live!`]).
+macro_rules! nested_live_set {
+    ($live:ident . ($read:ident / $write:ident), $value:expr) => {
+        $write($live, $value)
+    };
+    ($live:ident . $($field:ident).+, $value:expr) => {
+        $live.$($field).+ = $value
+    };
+}
+
 /// Seed a nested row's live value: from its saved value alone (`$saved`,
 /// bounded by `$bounded`), or for a `grid` row from the grid the config says
 /// ([`seeded_grid`]), and only when it says none from the row's own saved
@@ -591,9 +617,9 @@ macro_rules! nested_seed {
     (polar ; $($rest:tt)*) => {
         compile_error!("a `save: polar` row's value is a field of `evaluation.polar`")
     };
-    ($save:ident ; $live:ident . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
+    ($save:ident ; $live:ident . $first:tt $(. $field:ident)* ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
         if let Some(value) = $saved.and_then($bounded) {
-            $live.$($field).+ = value;
+            nested_live_set!($live . $first $(. $field)*, value);
         }
     };
 }
@@ -605,8 +631,9 @@ macro_rules! nested_seed {
 /// `unless_default_unrounded`: the same without the rounding, for a float
 /// always saved as it is (a field of the config only). `joint`: the row gives
 /// its own `store:` and `seed:`, because it is saved or seeded with other
-/// rows as a whole (the room); nothing is generated from its `config:`,
-/// which only names the key that holds it in the ratio form of the file.
+/// rows as a whole (the room), or in another unit (the master gain, in
+/// decibels); nothing is generated from its `config:`, which only names the
+/// key that holds it (the room's, in the ratio form of the file).
 /// `grid`: a value of the evaluation grid (a field of the config only),
 /// written while the grid is forced and absent while it follows the bridge
 /// ([`grid_is_forced`]); a renderer that never settled its grid against a
@@ -654,7 +681,8 @@ macro_rules! declared_options {
     // A row whose live value sits inside a larger structure, and whose saved
     // value in a config field or section:
     //
-    // * `live:` the field's path in `LiveParams`;
+    // * `live:` the field's path in `LiveParams`, or `(read / write)`, two
+    //   functions, for a value that is no single field (see `nested_live!`);
     // * `config:` where it is saved, `(field)` of `RenderConfig` or
     //   `(section / section_mut . field)` (see `nested_saved!`);
     // * `save:` `always`, `unless_default`, `unless_default_unrounded`,
@@ -670,25 +698,24 @@ macro_rules! declared_options {
     // save omits at `$default`, yet whose value the build derives.
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
-    // default and the section are the structure's, so `$default` must be
-    // the structure's default, or for the room, which the structure only
-    // holds once seeded, the room an empty section seeds (the tests check
-    // it), or for the values the renderer build fills from `nested_defaults`:
-    // the distance diffuse's threshold and curve, the polar grid and the
-    // position interpolation. One invocation per
-    // module: it defines the modules `nested` and `nested_defaults` (each
-    // row's `$default`, which the renderer build reads).
+    // default and the section are the structure's, so `$default` must be the
+    // structure's default, or for the room, which the structure only holds
+    // once seeded, the room an empty section seeds (the tests check it), or
+    // for the values the renderer build fills from `nested_defaults`: the
+    // distance diffuse's threshold and curve, the polar grid, the position
+    // interpolation and the master gain (and the backend it starts on). One
+    // invocation per module: it defines the modules `nested` and
+    // `nested_defaults` (each row's `$default`, which the renderer build
+    // reads).
     //
     // The generated seed bounds a float to its kind after `accept:` (a `grid`
     // or `polar` one only raises it to the kind's least: `seed_option` bounds
     // it above, and says so); a row
-    // whose saved value is taken unbounded keeps its own `seed:`, and one
-    // whose live value is no plain field path (an array element) stays
-    // written by hand.
+    // whose saved value is taken unbounded keeps its own `seed:`.
     (@nested $(
         $(#[doc = $doc:literal])*
         $name:ident: $cat:ident $(($ety:ty))? $(= $default:expr)? => {
-            live: $($live:ident).+,
+            live: $first:tt $(. $live:ident)*,
             config: ($($config:tt)+),
             save: $save:ident,
             $(accept: $accept:expr,)?
@@ -739,17 +766,17 @@ macro_rules! declared_options {
                             nested_accept!($cat $(($ety))? ; $($accept)?),
                         )?;
                         let canonical = value.canonical();
-                        live.$($live).+ = value;
+                        nested_live_set!(live . $first $(. $live)*, value);
                         Some(canonical)
                     }),
-                    get_json: |live: &LiveParams| live.$($live).+.to_json(),
+                    get_json: |live: &LiveParams| nested_live!(live . $first $(. $live)*).to_json(),
                     config_store: given_or!($($store)? ; |render: &mut RenderConfig, live: &LiveParams, _env: &OptionEnv| {
-                        let value = &live.$($live).+;
+                        let value = &nested_live!(live . $first $(. $live)*);
                         nested_store!($save, render, value, nested_defaults::$name, (live, _env, $kind) ; $($config)+);
                     }),
                     config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
                         nested_seed!(
-                            $save ; live.$($live).+ ; $kind, render, _env ;
+                            $save ; live . $first $(. $live)* ; $kind, render, _env ;
                             nested_saved!(render ; $($config)+)
                                 .and_then(<declared_ty!($cat $(($ety))?) as SavedAs<_>>::from_saved) ;
                             |value| <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
@@ -1209,8 +1236,9 @@ declared_options! {
 // live structure's (`BinauralReverb`, `BrirLiveParams` and
 // `BinauralLiveParams::default`), and for the room the room an empty
 // section seeds (`config_fields::room`): the tests check it. The distance
-// diffuse's threshold and curve, the polar grid and the position
-// interpolation are filled by the renderer build, from `nested_defaults`.
+// diffuse's threshold and curve, the polar grid, the position interpolation
+// and the master gain are filled by the renderer build, from
+// `nested_defaults`; the backend, by the one it starts on.
 //
 // The binaural rows are saved always, as the hand-written rows were: the
 // binaural late reverb in `binaural.reverb`, the binaural scalars in
@@ -1226,6 +1254,9 @@ declared_options! {
 // alone, and seeded as the grid the config says. The polar grid (`save:
 // polar`) is the user's whatever the source; its step count is quantized, so
 // it is seeded laid out as the renderer build lays it out.
+// The hybrid rows are always seeded, an absent key as the default. The backend
+// ids are checked against the registered backends, so their rows give their own
+// set and seed; the master gain, saved in decibels, its own store and seed.
 declared_options! { @nested
     /// A switch.
     reverb_enabled: Bool = false => {
@@ -1885,6 +1916,204 @@ declared_options! { @nested
         help: Some("help.vbap.positionInterpolation"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION),
     }
+    /// The render backend: a built-in id or alias, or any registered one. A
+    /// config naming none that is registered leaves the live one alone.
+    render_backend: Str = "vbap" => {
+        live: backend_id,
+        config: (render_backend),
+        save: unless_default,
+        kind: BACKENDS,
+        flags: OptionFlags::NONE,
+        group: Some(&BACKEND),
+        i18n: "backend.title",
+        help: None,
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_BACKEND),
+        set: |live, raw, env| {
+            let raw = raw_str(raw)?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let id = resolve_backend(raw, env)?;
+            live.backend_id = id.clone();
+            Some(id)
+        },
+        seed: |live, render, env| {
+            if let Some(id) = render
+                .render_backend
+                .as_deref()
+                .and_then(|raw| resolve_backend(raw, env))
+            {
+                live.backend_id = id;
+            }
+        },
+    }
+    /// The hybrid backend's outer leg (blend ratio 1): any registered backend
+    /// but a nested hybrid.
+    hybrid_external_backend: Str = "vbap" => {
+        live: hybrid.external_backend_id,
+        config: (hybrid_external_backend),
+        save: unless_default,
+        kind: BACKENDS,
+        flags: OptionFlags::NONE,
+        group: Some(&BACKEND),
+        i18n: "hybrid.external",
+        help: Some("help.hybrid.external"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+            tail: "external_backend",
+        },
+        set: |live, raw, env| {
+            let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
+            live.hybrid.external_backend_id = id.clone();
+            Some(id)
+        },
+        seed: |live, render, env| {
+            live.hybrid.external_backend_id = configured_hybrid_leg(
+                render.hybrid_external_backend.as_deref(),
+                nested_defaults::hybrid_external_backend,
+                env,
+            );
+        },
+    }
+    /// Its inner leg (blend ratio 0).
+    hybrid_internal_backend: Str = "barycenter" => {
+        live: hybrid.internal_backend_id,
+        config: (hybrid_internal_backend),
+        save: unless_default,
+        kind: BACKENDS,
+        flags: OptionFlags::NONE,
+        group: Some(&BACKEND),
+        i18n: "hybrid.internal",
+        help: Some("help.hybrid.internal"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+            tail: "internal_backend",
+        },
+        set: |live, raw, env| {
+            let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
+            live.hybrid.internal_backend_id = id.clone();
+            Some(id)
+        },
+        seed: |live, render, env| {
+            live.hybrid.internal_backend_id = configured_hybrid_leg(
+                render.hybrid_internal_backend.as_deref(),
+                nested_defaults::hybrid_internal_backend,
+                env,
+            );
+        },
+    }
+    /// The smoothing of its blend curve: 0 is piecewise linear, 1 a full spline.
+    hybrid_curve_smoothing: Float = 0.0 => {
+        live: hybrid.curve_smoothing,
+        config: (hybrid_curve_smoothing),
+        save: unless_default_unrounded,
+        kind: HYBRID_CURVE_SMOOTHING_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&BACKEND),
+        i18n: "hybrid.smoothing",
+        help: Some("help.hybrid.smoothing"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+            tail: "curve_smoothing",
+        },
+        set: |live, raw, _env| {
+            let v = raw_float(raw, HYBRID_CURVE_SMOOTHING_KIND)?;
+            // The old handler's tolerance: float noise is no change. A NaN
+            // compares unequal to nothing, so it is replaced outright.
+            let current = live.hybrid.curve_smoothing;
+            if current.is_nan() || (current - v).abs() > 1e-6 {
+                live.hybrid.curve_smoothing = v;
+            }
+            Some(v.canonical())
+        },
+        // Always seeded: absent is the default.
+        seed: |live, render, _env| {
+            live.hybrid.curve_smoothing = render
+                .hybrid_curve_smoothing
+                .map(|v| v.bounded(HYBRID_CURVE_SMOOTHING_KIND))
+                .unwrap_or(nested_defaults::hybrid_curve_smoothing);
+        },
+    }
+    /// The metric it reduces a position to the blend distance with: Chebyshev
+    /// reaches 1 on the cube's surface, spherical √3 at a corner.
+    hybrid_metric: Enum(DistanceMetric) = DistanceMetric::Chebyshev => {
+        live: hybrid.metric,
+        config: (hybrid_metric),
+        save: unless_default,
+        kind: OptionKind::Enum(DISTANCE_METRICS),
+        flags: OptionFlags::NONE,
+        group: Some(&BACKEND),
+        i18n: "distance.metric",
+        help: Some("help.hybrid.metric"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+            tail: "metric",
+        },
+        // Always seeded: absent or unknown is the default.
+        seed: |live, render, _env| {
+            live.hybrid.metric = render
+                .hybrid_metric
+                .as_deref()
+                .and_then(parsed)
+                .unwrap_or(nested_defaults::hybrid_metric);
+        },
+    }
+    /// The linear gain of each ear, left then right. The pre-registry address
+    /// sets one ear by index and stays hand-wired; this row has no address of
+    /// its own.
+    binaural_ear_gains: FloatArray([f32; 2]) = [1.0, 1.0] => {
+        live: (ear_gains / set_ear_gains),
+        config: (binaural_cfg / binaural_cfg_mut . ear_gains),
+        save: always,
+        kind: EAR_GAINS_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "binaural.earGains",
+        help: None,
+        alias: LegacyAddr::None,
+        // Each ear on its own: one out of range is left alone, not bounded.
+        seed: |live, render, _env| {
+            if let Some(saved) = binaural_cfg(render).and_then(|b| b.ear_gains) {
+                for (ear, gain) in live.binaural.ears.iter_mut().zip(saved) {
+                    if clamp_to(EAR_GAINS_KIND, gain) == gain {
+                        ear.gain = gain;
+                    }
+                }
+            }
+        },
+    }
+    /// The master gain, linear, under the rule every gain path shares
+    /// (`live_params::is_settable_gain`): a client's negative gain, or one above
+    /// the ceiling, is refused, as `/control/realtime/master_gain` does, never
+    /// bounded into a level nobody asked for. The file stores decibels.
+    master_gain: Float = 1.0 => {
+        live: master_gain,
+        config: (master_gain),
+        save: joint,
+        accept: is_settable_gain,
+        kind: MASTER_GAIN_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "master.title",
+        help: Some("help.master.gain"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_GAIN),
+        // Absent within 0.01 dB of the default, which is inaudible: the
+        // decibels come from the linear gain.
+        store: |render, live, _env| {
+            let db = linear_to_db(live.master_gain);
+            let default_db = linear_to_db(nested_defaults::master_gain);
+            let at_default = (db - default_db).abs() <= 0.01;
+            render.master_gain = (!at_default).then_some(db);
+        },
+        seed: |live, render, _env| {
+            if let Some(gain) = render
+                .master_gain
+                .and_then(|db| db_to_linear(db).seeded(MASTER_GAIN_KIND, |_| true))
+            {
+                live.master_gain = gain;
+            }
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1981,8 +2210,8 @@ mod nested_tests {
 
     use super::*;
     use crate::options::{
-        HEAD_TRACKING, LIVE_OPTIONS, any_value, config_parse, head_tracking_cfg,
-        head_tracking_cfg_mut, raw_parse, schema_entry, set_from_json,
+        HEAD_TRACKING, LIVE_OPTIONS, any_value, head_tracking_cfg, head_tracking_cfg_mut,
+        schema_entry, set_from_json,
     };
 
     mod proof {
@@ -2030,6 +2259,18 @@ mod nested_tests {
     /// against.
     mod replaced {
         use super::*;
+
+        /// A string value parsed by the type's own `FromStr`, which accepts its
+        /// aliases (`euclidean`, `cube`, …); the setters report the
+        /// canonical `Display` spelling back.
+        fn raw_parse<T: std::str::FromStr>(raw: &RawOptionValue) -> Option<T> {
+            raw_str(raw)?.parse().ok()
+        }
+
+        /// A config string parsed the same way; `None` when absent or invalid.
+        fn config_parse<T: std::str::FromStr>(value: Option<&str>) -> Option<T> {
+            value?.parse().ok()
+        }
 
         pub(super) const ROWS: &[OptionSpec] = &[
             OptionSpec {
@@ -3263,6 +3504,234 @@ mod nested_tests {
                     }
                 },
             },
+            OptionSpec {
+                key: "render_backend",
+                kind: BACKENDS,
+                default: OptionDefault::Str("vbap"),
+                flags: OptionFlags::NONE,
+                group: Some(&BACKEND),
+                i18n_key: "backend.title",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_BACKEND),
+                set: |live, raw, env| {
+                    let raw = raw_str(raw)?.trim();
+                    if raw.is_empty() {
+                        return None;
+                    }
+                    let id = resolve_backend(raw, env)?;
+                    live.backend_id = id.clone();
+                    Some(id)
+                },
+                get_json: |live| live.backend_id().into(),
+                config_store: |render, live, _env| {
+                    render.render_backend =
+                        (live.backend_id() != "vbap").then(|| live.backend_id().to_string());
+                },
+                config_seed: |live, render, env| {
+                    if let Some(id) = render
+                        .render_backend
+                        .as_deref()
+                        .and_then(|raw| resolve_backend(raw, env))
+                    {
+                        live.backend_id = id;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "hybrid_external_backend",
+                kind: BACKENDS,
+                default: OptionDefault::Str("vbap"),
+                flags: OptionFlags::NONE,
+                group: Some(&BACKEND),
+                i18n_key: "hybrid.external",
+                help_i18n_key: Some("help.hybrid.external"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+                    tail: "external_backend",
+                },
+                set: |live, raw, env| {
+                    let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
+                    live.hybrid.external_backend_id = id.clone();
+                    Some(id)
+                },
+                get_json: |live| live.hybrid.external_backend_id.as_str().into(),
+                config_store: |render, live, _env| {
+                    render.hybrid_external_backend = (live.hybrid.external_backend_id != "vbap")
+                        .then(|| live.hybrid.external_backend_id.clone());
+                },
+                // Always seeded: an absent, unregistered or nested-hybrid leg falls
+                // back to the default, as the construction path always did.
+                config_seed: |live, render, env| {
+                    live.hybrid.external_backend_id = render
+                        .hybrid_external_backend
+                        .clone()
+                        .filter(|id| id != "hybrid" && env.has_backend(id))
+                        .unwrap_or_else(|| "vbap".to_string());
+                },
+            },
+            OptionSpec {
+                key: "hybrid_internal_backend",
+                kind: BACKENDS,
+                default: OptionDefault::Str("barycenter"),
+                flags: OptionFlags::NONE,
+                group: Some(&BACKEND),
+                i18n_key: "hybrid.internal",
+                help_i18n_key: Some("help.hybrid.internal"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+                    tail: "internal_backend",
+                },
+                set: |live, raw, env| {
+                    let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
+                    live.hybrid.internal_backend_id = id.clone();
+                    Some(id)
+                },
+                get_json: |live| live.hybrid.internal_backend_id.as_str().into(),
+                config_store: |render, live, _env| {
+                    render.hybrid_internal_backend = (live.hybrid.internal_backend_id
+                        != "barycenter")
+                        .then(|| live.hybrid.internal_backend_id.clone());
+                },
+                // Always seeded: an absent, unregistered or nested-hybrid leg falls
+                // back to the default, as the construction path always did.
+                config_seed: |live, render, env| {
+                    live.hybrid.internal_backend_id = render
+                        .hybrid_internal_backend
+                        .clone()
+                        .filter(|id| id != "hybrid" && env.has_backend(id))
+                        .unwrap_or_else(|| "barycenter".to_string());
+                },
+            },
+            OptionSpec {
+                key: "hybrid_curve_smoothing",
+                kind: HYBRID_CURVE_SMOOTHING_KIND,
+                default: OptionDefault::Float(0.0),
+                flags: OptionFlags::NONE,
+                group: Some(&BACKEND),
+                i18n_key: "hybrid.smoothing",
+                help_i18n_key: Some("help.hybrid.smoothing"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+                    tail: "curve_smoothing",
+                },
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, HYBRID_CURVE_SMOOTHING_KIND)?;
+                    // The old handler's tolerance: float noise is no change. A NaN
+                    // compares unequal to nothing, so it is replaced outright.
+                    let current = live.hybrid.curve_smoothing;
+                    if current.is_nan() || (current - v).abs() > 1e-6 {
+                        live.hybrid.curve_smoothing = v;
+                    }
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.hybrid.curve_smoothing.into(),
+                config_store: |render, live, _env| {
+                    render.hybrid_curve_smoothing = ((live.hybrid.curve_smoothing - 0.0).abs()
+                        > 1e-4)
+                        .then_some(live.hybrid.curve_smoothing);
+                },
+                config_seed: |live, render, _env| {
+                    live.hybrid.curve_smoothing = render
+                        .hybrid_curve_smoothing
+                        .map(|v| v.clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                },
+            },
+            OptionSpec {
+                key: "hybrid_metric",
+                kind: OptionKind::Enum(DISTANCE_METRICS),
+                default: OptionDefault::Str("chebyshev"),
+                flags: OptionFlags::NONE,
+                group: Some(&BACKEND),
+                i18n_key: "distance.metric",
+                help_i18n_key: Some("help.hybrid.metric"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_HYBRID_PREFIX,
+                    tail: "metric",
+                },
+                set: |live, raw, _env| {
+                    let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
+                    live.hybrid.metric = metric;
+                    Some(metric.to_string())
+                },
+                get_json: |live| live.hybrid.metric.to_string().into(),
+                config_store: |render, live, _env| {
+                    render.hybrid_metric = (live.hybrid.metric != DistanceMetric::Chebyshev)
+                        .then(|| live.hybrid.metric.to_string());
+                },
+                config_seed: |live, render, _env| {
+                    live.hybrid.metric = config_parse(render.hybrid_metric.as_deref())
+                        .unwrap_or(DistanceMetric::Chebyshev);
+                },
+            },
+            OptionSpec {
+                key: "binaural_ear_gains",
+                kind: EAR_GAINS_KIND,
+                default: OptionDefault::FloatArray(&[1.0, 1.0]),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "binaural.earGains",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::None,
+                set: |live, raw, _env| {
+                    let [left, right] = raw_floats::<2>(raw, EAR_GAINS_KIND)?;
+                    live.binaural.ears[0].gain = left;
+                    live.binaural.ears[1].gain = right;
+                    Some(format!("{left},{right}"))
+                },
+                get_json: |live| {
+                    serde_json::json!([live.binaural.ears[0].gain, live.binaural.ears[1].gain])
+                },
+                config_store: |render, live, _env| {
+                    binaural_cfg_mut(render).ear_gains =
+                        Some([live.binaural.ears[0].gain, live.binaural.ears[1].gain]);
+                },
+                // Each ear on its own: an out-of-range one is left alone.
+                config_seed: |live, render, _env| {
+                    if let Some(gains) = binaural_cfg(render).and_then(|b| b.ear_gains) {
+                        for (ear, gain) in live.binaural.ears.iter_mut().zip(gains) {
+                            if gain.is_finite() && (0.0..=4.0).contains(&gain) {
+                                ear.gain = gain;
+                            }
+                        }
+                    }
+                },
+            },
+            OptionSpec {
+                key: "master_gain",
+                kind: MASTER_GAIN_KIND,
+                default: OptionDefault::Float(1.0),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "master.title",
+                help_i18n_key: Some("help.master.gain"),
+                legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_GAIN),
+                // Linear, under the rule every gain path shares
+                // (`live_params::is_settable_gain`): negative or above the ceiling
+                // is rejected, as `/control/realtime/master_gain` does, never
+                // clamped into a level the client did not ask for.
+                set: |live, raw, _env| {
+                    let gain =
+                        raw_float_if(raw, MASTER_GAIN_KIND, crate::live_params::is_settable_gain)?;
+                    live.master_gain = gain;
+                    Some(format!("{gain}"))
+                },
+                get_json: |live| live.master_gain.into(),
+                // The file stores decibels.
+                config_store: |render, live, _env| {
+                    let db = 20.0_f32 * live.master_gain.log10();
+                    let at_default = db.abs() <= 0.01;
+                    render.master_gain = (!at_default).then_some(db);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(db) = render.master_gain {
+                        let gain = crate::dsp::db::db_to_linear(db);
+                        if gain.is_finite() {
+                            live.master_gain = gain.clamp(0.0, crate::live_params::MAX_LINEAR_GAIN);
+                        }
+                    }
+                },
+            },
         ];
     }
 
@@ -3294,6 +3763,11 @@ mod nested_tests {
             0.123_456_789,
             0.25,
             0.5,
+            // Within the tolerances around 1: of the smoothing's setter, of the
+            // master gain's save, and just past the latter.
+            0.999_999_5,
+            1.000_5,
+            1.002,
             1.0,
             2.5,
             2.0,
@@ -3321,6 +3795,9 @@ mod nested_tests {
             RawOptionValue::Bool(false),
             RawOptionValue::Null,
             RawOptionValue::Numbers(&[1.0]),
+            RawOptionValue::Numbers(&[0.5, 2.5]),
+            RawOptionValue::Numbers(&[-1.0, 1e12]),
+            RawOptionValue::Numbers(&[f64::NAN, 1.0]),
             RawOptionValue::Numbers(&[0.5, 2.5, 150.0]),
             RawOptionValue::Numbers(&[1e-6, 0.123_456_789, 3e9]),
             RawOptionValue::Numbers(&[1.0, f64::NAN, 1.0]),
@@ -3344,6 +3821,13 @@ mod nested_tests {
         "euclidean",
         "Chebyshev",
         "cube",
+        "vbap",
+        "BaryCenter",
+        "distance",
+        " Experimental_Distance ",
+        "hybrid",
+        "plugin_backend",
+        "Plugin_Backend",
         "x",
         "Z",
         "y+x",
@@ -3376,6 +3860,9 @@ mod nested_tests {
         Some(RawOptionValue::Str("coarse")),
         Some(RawOptionValue::Str("custom")),
         Some(RawOptionValue::Str("realtime")),
+        Some(RawOptionValue::Str("experimental_distance")),
+        Some(RawOptionValue::Str("spherical")),
+        Some(RawOptionValue::Numbers(&[0.5, 3.0])),
     ];
 
     /// Write `value` into a compared row's saved field as a hand-edited file
@@ -3440,6 +3927,10 @@ mod nested_tests {
                 render.render_evaluation_position_interpolation = Some(value > 0.0)
             }
             "vbap_allow_negative_z" => render.vbap_allow_negative_z = Some(value > 0.0),
+            "hybrid_curve_smoothing" => render.hybrid_curve_smoothing = Some(value as f32),
+            // The other ear in range, so that each is seen on its own.
+            "binaural_ear_gains" => binaural_cfg_mut(render).ear_gains = Some([value as f32, 0.75]),
+            "master_gain" => render.master_gain = Some(value as f32),
             other => panic!("no poke for `{other}`"),
         }
     }
@@ -3455,6 +3946,10 @@ mod nested_tests {
             "hrir_update_lattice" => &mut binaural_cfg_mut(render).hrir_update_lattice,
             "evaluation_grid" => &mut render.evaluation_grid,
             "render_evaluation_mode" => &mut render.render_evaluation_mode,
+            "render_backend" => &mut render.render_backend,
+            "hybrid_external_backend" => &mut render.hybrid_external_backend,
+            "hybrid_internal_backend" => &mut render.hybrid_internal_backend,
+            "hybrid_metric" => &mut render.hybrid_metric,
             _ => return false,
         };
         *field = Some(text.to_owned());
@@ -3498,8 +3993,13 @@ mod nested_tests {
         let mut live = LiveParams::default();
         let env = OptionEnv::detached();
         for spec in references() {
+            let default = (spec.get_json)(&LiveParams::default());
             for start in STARTS.iter().flatten() {
-                (spec.set)(&mut live, start, &env);
+                let mut started = live.clone();
+                (spec.set)(&mut started, start, &env);
+                if (spec.get_json)(&started) != default {
+                    live = started;
+                }
             }
             // An enum row is off its default, so that a save writes it. (A
             // number may be bounded onto its default.)
@@ -3523,12 +4023,17 @@ mod nested_tests {
     fn a_nested_row_behaves_as_the_hand_written_row_of_its_key() {
         assert_eq!(proof::nested::ROWS.len(), 1);
         for generated in proof::nested::ROWS {
-            assert_behaves_as(generated, hand_written(generated.key));
+            assert_behaves_as(
+                generated,
+                hand_written(generated.key),
+                &OptionEnv::detached(),
+            );
         }
     }
 
     /// The folded groups, as runs of [`replaced::ROWS`]: the registry row
-    /// before each, its length, and the row after it, as they were.
+    /// before each, its length, and the row after it (none is `""`), as they
+    /// were.
     const GROUPS: &[(&str, usize, &str)] = &[
         ("reflections_room_height_m", 7, "head_tracking_smoothing"),
         ("brir_head_tracking", 8, "reflections_enabled"),
@@ -3537,6 +4042,8 @@ mod nested_tests {
         ("binaural_lfe_gain_db", 1, "room_ratio"),
         ("distance_diffuse_mirror_axes", 8, "vbap_azimuth_resolution"),
         ("vbap_allow_negative_z", 5, "render_backend"),
+        ("render_evaluation_position_interpolation", 5, "output_mode"),
+        ("head_tracking_sony_port", 2, ""),
     ];
 
     /// The folded rows: each behaves as the row it replaced, and the
@@ -3546,7 +4053,7 @@ mod nested_tests {
         let keys = |rows: &[OptionSpec]| rows.iter().map(|spec| spec.key).collect::<Vec<_>>();
         assert_eq!(keys(nested::ROWS), keys(replaced::ROWS));
         for (generated, hand) in nested::ROWS.iter().zip(replaced::ROWS) {
-            assert_behaves_as(generated, hand);
+            assert_behaves_as(generated, hand, &OptionEnv::detached());
         }
         let mut rows = replaced::ROWS;
         for &(before, len, after) in GROUPS {
@@ -3558,16 +4065,20 @@ mod nested_tests {
                 .expect("listed");
             assert_eq!(keys(&LIVE_OPTIONS[first..first + len]), keys(group));
             assert_eq!(LIVE_OPTIONS[first - 1].key, before);
-            assert_eq!(LIVE_OPTIONS[first + len].key, after);
+            let next = LIVE_OPTIONS.get(first + len);
+            assert_eq!(next.map_or("", |spec| spec.key), after);
         }
         assert!(rows.is_empty(), "a folded row in no group");
     }
 
-    /// Rows whose live field is zero until the renderer build sets it.
+    /// Rows whose live field is zero, or empty, until the renderer build sets
+    /// it.
     const SET_BY_THE_BUILD: &[&str] = &[
         "distance_diffuse_threshold",
         "distance_diffuse_curve",
         "render_evaluation_position_interpolation",
+        "render_backend",
+        "master_gain",
     ];
 
     /// Rows an empty section seeds too: the polar grid, laid out as the build
@@ -3580,8 +4091,8 @@ mod nested_tests {
     ];
 
     /// `generated` behaves as `hand` on every layer.
-    fn assert_behaves_as(generated: &OptionSpec, hand: &OptionSpec) {
-        let env = OptionEnv::detached();
+    fn assert_behaves_as(generated: &OptionSpec, hand: &OptionSpec, env: &OptionEnv) {
+        let populated = populated();
         {
             let key = generated.key;
             assert_eq!(key, hand.key);
@@ -3596,7 +4107,7 @@ mod nested_tests {
             // `LiveParams` only holds once seeded, the room an empty section
             // resolves to. Seeding an empty section changes no other row.
             let mut unconfigured = LiveParams::default();
-            (hand.config_seed)(&mut unconfigured, &RenderConfig::default(), &env);
+            (hand.config_seed)(&mut unconfigured, &RenderConfig::default(), env);
             if generated.group.is_none_or(|group| group.key != ROOM.key)
                 && !ALWAYS_SEEDED.contains(&key)
             {
@@ -3606,12 +4117,11 @@ mod nested_tests {
                     "{key}: an empty section seeds nothing"
                 );
             }
-            // The diffuse blend's floats and the interpolation are zero in `LiveParams` until the
-            // renderer build fills them from the same declared default: a
-            // reset (the setter given the default) must land on it.
+            // Blank in `LiveParams` until the renderer build fills it: a
+            // reset (the setter given the default) must land on the default.
             if SET_BY_THE_BUILD.contains(&key) {
                 let default = generated.default.to_json();
-                set_from_json(generated, &mut unconfigured, &default, &env).expect("accepted");
+                set_from_json(generated, &mut unconfigured, &default, env).expect("accepted");
             }
             // A row with no fixed default publishes none (compared above).
             if generated.default != OptionDefault::Build {
@@ -3627,24 +4137,24 @@ mod nested_tests {
                     let mut by_generated = LiveParams::default();
                     let mut by_hand = LiveParams::default();
                     if let Some(start) = start {
-                        (hand.set)(&mut by_generated, start, &env);
-                        (hand.set)(&mut by_hand, start, &env);
+                        (hand.set)(&mut by_generated, start, env);
+                        (hand.set)(&mut by_hand, start, env);
                     }
-                    let echoed = (generated.set)(&mut by_generated, &raw, &env);
+                    let echoed = (generated.set)(&mut by_generated, &raw, env);
                     assert_eq!(
                         echoed,
-                        (hand.set)(&mut by_hand, &raw, &env),
+                        (hand.set)(&mut by_hand, &raw, env),
                         "{key}: set {raw:?}"
                     );
                     let read = (generated.get_json)(&by_generated);
                     assert_eq!(read, (hand.get_json)(&by_hand), "{key}: get after {raw:?}");
                     assert_eq!(read, (hand.get_json)(&by_generated), "{key}: get");
                     // Saved alike, into an empty config and a populated one.
-                    for base in [RenderConfig::default(), populated()] {
+                    for base in [RenderConfig::default(), populated.clone()] {
                         let mut saved_generated = base.clone();
                         let mut saved_hand = base;
-                        (generated.config_store)(&mut saved_generated, &by_generated, &env);
-                        (hand.config_store)(&mut saved_hand, &by_hand, &env);
+                        (generated.config_store)(&mut saved_generated, &by_generated, env);
+                        (hand.config_store)(&mut saved_hand, &by_hand, env);
                         assert_eq!(
                             format!("{saved_generated:?}"),
                             format!("{saved_hand:?}"),
@@ -3662,7 +4172,7 @@ mod nested_tests {
                 SAVED.iter().map(|value| Saved::Number(*value)).collect()
             };
             for value in values.into_iter().chain([Saved::Absent]) {
-                let mut render = populated();
+                let mut render = populated.clone();
                 match value {
                     Saved::Number(value) => poke(key, &mut render, value),
                     Saved::Text(text) => assert!(poke_text(key, &mut render, text)),
@@ -3672,11 +4182,11 @@ mod nested_tests {
                     let mut by_generated = LiveParams::default();
                     let mut by_hand = LiveParams::default();
                     if let Some(start) = start {
-                        (hand.set)(&mut by_generated, start, &env);
-                        (hand.set)(&mut by_hand, start, &env);
+                        (hand.set)(&mut by_generated, start, env);
+                        (hand.set)(&mut by_hand, start, env);
                     }
-                    (generated.config_seed)(&mut by_generated, &render, &env);
-                    (hand.config_seed)(&mut by_hand, &render, &env);
+                    (generated.config_seed)(&mut by_generated, &render, env);
+                    (hand.config_seed)(&mut by_hand, &render, env);
                     let (seeded, expected) = (
                         (generated.get_json)(&by_generated),
                         (hand.get_json)(&by_hand),
@@ -3685,6 +4195,66 @@ mod nested_tests {
                 }
             }
         }
+    }
+
+    /// The backend rows take any registered backend, not the built-in ones
+    /// alone: compared again where a plugin has registered one.
+    #[test]
+    fn a_folded_backend_row_behaves_as_the_row_it_replaced_with_a_plugin_backend() {
+        use crate::backend_registry::{BackendBuildCtx, BackendBuildPlan, BackendFactory};
+        use crate::spatial_renderer::SpatialRenderer;
+        use crate::speaker_layout::SpeakerLayout;
+
+        struct Plugin;
+        impl crate::plugin::PluginFactory for Plugin {
+            fn id(&self) -> &'static str {
+                "plugin_backend"
+            }
+        }
+        impl BackendFactory for Plugin {
+            fn build_plan(&self, _ctx: &BackendBuildCtx<'_>) -> Option<BackendBuildPlan> {
+                None
+            }
+        }
+
+        let layout = SpeakerLayout::preset("5.1").expect("preset");
+        let control = SpatialRenderer::new(crate::test_support::spec(layout))
+            .expect("renderer")
+            .renderer_control();
+        control.register_backend(Box::new(Plugin));
+        let env = OptionEnv::of(&control);
+        for key in [
+            "render_backend",
+            "hybrid_external_backend",
+            "hybrid_internal_backend",
+        ] {
+            let row = |rows: &'static [OptionSpec]| {
+                rows.iter().find(|spec| spec.key == key).expect("a row")
+            };
+            let mut live = LiveParams::default();
+            let plugin = RawOptionValue::Str("plugin_backend");
+            let echoed = (row(nested::ROWS).set)(&mut live, &plugin, &env);
+            assert_eq!(echoed.as_deref(), Some("plugin_backend"), "{key}");
+            assert_behaves_as(row(nested::ROWS), row(replaced::ROWS), &env);
+        }
+    }
+
+    /// The ear gains are written and seeded next to the ears' mutes, which
+    /// they leave alone.
+    #[test]
+    fn the_ear_gains_leave_the_mutes_alone() {
+        let env = OptionEnv::detached();
+        let row = &nested::binaural_ear_gains;
+        let mut live = LiveParams::default();
+        live.binaural.ears[1].muted = true;
+        let ears = |live: &LiveParams| live.binaural.ears.map(|ear| (ear.gain, ear.muted));
+        (row.set)(&mut live, &RawOptionValue::Numbers(&[0.5, 2.0]), &env).expect("accepted");
+        assert_eq!(ears(&live), [(0.5, false), (2.0, true)]);
+        let mut render = RenderConfig::default();
+        // One out of range keeps its ear's gain; the other is taken.
+        binaural_cfg_mut(&mut render).ear_gains = Some([4.5, 3.0]);
+        (row.config_seed)(&mut live, &render, &env);
+        assert_eq!(ears(&live), [(0.5, false), (3.0, true)]);
     }
 
     const GRID_KEYS: &[&str] = &[
