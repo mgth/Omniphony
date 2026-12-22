@@ -27,18 +27,21 @@
 use super::{
     BRIR, BRIR_MAX_LENGTH_KIND, BRIR_ROOM_LEVEL_KIND, BRIR_TAIL_FLOOR_KIND, DISTANCE_DIFFUSE,
     DISTANCE_DIFFUSE_CURVE_KIND, DISTANCE_DIFFUSE_THRESHOLD_KIND, DISTANCE_METRICS, DISTANCE_MODEL,
-    DISTANCE_MODELS, HEAD_RADIUS_KIND, HRIR_SOURCE, LegacyAddr, MIRROR_AXES, OptionDefault,
-    OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND, REVERB_SIZE_KIND, ROOM,
-    ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND,
+    DISTANCE_MODELS, EVALUATION, EVALUATION_MODES, GRID_CELLS_KIND, GRID_CELLS_OR_NONE_KIND,
+    HEAD_RADIUS_KIND, HRIR_SOURCE, LegacyAddr, MIRROR_AXES, NEGATIVE_Z, OBJECT_SIZE_INTERVALS_KIND,
+    OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND, REVERB_SIZE_KIND,
+    ROOM, ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND,
     RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND, binaural_cfg, binaural_cfg_mut,
-    bool_canonical, clamp_to, configured_room, non_negative, positive, raw_bool, raw_float,
-    raw_float_if, raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
+    bool_canonical, clamp_to, configured_room, grid_is_forced, non_negative, positive, raw_bool,
+    raw_float, raw_float_if, raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
+    seeded_grid,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
+use crate::evaluation_grid::{EVALUATION_GRID_SOURCES, EvaluationGrid, EvaluationGridSource};
 use crate::live_params::{
-    CrossoverType, HrirUpdateLattice, LiveParams, OutputChannelMapping, PhantomExtractMode,
-    RampMode, SurroundPlacement,
+    CrossoverType, HrirUpdateLattice, LiveEvaluationMode, LiveParams, OutputChannelMapping,
+    PhantomExtractMode, RampMode, SurroundPlacement,
 };
 use crate::spatial_vbap::{DistanceMetric, DistanceModel, MirrorAxes};
 use omniphony_osc_contract as osc_contract;
@@ -187,6 +190,7 @@ impl DeclaredValue for usize {
     fn to_json(&self) -> serde_json::Value {
         (*self).into()
     }
+    /// Through `i64`: a value from 2^63 up wraps to the kind's minimum.
     fn bounded(self, kind: OptionKind) -> Self {
         match kind {
             OptionKind::Int { min, max } => (self as i64).clamp(min, max) as usize,
@@ -310,11 +314,46 @@ text_enum!(
     DistanceModel: parsed,
     DistanceMetric: parsed,
     MirrorAxes: parsed,
+    EvaluationGridSource: EvaluationGridSource::parse,
+    LiveEvaluationMode: LiveEvaluationMode::from_str,
 );
 
 /// A string read by the type's own `FromStr`, aliases included.
 fn parsed<T: std::str::FromStr>(value: &str) -> Option<T> {
     value.parse().ok()
+}
+
+/// A value of the evaluation grid (`save: grid`): a field of the live
+/// evaluation layer that [`EvaluationGrid`] holds under the same path.
+trait GridValue: DeclaredValue + Copy {
+    /// Raised to the least its kind takes (a grid has a cell at least). Not
+    /// bounded above: `seed_option` does it, and says so.
+    fn floored(self, _kind: OptionKind) -> Self {
+        self
+    }
+    /// The value a save writes while the grid is forced; `None` keeps the key
+    /// out of the file.
+    fn forced(self, kind: OptionKind) -> Option<Self> {
+        Some(self.floored(kind))
+    }
+}
+
+impl GridValue for bool {}
+
+impl GridValue for usize {
+    fn floored(self, kind: OptionKind) -> Self {
+        match kind {
+            OptionKind::Int { min, .. } => self.max(usize::try_from(min).unwrap_or(0)),
+            _ => self,
+        }
+    }
+}
+
+impl GridValue for LiveEvaluationMode {
+    /// A forced grid has a concrete mode: `auto` is not written.
+    fn forced(self, _kind: OptionKind) -> Option<Self> {
+        (self != Self::Auto).then_some(self)
+    }
 }
 
 /// Reads an enum-typed config value through [`DeclaredEnum::from_str`]; a
@@ -381,6 +420,25 @@ macro_rules! declared_default {
     };
     (FloatArray($ty:ty), $value:expr) => {
         OptionDefault::FloatArray(&$value)
+    };
+}
+
+/// A nested row's published default: `Build` for a row that declares none.
+macro_rules! nested_default {
+    ($cat:ident $(($ety:ty))? ;) => {
+        OptionDefault::Build
+    };
+    ($cat:ident $(($ety:ty))? ; $value:expr) => {
+        declared_default!($cat $(($ety))?, $value)
+    };
+}
+
+/// A nested row's constant in `nested_defaults`; none for a row that declares
+/// no default.
+macro_rules! nested_default_const {
+    ($name:ident: $cat:ident $(($ety:ty))? ;) => {};
+    ($name:ident: $cat:ident $(($ety:ty))? ; $value:expr) => {
+        pub const $name: <declared_ty!($cat $(($ety))?) as DeclaredValue>::Default = $value;
     };
 }
 
@@ -451,13 +509,33 @@ macro_rules! nested_saved {
     };
 }
 
-/// Nothing for a row whose value is saved and read on its own; a
-/// compile error for a `joint` row, which must give its own seed.
-macro_rules! nested_generated_seed {
-    (joint) => {
+/// Seed a nested row's live value: from its saved value alone (`$saved`,
+/// bounded by `$bounded`), or for a `grid` row from the grid the config says
+/// ([`seeded_grid`]), and only when it says none from the row's own saved
+/// value: otherwise the build's stays. A compile error for a `joint` row,
+/// which must give its own seed.
+macro_rules! nested_seed {
+    (joint ; $($rest:tt)*) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
     };
-    ($save:ident) => {};
+    (grid ; $live:ident . evaluation . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
+        let grid: Option<EvaluationGrid> = seeded_grid($live, $render, $env);
+        let value = match grid {
+            Some(grid) => Some(grid.$($field).+),
+            None => $saved.map(|value| GridValue::floored(value, $kind)),
+        };
+        if let Some(value) = value {
+            $live.evaluation.$($field).+ = value;
+        }
+    };
+    (grid ; $($rest:tt)*) => {
+        compile_error!("a `save: grid` row's value is a field of `evaluation`")
+    };
+    ($save:ident ; $live:ident . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
+        if let Some(value) = $saved.and_then($bounded) {
+            $live.$($field).+ = value;
+        }
+    };
 }
 
 /// Write a nested row's value into the config. `always`: the live value as
@@ -469,23 +547,35 @@ macro_rules! nested_generated_seed {
 /// its own `store:` and `seed:`, because it is saved or seeded with other
 /// rows as a whole (the room); nothing is generated from its `config:`,
 /// which only names the key that holds it in the ratio form of the file.
+/// `grid`: a value of the evaluation grid (a field of the config only),
+/// written while the grid is forced and absent while it follows the bridge
+/// ([`grid_is_forced`]); a renderer that never settled its grid against a
+/// bridge (the standby runtime) keeps the key as the file has it.
 macro_rules! nested_store {
-    (joint, $render:ident, $value:expr, $default:expr ; $($config:tt)+) => {
+    (joint, $render:ident, $value:expr, $default:expr, $context:tt ; $($config:tt)+) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
     };
-    (always, $render:ident, $value:expr, $default:expr ; $field:ident) => {
+    (grid, $render:ident, $value:expr, $default:expr, ($live:ident, $env:ident, $kind:expr) ; $field:ident) => {
+        if $env.grid_settled() {
+            $render.$field = grid_is_forced($live)
+                .then(|| GridValue::forced(*$value, $kind))
+                .flatten()
+                .map(|value| SavedAs::to_saved(&value));
+        }
+    };
+    (always, $render:ident, $value:expr, $default:expr, $context:tt ; $field:ident) => {
         $render.$field = Some(SavedAs::to_saved($value))
     };
-    (always, $render:ident, $value:expr, $default:expr ; $section:ident / $section_mut:ident . $field:ident) => {
+    (always, $render:ident, $value:expr, $default:expr, $context:tt ; $section:ident / $section_mut:ident . $field:ident) => {
         $section_mut($render).$field = Some(SavedAs::to_saved($value))
     };
-    (unless_default, $render:ident, $value:expr, $default:expr ; $field:ident) => {
+    (unless_default, $render:ident, $value:expr, $default:expr, $context:tt ; $field:ident) => {
         $render.$field = (!$value.is_default($default)).then(|| SavedAs::to_saved(&$value.stored()))
     };
-    (unless_default_unrounded, $render:ident, $value:expr, $default:expr ; $field:ident) => {
+    (unless_default_unrounded, $render:ident, $value:expr, $default:expr, $context:tt ; $field:ident) => {
         $render.$field = (!$value.is_default($default)).then(|| SavedAs::to_saved($value))
     };
-    (unless_default, $render:ident, $value:expr, $default:expr ; $section:ident / $section_mut:ident . $field:ident) => {
+    (unless_default, $render:ident, $value:expr, $default:expr, $context:tt ; $section:ident / $section_mut:ident . $field:ident) => {
         if !$value.is_default($default) {
             $section_mut($render).$field = Some(SavedAs::to_saved(&$value.stored()));
         } else if $section($render).is_some_and(|section| section.$field.is_some()) {
@@ -501,12 +591,14 @@ macro_rules! declared_options {
     // * `live:` the field's path in `LiveParams`;
     // * `config:` where it is saved, `(field)` of `RenderConfig` or
     //   `(section / section_mut . field)` (see `nested_saved!`);
-    // * `save:` `always`, `unless_default`, `unless_default_unrounded` or
-    //   `joint` (see `nested_store!`);
+    // * `save:` `always`, `unless_default`, `unless_default_unrounded`,
+    //   `joint` or `grid` (see `nested_store!` and `nested_seed!`);
     // * `accept:` (a `Float` row, optional) a predicate a value must pass,
     //   from a client or the config, before it is bounded by the kind.
     //
-    // A saved enum may be a `String` field (see `SavedAs`).
+    // A saved enum may be a `String` field (see `SavedAs`). A row without
+    // `= $default` has no fixed default: the value is the one the renderer was
+    // built with (`OptionDefault::Build`).
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
     // default and the section are the structure's, so `$default` must be
@@ -523,7 +615,7 @@ macro_rules! declared_options {
     // written by hand.
     (@nested $(
         $(#[doc = $doc:literal])*
-        $name:ident: $cat:ident $(($ety:ty))? = $default:expr => {
+        $name:ident: $cat:ident $(($ety:ty))? $(= $default:expr)? => {
             live: $($live:ident).+,
             config: ($($config:tt)+),
             save: $save:ident,
@@ -546,7 +638,7 @@ macro_rules! declared_options {
         pub mod nested_defaults {
             use super::*;
             $(
-                pub const $name: <declared_ty!($cat $(($ety))?) as DeclaredValue>::Default = $default;
+                nested_default_const!($name: $cat $(($ety))? ; $($default)?);
             )*
         }
 
@@ -560,7 +652,7 @@ macro_rules! declared_options {
                 pub(in crate::options) const $name: OptionSpec = OptionSpec {
                     key: stringify!($name),
                     kind: $kind,
-                    default: declared_default!($cat $(($ety))?, nested_defaults::$name),
+                    default: nested_default!($cat $(($ety))? ; $($default)?),
                     flags: $flags,
                     group: $group,
                     i18n_key: $i18n,
@@ -579,21 +671,19 @@ macro_rules! declared_options {
                     get_json: |live: &LiveParams| live.$($live).+.to_json(),
                     config_store: given_or!($($store)? ; |render: &mut RenderConfig, live: &LiveParams, _env: &OptionEnv| {
                         let value = &live.$($live).+;
-                        nested_store!($save, render, value, nested_defaults::$name ; $($config)+);
+                        nested_store!($save, render, value, nested_defaults::$name, (live, _env, $kind) ; $($config)+);
                     }),
                     config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-                        nested_generated_seed!($save);
-                        if let Some(value) = nested_saved!(render ; $($config)+)
-                            .and_then(<declared_ty!($cat $(($ety))?) as SavedAs<_>>::from_saved)
-                            .and_then(|value| {
-                            <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
+                        nested_seed!(
+                            $save ; live.$($live).+ ; $kind, render, _env ;
+                            nested_saved!(render ; $($config)+)
+                                .and_then(<declared_ty!($cat $(($ety))?) as SavedAs<_>>::from_saved) ;
+                            |value| <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
                                 value,
                                 $kind,
                                 nested_accept!($cat $(($ety))? ; $($accept)?),
                             )
-                        }) {
-                            live.$($live).+ = value;
-                        }
+                        );
                     }),
                 };
             )*
@@ -1057,6 +1147,9 @@ declared_options! {
 // room row is seeded from the room as the renderer build reads it.
 // The distance rows and the HRIR lattice are absent at their default; their
 // enums are strings in the file.
+// The evaluation grid (`save: grid`: the mode, the cartesian sizes and the
+// negative z) is the user's only while it is forced, so it is saved then
+// alone, and seeded as the grid the config says.
 declared_options! { @nested
     /// A switch.
     reverb_enabled: Bool = false => {
@@ -1486,6 +1579,161 @@ declared_options! { @nested
         help: Some("help.hrirUpdateLattice"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HRIR_UPDATE_LATTICE),
     }
+    /// Where the evaluation grid comes from.
+    evaluation_grid: Enum(EvaluationGridSource) = EvaluationGridSource::Bridge => {
+        live: evaluation.source,
+        config: (evaluation_grid),
+        save: joint,
+        kind: OptionKind::Enum(EVALUATION_GRID_SOURCES),
+        flags: OptionFlags::NONE,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.grid.followBridge",
+        help: Some("help.eval.gridSource"),
+        alias: LegacyAddr::None,
+        // Following the bridge takes its hint; forcing the grid starts from
+        // the table in force (the installed one, not one being built), so
+        // nothing moves until it is edited.
+        set: |live, raw, env| {
+            let source = EvaluationGridSource::parse(raw_str(raw)?)?;
+            if source != live.evaluation.source {
+                live.evaluation.source = source;
+                let grid = match source {
+                    EvaluationGridSource::Bridge => live.evaluation.bridge_hint,
+                    EvaluationGridSource::Custom => {
+                        Some(env.installed_grid().unwrap_or_else(|| {
+                            EvaluationGrid::of_live(live, env.preferred_evaluation_mode())
+                        }))
+                    }
+                };
+                if let Some(grid) = grid {
+                    grid.apply(live);
+                }
+            }
+            Some(source.canonical())
+        },
+        // Always written: a config this build saved is never migrated again.
+        // As the grid's values, not by a renderer that never settled its grid.
+        store: |render, live, env| {
+            if env.grid_settled() {
+                render.evaluation_grid = Some(live.evaluation.source.to_saved());
+            }
+        },
+        seed: |live, render, _env| {
+            live.evaluation.source =
+                crate::evaluation_grid::resolve_config(render, live.evaluation.bridge_hint).source;
+        },
+    }
+    /// The table the gains are read from. A forced grid has a concrete mode:
+    /// `auto` would make it depend on the bridge again.
+    render_evaluation_mode: Enum(LiveEvaluationMode) = LiveEvaluationMode::Auto => {
+        live: evaluation.mode,
+        config: (render_evaluation_mode),
+        save: grid,
+        kind: OptionKind::Enum(EVALUATION_MODES),
+        flags: OptionFlags::BRIDGE_GRID,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.title",
+        help: None,
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_EVALUATION_MODE),
+        set: |live, raw, _env| {
+            let mode = LiveEvaluationMode::from_str(raw_str(raw)?)?;
+            if mode == LiveEvaluationMode::Auto && grid_is_forced(live) {
+                return None;
+            }
+            live.set_evaluation_mode(mode);
+            Some(mode.canonical())
+        },
+    }
+    /// The object-size intervals precomputed: 0 is a single table.
+    evaluation_object_size_intervals: Int = 0 => {
+        live: evaluation.object_size_intervals,
+        config: (evaluation_object_size_intervals),
+        save: unless_default,
+        kind: OBJECT_SIZE_INTERVALS_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.objectSizeIntervals",
+        help: Some("help.eval.objectSizeIntervals"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS),
+        // Seeded as configured: `seed_option` bounds it, and says so.
+        seed: |live, render, _env| {
+            if let Some(intervals) = render.evaluation_object_size_intervals {
+                live.evaluation.object_size_intervals = intervals;
+            }
+        },
+    }
+    /// The cells of the cartesian grid across the room.
+    evaluation_cartesian_x_size: Int => {
+        live: evaluation.cartesian.x_size,
+        config: (evaluation_cartesian_x_size),
+        save: grid,
+        kind: GRID_CELLS_KIND,
+        flags: OptionFlags::BRIDGE_GRID,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.cartesian.xSize",
+        help: Some("help.eval.cartesianGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+            tail: "x_size",
+        },
+    }
+    /// Its cells along the room.
+    evaluation_cartesian_y_size: Int => {
+        live: evaluation.cartesian.y_size,
+        config: (evaluation_cartesian_y_size),
+        save: grid,
+        kind: GRID_CELLS_KIND,
+        flags: OptionFlags::BRIDGE_GRID,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.cartesian.ySize",
+        help: Some("help.eval.cartesianGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+            tail: "y_size",
+        },
+    }
+    /// Its cells above the floor.
+    evaluation_cartesian_z_size: Int => {
+        live: evaluation.cartesian.z_size,
+        config: (evaluation_cartesian_z_size),
+        save: grid,
+        kind: GRID_CELLS_KIND,
+        flags: OptionFlags::BRIDGE_GRID,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.cartesian.zSize",
+        help: Some("help.eval.cartesianGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+            tail: "z_size",
+        },
+    }
+    /// Its cells below the floor: none is a grid that stops at it.
+    evaluation_cartesian_z_neg_size: Int => {
+        live: evaluation.cartesian.z_neg_size,
+        config: (evaluation_cartesian_z_neg_size),
+        save: grid,
+        kind: GRID_CELLS_OR_NONE_KIND,
+        flags: OptionFlags::BRIDGE_GRID,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.cartesian.zNegSize",
+        help: Some("help.eval.cartesianGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+            tail: "z_neg_size",
+        },
+    }
+    /// Positions below the floor keep their negative z.
+    vbap_allow_negative_z: Bool => {
+        live: evaluation.allow_negative_z,
+        config: (vbap_allow_negative_z),
+        save: grid,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::BRIDGE_GRID,
+        group: Some(&NEGATIVE_Z),
+        i18n: "evaluation.allowNegativeZ",
+        help: Some("help.eval.allowNegativeZ"),
+        alias: LegacyAddr::None,
+    }
 }
 
 #[cfg(test)]
@@ -1577,14 +1825,13 @@ mod nested_tests {
     //! * the registry's folded rows behave as the hand-written rows they
     //!   replaced, kept here as they were (`replaced`);
     //! * proof rows, declared here under test, behave as the rows of the same
-    //!   key still written by hand, so that each config shape (a field, a
-    //!   section, saved always or unless at the default) and predicate is
-    //!   covered before a row of that shape is folded.
+    //!   key still written by hand, so that a shape is covered before a row
+    //!   of that shape is folded.
 
     use super::*;
     use crate::options::{
-        EVALUATION, HEAD_TRACKING, LIVE_OPTIONS, OBJECT_SIZE_INTERVALS_KIND, any_value,
-        config_parse, head_tracking_cfg, head_tracking_cfg_mut, raw_parse, schema_entry,
+        HEAD_TRACKING, LIVE_OPTIONS, any_value, config_parse, head_tracking_cfg,
+        head_tracking_cfg_mut, raw_parse, schema_entry,
     };
 
     mod proof {
@@ -1602,20 +1849,6 @@ mod nested_tests {
                 i18n: "binaural.invertRotation",
                 help: Some("help.binaural.invertRotation"),
                 alias: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
-            }
-            /// An integer in a field of the config, absent at its default.
-            evaluation_object_size_intervals: Int = 0 => {
-                live: evaluation.object_size_intervals,
-                config: (evaluation_object_size_intervals),
-                save: unless_default,
-                kind: OBJECT_SIZE_INTERVALS_KIND,
-                flags: OptionFlags::NONE,
-                group: Some(&EVALUATION),
-                i18n: "evaluation.objectSizeIntervals",
-                help: Some("help.eval.objectSizeIntervals"),
-                alias: LegacyAddr::Exact(
-                    osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
-                ),
             }
         }
 
@@ -2428,6 +2661,313 @@ mod nested_tests {
                     }
                 },
             },
+            OptionSpec {
+                key: "evaluation_grid",
+                kind: OptionKind::Enum(crate::evaluation_grid::EVALUATION_GRID_SOURCES),
+                default: OptionDefault::Str("bridge"),
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.grid.followBridge",
+                help_i18n_key: Some("help.eval.gridSource"),
+                legacy_control_addr: LegacyAddr::None,
+                // Following the bridge takes its hint; forcing the grid starts from
+                // the table in force (the installed one, not one being built), so
+                // nothing moves until it is edited.
+                set: |live, raw, env| {
+                    use crate::evaluation_grid::{EvaluationGrid, EvaluationGridSource};
+                    let source = EvaluationGridSource::parse(raw_str(raw)?)?;
+                    if source != live.evaluation.source {
+                        live.evaluation.source = source;
+                        let grid = match source {
+                            EvaluationGridSource::Bridge => live.evaluation.bridge_hint,
+                            EvaluationGridSource::Custom => {
+                                Some(env.installed_grid().unwrap_or_else(|| {
+                                    EvaluationGrid::of_live(live, env.preferred_evaluation_mode())
+                                }))
+                            }
+                        };
+                        if let Some(grid) = grid {
+                            grid.apply(live);
+                        }
+                    }
+                    Some(source.as_str().to_string())
+                },
+                get_json: |live| live.evaluation.source.as_str().into(),
+                // Always written: a config this build saved is never migrated again.
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.evaluation_grid = Some(live.evaluation.source.as_str().to_string());
+                },
+                config_seed: |live, render, _env| {
+                    live.evaluation.source =
+                        crate::evaluation_grid::resolve_config(render, live.evaluation.bridge_hint)
+                            .source;
+                },
+            },
+            OptionSpec {
+                key: "render_evaluation_mode",
+                kind: OptionKind::Enum(EVALUATION_MODES),
+                default: OptionDefault::Str("auto"),
+                flags: OptionFlags::BRIDGE_GRID,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.title",
+                help_i18n_key: None,
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_RENDER_EVALUATION_MODE,
+                ),
+                set: |live, raw, _env| {
+                    let mode = crate::live_params::LiveEvaluationMode::from_str(raw_str(raw)?)?;
+                    // A forced grid has a concrete mode: `auto` would make it
+                    // depend on the bridge again.
+                    if mode == crate::live_params::LiveEvaluationMode::Auto && grid_is_forced(live)
+                    {
+                        return None;
+                    }
+                    live.set_evaluation_mode(mode);
+                    Some(mode.as_str().to_string())
+                },
+                get_json: |live| live.requested_evaluation_mode().as_str().into(),
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.render_evaluation_mode = match live.requested_evaluation_mode() {
+                        _ if !grid_is_forced(live) => None,
+                        crate::live_params::LiveEvaluationMode::Auto => None,
+                        other => Some(other.as_str().to_string()),
+                    };
+                },
+                config_seed: |live, render, env| {
+                    if let Some(grid) = seeded_grid(live, render, env) {
+                        live.set_evaluation_mode(grid.mode);
+                    } else if let Some(mode) = render
+                        .render_evaluation_mode
+                        .as_deref()
+                        .and_then(crate::live_params::LiveEvaluationMode::from_str)
+                    {
+                        live.set_evaluation_mode(mode);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "evaluation_object_size_intervals",
+                kind: OBJECT_SIZE_INTERVALS_KIND,
+                default: OptionDefault::Int(0),
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.objectSizeIntervals",
+                help_i18n_key: Some("help.eval.objectSizeIntervals"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
+                ),
+                set: |live, raw, _env| {
+                    let intervals = raw_int(raw, OBJECT_SIZE_INTERVALS_KIND)?;
+                    live.evaluation.object_size_intervals = intervals as usize;
+                    Some(intervals.to_string())
+                },
+                get_json: |live| live.evaluation.object_size_intervals.into(),
+                // 0 is the default and stays out of the file.
+                config_store: |render, live, _env| {
+                    render.evaluation_object_size_intervals =
+                        (live.evaluation.object_size_intervals > 0)
+                            .then_some(live.evaluation.object_size_intervals);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(intervals) = render.evaluation_object_size_intervals {
+                        live.evaluation.object_size_intervals = intervals;
+                    }
+                },
+            },
+            OptionSpec {
+                key: "evaluation_cartesian_x_size",
+                kind: GRID_CELLS_KIND,
+                default: OptionDefault::Build,
+                flags: OptionFlags::BRIDGE_GRID,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.cartesian.xSize",
+                help_i18n_key: Some("help.eval.cartesianGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+                    tail: "x_size",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_KIND)?;
+                    live.evaluation.cartesian.x_size = cells as usize;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.cartesian.x_size.into(),
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.evaluation_cartesian_x_size =
+                        grid_is_forced(live).then_some(live.evaluation.cartesian.x_size.max(1));
+                },
+                // The grid the config says (see `seeded_grid`), else only a pinned
+                // size: otherwise the build's stays.
+                config_seed: |live, render, env| {
+                    if let Some(grid) = seeded_grid(live, render, env) {
+                        live.evaluation.cartesian.x_size = grid.cartesian.x_size;
+                    } else if let Some(cells) = render.evaluation_cartesian_x_size {
+                        live.evaluation.cartesian.x_size = cells.max(1);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "evaluation_cartesian_y_size",
+                kind: GRID_CELLS_KIND,
+                default: OptionDefault::Build,
+                flags: OptionFlags::BRIDGE_GRID,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.cartesian.ySize",
+                help_i18n_key: Some("help.eval.cartesianGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+                    tail: "y_size",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_KIND)?;
+                    live.evaluation.cartesian.y_size = cells as usize;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.cartesian.y_size.into(),
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.evaluation_cartesian_y_size =
+                        grid_is_forced(live).then_some(live.evaluation.cartesian.y_size.max(1));
+                },
+                // The grid the config says (see `seeded_grid`), else only a pinned
+                // size: otherwise the build's stays.
+                config_seed: |live, render, env| {
+                    if let Some(grid) = seeded_grid(live, render, env) {
+                        live.evaluation.cartesian.y_size = grid.cartesian.y_size;
+                    } else if let Some(cells) = render.evaluation_cartesian_y_size {
+                        live.evaluation.cartesian.y_size = cells.max(1);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "evaluation_cartesian_z_size",
+                kind: GRID_CELLS_KIND,
+                default: OptionDefault::Build,
+                flags: OptionFlags::BRIDGE_GRID,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.cartesian.zSize",
+                help_i18n_key: Some("help.eval.cartesianGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+                    tail: "z_size",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_KIND)?;
+                    live.evaluation.cartesian.z_size = cells as usize;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.cartesian.z_size.into(),
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.evaluation_cartesian_z_size =
+                        grid_is_forced(live).then_some(live.evaluation.cartesian.z_size.max(1));
+                },
+                // The grid the config says (see `seeded_grid`), else only a pinned
+                // size: otherwise the build's stays.
+                config_seed: |live, render, env| {
+                    if let Some(grid) = seeded_grid(live, render, env) {
+                        live.evaluation.cartesian.z_size = grid.cartesian.z_size;
+                    } else if let Some(cells) = render.evaluation_cartesian_z_size {
+                        live.evaluation.cartesian.z_size = cells.max(1);
+                    }
+                },
+            },
+            OptionSpec {
+                key: "evaluation_cartesian_z_neg_size",
+                kind: GRID_CELLS_OR_NONE_KIND,
+                default: OptionDefault::Build,
+                flags: OptionFlags::BRIDGE_GRID,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.cartesian.zNegSize",
+                help_i18n_key: Some("help.eval.cartesianGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
+                    tail: "z_neg_size",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_OR_NONE_KIND)?;
+                    live.evaluation.cartesian.z_neg_size = cells as usize;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.cartesian.z_neg_size.into(),
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.evaluation_cartesian_z_neg_size =
+                        grid_is_forced(live).then_some(live.evaluation.cartesian.z_neg_size);
+                },
+                // The grid the config says (see `seeded_grid`), else only a pinned
+                // size: otherwise the build's stays.
+                config_seed: |live, render, env| {
+                    if let Some(grid) = seeded_grid(live, render, env) {
+                        live.evaluation.cartesian.z_neg_size = grid.cartesian.z_neg_size;
+                    } else if let Some(cells) = render.evaluation_cartesian_z_neg_size {
+                        live.evaluation.cartesian.z_neg_size = cells;
+                    }
+                },
+            },
+            // Rendering below the floor: the panner keeps a position's negative z or
+            // clamps it onto the floor, and the polar grid spans 180° or 90° of
+            // elevation. Part of the grid a bridge hints; seeded before the polar
+            // rows, which lay their grid out with it.
+            OptionSpec {
+                key: "vbap_allow_negative_z",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Build,
+                flags: OptionFlags::BRIDGE_GRID,
+                group: Some(&NEGATIVE_Z),
+                i18n_key: "evaluation.allowNegativeZ",
+                help_i18n_key: Some("help.eval.allowNegativeZ"),
+                legacy_control_addr: LegacyAddr::None,
+                set: |live, raw, _env| {
+                    let on = raw_bool(raw)?;
+                    live.evaluation.allow_negative_z = on;
+                    Some(bool_canonical(on))
+                },
+                get_json: |live| live.evaluation.allow_negative_z.into(),
+                config_store: |render, live, env| {
+                    // A renderer that never settled its grid against a bridge (the
+                    // standby runtime) keeps the grid keys as the file has them.
+                    if !env.grid_settled() {
+                        return;
+                    }
+                    render.vbap_allow_negative_z =
+                        grid_is_forced(live).then_some(live.evaluation.allow_negative_z);
+                },
+                config_seed: |live, render, env| {
+                    if let Some(grid) = seeded_grid(live, render, env) {
+                        live.evaluation.allow_negative_z = grid.allow_negative_z;
+                    } else if let Some(on) = render.vbap_allow_negative_z {
+                        live.evaluation.allow_negative_z = on;
+                    }
+                },
+            },
         ];
     }
 
@@ -2515,6 +3055,12 @@ mod nested_tests {
         "fine",
         " Medium ",
         "coarse",
+        "custom",
+        " Bridge ",
+        "auto",
+        "direct",
+        "Polar",
+        "precomputed_cartesian",
         "",
         "bogus",
     ];
@@ -2528,6 +3074,8 @@ mod nested_tests {
         Some(RawOptionValue::Str("chebyshev")),
         Some(RawOptionValue::Str("z")),
         Some(RawOptionValue::Str("coarse")),
+        Some(RawOptionValue::Str("custom")),
+        Some(RawOptionValue::Str("realtime")),
     ];
 
     /// Write `value` into a compared row's saved field as a hand-edited file
@@ -2572,6 +3120,19 @@ mod nested_tests {
             "distance_diffuse" => render.distance_diffuse = Some(value > 0.0),
             "distance_diffuse_threshold" => render.distance_diffuse_threshold = Some(value as f32),
             "distance_diffuse_curve" => render.distance_diffuse_curve = Some(value as f32),
+            "evaluation_cartesian_x_size" => {
+                render.evaluation_cartesian_x_size = Some(value as usize)
+            }
+            "evaluation_cartesian_y_size" => {
+                render.evaluation_cartesian_y_size = Some(value as usize)
+            }
+            "evaluation_cartesian_z_size" => {
+                render.evaluation_cartesian_z_size = Some(value as usize)
+            }
+            "evaluation_cartesian_z_neg_size" => {
+                render.evaluation_cartesian_z_neg_size = Some(value as usize)
+            }
+            "vbap_allow_negative_z" => render.vbap_allow_negative_z = Some(value > 0.0),
             other => panic!("no poke for `{other}`"),
         }
     }
@@ -2585,6 +3146,8 @@ mod nested_tests {
             "distance_diffuse_metric" => &mut render.distance_diffuse_metric,
             "distance_diffuse_mirror_axes" => &mut render.distance_diffuse_mirror_axes,
             "hrir_update_lattice" => &mut binaural_cfg_mut(render).hrir_update_lattice,
+            "evaluation_grid" => &mut render.evaluation_grid,
+            "render_evaluation_mode" => &mut render.render_evaluation_mode,
             _ => return false,
         };
         *field = Some(text.to_owned());
@@ -2651,7 +3214,7 @@ mod nested_tests {
 
     #[test]
     fn a_nested_row_behaves_as_the_hand_written_row_of_its_key() {
-        assert_eq!(proof::nested::ROWS.len(), 2);
+        assert_eq!(proof::nested::ROWS.len(), 1);
         for generated in proof::nested::ROWS {
             assert_behaves_as(generated, hand_written(generated.key));
         }
@@ -2665,6 +3228,7 @@ mod nested_tests {
         ("hrir_update_lattice", 4, "vbap_distance_model"),
         ("room_ratio_center_blend", 7, "evaluation_grid"),
         ("binaural_lfe_gain_db", 1, "room_ratio"),
+        ("distance_diffuse_mirror_axes", 8, "vbap_azimuth_resolution"),
     ];
 
     /// The folded rows: each behaves as the row it replaced, and the
@@ -2726,11 +3290,14 @@ mod nested_tests {
                 let default = generated.default.to_json().as_f64().expect("a float");
                 (generated.set)(&mut unconfigured, &RawOptionValue::Number(default), &env);
             }
-            assert_eq!(
-                generated.default.to_json(),
-                (generated.get_json)(&unconfigured),
-                "{key}: default"
-            );
+            // A row with no fixed default publishes none (compared above).
+            if generated.default != OptionDefault::Build {
+                assert_eq!(
+                    generated.default.to_json(),
+                    (generated.get_json)(&unconfigured),
+                    "{key}: default"
+                );
+            }
             for raw in raws() {
                 // A client write, from the default and from another value.
                 for start in STARTS {
@@ -2791,30 +3358,160 @@ mod nested_tests {
                         (generated.get_json)(&by_generated),
                         (hand.get_json)(&by_hand),
                     );
-                    // The one difference: an integer saved beyond its kind
-                    // goes through the flat declared rows' `usize` bounding,
-                    // where the hand-written row takes it as it is. That
-                    // bounding casts through `i64`, so a value from 2^63 up
-                    // wraps to the kind's minimum: a defect of the flat
-                    // rows, kept here and reported, not fixed in passing.
-                    if key == "evaluation_object_size_intervals"
-                        && let Saved::Number(value) = value
-                        && value > i32::MAX as f64
-                    {
-                        let by_the_form = if value >= 2f64.powi(63) {
-                            0
-                        } else {
-                            i32::MAX as usize
-                        };
-                        assert_eq!(
-                            seeded,
-                            serde_json::json!(by_the_form),
-                            "{key}: seed {value}"
-                        );
-                        assert_eq!(expected, serde_json::json!(value as usize));
-                        continue;
-                    }
                     assert_eq!(seeded, expected, "{key}: seed {value:?}");
+                }
+            }
+        }
+    }
+
+    const GRID_KEYS: &[&str] = &[
+        "evaluation_grid",
+        "render_evaluation_mode",
+        "evaluation_object_size_intervals",
+        "evaluation_cartesian_x_size",
+        "evaluation_cartesian_y_size",
+        "evaluation_cartesian_z_size",
+        "evaluation_cartesian_z_neg_size",
+        "vbap_allow_negative_z",
+    ];
+
+    /// The grid rows depend on more than their own value: on where the grid
+    /// comes from, on the bridge's hint, on whether the renderer settled its
+    /// grid and on the table installed. In each of these states a folded row
+    /// sets, saves and seeds the whole evaluation layer as the row it replaced.
+    #[test]
+    fn a_folded_grid_row_behaves_as_the_row_it_replaced_in_every_grid_state() {
+        use crate::live_params::CartesianEvaluationParams;
+        use crate::spatial_renderer::SpatialRenderer;
+        use crate::speaker_layout::SpeakerLayout;
+
+        let control = || {
+            let layout = SpeakerLayout::preset("5.1").expect("preset");
+            SpatialRenderer::new(crate::test_support::spec(layout))
+                .expect("renderer")
+                .renderer_control()
+        };
+        let settled = control();
+        let unsettled = control();
+        unsettled.keep_grid_as_loaded();
+        let envs = [
+            OptionEnv::detached(),
+            OptionEnv::of(&settled),
+            OptionEnv::of(&unsettled),
+        ];
+        assert_eq!(envs.map(|env| env.grid_settled()), [true, true, false]);
+        assert!(envs[1].installed_grid().is_some());
+
+        let hint = EvaluationGrid {
+            mode: LiveEvaluationMode::PrecomputedPolar,
+            cartesian: CartesianEvaluationParams {
+                x_size: 11,
+                y_size: 12,
+                z_size: 13,
+                z_neg_size: 14,
+            },
+            allow_negative_z: true,
+        };
+        let mut lives = Vec::new();
+        for source in [EvaluationGridSource::Bridge, EvaluationGridSource::Custom] {
+            for bridge_hint in [None, Some(hint)] {
+                for mode in [
+                    LiveEvaluationMode::Auto,
+                    LiveEvaluationMode::Realtime,
+                    LiveEvaluationMode::PrecomputedCartesian,
+                ] {
+                    // A size of zero is what the floors are for.
+                    for cells in [0, 7] {
+                        let mut live = LiveParams::default();
+                        live.evaluation.source = source;
+                        live.evaluation.bridge_hint = bridge_hint;
+                        live.evaluation.mode = mode;
+                        live.evaluation.object_size_intervals = cells;
+                        live.evaluation.cartesian = CartesianEvaluationParams {
+                            x_size: cells,
+                            y_size: cells * 2,
+                            z_size: cells * 3,
+                            z_neg_size: cells * 4,
+                        };
+                        live.evaluation.allow_negative_z = cells == 0;
+                        lives.push(live);
+                    }
+                }
+            }
+        }
+
+        // What a file may say of the grid: one key alone, or every key.
+        let mut renders = vec![RenderConfig::default()];
+        let saved = |render: &mut RenderConfig, key: &str, number: f64, text: &str| {
+            if !poke_text(key, render, text) {
+                poke(key, render, number);
+            }
+        };
+        for (number, source, mode) in [
+            (0.0, "bridge", "auto"),
+            (5.0, "custom", "realtime"),
+            (1e12, "custom", "polar"),
+            (3.0, "custom", "auto"),
+            (4.0, "custom", "bogus"),
+            (6.0, "bogus", "cartesian"),
+        ] {
+            let mut whole = RenderConfig::default();
+            for key in GRID_KEYS {
+                let text = if *key == "evaluation_grid" {
+                    source
+                } else {
+                    mode
+                };
+                let mut alone = RenderConfig::default();
+                saved(&mut alone, key, number, text);
+                saved(&mut whole, key, number, text);
+                // Under a source that is stated, too.
+                let mut sourced = alone.clone();
+                sourced.evaluation_grid = Some(source.to_owned());
+                renders.extend([alone, sourced]);
+            }
+            renders.push(whole);
+        }
+
+        // Every value of the layer the rows may touch.
+        let state = |live: &LiveParams| {
+            let e = &live.evaluation;
+            (
+                (e.source, e.mode, e.cartesian),
+                (e.allow_negative_z, e.object_size_intervals, e.bridge_hint),
+            )
+        };
+        let row = |rows: &'static [OptionSpec], key: &str| {
+            rows.iter().find(|spec| spec.key == key).expect("a row")
+        };
+        for key in GRID_KEYS {
+            let generated = row(nested::ROWS, key);
+            let hand = row(replaced::ROWS, key);
+            for env in &envs {
+                for live in &lives {
+                    for raw in raws() {
+                        let (mut by_generated, mut by_hand) = (live.clone(), live.clone());
+                        assert_eq!(
+                            (generated.set)(&mut by_generated, &raw, env),
+                            (hand.set)(&mut by_hand, &raw, env),
+                            "{key}: set {raw:?}"
+                        );
+                        assert_eq!(state(&by_generated), state(&by_hand), "{key}: {raw:?}");
+                    }
+                    for render in &renders {
+                        let (mut by_generated, mut by_hand) = (render.clone(), render.clone());
+                        (generated.config_store)(&mut by_generated, live, env);
+                        (hand.config_store)(&mut by_hand, live, env);
+                        assert_eq!(
+                            format!("{by_generated:?}"),
+                            format!("{by_hand:?}"),
+                            "{key}: store"
+                        );
+                        let (mut by_generated, mut by_hand) = (live.clone(), live.clone());
+                        (generated.config_seed)(&mut by_generated, render, env);
+                        (hand.config_seed)(&mut by_hand, render, env);
+                        assert_eq!(state(&by_generated), state(&by_hand), "{key}: seed");
+                    }
                 }
             }
         }
