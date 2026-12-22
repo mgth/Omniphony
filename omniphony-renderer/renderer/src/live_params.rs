@@ -361,6 +361,13 @@ pub enum OutputMode {
     Binaural,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for OutputMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::output_mode
+    }
+}
+
 impl OutputMode {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -391,6 +398,13 @@ pub enum BinauralMode {
     /// speakers have no bass limit: a speaker's `freq_low` does not apply
     /// to its virtual twin (#891).
     Cascaded,
+}
+
+/// The option's default, which its registry row declares.
+impl Default for BinauralMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::binaural_mode
+    }
 }
 
 impl BinauralMode {
@@ -695,8 +709,8 @@ pub struct BinauralLiveParams {
 impl Default for BinauralLiveParams {
     fn default() -> Self {
         Self {
-            output_mode: crate::options::nested_defaults::output_mode,
-            mode: crate::options::nested_defaults::binaural_mode,
+            output_mode: OutputMode::default(),
+            mode: BinauralMode::default(),
             ears: [EarLiveParams::default(); 2],
             unit_scale_m: 1.0,
             head_radius_m: crate::binaural::itd::DEFAULT_HEAD_RADIUS_M,
