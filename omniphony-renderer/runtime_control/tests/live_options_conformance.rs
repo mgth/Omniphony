@@ -581,6 +581,12 @@ mod registry {
         "hybrid_internal_backend",
         "hybrid_curve_smoothing",
         "hybrid_metric",
+        "head_tracking_smoothing",
+        "head_tracking_invert",
+        "head_tracking_osc_address",
+        "head_tracking_format",
+        "head_tracking_source",
+        "head_tracking_sony_port",
         "binaural_ear_gains",
         "master_gain",
     ];

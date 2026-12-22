@@ -236,24 +236,26 @@ What the implementation settled on, where it differs from the proposal below:
   replace any of them (`set:` / `store:` / `seed:`) for a legacy wire shape
   or a value always written. The other options sit inside a larger structure
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
-  declared through the macro's `@nested` form, which names the live field
-  and the saved field (the binaural late reverb, scalars and HRIR lattice,
-  the room, the distance, the evaluation and the backend groups, and the
-  gains, so far), or still written by hand there. A live value that is no
-  single field (the two ears' gains) names the functions that read and write
-  it instead.
-  An enum may be saved in a `String` field, and `options::nested_defaults`
-  names these rows' defaults for the renderer build. A row saved or seeded with
+  declared through the macro's `@nested` form, which names the live field and
+  the saved field (the binaural late reverb, scalars and HRIR lattice, the head
+  tracking, the room, the distance, the evaluation and the backend groups, and
+  the gains, so far), or still written by hand there. A live value that is no
+  single field (the two ears' gains, the tracker's OSC address) names the
+  functions that read and write it instead.
+  An enum may be saved in a `String` field, a port in an `i64` one (so that one
+  out of range does not fail the file), and `options::nested_defaults` names
+  these rows' defaults for the renderer build. A row saved or seeded with
   others as a whole (the room), or in another unit (the master gain, in
-  decibels), is `save: joint` and gives its own `store:` and `seed:`. A value
-  of the evaluation grid is `save: grid`: written only while the grid is
-  forced, by a renderer that settled its grid against a bridge, and seeded as
-  the grid the config says (`evaluation_grid::resolve_config`). A row without
-  `= default` has none of its own: its value is the one the renderer was built
-  with. The polar grid is `save: polar`: absent at its default, and seeded laid
-  out as the build lays it out (`configured_polar_grid`). A row whose schema
-  gives another default than the one a save omits says so with `published:`
-  (the polar elevation).
+  decibels), or with a state of its own (the tracker source, of which the file
+  may hold one this build does not know), is `save: joint` and gives its own
+  `store:` and `seed:`. A value of the evaluation grid is `save: grid`: written
+  only while the grid is forced, by a renderer that settled its grid against a
+  bridge, and seeded as the grid the config says
+  (`evaluation_grid::resolve_config`). A row without `= default` has none of
+  its own: its value is the one the renderer was built with. The polar grid is
+  `save: polar`: absent at its default, and seeded laid out as the build lays
+  it out (`configured_polar_grid`). A row whose schema gives another default
+  than the one a save omits says so with `published:` (the polar elevation).
   `LIVE_OPTIONS` is the declared rows, then those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.

@@ -35,7 +35,7 @@ impl HeadTrackingFormat {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Quat => "quat",
@@ -155,7 +155,7 @@ impl HeadTrackingSource {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Osc => "osc",
             Self::Nx => "nx",
@@ -433,16 +433,18 @@ impl Calibration {
     }
 }
 
+/// The options' values from the option registry, which declares them.
 impl Default for HeadTracking {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            source: HeadTrackingSource::Osc,
+            source: nested_defaults::head_tracking_source,
             unknown_source_kept: false,
-            sony_port: DEFAULT_SONY_PORT,
+            sony_port: nested_defaults::head_tracking_sony_port,
             address: None,
-            format: HeadTrackingFormat::Auto,
-            smoothing: 0.2,
-            invert: false,
+            format: nested_defaults::head_tracking_format,
+            smoothing: nested_defaults::head_tracking_smoothing,
+            invert: nested_defaults::head_tracking_invert,
             reference: HeadPose::identity(),
             last_raw: None,
             last_packet: None,
