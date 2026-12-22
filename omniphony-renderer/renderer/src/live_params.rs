@@ -36,7 +36,7 @@ pub enum LiveEvaluationMode {
 }
 
 impl LiveEvaluationMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Realtime => "realtime",
