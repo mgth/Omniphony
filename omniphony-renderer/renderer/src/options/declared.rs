@@ -190,6 +190,7 @@ impl DeclaredValue for usize {
     fn to_json(&self) -> serde_json::Value {
         (*self).into()
     }
+    /// Through `i64`: a value from 2^63 up wraps to the kind's minimum.
     fn bounded(self, kind: OptionKind) -> Self {
         match kind {
             OptionKind::Int { min, max } => (self as i64).clamp(min, max) as usize,
@@ -1824,14 +1825,13 @@ mod nested_tests {
     //! * the registry's folded rows behave as the hand-written rows they
     //!   replaced, kept here as they were (`replaced`);
     //! * proof rows, declared here under test, behave as the rows of the same
-    //!   key still written by hand, so that each config shape (a field, a
-    //!   section, saved always or unless at the default) and predicate is
-    //!   covered before a row of that shape is folded.
+    //!   key still written by hand, so that a shape is covered before a row
+    //!   of that shape is folded.
 
     use super::*;
     use crate::options::{
-        EVALUATION, HEAD_TRACKING, LIVE_OPTIONS, OBJECT_SIZE_INTERVALS_KIND, any_value,
-        config_parse, head_tracking_cfg, head_tracking_cfg_mut, raw_parse, schema_entry,
+        HEAD_TRACKING, LIVE_OPTIONS, any_value, config_parse, head_tracking_cfg,
+        head_tracking_cfg_mut, raw_parse, schema_entry,
     };
 
     mod proof {

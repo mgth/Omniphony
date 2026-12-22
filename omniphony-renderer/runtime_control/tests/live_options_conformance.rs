@@ -615,6 +615,11 @@ mod registry {
             let config = Config::load_or_default(&out);
             let _ = std::fs::remove_file(&out);
             let render = config.render.unwrap_or_default();
+            if *key == "evaluation_grid" {
+                // A file without the key reads back as forced too, inferred
+                // from the grid saved with it.
+                assert_eq!(render.evaluation_grid.as_deref(), Some("custom"));
+            }
             let fresh = fixture_control();
             options::seed_live_from_config(&mut fresh.live.write(), &render, &env(&fresh));
             assert_eq!(
