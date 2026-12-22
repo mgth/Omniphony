@@ -1,7 +1,7 @@
 //! Single source of truth for `RenderConfig` option fields.
 //!
 //! Historically each option's default lived in 3–4 places (clap
-//! `default_value_t`, the FFI `from_render_config` `unwrap_or(..)`, and the
+//! `default_value_t`, the renderer build's `unwrap_or(..)`, and the
 //! "skip if == default" thresholds in *both* config writers), which drift
 //! independently. Each option declared here owns its default exactly once and
 //! exposes a symmetric `get` / `store` pair so every read and write site goes

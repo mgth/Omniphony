@@ -909,19 +909,17 @@ pub fn no_bridge_runtime(
         }
         (None, None) => (None, false),
     };
-    let mut renderer_params =
-        orender_engine::renderer_build::SpatialRendererParams::from_render_config(
-            resolved
-                .as_ref()
-                .and_then(|resolved| resolved.render.as_ref()),
-        );
-    renderer_params.vbap_table = config.vbap_table.clone();
-    renderer_params.log_object_positions = config.log_object_positions;
+    // The renderer is built from `resolved`'s render section, the CLI's
+    // flags already folded into it; its debug switches are no setting.
+    let host_build = orender_engine::renderer_build::HostBuildOptions {
+        vbap_table: config.vbap_table.clone(),
+        log_object_positions: config.log_object_positions,
+    };
     let mut runtime = orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup {
         config_path: config.config_path.clone(),
         config: resolved,
         live_restored,
-        renderer_params,
+        host_build,
         speaker_layout_path: config.speaker_layout.clone(),
         requested_bridge_paths: config.bridge_paths.clone(),
         sample_rate: ENGINE_RATE,

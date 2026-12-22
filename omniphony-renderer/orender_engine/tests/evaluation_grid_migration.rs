@@ -5,7 +5,7 @@
 //! and a concrete mode.
 
 use orender_engine::renderer_build::{
-    SpatialRendererParams, build_spatial_renderer, seed_runtime_state_from_render_config,
+    HostBuildOptions, build_spatial_renderer, seed_runtime_state_from_render_config,
 };
 use renderer::config::{Config, RenderConfig};
 use renderer::evaluation_grid::{EvaluationGrid, EvaluationGridSource, settle_config};
@@ -52,7 +52,7 @@ fn boot(
     let mut render = config.render.clone().unwrap_or_default();
     let grid = settle_config(&mut render, EvaluationGrid::from_hint(hint, preferred));
     let renderer = build_spatial_renderer(
-        &SpatialRendererParams::from_render_config(Some(&render)),
+        &HostBuildOptions::default(),
         SpeakerLayout::preset("7.1.4").expect("preset layout"),
         48_000,
         hint,
@@ -276,7 +276,7 @@ fn a_renderer_without_a_bridge_saves_the_grid_as_loaded() {
     let config: Config = serde_yaml_ng::from_str(yaml).expect("config");
     let render = config.render.clone().expect("render");
     let renderer = build_spatial_renderer(
-        &SpatialRendererParams::from_render_config(Some(&render)),
+        &HostBuildOptions::default(),
         SpeakerLayout::preset("7.1.4").expect("preset layout"),
         48_000,
         orender_engine::degraded::NO_BRIDGE_VBAP_DEFAULTS,

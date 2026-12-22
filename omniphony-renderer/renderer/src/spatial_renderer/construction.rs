@@ -10,7 +10,7 @@
 use super::{SpatialRenderer, evaluation_build_config};
 use crate::live_params::{
     CartesianEvaluationParams, EvaluationLiveParams, LiveEvaluationMode, LiveParams,
-    PolarEvaluationParams, PreferredEvaluationMode, RampMode, RenderTopology, RendererControl,
+    PolarEvaluationParams, PreferredEvaluationMode, RenderTopology, RendererControl,
 };
 use crate::render_backend::{
     DegenerateVbapBackend, EffectiveEvaluationMode, GainModel, RenderRequest, VbapBackend,
@@ -96,6 +96,8 @@ impl SpatialRenderer {
     /// triangulated, the directional fallback), wrapped in the evaluation
     /// layer [`RendererSpec`] describes, and the live params it starts with.
     pub fn new(spec: RendererSpec) -> Result<Self> {
+        // The live params the renderer starts with, from the same spec.
+        let live_params = Self::initial_live_params(&spec);
         let RendererSpec {
             speaker_layout,
             sample_rate,
@@ -118,13 +120,13 @@ impl SpatialRenderer {
             room_ratio_lower,
             room_ratio_center_blend,
             master_gain_db,
-            auto_gain,
-            use_loudness,
+            auto_gain: _,
+            use_loudness: _,
             distance_diffuse,
             distance_diffuse_threshold,
             distance_diffuse_curve,
             preferred_evaluation_mode,
-            initial_evaluation_mode,
+            initial_evaluation_mode: _,
             cartesian_default_x_size,
             cartesian_default_y_size,
             cartesian_default_z_size,
@@ -293,39 +295,9 @@ impl SpatialRenderer {
             .filter(|s| !s.spatialize)
             .map(|s| s.name.as_str())
             .collect();
-        let live_params = Self::build_live_params_and_log(
-            &topology.speaker_layout,
-            initial_evaluation_mode,
-            az_res_deg,
-            el_res_deg,
-            distance_step,
-            distance_max,
-            allow_negative_z,
-            vbap_position_interpolation,
-            cartesian_default_x_size,
-            cartesian_default_y_size,
-            cartesian_default_z_size,
-            cartesian_default_z_neg_size,
+        Self::log_construction(
+            &live_params,
             master_gain_db,
-            spread_min,
-            spread_max,
-            spread_from_distance,
-            spread_distance_range,
-            spread_distance_curve,
-            // The declared default. Every host seeds the mode before
-            // rendering, so this only decides what a bare construction
-            // (tests, fixtures) starts with.
-            crate::options::defaults::ramp_mode,
-            use_loudness,
-            distance_model,
-            room_ratio,
-            room_ratio_rear,
-            room_ratio_lower,
-            room_ratio_center_blend,
-            distance_diffuse,
-            distance_diffuse_threshold,
-            distance_diffuse_curve,
-            auto_gain,
             &excluded,
             &topology.label_to_speaker,
         );
@@ -357,80 +329,53 @@ impl SpatialRenderer {
         )?)
     }
 
-    /// Build `LiveParams` from common constructor arguments and emit the shared log lines.
-    ///
-    #[allow(clippy::too_many_arguments)]
-    fn build_live_params_and_log(
-        speaker_layout: &SpeakerLayout,
-        initial_evaluation_mode: LiveEvaluationMode,
-        az_res_deg: i32,
-        el_res_deg: i32,
-        distance_res: f32,
-        distance_max: f32,
-        allow_negative_z: bool,
-        vbap_position_interpolation: bool,
-        cartesian_default_x_size: usize,
-        cartesian_default_y_size: usize,
-        cartesian_default_z_size: usize,
-        cartesian_default_z_neg_size: usize,
-        master_gain_db: f32,
-        spread_min: f32,
-        spread_max: f32,
-        spread_from_distance: bool,
-        spread_distance_range: f32,
-        spread_distance_curve: f32,
-        ramp_mode: RampMode,
-        use_loudness: bool,
-        distance_model: DistanceModel,
-        room_ratio: [f32; 3],
-        room_ratio_rear: f32,
-        room_ratio_lower: f32,
-        room_ratio_center_blend: f32,
-        distance_diffuse: bool,
-        distance_diffuse_threshold: f32,
-        distance_diffuse_curve: f32,
-        auto_gain: bool,
-        excluded: &[&str],
-        label_to_speaker: &std::collections::HashMap<bridge_api::RChannelLabel, usize>,
-    ) -> LiveParams {
-        if !excluded.is_empty() {
-            log::info!("Excluded from VBAP spatialization: {}", excluded.join(", "));
-        }
-        if spread_from_distance {
-            log::warn!(
-                "spread-from-distance enabled: object spread metadata will be OVERRIDDEN by \
-                 distance-based spread (formula: spread = (1.0 - dist/{})^{}, clamped to [0,1])",
-                spread_distance_range,
-                spread_distance_curve
-            );
-        }
-        log::info!("Spread range: [{:.2}, {:.2}]", spread_min, spread_max);
-        log::info!(
-            "Room ratio: width={}, length={}, height+={}",
-            room_ratio[0],
-            room_ratio[1],
-            room_ratio[2]
-        );
-        log::info!("Room ratio rear (depth<0): {}", room_ratio_rear);
-        log::info!("Room ratio lower (z<0): {}", room_ratio_lower);
-        log::info!("Room ratio center blend: {}", room_ratio_center_blend);
-        log::info!(
-            "VBAP position interpolation: {}",
-            if vbap_position_interpolation {
-                "enabled"
-            } else {
-                "disabled (nearest-cell lookup)"
-            }
-        );
-        let master_gain = crate::dsp::db::db_to_linear(master_gain_db);
-        log::info!(
-            "Master gain: {:.1} dB (linear: {:.4}), auto-gain: {}",
+    /// The live params a renderer built from `spec` starts with: the
+    /// values `spec` carries, the declared defaults for the other options
+    /// (the hosts seed them from the config next), and the speakers of its
+    /// layout.
+    fn initial_live_params(spec: &RendererSpec) -> LiveParams {
+        let RendererSpec {
+            ref speaker_layout,
+            az_res_deg,
+            el_res_deg,
+            spread_resolution,
+            distance_max,
+            allow_negative_z,
+            vbap_position_interpolation,
+            distance_model,
+            spread_from_distance,
+            spread_distance_range,
+            spread_distance_curve,
+            spread_min,
+            spread_max,
+            room_ratio,
+            room_ratio_rear,
+            room_ratio_lower,
+            room_ratio_center_blend,
             master_gain_db,
-            master_gain,
-            auto_gain
-        );
-        log::info!("Label to speaker mapping (by name): {:?}", label_to_speaker);
-
+            auto_gain,
+            use_loudness,
+            distance_diffuse,
+            distance_diffuse_threshold,
+            distance_diffuse_curve,
+            initial_evaluation_mode,
+            cartesian_default_x_size,
+            cartesian_default_y_size,
+            cartesian_default_z_size,
+            cartesian_default_z_neg_size,
+            ..
+        } = *spec;
+        // The polar table's distance step, as the topology is built with.
+        let distance_res = if spread_resolution > 0.0 {
+            spread_resolution
+        } else {
+            0.25
+        };
+        // The declared default. Every host seeds the mode before rendering,
+        // so this only decides what a bare construction (tests, fixtures)
+        // starts with.
+        let ramp_mode = crate::options::defaults::ramp_mode;
+        let master_gain = crate::dsp::db::db_to_linear(master_gain_db);
         let speaker_live = crate::live_params::speaker_live_from_layout(speaker_layout);
 
         LiveParams {
@@ -513,6 +458,55 @@ impl SpatialRenderer {
             // (LFE direct, the rest virtualized at the catalogue pose).
             placement: crate::placement::PlacementState::default(),
         }
+    }
+
+    /// The construction's log lines on the values the renderer starts with.
+    fn log_construction(
+        live: &LiveParams,
+        master_gain_db: f32,
+        excluded: &[&str],
+        label_to_speaker: &std::collections::HashMap<bridge_api::RChannelLabel, usize>,
+    ) {
+        if !excluded.is_empty() {
+            log::info!("Excluded from VBAP spatialization: {}", excluded.join(", "));
+        }
+        if live.spread_from_distance {
+            log::warn!(
+                "spread-from-distance enabled: object spread metadata will be OVERRIDDEN by \
+                 distance-based spread (formula: spread = (1.0 - dist/{})^{}, clamped to [0,1])",
+                live.spread_distance_range,
+                live.spread_distance_curve
+            );
+        }
+        log::info!(
+            "Spread range: [{:.2}, {:.2}]",
+            live.spread_min,
+            live.spread_max
+        );
+        log::info!(
+            "Room ratio: width={}, length={}, height+={}",
+            live.room_ratio[0],
+            live.room_ratio[1],
+            live.room_ratio[2]
+        );
+        log::info!("Room ratio rear (depth<0): {}", live.room_ratio_rear);
+        log::info!("Room ratio lower (z<0): {}", live.room_ratio_lower);
+        log::info!("Room ratio center blend: {}", live.room_ratio_center_blend);
+        log::info!(
+            "VBAP position interpolation: {}",
+            if live.evaluation.position_interpolation {
+                "enabled"
+            } else {
+                "disabled (nearest-cell lookup)"
+            }
+        );
+        log::info!(
+            "Master gain: {:.1} dB (linear: {:.4}), auto-gain: {}",
+            master_gain_db,
+            live.master_gain,
+            live.options.auto_gain
+        );
+        log::info!("Label to speaker mapping (by name): {:?}", label_to_speaker);
     }
 
     /// Assemble the `SpatialRenderer` struct from fully resolved components.

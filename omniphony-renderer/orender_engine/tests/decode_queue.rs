@@ -11,7 +11,7 @@ use abi_stable::{prefix_type::PrefixTypeTrait, sabi_trait::prelude::TD_Opaque};
 use bridge_api::*;
 use orender_engine::bridge_loader::LoadedBridge;
 use orender_engine::decode_step::LogLevelSync;
-use orender_engine::renderer_build::{SpatialRendererParams, build_spatial_renderer};
+use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use orender_engine::{DecodeThreadMode, Engine, RenderedAudio};
 use renderer::live_params::RendererControl;
 use renderer::speaker_layout::SpeakerLayout;
@@ -204,7 +204,7 @@ fn engine_with_control() -> (Engine, Arc<Mutex<Vec<String>>>, Arc<RendererContro
         TD_Opaque,
     );
     let renderer = build_spatial_renderer(
-        &SpatialRendererParams::from_render_config(None),
+        &HostBuildOptions::default(),
         SpeakerLayout::preset_stereo().unwrap(),
         48_000,
         bridge.vbap_cartesian_defaults(),
