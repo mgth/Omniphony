@@ -98,40 +98,6 @@ macro_rules! render_field_str {
 }
 
 render_field! {
-    /// Number of distance cells across the polar VBAP precompute table
-    /// (`render.vbap_distance_res`). Pilot field for the descriptor scheme.
-    pub vbap_distance_res: i32 = 8,
-    field = vbap_distance_res,
-    eq = i32::eq
-}
-
-render_field! {
-    /// Polar VBAP azimuth cell count across [-180°, +180°]
-    /// (`render.vbap_azimuth_resolution`).
-    pub vbap_azimuth_resolution: i32 = 360,
-    field = vbap_azimuth_resolution,
-    eq = i32::eq
-}
-
-render_field! {
-    /// Polar VBAP elevation cell count (`render.vbap_elevation_resolution`).
-    pub vbap_elevation_resolution: i32 = 180,
-    field = vbap_elevation_resolution,
-    eq = i32::eq
-}
-
-render_field! {
-    /// Maximum distance covered by the polar VBAP table
-    /// (`render.vbap_distance_max`). Float field: the live writer used a 1e-4
-    /// tolerance and the CLI writer `f32::EPSILON`; unified here on 1e-4 (the
-    /// more robust threshold — only sub-1e-4 float noise is now treated as the
-    /// default on the CLI side).
-    pub vbap_distance_max: f32 = 2.0,
-    field = vbap_distance_max,
-    eq = |a: &f32, b: &f32| (a - b).abs() < 1e-4
-}
-
-render_field! {
     /// Minimum VBAP spread floor for point sources (`render.vbap_spread_min`).
     pub vbap_spread_min: f32 = 0.0,
     field = vbap_spread_min,
@@ -144,17 +110,6 @@ render_field! {
     pub vbap_spread_max: f32 = 1.0,
     field = vbap_spread_max,
     eq = |a: &f32, b: &f32| *a == *b
-}
-
-render_field! {
-    /// Interpolate between neighbouring VBAP table cells on lookup
-    /// (`render.render_evaluation_position_interpolation`). Default is *on*
-    /// (true), so only an explicit `false` is persisted. This also fixes a CLI
-    /// writer asymmetry where disabling interpolation was previously dropped
-    /// (it wrote `Some(true)` / `None`, never `Some(false)`).
-    pub render_evaluation_position_interpolation: bool = true,
-    field = render_evaluation_position_interpolation,
-    eq = bool::eq
 }
 
 // ── Lot 2: spread ──
@@ -173,17 +128,6 @@ render_field! {
     pub spread_distance_curve: f32 = 1.0,
     field = spread_distance_curve,
     eq = |a: &f32, b: &f32| (a - b).abs() < 1e-4
-}
-
-// ── Lot 3: gain / loudness ──
-
-render_field! {
-    /// Master output gain in dB (`render.master_gain`). The CLI writer used
-    /// exact `!= 0.0`, the live writer a 0.01 dB tolerance (it derives dB from
-    /// the linear live gain); unified on 0.01 dB (sub-0.01 dB is inaudible).
-    pub master_gain: f32 = 0.0,
-    field = master_gain,
-    eq = |a: &f32, b: &f32| (a - b).abs() <= 0.01
 }
 
 // ── Lot 4: OSC ──
@@ -610,26 +554,26 @@ mod tests {
     #[test]
     fn store_non_default_sets_some() {
         let mut cfg = RenderConfig::default();
-        super::vbap_distance_res::store(&mut cfg, 12);
-        assert_eq!(cfg.vbap_distance_res, Some(12));
+        super::osc_port::store(&mut cfg, 12);
+        assert_eq!(cfg.osc_port, Some(12));
     }
 
     #[test]
     fn store_default_clears_to_none() {
         let mut cfg = RenderConfig {
-            vbap_distance_res: Some(12),
+            osc_port: Some(12),
             ..Default::default()
         };
-        super::vbap_distance_res::store(&mut cfg, super::vbap_distance_res::DEFAULT);
-        assert_eq!(cfg.vbap_distance_res, None);
+        super::osc_port::store(&mut cfg, super::osc_port::DEFAULT);
+        assert_eq!(cfg.osc_port, None);
     }
 
     #[test]
     fn get_round_trips_through_store() {
         let mut cfg = RenderConfig::default();
-        assert_eq!(super::vbap_distance_res::get(&cfg), None);
-        super::vbap_distance_res::store(&mut cfg, 5);
-        assert_eq!(super::vbap_distance_res::get(&cfg), Some(5));
+        assert_eq!(super::osc_port::get(&cfg), None);
+        super::osc_port::store(&mut cfg, 5);
+        assert_eq!(super::osc_port::get(&cfg), Some(5));
     }
 
     /// CLI and live writers now share `store`, so feeding the same value from
@@ -638,34 +582,23 @@ mod tests {
     fn cli_and_live_writers_agree() {
         let mut from_cli = RenderConfig::default();
         let mut from_live = RenderConfig::default();
-        super::vbap_distance_res::store(&mut from_cli, 12); // CLI: args value
-        super::vbap_distance_res::store(&mut from_live, 12); // live: LiveParams value
-        assert_eq!(from_cli.vbap_distance_res, from_live.vbap_distance_res);
+        super::osc_port::store(&mut from_cli, 12); // CLI: args value
+        super::osc_port::store(&mut from_live, 12); // live: LiveParams value
+        assert_eq!(from_cli.osc_port, from_live.osc_port);
     }
 
     #[test]
     fn float_field_uses_tolerance() {
         let mut cfg = RenderConfig::default();
-        super::vbap_distance_max::store(&mut cfg, 2.0);
-        assert_eq!(cfg.vbap_distance_max, None, "exact default cleared");
-        super::vbap_distance_max::store(&mut cfg, 2.000_05);
+        super::spread_distance_range::store(&mut cfg, 1.0);
+        assert_eq!(cfg.spread_distance_range, None, "exact default cleared");
+        super::spread_distance_range::store(&mut cfg, 1.000_05);
         assert_eq!(
-            cfg.vbap_distance_max, None,
+            cfg.spread_distance_range, None,
             "within 1e-4 treated as default"
         );
-        super::vbap_distance_max::store(&mut cfg, 3.0);
-        assert_eq!(cfg.vbap_distance_max, Some(3.0));
-    }
-
-    #[test]
-    fn interpolation_default_is_on_and_false_persists() {
-        let mut cfg = RenderConfig::default();
-        // Default (on) is not written.
-        super::render_evaluation_position_interpolation::store(&mut cfg, true);
-        assert_eq!(cfg.render_evaluation_position_interpolation, None);
-        // Disabling it IS persisted (the previous CLI writer dropped this).
-        super::render_evaluation_position_interpolation::store(&mut cfg, false);
-        assert_eq!(cfg.render_evaluation_position_interpolation, Some(false));
+        super::spread_distance_range::store(&mut cfg, 3.0);
+        assert_eq!(cfg.spread_distance_range, Some(3.0));
     }
 
     #[test]

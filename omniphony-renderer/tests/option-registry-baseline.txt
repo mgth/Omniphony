@@ -7,7 +7,7 @@
 # and commit this file with the change.
 #
 # Totals:
-#   hand-wired-row              41
+#   hand-wired-row              29
 #   dedicated-address           73
 #   known-drift                 18
 #   unchecked-ui-row            5
@@ -24,6 +24,6 @@ dedicated-address             omniphony-studio-egui/core/src/host/commands/resam
 dedicated-address             omniphony-studio-egui/core/src/host/commands/speakers.rs 4
 extra-ui-site                 omniphony-renderer/tests/option_registry_ratchets.rs 1
 hand-wired-row                omniphony-renderer/host_audio/src/options.rs 13
-hand-wired-row                omniphony-renderer/renderer/src/options.rs 28
+hand-wired-row                omniphony-renderer/renderer/src/options.rs 16
 known-drift                   omniphony-renderer/tests/option_registry_ratchets.rs 18
 unchecked-ui-row              omniphony-renderer/tests/option_registry_ratchets.rs 5

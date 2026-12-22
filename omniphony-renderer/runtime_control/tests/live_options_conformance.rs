@@ -571,6 +571,18 @@ mod registry {
         "evaluation_cartesian_z_size",
         "evaluation_cartesian_z_neg_size",
         "vbap_allow_negative_z",
+        "vbap_azimuth_resolution",
+        "vbap_elevation_resolution",
+        "vbap_distance_res",
+        "vbap_distance_max",
+        "render_evaluation_position_interpolation",
+        "render_backend",
+        "hybrid_external_backend",
+        "hybrid_internal_backend",
+        "hybrid_curve_smoothing",
+        "hybrid_metric",
+        "binaural_ear_gains",
+        "master_gain",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a

@@ -754,19 +754,21 @@ fn configured_polar_grid(
     render: &RenderConfig,
     live: &LiveParams,
 ) -> crate::live_params::PolarEvaluationParams {
-    use crate::config_fields::{
-        vbap_azimuth_resolution, vbap_distance_max, vbap_distance_res, vbap_elevation_resolution,
-    };
     let allow_negative_z = render
         .vbap_allow_negative_z
         .unwrap_or(live.evaluation.allow_negative_z);
-    let azimuth_cells =
-        vbap_azimuth_resolution::get(render).unwrap_or(vbap_azimuth_resolution::DEFAULT);
-    let elevation_cells =
-        vbap_elevation_resolution::get(render).unwrap_or(vbap_elevation_resolution::DEFAULT);
-    let distance_cells = vbap_distance_res::get(render).unwrap_or(vbap_distance_res::DEFAULT);
-    let distance_max = vbap_distance_max::get(render)
-        .unwrap_or(vbap_distance_max::DEFAULT)
+    let azimuth_cells = render
+        .vbap_azimuth_resolution
+        .unwrap_or(nested_defaults::vbap_azimuth_resolution);
+    let elevation_cells = render
+        .vbap_elevation_resolution
+        .unwrap_or(nested_defaults::vbap_elevation_resolution);
+    let distance_cells = render
+        .vbap_distance_res
+        .unwrap_or(nested_defaults::vbap_distance_res);
+    let distance_max = render
+        .vbap_distance_max
+        .unwrap_or(nested_defaults::vbap_distance_max)
         .max(0.01);
     let azimuth_step_deg = (360.0f32 / (azimuth_cells.max(1) as f32)).max(1.0).round() as i32;
     let elevation_range = if allow_negative_z { 180.0f32 } else { 90.0 };
@@ -881,6 +883,18 @@ fn head_tracking_cfg_mut(render: &mut RenderConfig) -> &mut crate::config::HeadT
     binaural_cfg_mut(render)
         .head_tracking
         .get_or_insert_with(Default::default)
+}
+
+/// The two ears' gains, left then right: the live value of
+/// `binaural_ear_gains`, each held next to its ear's mute.
+fn ear_gains(live: &LiveParams) -> [f32; 2] {
+    live.binaural.ears.map(|ear| ear.gain)
+}
+
+fn set_ear_gains(live: &mut LiveParams, gains: [f32; 2]) {
+    for (ear, gain) in live.binaural.ears.iter_mut().zip(gains) {
+        ear.gain = gain;
+    }
 }
 
 /// Keep the file a `sofa:` / `brir:` source names, for a later bare
@@ -1027,16 +1041,14 @@ fn resolve_hybrid_leg(raw: &str, env: &OptionEnv) -> Option<String> {
     (!id.is_empty() && id != "hybrid" && env.has_backend(&id)).then_some(id)
 }
 
-/// A string value parsed by the type's own `FromStr`, which accepts its
-/// aliases (`euclidean`, `cube`, …); the setters report the
-/// canonical `Display` spelling back.
-fn raw_parse<T: std::str::FromStr>(raw: &RawOptionValue) -> Option<T> {
-    raw_str(raw)?.parse().ok()
-}
-
-/// A config string parsed the same way; `None` when absent or invalid.
-fn config_parse<T: std::str::FromStr>(value: Option<&str>) -> Option<T> {
-    value?.parse().ok()
+/// The hybrid leg a config names. Always one: an absent, unregistered or
+/// nested-hybrid leg falls back to `default`, as the construction path always
+/// did. Unlike a client's, the id is taken as written.
+fn configured_hybrid_leg(saved: Option<&str>, default: &str, env: &OptionEnv) -> String {
+    saved
+        .filter(|id| *id != "hybrid" && env.has_backend(id))
+        .unwrap_or(default)
+        .to_string()
 }
 
 /// The room a config describes, for the room rows' seeds. `None` for a
@@ -1116,8 +1128,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // (`crate::evaluation_grid::resolve_config`). Before the grid rows: a
     // reset follows the bridge before the mode goes back to `auto`, which a
     // forced grid refuses; the grid rows seed the grid it says (the bridge's
-    // hint, or the forced grid completed and its `auto` resolved). Declared
-    // once (`declared::nested`) down to the negative z.
+    // hint, or the forced grid completed and its `auto` resolved). The
+    // whole group is declared once (`declared::nested`).
     declared::nested::evaluation_grid,
     declared::nested::render_evaluation_mode,
     declared::nested::evaluation_object_size_intervals,
@@ -1130,158 +1142,13 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // elevation. Part of the grid a bridge hints; seeded before the polar
     // rows, which lay their grid out with it.
     declared::nested::vbap_allow_negative_z,
-    OptionSpec {
-        key: "vbap_azimuth_resolution",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Int(crate::config_fields::vbap_azimuth_resolution::DEFAULT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.azimuth",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "azimuth_resolution",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.azimuth_values = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.azimuth_values.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_azimuth_resolution::store(
-                render,
-                live.evaluation.polar.azimuth_values.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.azimuth_values =
-                configured_polar_grid(render, live).azimuth_values;
-        },
-    },
-    OptionSpec {
-        key: "vbap_elevation_resolution",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.elevation",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "elevation_resolution",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.elevation_values = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.elevation_values.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_elevation_resolution::store(
-                render,
-                live.evaluation.polar.elevation_values.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.elevation_values =
-                configured_polar_grid(render, live).elevation_values;
-        },
-    },
-    OptionSpec {
-        key: "vbap_distance_res",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Int(crate::config_fields::vbap_distance_res::DEFAULT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.distanceRes",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "distance_res",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.distance_res = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.distance_res.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_res::store(
-                render,
-                live.evaluation.polar.distance_res.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.distance_res = configured_polar_grid(render, live).distance_res;
-        },
-    },
-    OptionSpec {
-        key: "vbap_distance_max",
-        kind: POLAR_DISTANCE_MAX_KIND,
-        default: OptionDefault::Float(crate::config_fields::vbap_distance_max::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.distanceMax",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "distance_max",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, POLAR_DISTANCE_MAX_KIND)?;
-            live.evaluation.polar.distance_max = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.evaluation.polar.distance_max.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_max::store(
-                render,
-                live.evaluation.polar.distance_max.max(0.01),
-            )
-        },
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.distance_max = configured_polar_grid(render, live).distance_max;
-        },
-    },
+    declared::nested::vbap_azimuth_resolution,
+    declared::nested::vbap_elevation_resolution,
+    declared::nested::vbap_distance_res,
+    declared::nested::vbap_distance_max,
     // Read at table-read time (nearest cell or trilinear), synced into the
     // evaluators every frame: no rebuild, so no group.
-    OptionSpec {
-        key: "render_evaluation_position_interpolation",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(
-            crate::config_fields::render_evaluation_position_interpolation::DEFAULT,
-        ),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "vbap.positionInterpolation",
-        help_i18n_key: Some("help.vbap.positionInterpolation"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION,
-        ),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.evaluation.position_interpolation = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.evaluation.position_interpolation.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::render_evaluation_position_interpolation::store(
-                render,
-                live.evaluation.position_interpolation,
-            )
-        },
-        config_seed: |live, render, _env| {
-            if let Some(enabled) =
-                crate::config_fields::render_evaluation_position_interpolation::get(render)
-            {
-                live.evaluation.position_interpolation = enabled;
-            }
-        },
-    },
+    declared::nested::render_evaluation_position_interpolation,
     // ── Backend ─────────────────────────────────────────────────────────
     //
     // The render backend and the hybrid backend's legs, curve smoothing and
@@ -1289,174 +1156,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // bag (`/control/backend/param`, keys declared by each backend's own
     // schema) stay hand-wired. The dedicated addresses stay as aliases; the
     // snapshot keeps `renderBackend` and `renderBackendState.hybrid`.
-    OptionSpec {
-        key: "render_backend",
-        kind: BACKENDS,
-        default: OptionDefault::Str("vbap"),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "backend.title",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_BACKEND),
-        set: |live, raw, env| {
-            let raw = raw_str(raw)?.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            let id = resolve_backend(raw, env)?;
-            live.backend_id = id.clone();
-            Some(id)
-        },
-        get_json: |live| live.backend_id().into(),
-        config_store: |render, live, _env| {
-            render.render_backend =
-                (live.backend_id() != "vbap").then(|| live.backend_id().to_string());
-        },
-        config_seed: |live, render, env| {
-            if let Some(id) = render
-                .render_backend
-                .as_deref()
-                .and_then(|raw| resolve_backend(raw, env))
-            {
-                live.backend_id = id;
-            }
-        },
-    },
-    OptionSpec {
-        key: "hybrid_external_backend",
-        kind: BACKENDS,
-        default: OptionDefault::Str(crate::live_params::HYBRID_DEFAULT_EXTERNAL_BACKEND_ID),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "hybrid.external",
-        help_i18n_key: Some("help.hybrid.external"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "external_backend",
-        },
-        set: |live, raw, env| {
-            let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
-            live.hybrid.external_backend_id = id.clone();
-            Some(id)
-        },
-        get_json: |live| live.hybrid.external_backend_id.as_str().into(),
-        config_store: |render, live, _env| {
-            render.hybrid_external_backend = (live.hybrid.external_backend_id
-                != crate::live_params::HYBRID_DEFAULT_EXTERNAL_BACKEND_ID)
-                .then(|| live.hybrid.external_backend_id.clone());
-        },
-        // Always seeded: an absent, unregistered or nested-hybrid leg falls
-        // back to the default, as the construction path always did.
-        config_seed: |live, render, env| {
-            live.hybrid.external_backend_id = render
-                .hybrid_external_backend
-                .clone()
-                .filter(|id| id != "hybrid" && env.has_backend(id))
-                .unwrap_or_else(|| {
-                    crate::live_params::HYBRID_DEFAULT_EXTERNAL_BACKEND_ID.to_string()
-                });
-        },
-    },
-    OptionSpec {
-        key: "hybrid_internal_backend",
-        kind: BACKENDS,
-        default: OptionDefault::Str(crate::live_params::HYBRID_DEFAULT_INTERNAL_BACKEND_ID),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "hybrid.internal",
-        help_i18n_key: Some("help.hybrid.internal"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "internal_backend",
-        },
-        set: |live, raw, env| {
-            let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
-            live.hybrid.internal_backend_id = id.clone();
-            Some(id)
-        },
-        get_json: |live| live.hybrid.internal_backend_id.as_str().into(),
-        config_store: |render, live, _env| {
-            render.hybrid_internal_backend = (live.hybrid.internal_backend_id
-                != crate::live_params::HYBRID_DEFAULT_INTERNAL_BACKEND_ID)
-                .then(|| live.hybrid.internal_backend_id.clone());
-        },
-        // Always seeded: an absent, unregistered or nested-hybrid leg falls
-        // back to the default, as the construction path always did.
-        config_seed: |live, render, env| {
-            live.hybrid.internal_backend_id = render
-                .hybrid_internal_backend
-                .clone()
-                .filter(|id| id != "hybrid" && env.has_backend(id))
-                .unwrap_or_else(|| {
-                    crate::live_params::HYBRID_DEFAULT_INTERNAL_BACKEND_ID.to_string()
-                });
-        },
-    },
-    OptionSpec {
-        key: "hybrid_curve_smoothing",
-        kind: HYBRID_CURVE_SMOOTHING_KIND,
-        default: OptionDefault::Float(crate::live_params::HYBRID_DEFAULT_CURVE_SMOOTHING),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "hybrid.smoothing",
-        help_i18n_key: Some("help.hybrid.smoothing"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "curve_smoothing",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, HYBRID_CURVE_SMOOTHING_KIND)?;
-            // The old handler's tolerance: float noise is no change. A NaN
-            // compares unequal to nothing, so it is replaced outright.
-            let current = live.hybrid.curve_smoothing;
-            if current.is_nan() || (current - v).abs() > 1e-6 {
-                live.hybrid.curve_smoothing = v;
-            }
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.hybrid.curve_smoothing.into(),
-        config_store: |render, live, _env| {
-            render.hybrid_curve_smoothing = ((live.hybrid.curve_smoothing
-                - crate::live_params::HYBRID_DEFAULT_CURVE_SMOOTHING)
-                .abs()
-                > 1e-4)
-                .then_some(live.hybrid.curve_smoothing);
-        },
-        config_seed: |live, render, _env| {
-            live.hybrid.curve_smoothing = render
-                .hybrid_curve_smoothing
-                .map(|v| v.clamp(0.0, 1.0))
-                .unwrap_or(crate::live_params::HYBRID_DEFAULT_CURVE_SMOOTHING);
-        },
-    },
-    OptionSpec {
-        key: "hybrid_metric",
-        kind: OptionKind::Enum(DISTANCE_METRICS),
-        default: OptionDefault::Str("chebyshev"),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "distance.metric",
-        help_i18n_key: Some("help.hybrid.metric"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "metric",
-        },
-        set: |live, raw, _env| {
-            let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
-            live.hybrid.metric = metric;
-            Some(metric.to_string())
-        },
-        get_json: |live| live.hybrid.metric.to_string().into(),
-        config_store: |render, live, _env| {
-            render.hybrid_metric = (live.hybrid.metric
-                != crate::live_params::HybridLiveParams::default().metric)
-                .then(|| live.hybrid.metric.to_string());
-        },
-        config_seed: |live, render, _env| {
-            live.hybrid.metric = config_parse(render.hybrid_metric.as_deref())
-                .unwrap_or(crate::live_params::HybridLiveParams::default().metric);
-        },
-    },
+    // Declared once (`declared::nested`).
+    declared::nested::render_backend,
+    declared::nested::hybrid_external_backend,
+    declared::nested::hybrid_internal_backend,
+    declared::nested::hybrid_curve_smoothing,
+    declared::nested::hybrid_metric,
     // ── Binaural ────────────────────────────────────────────────────────
     //
     // The headphone stage. Grouped: the HRIR source (with the update
@@ -2040,71 +1745,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     },
     // Both ears at once. The pre-registry address sets one ear by index and
     // stays hand-wired; this row has no dedicated address of its own.
-    OptionSpec {
-        key: "binaural_ear_gains",
-        kind: EAR_GAINS_KIND,
-        default: OptionDefault::FloatArray(&[1.0, 1.0]),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.earGains",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::None,
-        set: |live, raw, _env| {
-            let [left, right] = raw_floats::<2>(raw, EAR_GAINS_KIND)?;
-            live.binaural.ears[0].gain = left;
-            live.binaural.ears[1].gain = right;
-            Some(format!("{left},{right}"))
-        },
-        get_json: |live| {
-            serde_json::json!([live.binaural.ears[0].gain, live.binaural.ears[1].gain])
-        },
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).ear_gains =
-                Some([live.binaural.ears[0].gain, live.binaural.ears[1].gain]);
-        },
-        // Each ear on its own: an out-of-range one is left alone.
-        config_seed: |live, render, _env| {
-            if let Some(gains) = binaural_cfg(render).and_then(|b| b.ear_gains) {
-                for (ear, gain) in live.binaural.ears.iter_mut().zip(gains) {
-                    if gain.is_finite() && (0.0..=4.0).contains(&gain) {
-                        ear.gain = gain;
-                    }
-                }
-            }
-        },
-    },
-    OptionSpec {
-        key: "master_gain",
-        kind: MASTER_GAIN_KIND,
-        default: OptionDefault::Float(1.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "master.title",
-        help_i18n_key: Some("help.master.gain"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_GAIN),
-        // Linear, under the rule every gain path shares
-        // (`live_params::is_settable_gain`): negative or above the ceiling
-        // is rejected, as `/control/realtime/master_gain` does, never
-        // clamped into a level the client did not ask for.
-        set: |live, raw, _env| {
-            let gain = raw_float_if(raw, MASTER_GAIN_KIND, crate::live_params::is_settable_gain)?;
-            live.master_gain = gain;
-            Some(format!("{gain}"))
-        },
-        get_json: |live| live.master_gain.into(),
-        // The file stores decibels.
-        config_store: |render, live, _env| {
-            crate::config_fields::master_gain::store(render, 20.0_f32 * live.master_gain.log10())
-        },
-        config_seed: |live, render, _env| {
-            if let Some(db) = crate::config_fields::master_gain::get(render) {
-                let gain = crate::dsp::db::db_to_linear(db);
-                if gain.is_finite() {
-                    live.master_gain = gain.clamp(0.0, crate::live_params::MAX_LINEAR_GAIN);
-                }
-            }
-        },
-    },
+    declared::nested::binaural_ear_gains,
+    declared::nested::master_gain,
 ];
 
 /// The longest `FloatArray` a row declares (checked by a test), so a default
