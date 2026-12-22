@@ -1416,21 +1416,16 @@ pub struct HybridLiveParams {
     pub metric: crate::spatial_vbap::DistanceMetric,
 }
 
-/// The hybrid backend's default outer leg (blend ratio 1).
-pub const HYBRID_DEFAULT_EXTERNAL_BACKEND_ID: &str = "vbap";
-/// The hybrid backend's default inner leg (blend ratio 0).
-pub const HYBRID_DEFAULT_INTERNAL_BACKEND_ID: &str = "barycenter";
-/// Piecewise-linear by default.
-pub const HYBRID_DEFAULT_CURVE_SMOOTHING: f32 = 0.0;
-
+/// The scalars from the option registry, which declares them.
 impl Default for HybridLiveParams {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            external_backend_id: HYBRID_DEFAULT_EXTERNAL_BACKEND_ID.to_string(),
-            internal_backend_id: HYBRID_DEFAULT_INTERNAL_BACKEND_ID.to_string(),
+            external_backend_id: nested_defaults::hybrid_external_backend.to_string(),
+            internal_backend_id: nested_defaults::hybrid_internal_backend.to_string(),
             curve: vec![[0.0, 0.0], [1.0, 1.0]],
-            curve_smoothing: HYBRID_DEFAULT_CURVE_SMOOTHING,
-            metric: crate::spatial_vbap::DistanceMetric::Chebyshev,
+            curve_smoothing: nested_defaults::hybrid_curve_smoothing,
+            metric: nested_defaults::hybrid_metric,
         }
     }
 }
