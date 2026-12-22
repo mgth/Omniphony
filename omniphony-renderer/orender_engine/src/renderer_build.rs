@@ -133,17 +133,17 @@ impl ConfiguredBuild {
             .and_then(parse_eval_mode);
         Self {
             evaluation_polar_azimuth_resolution: cfg
-                .and_then(renderer::config_fields::vbap_azimuth_resolution::get)
-                .unwrap_or(renderer::config_fields::vbap_azimuth_resolution::DEFAULT),
+                .and_then(|c| c.vbap_azimuth_resolution)
+                .unwrap_or(renderer::options::nested_defaults::vbap_azimuth_resolution),
             evaluation_polar_elevation_resolution: cfg
-                .and_then(renderer::config_fields::vbap_elevation_resolution::get)
-                .unwrap_or(renderer::config_fields::vbap_elevation_resolution::DEFAULT),
+                .and_then(|c| c.vbap_elevation_resolution)
+                .unwrap_or(renderer::options::nested_defaults::vbap_elevation_resolution),
             evaluation_polar_distance_res: cfg
-                .and_then(renderer::config_fields::vbap_distance_res::get)
-                .unwrap_or(renderer::config_fields::vbap_distance_res::DEFAULT),
+                .and_then(|c| c.vbap_distance_res)
+                .unwrap_or(renderer::options::nested_defaults::vbap_distance_res),
             evaluation_polar_distance_max: cfg
-                .and_then(renderer::config_fields::vbap_distance_max::get)
-                .unwrap_or(renderer::config_fields::vbap_distance_max::DEFAULT),
+                .and_then(|c| c.vbap_distance_max)
+                .unwrap_or(renderer::options::nested_defaults::vbap_distance_max),
             render_evaluation_mode,
             evaluation_cartesian_x_size: grid_keys.and_then(|c| c.evaluation_cartesian_x_size),
             evaluation_cartesian_y_size: grid_keys.and_then(|c| c.evaluation_cartesian_y_size),
@@ -160,9 +160,9 @@ impl ConfiguredBuild {
             ),
             evaluation_grid,
             render_evaluation_position_interpolation: cfg
-                .and_then(renderer::config_fields::render_evaluation_position_interpolation::get)
+                .and_then(|c| c.render_evaluation_position_interpolation)
                 .unwrap_or(
-                    renderer::config_fields::render_evaluation_position_interpolation::DEFAULT,
+                    renderer::options::nested_defaults::render_evaluation_position_interpolation,
                 ),
             vbap_distance_model: cfg
                 .and_then(|c| c.vbap_distance_model.clone())

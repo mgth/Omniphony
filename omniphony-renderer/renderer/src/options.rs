@@ -754,19 +754,21 @@ fn configured_polar_grid(
     render: &RenderConfig,
     live: &LiveParams,
 ) -> crate::live_params::PolarEvaluationParams {
-    use crate::config_fields::{
-        vbap_azimuth_resolution, vbap_distance_max, vbap_distance_res, vbap_elevation_resolution,
-    };
     let allow_negative_z = render
         .vbap_allow_negative_z
         .unwrap_or(live.evaluation.allow_negative_z);
-    let azimuth_cells =
-        vbap_azimuth_resolution::get(render).unwrap_or(vbap_azimuth_resolution::DEFAULT);
-    let elevation_cells =
-        vbap_elevation_resolution::get(render).unwrap_or(vbap_elevation_resolution::DEFAULT);
-    let distance_cells = vbap_distance_res::get(render).unwrap_or(vbap_distance_res::DEFAULT);
-    let distance_max = vbap_distance_max::get(render)
-        .unwrap_or(vbap_distance_max::DEFAULT)
+    let azimuth_cells = render
+        .vbap_azimuth_resolution
+        .unwrap_or(nested_defaults::vbap_azimuth_resolution);
+    let elevation_cells = render
+        .vbap_elevation_resolution
+        .unwrap_or(nested_defaults::vbap_elevation_resolution);
+    let distance_cells = render
+        .vbap_distance_res
+        .unwrap_or(nested_defaults::vbap_distance_res);
+    let distance_max = render
+        .vbap_distance_max
+        .unwrap_or(nested_defaults::vbap_distance_max)
         .max(0.01);
     let azimuth_step_deg = (360.0f32 / (azimuth_cells.max(1) as f32)).max(1.0).round() as i32;
     let elevation_range = if allow_negative_z { 180.0f32 } else { 90.0 };
@@ -1116,8 +1118,8 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // (`crate::evaluation_grid::resolve_config`). Before the grid rows: a
     // reset follows the bridge before the mode goes back to `auto`, which a
     // forced grid refuses; the grid rows seed the grid it says (the bridge's
-    // hint, or the forced grid completed and its `auto` resolved). Declared
-    // once (`declared::nested`) down to the negative z.
+    // hint, or the forced grid completed and its `auto` resolved). The
+    // whole group is declared once (`declared::nested`).
     declared::nested::evaluation_grid,
     declared::nested::render_evaluation_mode,
     declared::nested::evaluation_object_size_intervals,
@@ -1130,158 +1132,13 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // elevation. Part of the grid a bridge hints; seeded before the polar
     // rows, which lay their grid out with it.
     declared::nested::vbap_allow_negative_z,
-    OptionSpec {
-        key: "vbap_azimuth_resolution",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Int(crate::config_fields::vbap_azimuth_resolution::DEFAULT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.azimuth",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "azimuth_resolution",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.azimuth_values = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.azimuth_values.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_azimuth_resolution::store(
-                render,
-                live.evaluation.polar.azimuth_values.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.azimuth_values =
-                configured_polar_grid(render, live).azimuth_values;
-        },
-    },
-    OptionSpec {
-        key: "vbap_elevation_resolution",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.elevation",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "elevation_resolution",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.elevation_values = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.elevation_values.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_elevation_resolution::store(
-                render,
-                live.evaluation.polar.elevation_values.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.elevation_values =
-                configured_polar_grid(render, live).elevation_values;
-        },
-    },
-    OptionSpec {
-        key: "vbap_distance_res",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Int(crate::config_fields::vbap_distance_res::DEFAULT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.distanceRes",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "distance_res",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.distance_res = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.distance_res.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_res::store(
-                render,
-                live.evaluation.polar.distance_res.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.distance_res = configured_polar_grid(render, live).distance_res;
-        },
-    },
-    OptionSpec {
-        key: "vbap_distance_max",
-        kind: POLAR_DISTANCE_MAX_KIND,
-        default: OptionDefault::Float(crate::config_fields::vbap_distance_max::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.distanceMax",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "distance_max",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, POLAR_DISTANCE_MAX_KIND)?;
-            live.evaluation.polar.distance_max = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.evaluation.polar.distance_max.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_max::store(
-                render,
-                live.evaluation.polar.distance_max.max(0.01),
-            )
-        },
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.distance_max = configured_polar_grid(render, live).distance_max;
-        },
-    },
+    declared::nested::vbap_azimuth_resolution,
+    declared::nested::vbap_elevation_resolution,
+    declared::nested::vbap_distance_res,
+    declared::nested::vbap_distance_max,
     // Read at table-read time (nearest cell or trilinear), synced into the
     // evaluators every frame: no rebuild, so no group.
-    OptionSpec {
-        key: "render_evaluation_position_interpolation",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(
-            crate::config_fields::render_evaluation_position_interpolation::DEFAULT,
-        ),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "vbap.positionInterpolation",
-        help_i18n_key: Some("help.vbap.positionInterpolation"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION,
-        ),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.evaluation.position_interpolation = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.evaluation.position_interpolation.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::render_evaluation_position_interpolation::store(
-                render,
-                live.evaluation.position_interpolation,
-            )
-        },
-        config_seed: |live, render, _env| {
-            if let Some(enabled) =
-                crate::config_fields::render_evaluation_position_interpolation::get(render)
-            {
-                live.evaluation.position_interpolation = enabled;
-            }
-        },
-    },
+    declared::nested::render_evaluation_position_interpolation,
     // ── Backend ─────────────────────────────────────────────────────────
     //
     // The render backend and the hybrid backend's legs, curve smoothing and
