@@ -238,7 +238,7 @@ What the implementation settled on, where it differs from the proposal below:
   (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
   declared through the macro's `@nested` form, which names the live field
   and the saved field (the binaural late reverb, scalars and HRIR lattice,
-  the room, the distance group and the evaluation grid, so far), or still
+  the room, the distance and the evaluation groups, so far), or still
   written by hand there.
   An enum may be saved in a `String` field, and `options::nested_defaults`
   names these rows' defaults for the renderer build. A row saved or seeded with
@@ -247,7 +247,11 @@ What the implementation settled on, where it differs from the proposal below:
   while the grid is forced, by a renderer that settled its grid against a
   bridge, and seeded as the grid the config says
   (`evaluation_grid::resolve_config`). A row without `= default` has none of
-  its own: its value is the one the renderer was built with.
+  its own: its value is the one the renderer was built with. The polar grid
+  is `save: polar`: absent at its default, and seeded laid out as the build
+  lays it out (`configured_polar_grid`). A row whose schema gives another
+  default than the one a save omits says so with `published:` (the polar
+  elevation).
   `LIVE_OPTIONS` is the declared rows, then those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.

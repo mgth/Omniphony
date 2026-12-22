@@ -29,12 +29,12 @@ use super::{
     DISTANCE_DIFFUSE_CURVE_KIND, DISTANCE_DIFFUSE_THRESHOLD_KIND, DISTANCE_METRICS, DISTANCE_MODEL,
     DISTANCE_MODELS, EVALUATION, EVALUATION_MODES, GRID_CELLS_KIND, GRID_CELLS_OR_NONE_KIND,
     HEAD_RADIUS_KIND, HRIR_SOURCE, LegacyAddr, MIRROR_AXES, NEGATIVE_Z, OBJECT_SIZE_INTERVALS_KIND,
-    OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, PREDELAY_KIND, REVERB_SIZE_KIND,
-    ROOM, ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND, ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND,
-    RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND, binaural_cfg, binaural_cfg_mut,
-    bool_canonical, clamp_to, configured_room, grid_is_forced, non_negative, positive, raw_bool,
-    raw_float, raw_float_if, raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6,
-    seeded_grid,
+    OptionDefault, OptionEnv, OptionFlags, OptionKind, OptionSpec, POLAR_DISTANCE_MAX_KIND,
+    PREDELAY_KIND, REVERB_SIZE_KIND, ROOM, ROOM_CENTER_BLEND_KIND, ROOM_EXTENT_KIND,
+    ROOM_RATIO_KIND, RT60_KIND, RT60_RATIO_KIND, RawOptionValue, UNIT_LEVEL_KIND, UNIT_SCALE_KIND,
+    binaural_cfg, binaural_cfg_mut, bool_canonical, clamp_to, configured_polar_grid,
+    configured_room, grid_is_forced, non_negative, positive, raw_bool, raw_float, raw_float_if,
+    raw_floats, raw_int, raw_str, reverb_cfg, reverb_cfg_mut, round6, seeded_grid,
 };
 use crate::config::RenderConfig;
 use crate::config::unknown_values::{EnumKey, keep_unknown};
@@ -199,6 +199,33 @@ impl DeclaredValue for usize {
     }
 }
 
+impl DeclaredValue for i32 {
+    type Default = i32;
+    fn from_default(default: i32) -> Self {
+        default
+    }
+    fn is_default(&self, default: i32) -> bool {
+        *self == default
+    }
+    fn from_raw(raw: &RawOptionValue, kind: OptionKind) -> Option<Self> {
+        i32::try_from(raw_int(raw, kind)?).ok()
+    }
+    fn canonical(&self) -> String {
+        self.to_string()
+    }
+    fn to_json(&self) -> serde_json::Value {
+        (*self).into()
+    }
+    fn bounded(self, kind: OptionKind) -> Self {
+        match kind {
+            OptionKind::Int { min, max } => {
+                i32::try_from(i64::from(self).clamp(min, max)).unwrap_or(self)
+            }
+            _ => self,
+        }
+    }
+}
+
 impl DeclaredValue for String {
     type Default = &'static str;
     fn from_default(default: &'static str) -> Self {
@@ -323,8 +350,9 @@ fn parsed<T: std::str::FromStr>(value: &str) -> Option<T> {
     value.parse().ok()
 }
 
-/// A value of the evaluation grid (`save: grid`): a field of the live
-/// evaluation layer that [`EvaluationGrid`] holds under the same path.
+/// A value of an evaluation grid: of the grid a bridge hints (`save: grid`),
+/// a field of the live evaluation layer that [`EvaluationGrid`] holds under
+/// the same path, or of the polar grid (`save: polar`).
 trait GridValue: DeclaredValue + Copy {
     /// Raised to the least its kind takes (a grid has a cell at least). Not
     /// bounded above: `seed_option` does it, and says so.
@@ -344,6 +372,24 @@ impl GridValue for usize {
     fn floored(self, kind: OptionKind) -> Self {
         match kind {
             OptionKind::Int { min, .. } => self.max(usize::try_from(min).unwrap_or(0)),
+            _ => self,
+        }
+    }
+}
+
+impl GridValue for i32 {
+    fn floored(self, kind: OptionKind) -> Self {
+        match kind {
+            OptionKind::Int { min, .. } => self.max(i32::try_from(min).unwrap_or(0)),
+            _ => self,
+        }
+    }
+}
+
+impl GridValue for f32 {
+    fn floored(self, kind: OptionKind) -> Self {
+        match kind {
+            OptionKind::Float { min, .. } => self.max(min),
             _ => self,
         }
     }
@@ -390,6 +436,9 @@ macro_rules! declared_ty {
     (Int) => {
         usize
     };
+    (Int($ty:ty)) => {
+        $ty
+    };
     (Str) => {
         String
     };
@@ -410,6 +459,9 @@ macro_rules! declared_default {
         OptionDefault::Float($value)
     };
     (Int, $value:expr) => {
+        OptionDefault::Int($value as i64)
+    };
+    (Int($ty:ty), $value:expr) => {
         OptionDefault::Int($value as i64)
     };
     (Str, $value:expr) => {
@@ -512,8 +564,10 @@ macro_rules! nested_saved {
 /// Seed a nested row's live value: from its saved value alone (`$saved`,
 /// bounded by `$bounded`), or for a `grid` row from the grid the config says
 /// ([`seeded_grid`]), and only when it says none from the row's own saved
-/// value: otherwise the build's stays. A compile error for a `joint` row,
-/// which must give its own seed.
+/// value: otherwise the build's stays. A `polar` row is always seeded, from
+/// the polar grid as the renderer build lays it out for the config
+/// ([`configured_polar_grid`]). A compile error for a `joint` row, which must
+/// give its own seed.
 macro_rules! nested_seed {
     (joint ; $($rest:tt)*) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
@@ -530,6 +584,12 @@ macro_rules! nested_seed {
     };
     (grid ; $($rest:tt)*) => {
         compile_error!("a `save: grid` row's value is a field of `evaluation`")
+    };
+    (polar ; $live:ident . evaluation . polar . $field:ident ; $kind:expr, $render:ident, $env:ident ; $($rest:tt)*) => {
+        $live.evaluation.polar.$field = configured_polar_grid($render, $live).$field;
+    };
+    (polar ; $($rest:tt)*) => {
+        compile_error!("a `save: polar` row's value is a field of `evaluation.polar`")
     };
     ($save:ident ; $live:ident . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
         if let Some(value) = $saved.and_then($bounded) {
@@ -550,7 +610,9 @@ macro_rules! nested_seed {
 /// `grid`: a value of the evaluation grid (a field of the config only),
 /// written while the grid is forced and absent while it follows the bridge
 /// ([`grid_is_forced`]); a renderer that never settled its grid against a
-/// bridge (the standby runtime) keeps the key as the file has it.
+/// bridge (the standby runtime) keeps the key as the file has it. `polar`: a
+/// value of the polar grid (a field of the config only), raised to the least
+/// its kind takes, then absent at the default and saved unrounded.
 macro_rules! nested_store {
     (joint, $render:ident, $value:expr, $default:expr, $context:tt ; $($config:tt)+) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
@@ -562,6 +624,10 @@ macro_rules! nested_store {
                 .flatten()
                 .map(|value| SavedAs::to_saved(&value));
         }
+    };
+    (polar, $render:ident, $value:expr, $default:expr, ($live:ident, $env:ident, $kind:expr) ; $field:ident) => {
+        let value = GridValue::floored(*$value, $kind);
+        $render.$field = (!value.is_default($default)).then(|| SavedAs::to_saved(&value));
     };
     (always, $render:ident, $value:expr, $default:expr, $context:tt ; $field:ident) => {
         $render.$field = Some(SavedAs::to_saved($value))
@@ -592,24 +658,30 @@ macro_rules! declared_options {
     // * `config:` where it is saved, `(field)` of `RenderConfig` or
     //   `(section / section_mut . field)` (see `nested_saved!`);
     // * `save:` `always`, `unless_default`, `unless_default_unrounded`,
-    //   `joint` or `grid` (see `nested_store!` and `nested_seed!`);
+    //   `joint`, `grid` or `polar` (see `nested_store!` and `nested_seed!`);
     // * `accept:` (a `Float` row, optional) a predicate a value must pass,
-    //   from a client or the config, before it is bounded by the kind.
+    //   from a client or the config, before it is bounded by the kind. A
+    //   `grid` or `polar` row's seed does not consult it.
     //
     // A saved enum may be a `String` field (see `SavedAs`). A row without
     // `= $default` has no fixed default: the value is the one the renderer was
-    // built with (`OptionDefault::Build`).
+    // built with (`OptionDefault::Build`). `published:` (optional) is the default
+    // the schema gives when it is not `$default`: a row the build reads and a
+    // save omits at `$default`, yet whose value the build derives.
     //
     // Each generates its `OptionSpec` alone, `nested::$name`; the field, its
     // default and the section are the structure's, so `$default` must be
     // the structure's default, or for the room, which the structure only
     // holds once seeded, the room an empty section seeds (the tests check
-    // it), or for the distance diffuse's threshold and curve, which the
-    // renderer build fills from `nested_defaults`. One invocation per
+    // it), or for the values the renderer build fills from `nested_defaults`:
+    // the distance diffuse's threshold and curve, the polar grid and the
+    // position interpolation. One invocation per
     // module: it defines the modules `nested` and `nested_defaults` (each
     // row's `$default`, which the renderer build reads).
     //
-    // The generated seed bounds a float to its kind after `accept:`; a row
+    // The generated seed bounds a float to its kind after `accept:` (a `grid`
+    // or `polar` one only raises it to the kind's least: `seed_option` bounds
+    // it above, and says so); a row
     // whose saved value is taken unbounded keeps its own `seed:`, and one
     // whose live value is no plain field path (an array element) stays
     // written by hand.
@@ -620,6 +692,7 @@ macro_rules! declared_options {
             config: ($($config:tt)+),
             save: $save:ident,
             $(accept: $accept:expr,)?
+            $(published: $published:expr,)?
             kind: $kind:expr,
             flags: $flags:expr,
             group: $group:expr,
@@ -633,7 +706,8 @@ macro_rules! declared_options {
     )*) => {
         /// The declared defaults of the options that live in a larger
         /// structure, for the readers outside the registry (the renderer
-        /// build). The structure's own `Default` must agree with them.
+        /// build). The structure's own `Default` must agree with them, but
+        /// for the values the build fills from here.
         #[allow(non_upper_case_globals, dead_code)]
         pub mod nested_defaults {
             use super::*;
@@ -652,7 +726,7 @@ macro_rules! declared_options {
                 pub(in crate::options) const $name: OptionSpec = OptionSpec {
                     key: stringify!($name),
                     kind: $kind,
-                    default: nested_default!($cat $(($ety))? ; $($default)?),
+                    default: given_or!($($published)? ; nested_default!($cat $(($ety))? ; $($default)?)),
                     flags: $flags,
                     group: $group,
                     i18n_key: $i18n,
@@ -1135,8 +1209,8 @@ declared_options! {
 // live structure's (`BinauralReverb`, `BrirLiveParams` and
 // `BinauralLiveParams::default`), and for the room the room an empty
 // section seeds (`config_fields::room`): the tests check it. The distance
-// diffuse's threshold and curve are filled by the renderer build, from
-// `nested_defaults`.
+// diffuse's threshold and curve, the polar grid and the position
+// interpolation are filled by the renderer build, from `nested_defaults`.
 //
 // The binaural rows are saved always, as the hand-written rows were: the
 // binaural late reverb in `binaural.reverb`, the binaural scalars in
@@ -1149,7 +1223,9 @@ declared_options! {
 // enums are strings in the file.
 // The evaluation grid (`save: grid`: the mode, the cartesian sizes and the
 // negative z) is the user's only while it is forced, so it is saved then
-// alone, and seeded as the grid the config says.
+// alone, and seeded as the grid the config says. The polar grid (`save:
+// polar`) is the user's whatever the source; its step count is quantized, so
+// it is seeded laid out as the renderer build lays it out.
 declared_options! { @nested
     /// A switch.
     reverb_enabled: Bool = false => {
@@ -1734,6 +1810,81 @@ declared_options! { @nested
         help: Some("help.eval.allowNegativeZ"),
         alias: LegacyAddr::None,
     }
+    /// The azimuth cells of the polar grid across [-180°, +180°].
+    vbap_azimuth_resolution: Int(i32) = 360 => {
+        live: evaluation.polar.azimuth_values,
+        config: (vbap_azimuth_resolution),
+        save: polar,
+        kind: GRID_CELLS_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.polar.azimuth",
+        help: Some("help.eval.polarGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+            tail: "azimuth_resolution",
+        },
+    }
+    /// Its elevation cells. The build lays the default out over the 180° or the
+    /// 90° it renders, so the schema gives none.
+    vbap_elevation_resolution: Int(i32) = 180 => {
+        live: evaluation.polar.elevation_values,
+        config: (vbap_elevation_resolution),
+        save: polar,
+        published: OptionDefault::Build,
+        kind: GRID_CELLS_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.polar.elevation",
+        help: Some("help.eval.polarGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+            tail: "elevation_resolution",
+        },
+    }
+    /// Its distance cells.
+    vbap_distance_res: Int(i32) = 8 => {
+        live: evaluation.polar.distance_res,
+        config: (vbap_distance_res),
+        save: polar,
+        kind: GRID_CELLS_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.polar.distanceRes",
+        help: Some("help.eval.polarGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+            tail: "distance_res",
+        },
+    }
+    /// The distance it covers.
+    vbap_distance_max: Float = 2.0 => {
+        live: evaluation.polar.distance_max,
+        config: (vbap_distance_max),
+        save: polar,
+        kind: POLAR_DISTANCE_MAX_KIND,
+        flags: OptionFlags::NONE,
+        group: Some(&EVALUATION),
+        i18n: "evaluation.polar.distanceMax",
+        help: Some("help.eval.polarGrid"),
+        alias: LegacyAddr::Prefixed {
+            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+            tail: "distance_max",
+        },
+    }
+    /// Interpolates between neighbouring table cells on lookup. On by default,
+    /// so only an explicit `false` is saved.
+    render_evaluation_position_interpolation: Bool = true => {
+        live: evaluation.position_interpolation,
+        config: (render_evaluation_position_interpolation),
+        save: unless_default,
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "vbap.positionInterpolation",
+        help: Some("help.vbap.positionInterpolation"),
+        alias: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION),
+    }
 }
 
 #[cfg(test)]
@@ -1831,7 +1982,7 @@ mod nested_tests {
     use super::*;
     use crate::options::{
         HEAD_TRACKING, LIVE_OPTIONS, any_value, config_parse, head_tracking_cfg,
-        head_tracking_cfg_mut, raw_parse, schema_entry,
+        head_tracking_cfg_mut, raw_parse, schema_entry, set_from_json,
     };
 
     mod proof {
@@ -2968,6 +3119,150 @@ mod nested_tests {
                     }
                 },
             },
+            OptionSpec {
+                key: "vbap_azimuth_resolution",
+                kind: GRID_CELLS_KIND,
+                default: OptionDefault::Int(360),
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.polar.azimuth",
+                help_i18n_key: Some("help.eval.polarGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+                    tail: "azimuth_resolution",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_KIND)?;
+                    live.evaluation.polar.azimuth_values = cells as i32;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.polar.azimuth_values.into(),
+                config_store: |render, live, _env| {
+                    let value = live.evaluation.polar.azimuth_values.max(1);
+                    render.vbap_azimuth_resolution = (!(value == 360)).then_some(value);
+                },
+                // Always seeded, laid out as the build lays it out.
+                config_seed: |live, render, _env| {
+                    live.evaluation.polar.azimuth_values =
+                        configured_polar_grid(render, live).azimuth_values;
+                },
+            },
+            OptionSpec {
+                key: "vbap_elevation_resolution",
+                kind: GRID_CELLS_KIND,
+                default: OptionDefault::Build,
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.polar.elevation",
+                help_i18n_key: Some("help.eval.polarGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+                    tail: "elevation_resolution",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_KIND)?;
+                    live.evaluation.polar.elevation_values = cells as i32;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.polar.elevation_values.into(),
+                config_store: |render, live, _env| {
+                    let value = live.evaluation.polar.elevation_values.max(1);
+                    render.vbap_elevation_resolution = (!(value == 180)).then_some(value);
+                },
+                // Always seeded, laid out as the build lays it out.
+                config_seed: |live, render, _env| {
+                    live.evaluation.polar.elevation_values =
+                        configured_polar_grid(render, live).elevation_values;
+                },
+            },
+            OptionSpec {
+                key: "vbap_distance_res",
+                kind: GRID_CELLS_KIND,
+                default: OptionDefault::Int(8),
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.polar.distanceRes",
+                help_i18n_key: Some("help.eval.polarGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+                    tail: "distance_res",
+                },
+                set: |live, raw, _env| {
+                    let cells = raw_int(raw, GRID_CELLS_KIND)?;
+                    live.evaluation.polar.distance_res = cells as i32;
+                    Some(cells.to_string())
+                },
+                get_json: |live| live.evaluation.polar.distance_res.into(),
+                config_store: |render, live, _env| {
+                    let value = live.evaluation.polar.distance_res.max(1);
+                    render.vbap_distance_res = (!(value == 8)).then_some(value);
+                },
+                // Always seeded, laid out as the build lays it out.
+                config_seed: |live, render, _env| {
+                    live.evaluation.polar.distance_res =
+                        configured_polar_grid(render, live).distance_res;
+                },
+            },
+            OptionSpec {
+                key: "vbap_distance_max",
+                kind: POLAR_DISTANCE_MAX_KIND,
+                default: OptionDefault::Float(2.0),
+                flags: OptionFlags::NONE,
+                group: Some(&EVALUATION),
+                i18n_key: "evaluation.polar.distanceMax",
+                help_i18n_key: Some("help.eval.polarGrid"),
+                legacy_control_addr: LegacyAddr::Prefixed {
+                    prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
+                    tail: "distance_max",
+                },
+                set: |live, raw, _env| {
+                    let v = raw_float(raw, POLAR_DISTANCE_MAX_KIND)?;
+                    live.evaluation.polar.distance_max = v;
+                    Some(format!("{v}"))
+                },
+                get_json: |live| live.evaluation.polar.distance_max.into(),
+                config_store: |render, live, _env| {
+                    let value = live.evaluation.polar.distance_max.max(0.01);
+                    render.vbap_distance_max = if (value - 2.0).abs() < 1e-4 {
+                        None
+                    } else {
+                        Some(value)
+                    };
+                },
+                config_seed: |live, render, _env| {
+                    live.evaluation.polar.distance_max =
+                        configured_polar_grid(render, live).distance_max;
+                },
+            },
+            // Read at table-read time (nearest cell or trilinear), synced into the
+            // evaluators every frame: no rebuild, so no group.
+            OptionSpec {
+                key: "render_evaluation_position_interpolation",
+                kind: OptionKind::Bool,
+                default: OptionDefault::Bool(true),
+                flags: OptionFlags::NONE,
+                group: None,
+                i18n_key: "vbap.positionInterpolation",
+                help_i18n_key: Some("help.vbap.positionInterpolation"),
+                legacy_control_addr: LegacyAddr::Exact(
+                    osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION,
+                ),
+                set: |live, raw, _env| {
+                    let enabled = raw_bool(raw)?;
+                    live.evaluation.position_interpolation = enabled;
+                    Some(bool_canonical(enabled))
+                },
+                get_json: |live| live.evaluation.position_interpolation.into(),
+                config_store: |render, live, _env| {
+                    let value = live.evaluation.position_interpolation;
+                    render.render_evaluation_position_interpolation = (!(value)).then_some(value);
+                },
+                config_seed: |live, render, _env| {
+                    if let Some(enabled) = render.render_evaluation_position_interpolation {
+                        live.evaluation.position_interpolation = enabled;
+                    }
+                },
+            },
         ];
     }
 
@@ -3001,8 +3296,13 @@ mod nested_tests {
             0.5,
             1.0,
             2.5,
+            2.0,
+            2.000_05,
+            8.0,
             20.0,
             150.0,
+            180.0,
+            360.0,
             3e9,
             1e12,
             f64::NAN,
@@ -3132,6 +3432,13 @@ mod nested_tests {
             "evaluation_cartesian_z_neg_size" => {
                 render.evaluation_cartesian_z_neg_size = Some(value as usize)
             }
+            "vbap_azimuth_resolution" => render.vbap_azimuth_resolution = Some(value as i32),
+            "vbap_elevation_resolution" => render.vbap_elevation_resolution = Some(value as i32),
+            "vbap_distance_res" => render.vbap_distance_res = Some(value as i32),
+            "vbap_distance_max" => render.vbap_distance_max = Some(value as f32),
+            "render_evaluation_position_interpolation" => {
+                render.render_evaluation_position_interpolation = Some(value > 0.0)
+            }
             "vbap_allow_negative_z" => render.vbap_allow_negative_z = Some(value > 0.0),
             other => panic!("no poke for `{other}`"),
         }
@@ -3229,6 +3536,7 @@ mod nested_tests {
         ("room_ratio_center_blend", 7, "evaluation_grid"),
         ("binaural_lfe_gain_db", 1, "room_ratio"),
         ("distance_diffuse_mirror_axes", 8, "vbap_azimuth_resolution"),
+        ("vbap_allow_negative_z", 5, "render_backend"),
     ];
 
     /// The folded rows: each behaves as the row it replaced, and the
@@ -3256,7 +3564,20 @@ mod nested_tests {
     }
 
     /// Rows whose live field is zero until the renderer build sets it.
-    const SET_BY_THE_BUILD: &[&str] = &["distance_diffuse_threshold", "distance_diffuse_curve"];
+    const SET_BY_THE_BUILD: &[&str] = &[
+        "distance_diffuse_threshold",
+        "distance_diffuse_curve",
+        "render_evaluation_position_interpolation",
+    ];
+
+    /// Rows an empty section seeds too: the polar grid, laid out as the build
+    /// lays its defaults out.
+    const ALWAYS_SEEDED: &[&str] = &[
+        "vbap_azimuth_resolution",
+        "vbap_elevation_resolution",
+        "vbap_distance_res",
+        "vbap_distance_max",
+    ];
 
     /// `generated` behaves as `hand` on every layer.
     fn assert_behaves_as(generated: &OptionSpec, hand: &OptionSpec) {
@@ -3276,19 +3597,21 @@ mod nested_tests {
             // resolves to. Seeding an empty section changes no other row.
             let mut unconfigured = LiveParams::default();
             (hand.config_seed)(&mut unconfigured, &RenderConfig::default(), &env);
-            if generated.group.is_none_or(|group| group.key != ROOM.key) {
+            if generated.group.is_none_or(|group| group.key != ROOM.key)
+                && !ALWAYS_SEEDED.contains(&key)
+            {
                 assert_eq!(
                     (generated.get_json)(&unconfigured),
                     (generated.get_json)(&LiveParams::default()),
                     "{key}: an empty section seeds nothing"
                 );
             }
-            // The diffuse blend's floats are zero in `LiveParams` until the
+            // The diffuse blend's floats and the interpolation are zero in `LiveParams` until the
             // renderer build fills them from the same declared default: a
             // reset (the setter given the default) must land on it.
             if SET_BY_THE_BUILD.contains(&key) {
-                let default = generated.default.to_json().as_f64().expect("a float");
-                (generated.set)(&mut unconfigured, &RawOptionValue::Number(default), &env);
+                let default = generated.default.to_json();
+                set_from_json(generated, &mut unconfigured, &default, &env).expect("accepted");
             }
             // A row with no fixed default publishes none (compared above).
             if generated.default != OptionDefault::Build {
@@ -3515,6 +3838,38 @@ mod nested_tests {
                 }
             }
         }
+    }
+
+    /// The polar grid a config lays out, in numbers: the defaults over the
+    /// elevations rendered, and counts brought onto whole degree steps.
+    #[test]
+    fn the_polar_grid_is_seeded_as_the_build_lays_it_out() {
+        let env = OptionEnv::detached();
+        let seeded = |render: &RenderConfig, negative_z: bool| {
+            let mut live = LiveParams::default();
+            live.evaluation.allow_negative_z = negative_z;
+            for key in ALWAYS_SEEDED {
+                let row = nested::ROWS.iter().find(|spec| spec.key == *key);
+                (row.expect("a row").config_seed)(&mut live, render, &env);
+            }
+            let polar = live.evaluation.polar;
+            (
+                (polar.azimuth_values, polar.elevation_values),
+                (polar.distance_res, polar.distance_max),
+            )
+        };
+        let absent = RenderConfig::default();
+        assert_eq!(seeded(&absent, true), ((360, 180), (8, 2.0)));
+        assert_eq!(seeded(&absent, false), ((360, 90), (8, 2.0)));
+        let saved = RenderConfig {
+            vbap_azimuth_resolution: Some(100),
+            vbap_elevation_resolution: Some(45),
+            vbap_distance_res: Some(5),
+            vbap_distance_max: Some(3.0),
+            ..Default::default()
+        };
+        assert_eq!(seeded(&saved, true), ((90, 45), (5, 3.0)));
+        assert_eq!(seeded(&saved, false), ((90, 45), (5, 3.0)));
     }
 
     /// A row of floats (`[f32; N]`) on the layers the room's joint rows do
