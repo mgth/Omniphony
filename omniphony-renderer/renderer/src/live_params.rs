@@ -352,18 +352,17 @@ impl OutputChannelMapping {
 
 /// Output rendering path: a multichannel speaker array (VBAP) or an independent
 /// 2-channel headphone (binaural) stage. See [`crate::binaural`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// Classic VBAP render to the configured speaker layout.
-    #[default]
     SpeakerArray,
     /// Independent binaural render to stereo (ITD/ILD/HRTF) for headphones.
     Binaural,
 }
 
 impl OutputMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::SpeakerArray => "speaker",
             Self::Binaural => "binaural",
@@ -380,11 +379,10 @@ impl OutputMode {
 }
 
 /// How the binaural stage sources its HRTF inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinauralMode {
     /// One HRIR pair per input object — best localisation, cost grows with the
     /// object count.
-    #[default]
     Direct,
     /// Objects are first panned (VBAP) onto a fixed virtual speaker layout,
     /// then each virtual speaker is binauralised as a static source. The
@@ -396,7 +394,7 @@ pub enum BinauralMode {
 }
 
 impl BinauralMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Cascaded => "cascaded",
@@ -526,15 +524,19 @@ pub struct BinauralReflections {
     pub wall_cutoff_hz: f32,
 }
 
+/// The options' values from the option registry, which declares them.
 impl Default for BinauralReflections {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            // Off by default (dry headphone output); opt-in like the late
-            // reverb. Room size / level below apply once enabled.
-            enabled: false,
-            room_size_m: [4.0, 5.0, 2.7],
-            level: 0.5,
-            wall_cutoff_hz: 6_000.0,
+            enabled: nested_defaults::reflections_enabled,
+            room_size_m: [
+                nested_defaults::reflections_room_width_m,
+                nested_defaults::reflections_room_depth_m,
+                nested_defaults::reflections_room_height_m,
+            ],
+            level: nested_defaults::reflections_level,
+            wall_cutoff_hz: nested_defaults::reflections_wall_cutoff_hz,
         }
     }
 }
@@ -693,8 +695,8 @@ pub struct BinauralLiveParams {
 impl Default for BinauralLiveParams {
     fn default() -> Self {
         Self {
-            output_mode: OutputMode::default(),
-            mode: BinauralMode::default(),
+            output_mode: crate::options::nested_defaults::output_mode,
+            mode: crate::options::nested_defaults::binaural_mode,
             ears: [EarLiveParams::default(); 2],
             unit_scale_m: 1.0,
             head_radius_m: crate::binaural::itd::DEFAULT_HEAD_RADIUS_M,

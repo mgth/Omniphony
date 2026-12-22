@@ -1184,7 +1184,7 @@ fn rows_in(rel: &str, scanned: &Scanned, ty: &str) -> Vec<String> {
 
 /// The keys of the rows every `declared_options!` invocation in
 /// `renderer/src` declares, of either form: the flat options and those at a
-/// nested path (`@nested`), which `HAND_WIRED_ROWS` lists by name.
+/// nested path (`@nested`), which `NESTED_ROWS` lists by name.
 fn declared_keys() -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for (rel, scanned) in scanned_files("omniphony-renderer/renderer/src") {
@@ -1381,7 +1381,7 @@ fn render_baseline(counts: &Counts) -> String {
 /// Every invocation of `declared_options!` is read, of either form and
 /// however spaced, and neither the macro's own text nor a test module's
 /// invocation; a row it declares is not hand-wired, even where
-/// `HAND_WIRED_ROWS` lists it by name. A fixture, so that both forms stay
+/// `NESTED_ROWS` lists it by name. A fixture, so that both forms stay
 /// covered whichever ones the registry happens to use (its reverb and
 /// binaural groups use the nested form).
 #[test]
@@ -1419,7 +1419,7 @@ declared_options!{ @nested
     nested_two: Bool = false => { live: a.b, config: (c), save: unless_default, kind: K, }
 }
 
-const HAND_WIRED_ROWS: &[OptionSpec] = &[
+const NESTED_ROWS: &[OptionSpec] = &[
     OptionSpec { key: "by_hand", kind: OptionKind::Bool },
     nested::nested_one,
     nested::nested_two,
