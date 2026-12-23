@@ -210,10 +210,13 @@ const ROOM: &[&str] = &[
     "room_ratio_lower",
     "room_ratio_center_blend",
 ];
-/// The function that gives the model its first values: a `Some(…)` there is
-/// shown in place of the panel's own fallback, so each is quoted in
-/// [`DEFAULTS`] or listed in [`MODEL_STATE`].
-const MODEL_START: &str = "impl Default for AppState { fn default() -> Self {";
+/// The functions that give the model its first values, `new` over `default`: a
+/// `Some(…)` there is shown in place of the panel's own fallback, so each is
+/// quoted in [`DEFAULTS`] or listed in [`MODEL_STATE`].
+const MODEL_STARTS: &[&str] = &[
+    "pub fn new(layouts: Vec<Layout>) -> Self {",
+    "impl Default for AppState { fn default() -> Self {",
+];
 /// The model's first values that are no option's.
 const MODEL_STATE: &[&str] = &[
     // What the renderer runs, not what is asked of it.
@@ -937,7 +940,12 @@ fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
             .map(|(_, args)| (*args).to_owned())
             .collect()
     };
+    let elsewhere = || "the last known widget before the range does not hold it".to_owned();
     if name.is_empty() {
+        let open = body + at + ident_at(before, at).len();
+        if call_end(code, open).is_none_or(|close| close < op) {
+            return Err(elsewhere());
+        }
         let after = op + code[op..].find([',', ')']).unwrap_or(0);
         let step = argument(after + 1);
         if !code[after..].starts_with(',') || step.is_empty() {
@@ -949,6 +957,9 @@ fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
     let close = call_end(code, start + name.len() - 1)
         .ok_or_else(|| "the widget's call does not close".to_owned())?;
     let (mut calls, end) = chained(code, close + 1);
+    if end < op {
+        return Err(elsewhere());
+    }
     if name.starts_with("Drag") {
         return Ok(Step::Speed(one(named(&calls, "speed"), "`.speed(…)`")?));
     }
@@ -1367,27 +1378,37 @@ fn studio_defaults_follow_the_schema() {
     }
     // Every value the model starts with is one of those above.
     let model = source_of(MODEL).expect("the Studio's model");
-    let start = model
-        .find(&compact(MODEL_START))
-        .expect("where the model gets its first values");
-    let open = start + compact(MODEL_START).len() - 1;
-    let end = call_end(model, open).expect("the function's end");
     let mut starting = 0;
-    for (k, _) in model[open..end].match_indices("Some(") {
-        let k = open + k;
-        starting += 1;
-        let held = spans[MODEL].iter().any(|span| span.contains(&k));
-        let state = MODEL_STATE
-            .iter()
-            .any(|text| model[..k + "Some(".len()].ends_with(&format!(",{}", compact(text))));
-        if !held && !state {
-            let field = model[..k].rfind([',', '{']).map_or(0, |at| at + 1);
-            problems.push(format!(
-                "{MODEL}: the model starts with `{}…`: quote it in DEFAULTS if it is an \
-                 option's, or list it in MODEL_STATE",
-                model[field..].chars().take(60).collect::<String>()
-            ));
+    let mut state: BTreeSet<&str> = BTreeSet::new();
+    for opening in MODEL_STARTS.iter().map(|text| compact(text)) {
+        let start = model
+            .find(&opening)
+            .unwrap_or_else(|| panic!("{MODEL} no longer spells {opening:?}"));
+        let open = start + opening.len() - 1;
+        let end = call_end(model, open).expect("the function's end");
+        for (k, _) in model[open..end].match_indices("Some(") {
+            let k = open + k;
+            starting += 1;
+            let listed = MODEL_STATE.iter().find(|text| {
+                model[..k + "Some(".len()]
+                    .strip_suffix(compact(text).as_str())
+                    .is_some_and(|before| before.ends_with([',', '{']))
+            });
+            state.extend(listed);
+            if listed.is_none() && !spans[MODEL].iter().any(|span| span.contains(&k)) {
+                let field = model[..k].rfind([',', '{']).map_or(0, |at| at + 1);
+                problems.push(format!(
+                    "{MODEL}: the model starts with `{}…`: quote it in DEFAULTS if it is an \
+                     option's, or list it in MODEL_STATE",
+                    model[field..].chars().take(60).collect::<String>()
+                ));
+            }
         }
+    }
+    for text in MODEL_STATE.iter().filter(|text| !state.contains(*text)) {
+        problems.push(format!(
+            "MODEL_STATE lists {text:?}, which the model no longer starts with"
+        ));
     }
     assert!(
         starting >= 4,
@@ -1465,6 +1486,16 @@ fn steps_are_read_beside_their_range() {
         ),
         grid("0.5")
     );
+    // A helper this does not know does not take the previous widget's place.
+    for unknown in [
+        "value_slider(ui, t, &mut v, 0.0, 1.0, f); other_help(ui, t, &mut w, 0.0..=2.0, 0.5);",
+        "a(DragValue::new(&mut v).speed(0.1)); other_help(ui, t, &mut w, 0.0..=2.0, 0.5);",
+    ] {
+        assert!(
+            step(unknown).is_err_and(|e| e.contains("does not hold")),
+            "{unknown}"
+        );
+    }
 }
 
 #[test]
