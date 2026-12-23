@@ -431,34 +431,19 @@ impl GridValue for LiveEvaluationMode {
     }
 }
 
-/// `seeded`, what a row made of the value `saved` in the file, with a warning
-/// in the log when that is not the value itself.
-fn noted<T: DeclaredValue>(key: &str, saved: &T, seeded: Option<T>) -> Option<T> {
-    if let Some(note) = seed_note(key, saved, seeded.as_ref()) {
-        log::warn!("{note}");
-        #[cfg(test)]
-        NOTES.with_borrow_mut(|notes| notes.push(note));
+/// `seeded`, what a row made of the value `saved` in the file; noted for the
+/// log when that is not the value itself ([`OptionEnv::note`]).
+fn noted<T: DeclaredValue>(
+    env: &OptionEnv,
+    key: &'static str,
+    saved: &T,
+    seeded: Option<T>,
+) -> Option<T> {
+    let saved = saved.canonical();
+    if seeded.as_ref().map(T::canonical).as_ref() != Some(&saved) {
+        env.note(key, saved);
     }
     seeded
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What [`noted`] logged on this thread.
-    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// What [`noted`] says of a saved value: nothing when it is seeded as it is.
-fn seed_note<T: DeclaredValue>(key: &str, saved: &T, seeded: Option<&T>) -> Option<String> {
-    let saved = saved.canonical();
-    let outcome = match seeded.map(T::canonical) {
-        Some(seeded) if seeded == saved => return None,
-        Some(seeded) => format!("using {seeded}"),
-        None => "ignored".to_owned(),
-    };
-    Some(format!(
-        "config: {key} = {saved} is outside what the option accepts; {outcome}"
-    ))
 }
 
 /// Reads an enum-typed config value through [`DeclaredEnum::from_str`]; a
@@ -658,7 +643,7 @@ macro_rules! nested_live_set {
 }
 
 /// Seed a nested row's live value, within its kind whatever the file holds
-/// and with a warning when the kind changes it: from its saved value alone
+/// and noted for the log when the kind changes it: from its saved value alone
 /// (`$saved`, bounded by `$bounded`), or for a `grid` row from the grid the
 /// config says ([`seeded_grid`]), and only when it says none from the row's
 /// own saved value: otherwise the build's stays. A `polar` row is seeded even
@@ -677,7 +662,7 @@ macro_rules! nested_seed {
             None => $saved,
         };
         if let Some(value) =
-            value.and_then(|value| noted($key, &value, Some(GridValue::within(value, $kind))))
+            value.and_then(|value| noted($env, $key, &value, Some(GridValue::within(value, $kind))))
         {
             $live.evaluation.$($field).+ = value;
         }
@@ -687,7 +672,7 @@ macro_rules! nested_seed {
     };
     (polar $key:expr ; $live:ident . evaluation . polar . $field:ident ; $kind:expr, $render:ident, $env:ident ; $($rest:tt)*) => {
         let value = configured_polar_grid($render, $live).$field;
-        if let Some(value) = noted($key, &value, value.seeded($kind, |_| true)) {
+        if let Some(value) = noted($env, $key, &value, value.seeded($kind, |_| true)) {
             $live.evaluation.polar.$field = value;
         }
     };
@@ -697,7 +682,7 @@ macro_rules! nested_seed {
     ($save:ident $key:expr ; $live:ident . $first:tt $(. $field:ident)* ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
         if let Some(value) = $saved.and_then(|value| {
             let seeded = $bounded(value.clone());
-            noted($key, &value, seeded)
+            noted($env, $key, &value, seeded)
         }) {
             nested_live_set!($live . $first $(. $field)*, value);
         }
@@ -801,7 +786,7 @@ macro_rules! declared_options {
     // reads).
     //
     // The generated seed brings a saved value within the row's kind, a float
-    // after `accept:`, and says in the log when that changes it (not what the
+    // after `accept:`, and notes it for the log when that changes it (not what the
     // reading before it changed: a port past `u16`, a grid of no cell). A
     // row's own `seed:` must bound what it reads as well: no value a file
     // holds reaches the live state out of its kind.
@@ -1027,7 +1012,7 @@ macro_rules! declared_options {
                 }),
                 config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
                     if let Some(value) = render.options.$name.clone().and_then(|value| {
-                        noted(stringify!($name), &value, value.clone().clamped($kind))
+                        noted(_env, stringify!($name), &value, value.clone().clamped($kind))
                     }) {
                         live.options.$name = value;
                     }
@@ -1221,11 +1206,11 @@ declared_options! {
         i18n: "autoGain.ceiling",
         help: Some("help.master.ceiling"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_AUTO_GAIN_CEILING),
-        // An infinity is refused, not brought to a bound as the other flat
-        // rows bring it.
-        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
+        // An infinity is refused, not brought to a bound as most flat rows
+        // bring it.
+        seed: |live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv| {
             if let Some(db) = render.options.auto_gain_ceiling_db.and_then(|db| {
-                noted("auto_gain_ceiling_db", &db, db.seeded(AUTO_GAIN_CEILING_DB_KIND, |_| true))
+                noted(env, "auto_gain_ceiling_db", &db, db.seeded(AUTO_GAIN_CEILING_DB_KIND, |_| true))
             }) {
                 live.options.auto_gain_ceiling_db = db;
             }
@@ -1286,6 +1271,14 @@ declared_options! {
         i18n: "input.drc_weight",
         help: Some("help.drc.weight"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_INPUT_DRC_WEIGHT),
+        // An infinity is refused, as no number is.
+        seed: |live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv| {
+            if let Some(weight) = render.options.drc_weight.and_then(|weight| {
+                noted(env, "drc_weight", &weight, weight.seeded(DRC_WEIGHT_KIND, |_| true))
+            }) {
+                live.options.drc_weight = weight;
+            }
+        },
     }
 
     /// Room correction: run each output's correction filter
@@ -2092,12 +2085,12 @@ declared_options! { @nested
         },
         // Always seeded, absent as the default; but for no number, which
         // keeps the live value.
-        seed: |live, render, _env| {
+        seed: |live, render, env| {
             let saved = render
                 .hybrid_curve_smoothing
                 .unwrap_or(nested_defaults::hybrid_curve_smoothing);
             let seeded = saved.clamped(HYBRID_CURVE_SMOOTHING_KIND);
-            if let Some(value) = noted("hybrid_curve_smoothing", &saved, seeded) {
+            if let Some(value) = noted(env, "hybrid_curve_smoothing", &saved, seeded) {
                 live.hybrid.curve_smoothing = value;
             }
         },
@@ -2615,7 +2608,7 @@ mod nested_tests {
 
     use super::*;
     use crate::options::{
-        LIVE_OPTIONS, reset_live_to_defaults, schema_entry, seed_option, set_from_json,
+        LIVE_OPTIONS, SeedNotes, reset_live_to_defaults, schema_entry, seed_option, set_from_json,
     };
 
     /// A float of a section, absent at its default (no registry row saves this
@@ -5228,11 +5221,13 @@ mod nested_tests {
 
     /// What a hand-edited file may hold for a number: past either end of every
     /// kind, past an `i32` and an `i64`, no number.
-    const HOSTILE: [f64; 13] = [
+    const HOSTILE: [f64; 15] = [
         -1e30,
         -1.0,
         0.0,
         0.05,
+        1.0,
+        33.0,
         150.0,
         8_000.0,
         3e9,
@@ -5335,6 +5330,7 @@ mod nested_tests {
                     }
                 }
             }
+            // The six counts an unsigned 32-bit field can hold, at least.
             assert!(seeded >= 6, "{}: only {seeded} sections", spec.key);
         }
         violations.dedup();
@@ -5390,8 +5386,8 @@ mod nested_tests {
     /// Where a value out of its kind ends: a number at the bound it is past,
     /// no number nowhere (the live value stays), but for the polar grid's
     /// range, whose layout reads it as the least. An infinity is a number past
-    /// the bound for the flat rows and the hybrid smoothing, and none for the
-    /// others.
+    /// the bound for most flat rows and the hybrid smoothing, and none for
+    /// the others.
     #[test]
     fn a_hostile_value_ends_where_its_row_says() {
         let env = OptionEnv::detached();
@@ -5413,7 +5409,6 @@ mod nested_tests {
         };
         for (key, least, greatest) in [
             ("crossover_fir_transition_ratio", 0.05, 2.0),
-            ("drc_weight", 0.0, 1.0),
             ("dialogue_gain_db", -12.0, 12.0),
             ("binaural_lfe_gain_db", -20.0, 15.0),
             ("hybrid_curve_smoothing", 0.0, 1.0),
@@ -5425,6 +5420,7 @@ mod nested_tests {
         }
         for (key, greatest) in [
             ("auto_gain_ceiling_db", 0.0),
+            ("drc_weight", 1.0),
             ("distance_diffuse_threshold", 100.0),
             ("distance_diffuse_curve", 100.0),
             ("brir_max_length_s", 10.0),
@@ -5438,14 +5434,18 @@ mod nested_tests {
         }
         // A count from 2^63 up once wrapped to the least.
         for value in [33.0, 9_223_372_036_854_775_808.0, 1e19] {
+            if value > usize::MAX as f64 {
+                // The file is refused where a `usize` cannot hold it.
+                continue;
+            }
             assert_eq!(seeded("sample_ramp_stride", value), Some(32.0), "{value}");
         }
     }
 
-    /// Each row that brings a saved value within its kind says so in the log,
-    /// once, naming the key and what is used instead.
+    /// Each row that brings a saved value within its kind notes it, once, as
+    /// the file has it.
     #[test]
-    fn a_row_that_bounds_a_saved_value_logs_it() {
+    fn a_row_that_bounds_a_saved_value_notes_it() {
         let env = OptionEnv::detached();
         for (key, value) in [
             ("crossover_fir_transition_ratio", f64::NAN),
@@ -5468,36 +5468,37 @@ mod nested_tests {
         ] {
             let spec = crate::options::find(key).expect("a row");
             let mut live = sound_lives(&env).remove(0);
-            NOTES.take();
-            (spec.config_seed)(
-                &mut live,
-                &hostile_section(key, value).expect("a section"),
-                &env,
-            );
-            let notes = NOTES.take();
-            let outcome = if value.is_nan() {
-                "; ignored".to_owned()
-            } else {
-                format!("; using {}", (spec.get_json)(&live))
+            let render = hostile_section(key, value).expect("a section");
+            let notes = SeedNotes::default();
+            (spec.config_seed)(&mut live, &render, &env.noting(&notes));
+            let saved = match spec.kind {
+                OptionKind::Int { .. } => value.to_string(),
+                _ => (value as f32).to_string(),
             };
-            assert_eq!(notes.len(), 1, "{key}: {notes:?}");
-            assert!(
-                notes[0].starts_with(&format!("config: {key} = ")),
-                "{notes:?}"
-            );
-            assert!(
-                notes[0]
-                    .trim_end_matches(".0")
-                    .ends_with(outcome.trim_end_matches(".0")),
-                "{notes:?} should end in {outcome}"
-            );
+            assert_eq!(notes.take(), [(key, saved)]);
         }
+    }
+
+    /// An option that already held the file's unsound value, and whose row
+    /// refuses it, is settled by `seed_option` and noted once, as the file has
+    /// it.
+    #[test]
+    fn a_refused_value_the_option_already_held_is_noted_once() {
+        let env = OptionEnv::detached();
+        let mut live = sound_lives(&env).remove(0);
+        live.distance_diffuse_curve = f32::NAN;
+        let render = hostile_section("distance_diffuse_curve", f64::NAN).expect("a section");
+        let notes = SeedNotes::default();
+        let spec = &nested::distance_diffuse_curve;
+        seed_option(spec, &mut live, &render, &env.noting(&notes));
+        assert_eq!(live.distance_diffuse_curve, 1.0);
+        assert_eq!(notes.take(), [(spec.key, "NaN".to_owned())]);
     }
 
     /// A file a save wrote is read back without a word, at the defaults and
     /// with every numeric option at either end of its kind.
     #[test]
-    fn a_saved_config_is_seeded_without_a_warning() {
+    fn a_saved_config_is_seeded_without_a_note() {
         let env = OptionEnv::detached();
         let mut stored = 0;
         for end in [None, Some(false), Some(true)] {
@@ -5525,38 +5526,15 @@ mod nested_tests {
                 // Through the file.
                 let yaml = serde_yaml_ng::to_string(&render).expect("yaml");
                 let render: RenderConfig = serde_yaml_ng::from_str(&yaml).expect("read back");
-                NOTES.take();
                 let mut reloaded = start;
+                let notes = SeedNotes::default();
                 for spec in LIVE_OPTIONS {
-                    (spec.config_seed)(&mut reloaded, &render, &env);
+                    (spec.config_seed)(&mut reloaded, &render, &env.noting(&notes));
                 }
-                assert_eq!(NOTES.take(), Vec::<String>::new(), "greatest: {end:?}");
+                assert_eq!(notes.take(), [], "greatest: {end:?}");
             }
         }
         assert!(stored > 100, "{stored}");
-    }
-
-    /// The log says so when a saved value is not the one seeded, and nothing
-    /// when it is.
-    #[test]
-    fn a_saved_value_that_changes_is_noted() {
-        let kind = OptionKind::Float {
-            min: 0.0,
-            max: 2.0,
-            step: 0.1,
-        };
-        let note = |saved: f32| seed_note("some_option", &saved, saved.clamped(kind).as_ref());
-        for within in [0.0, 1.234_567_9, 2.0] {
-            assert_eq!(note(within), None);
-        }
-        assert_eq!(
-            note(3.5).as_deref(),
-            Some("config: some_option = 3.5 is outside what the option accepts; using 2")
-        );
-        assert_eq!(
-            note(f32::NAN).as_deref(),
-            Some("config: some_option = NaN is outside what the option accepts; ignored")
-        );
     }
 
     /// The backend rows take any registered backend, not the built-in ones

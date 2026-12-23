@@ -598,9 +598,6 @@ pub fn seed_control_from_render_config(
             if let Some(mode) = render_cfg.and_then(|cfg| cfg.size_to_spread_mode) {
                 live.size_to_spread_mode = mode;
             }
-            if let Some(ceiling) = render_cfg.and_then(|cfg| cfg.options.auto_gain_ceiling_db) {
-                live.options.auto_gain_ceiling_db = ceiling;
-            }
             // Binaural: the options are registry rows (seeded with the others
             // by `seed_live_from_config`). Seeded here: the ear mutes, and the
             // persisted recenter reference and axis calibration, so the
@@ -683,12 +680,6 @@ pub fn seed_runtime_state_from_render_config(
         live.options.drc_mode = render_cfg
             .and_then(|c| c.options.drc_mode.clone())
             .unwrap_or_else(|| "Off".to_string());
-        // A non-finite weight in the file reads as none: clamp keeps a NaN.
-        live.options.drc_weight = render_cfg
-            .and_then(|c| c.options.drc_weight)
-            .filter(|w| w.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
     }
 }
 

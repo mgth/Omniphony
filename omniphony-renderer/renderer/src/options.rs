@@ -483,6 +483,21 @@ pub fn refused_by_grid_source(
 #[derive(Clone, Copy)]
 pub struct OptionEnv<'a> {
     control: Option<&'a crate::live_params::RendererControl>,
+    /// Where a seed reports the saved values it did not take as they are;
+    /// `None` reports nothing.
+    notes: Option<&'a SeedNotes>,
+}
+
+/// The saved values a seed changed or refused, each once: the option's key
+/// and the value as the file has it. Collected over a whole seed, so that the
+/// log says what each option ended on, whatever settled it.
+#[derive(Default)]
+struct SeedNotes(std::cell::RefCell<Vec<(&'static str, String)>>);
+
+impl SeedNotes {
+    fn take(&self) -> Vec<(&'static str, String)> {
+        self.0.take()
+    }
 }
 
 impl<'a> OptionEnv<'a> {
@@ -490,13 +505,39 @@ impl<'a> OptionEnv<'a> {
     pub fn of(control: &'a crate::live_params::RendererControl) -> Self {
         Self {
             control: Some(control),
+            notes: None,
+        }
+    }
+
+    /// The same environment, reporting to `notes`.
+    fn noting<'b>(&self, notes: &'b SeedNotes) -> OptionEnv<'b>
+    where
+        'a: 'b,
+    {
+        OptionEnv {
+            control: self.control,
+            notes: Some(notes),
+        }
+    }
+
+    /// Report that `key`'s saved value was not taken as it is. The first
+    /// report of a key stands: it is the row's, which read the file.
+    fn note(&self, key: &'static str, saved: String) {
+        if let Some(notes) = self.notes {
+            let mut notes = notes.0.borrow_mut();
+            if !notes.iter().any(|(noted, _)| *noted == key) {
+                notes.push((key, saved));
+            }
         }
     }
 
     /// No control: only the built-in backends exist and no build facts are
     /// known. For code that works on bare `LiveParams` (tests, tools).
     pub const fn detached() -> Self {
-        Self { control: None }
+        Self {
+            control: None,
+            notes: None,
+        }
     }
 
     /// Whether a backend with this id is registered.
@@ -1394,7 +1435,7 @@ pub fn reset_live_to_defaults(live: &mut LiveParams, env: &OptionEnv) {
 /// already held an unsound value (a host's boot copied it from the same file
 /// before the seed) and whose row refused the file's: the setter clamps a
 /// finite one, and any other gets the declared default. A value a row let
-/// through all the same is treated alike.
+/// through all the same is treated alike, and noted ([`OptionEnv::note`]).
 fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     let before = (spec.get_json)(live);
     (spec.config_seed)(live, render, env);
@@ -1414,11 +1455,7 @@ fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, 
     {
         let _ = set_from_json(spec, live, &spec.default.to_json(), env);
     }
-    log::warn!(
-        "config: {} = {seeded} is outside what the option accepts; using {}",
-        spec.key,
-        (spec.get_json)(live)
-    );
+    env.note(spec.key, seeded.to_string());
 }
 
 /// Apply a `get_json`-shaped value through the option's setter.
@@ -1483,9 +1520,21 @@ pub fn bound_host_options<H>(host: &H, specs: &[HostOptionSpec<H>]) -> Vec<&'sta
 /// parameter values are `RendererControl`'s
 /// (`seed_plugin_params(PluginParams::from_config(..))`). Shared by the CLI bootstrap and `Engine::from_paths` so the
 /// two boot paths cannot drift (the FFI/CLI parity bug class).
+///
+/// Logs each saved value outside what its option accepts, once, with the one
+/// the option ends on.
 pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
+    let notes = SeedNotes::default();
+    let env = &env.noting(&notes);
     for spec in LIVE_OPTIONS {
         seed_option(spec, live, render, env);
+    }
+    for (key, saved) in notes.take() {
+        let used = find(key).map(|spec| (spec.get_json)(live));
+        log::warn!(
+            "config: {key} = {saved} is outside what the option accepts; using {}",
+            used.unwrap_or_default()
+        );
     }
     // Migrate the old phantom boolean + `phantom_params.method` split into the
     // explicit three-position mode. A remembered method remains available even
@@ -1536,7 +1585,7 @@ pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: 
 /// and report the one rebuild the seeded changes ask for. Called by the
 /// construction path before it decides whether to rebuild; the full
 /// [`seed_live_from_config`] that follows seeds these rows again, to the
-/// same values.
+/// same values, and logs those of the file it did not take.
 pub fn seed_rebuilding_rows_from_config(
     live: &mut LiveParams,
     render: &RenderConfig,
