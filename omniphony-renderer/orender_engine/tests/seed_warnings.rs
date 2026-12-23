@@ -1,6 +1,7 @@
-//! What the log says of a config.yaml value outside what its option accepts:
-//! one line for the option, naming the value the renderer ends on, whatever
-//! the boot and the profile switch seed twice or settle afterwards.
+//! What the log says of a config.yaml value outside what its option accepts,
+//! or of a backend this build does not know: one line for the option, naming
+//! the value the renderer ends on, whatever the boot and the profile switch
+//! seed twice or settle afterwards.
 //!
 //! A test binary of its own, with one test: the logger is the process's.
 
@@ -196,6 +197,60 @@ fn a_value_out_of_range_is_logged_once_with_the_value_in_use() {
                 )],
                 "{yaml}"
             );
+        });
+    }
+
+    // A backend nobody registered: the default runs in its place. One this
+    // build has is not reported, nor a nested hybrid, a known name.
+    let unknown = |key: &str, id: &str, used: &str| {
+        format!(
+            "config: {key} = {id:?} is not the id of a backend in this build; using {used:?}. \
+             The config file keeps the setting"
+        )
+    };
+    for (main, external, internal, in_use, expected) in [
+        (
+            "barycentric",
+            "future",
+            "Vbap",
+            ["vbap", "vbap", "barycenter"],
+            vec![
+                unknown("render_backend", "barycentric", "vbap"),
+                unknown("hybrid_external_backend", "future", "vbap"),
+                unknown("hybrid_internal_backend", "Vbap", "barycenter"),
+            ],
+        ),
+        (
+            "distance",
+            "barycenter",
+            "vbap",
+            ["experimental_distance", "barycenter", "vbap"],
+            vec![],
+        ),
+        (
+            "hybrid",
+            "hybrid",
+            "hybrid",
+            ["hybrid", "vbap", "barycenter"],
+            vec![],
+        ),
+    ] {
+        let render = RenderConfig {
+            render_backend: Some(main.into()),
+            hybrid_external_backend: Some(external.into()),
+            hybrid_internal_backend: Some(internal.into()),
+            ..RenderConfig::default()
+        };
+        on_boot_and_switch(&render, |control, logged| {
+            assert_eq!(
+                [
+                    used(control, "render_backend"),
+                    used(control, "hybrid_external_backend"),
+                    used(control, "hybrid_internal_backend"),
+                ],
+                in_use
+            );
+            assert_eq!(logged, expected);
         });
     }
 

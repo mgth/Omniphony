@@ -250,6 +250,12 @@ over OSC, or from the Studio dropdown — routes a topology rebuild through your
 factory. A later registration with the same id replaces an earlier one, so a host
 can override a built-in — the one registry rule of every plugin kind.
 
+Keep the line there, in `construct`: `build_spatial_renderer` seeds the config
+right after it, before it returns the renderer to its caller. A config that
+names a backend nobody registered (a typo, one from a newer build) runs on the
+default one, with a warning that names the field, and a save keeps the name
+until another backend than the default is chosen.
+
 ## Step 6 — It appears in Studio automatically
 
 The runtime snapshot

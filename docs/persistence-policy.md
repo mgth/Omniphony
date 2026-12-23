@@ -318,6 +318,8 @@ section's `extra`. An enum value it does not know does not fail the file: the
 field falls back to its default with a warning, and the value is kept in
 `extra` under its own key. A save then writes it back unless the field holds a
 choice of this build's: a value other than the one the absent key stands for.
+The backend names (`render_backend` and the two hybrid legs) follow the same
+rule when the build has no backend of that name.
 Files from builds older than the key carry no `schema_version`, and those
 builds save their content under the newer number, so the key only protects
 from the build that introduced it onwards.
