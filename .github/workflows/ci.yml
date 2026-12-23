@@ -726,8 +726,8 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-windows (draft, not run)' || 'build-windows' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
-    # (audio_output enables the feature per-target; the workspace `asio` feature
-    # is a legacy no-op alias), so this is the only job that exercises asio-sys:
+    # (audio_output enables the feature per-target; no feature of the workspace
+    # selects it), so this is the only job that exercises asio-sys:
     # fetching the SDK, running bindgen over asio.h, compiling the SDK's C++ into
     # libasio.a, and linking it. Until this job existed, that whole path was only
     # ever built by the tag-triggered release.yml — a broken SDK setup surfaced at

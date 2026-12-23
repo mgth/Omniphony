@@ -149,8 +149,6 @@ serde_yaml_ng.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true
-vergen-gitcl.workspace = true
-time.workspace = true
 
 [profile.release-deploy]
 inherits = "release"
@@ -204,12 +202,6 @@ example-backend = ["orender_engine/example-backend"]
 # is developed. Never in a release.
 # Usage: cargo build --features cpal-check
 cpal-check = ["audio_output/cpal-check"]
-
-# Legacy compatibility alias. Windows ASIO support is compiled by default on Windows.
-asio = []
-
-# Legacy compatibility alias. PipeWire support is compiled by default on Linux.
-pipewire = []
 
 # sofar: upstream 0.4.1 plus the fork's branch omniphony/0.4.1 (five commits)
 # and mgth/sofar#1 on top of it, which carry what the release lacks (issue
