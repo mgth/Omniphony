@@ -12,7 +12,7 @@
 //!   one, and the one a double click puts back. They are spelled in too many
 //!   ways to be derived from the widget, so [`DEFAULTS`] quotes them. The test
 //!   asks that every option the Studio UI writes be quoted there or excused in
-//!   [`NOT_HELD`], and finds by itself the fallbacks read through the panels'
+//!   [`NOT_HELD`], those of the [`DOCUMENTS`] it sends whole included, and finds by itself the fallbacks read through the panels'
 //!   generic readers (`number`, `flag`, `text`, `option_f64`, `option_bool`,
 //!   `option_str`). It does not see a second fallback on a typed mirror
 //!   (`live.app.x.unwrap_or(…)`) of an option already quoted, nor one applied
@@ -320,6 +320,38 @@ const DEFAULTS: &[Spelled] = &[
         "src/panels/audio_input.rs",
         &["input_mode"],
         "live.app.input_mode.clone().unwrap_or_else(|| {}.to_owned())",
+    ),
+    at(
+        "src/panels/audio_input.rs",
+        &["live_input_node"],
+        "live.app.live_input.node.clone().{},",
+    ),
+    at(
+        "src/panels/audio_input.rs",
+        &["live_input_description"],
+        "live.app.live_input.description.clone().{},",
+    ),
+    // The row, then the section's summary.
+    at(
+        "src/panels/audio_output.rs",
+        &["output_device"],
+        "let current = audio.audio_output_device.clone().{};",
+    ),
+    at(
+        "src/panels/audio_output.rs",
+        &["output_device"],
+        ".or_else(|| audio.audio_output_device.clone()).{};",
+    ),
+    // The rate shown, then the one that text which is no number asks for.
+    at(
+        "src/panels/audio_output.rs",
+        &["output_sample_rate"],
+        "self.sample_rate_row(ui, audio.audio_sample_rate.unwrap_or({}));",
+    ),
+    at(
+        "src/panels/audio_output.rs",
+        &["output_sample_rate"],
+        "apply = Some(text.trim().parse::<u32>().unwrap_or({}));",
     ),
     at(
         "src/panels/audio_output.rs",
@@ -660,6 +692,49 @@ const NOT_HELD: &[(&str, &str)] = &[
     ),
     ("output_file", "a file picker, empty without a path"),
 ];
+
+/// The literal by which the Studio says an optional option is unset, and the
+/// text that makes it so.
+const UNSET: &[(&str, f64, &str, &str)] = &[(
+    "output_sample_rate",
+    0.0,
+    "core/src/host/commands/audio.rs",
+    "audio_sample_rate = (rate > 0).then_some(rate);",
+)];
+
+/// A document the Studio sends whole, whose fields the host turns into option
+/// writes. The scan of the commands follows addresses and keys, and a document
+/// names neither: its fields are listed here.
+struct Document {
+    file: &'static str,
+    /// The function that sends the document's address.
+    sender: &'static str,
+    /// The one place that builds it, every field in it.
+    built: &'static str,
+    /// The options those fields write.
+    keys: &'static [&'static str],
+}
+
+const DOCUMENTS: &[Document] = &[
+    Document {
+        file: "core/src/host/commands/audio.rs",
+        sender: "control_audio_config",
+        built: "serde_json::json!({ \"outputDevice\": a.audio.audio_output_device, \
+                \"sampleRate\": a.audio.audio_sample_rate, \"latencyTargetMs\": \
+                a.latency.latency_requested_ms.or(a.latency.latency_target_ms), })",
+        keys: &["output_device", "output_sample_rate", "latency_target"],
+    },
+    Document {
+        file: "core/src/host/commands/input.rs",
+        sender: "control_input_config",
+        built: "serde_json::json!({ \"mode\": live.app.input_mode, \"liveInput\": { \
+                \"node\": input.node, \"description\": input.description, } })",
+        keys: &["input_mode", "live_input_node", "live_input_description"],
+    },
+];
+
+/// The addresses of [`DOCUMENTS`], each named by its sender alone.
+const DOCUMENT_ADDRESSES: &[&str] = &["CONTROL_CONFIG_AUDIO", "CONTROL_CONFIG_INPUT"];
 
 /// Generic reads that spell no option's default.
 const NOT_OPTIONS: &[(&str, &str)] = &[
@@ -1217,6 +1292,50 @@ fn studio_widget_steps_follow_the_schema() {
     assert!(compared >= 20, "only {compared} steps read: the scan broke");
 }
 
+/// What no longer holds of [`DOCUMENTS`] in the Studio's compacted `sources`:
+/// a document built otherwise, or somewhere else too.
+fn document_problems(sources: &BTreeMap<&str, String>) -> Vec<String> {
+    let uses = |word: &str| -> usize {
+        sources
+            .values()
+            .map(|source| word_positions(source, word).count())
+            .sum()
+    };
+    let mut problems = Vec::new();
+    for Document {
+        file,
+        sender,
+        built,
+        keys,
+    } in DOCUMENTS
+    {
+        let source = sources.get(format!("omniphony-studio-egui/{file}").as_str());
+        if !source.is_some_and(|source| source.contains(&compact(built))) {
+            problems.push(format!(
+                "{file}: the document that writes {keys:?} is built otherwise: quote it in \
+                 DOCUMENTS, with the option each of its fields writes"
+            ));
+        }
+        // Its definition and its call.
+        let named = uses(sender);
+        if named != 2 {
+            problems.push(format!(
+                "`{sender}` is named {named} times, not twice: list in DOCUMENTS what else it sends"
+            ));
+        }
+    }
+    for address in DOCUMENT_ADDRESSES {
+        let named = uses(address);
+        if named != 1 {
+            problems.push(format!(
+                "`{address}` is named {named} times, not by its sender alone: list in DOCUMENTS \
+                 what else is sent there"
+            ));
+        }
+    }
+    problems
+}
+
 #[test]
 fn studio_defaults_follow_the_schema() {
     let schema = published_schema();
@@ -1246,7 +1365,13 @@ fn studio_defaults_follow_the_schema() {
                 "DEFAULTS names `{key}`, which is no registry option"
             ));
         };
-        if !agrees(value, default) {
+        let unset = default.is_null()
+            && UNSET.iter().any(|(option, literal, file, text)| {
+                *option == key
+                    && value.as_f64() == Some(*literal)
+                    && source_of(file).is_some_and(|source| source.contains(&compact(text)))
+            });
+        if !unset && !agrees(value, default) {
             *found
                 .entry([
                     file.to_owned(),
@@ -1317,7 +1442,14 @@ fn studio_defaults_follow_the_schema() {
     let written: BTreeSet<String> = ui_writes(&core, &keys)
         .into_keys()
         .map(|(_, key)| key)
+        .chain(
+            DOCUMENTS
+                .iter()
+                .flat_map(|document| document.keys)
+                .map(|key| (*key).to_owned()),
+        )
         .collect();
+    problems.extend(document_problems(&sources));
     assert!(
         written.len() >= 60,
         "only {} options written by the UI: the scan broke",
@@ -1432,6 +1564,46 @@ fn studio_defaults_follow_the_schema() {
         generic >= 25,
         "only {generic} generic reads: the scan broke"
     );
+}
+
+#[test]
+fn a_field_added_to_a_document_is_found() {
+    let files = studio_files();
+    let sources: BTreeMap<&str, String> = files
+        .iter()
+        .map(|(path, scanned)| (path.as_str(), compact(&scanned.text)))
+        .collect();
+    assert_eq!(document_problems(&sources), Vec::<String>::new());
+    for Document {
+        file,
+        sender,
+        built,
+        ..
+    } in DOCUMENTS
+    {
+        let path = format!("omniphony-studio-egui/{file}");
+        let edited = |from: &str, to: &str| {
+            let mut sources = sources.clone();
+            let source = sources.get_mut(path.as_str()).expect("a command file");
+            assert!(source.contains(from), "{from}");
+            *source = source.replacen(from, to, 1);
+            document_problems(&sources)
+        };
+        let built = compact(built);
+        let more = built.replacen("json!({", "json!({\"more\":a.more,", 1);
+        assert_eq!(edited(&built, &more).len(), 1, "{file}: a field");
+        let again = format!("fn other(){{{sender}(state,json!({{}}));}}fn {sender}(");
+        assert_eq!(
+            edited(&format!("fn {sender}("), &again).len(),
+            1,
+            "{file}: a second document"
+        );
+    }
+    // Zero is "unset" for the rate alone, the schema giving none.
+    let schema = published_schema();
+    for (key, ..) in UNSET {
+        assert!(schema[*key]["default"].is_null(), "{key}");
+    }
 }
 
 #[test]
