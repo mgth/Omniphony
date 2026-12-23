@@ -175,11 +175,17 @@ strip = false
 # the reader when cargo built it in the same command as `orender_ffi`, whose
 # default then enabled it for both; built alone it fell back to the bundled
 # HRTF. Embedded builds can use --no-default-features.
-default = ["sofa"]
+# So is the Lua script backend, for the same reason.
+default = ["sofa", "script-backend"]
 
 # SOFA (personalised HRTF, BRIR) support: the pure-Rust reader, no system
 # dependency.
 sofa = ["orender_engine/sofa"]
+
+# The Lua render backend (`backend_id = "script"`). A build without it needs no
+# vendored Lua; a config that names it runs on the default backend, with a
+# warning, and keeps the setting.
+script-backend = ["orender_engine/script-backend"]
 
 # SAF/SPARTA-backed VBAP (C FFI, requires libsaf.a + OpenBLAS/LAPACKE on Linux,
 # MSVC+vcpkg on Windows). Opt-in only.

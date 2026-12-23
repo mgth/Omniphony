@@ -237,6 +237,31 @@ mod build_features {
         );
     }
 
+    /// Both hosts ship the Lua render backend: a config that names it must not
+    /// fall back to another because of how the host was built.
+    #[test]
+    fn the_script_backend_is_a_default_of_both_hosts() {
+        for (host, manifest) in [
+            (
+                "orender",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),
+            ),
+            (
+                "liborender",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/orender_ffi/Cargo.toml"
+                )),
+            ),
+        ] {
+            let defaults = default_features(manifest);
+            assert!(
+                defaults.contains(&"script-backend"),
+                "{host}: default = {defaults:?}"
+            );
+        }
+    }
+
     #[test]
     fn default_features_are_read_from_the_features_table() {
         let manifest = "[package]\ndefault = [\"no\"]\n\n[features]\n# default = [\"no\"]\n\

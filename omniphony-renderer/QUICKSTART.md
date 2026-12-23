@@ -77,6 +77,19 @@ The Xcode command line tools (`xcode-select --install`) are all the build
 needs; the CoreAudio backend uses the system frameworks. Apple Silicon is the
 platform CI builds and tests (`macos-15`).
 
+### Smaller builds
+
+`orender` and `liborender` are built with two default features: `sofa` (reading
+SOFA files) and `script-backend` (render backends written in Lua, which compiles
+a vendored Lua). `--no-default-features` leaves both out; name the one to keep:
+
+```bash
+cargo build --release --no-default-features --features sofa    # no Lua
+```
+
+In a build without Lua, a config that names the `script` backend runs on the
+default one, with a warning in the log, and a save keeps the setting.
+
 ### Optional: SAF-backed VBAP
 
 `saf_vbap` adds a second VBAP implementation from

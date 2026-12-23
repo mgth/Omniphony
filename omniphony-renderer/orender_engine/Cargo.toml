@@ -13,8 +13,9 @@ renderer.workspace = true
 # built and registered with the `example-backend` feature, so release builds
 # don't ship (or offer in Studio) a backend nobody should render with.
 example_backend = { workspace = true, optional = true }
-# User-scriptable (Lua) render backend, registered at startup.
-script_backend.workspace = true
+# User-scriptable (Lua) render backend, registered at startup. Only built with
+# the `script-backend` feature: it compiles a vendored Lua from C.
+script_backend = { workspace = true, optional = true }
 omniphony_geometry.workspace = true
 bridge_api.workspace = true
 runtime_control.workspace = true
@@ -70,6 +71,9 @@ sofa = ["renderer/sofa"]
 # Register the demonstration backend (`backend_id = "example"`), for contributors
 # trying the render-backend frontier end to end. Off in release builds.
 example-backend = ["dep:example_backend"]
+# The Lua render backend (`backend_id = "script"`). A default of both hosts
+# (`orender`, liborender); constrained targets can leave it out.
+script-backend = ["dep:script_backend"]
 
 [dev-dependencies]
 # Shared renderer fixtures (`renderer::test_support`).

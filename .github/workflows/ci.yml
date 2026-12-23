@@ -243,6 +243,13 @@ jobs:
           ORENDER_PREVIOUS_RELEASE_BRIDGE="$target/debug/libreference_bridge.so" \
             cargo test --locked -p orender_engine --test previous_release_bridge -- --ignored --nocapture
 
+      # The engine without its Lua backend, for constrained targets. The step
+      # above has just compiled it so: `-p orender_engine` alone turns none of
+      # its features on, where a workspace build has the hosts' defaults.
+      - name: Test the engine without the script backend
+        working-directory: omniphony-renderer
+        run: cargo test --locked -p orender_engine --test script_backend_feature
+
       # The renderer's unit tests, optimised. Its hot loops have CPU-specific
       # builds picked at run time (AVX2 today, wider where a CPU has it), each
       # pinned to return the portable build's bits; the speaker-major mix, the
