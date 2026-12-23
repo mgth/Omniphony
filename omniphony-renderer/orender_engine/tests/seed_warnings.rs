@@ -234,6 +234,17 @@ fn a_value_out_of_range_is_logged_once_with_the_value_in_use() {
             ["hybrid", "vbap", "barycenter"],
             vec![],
         ),
+        // A leg is read as written, the main field trimmed and in any case.
+        (
+            "Hybrid",
+            "Hybrid",
+            " hybrid ",
+            ["hybrid", "vbap", "barycenter"],
+            vec![
+                unknown("hybrid_external_backend", "Hybrid", "vbap"),
+                unknown("hybrid_internal_backend", " hybrid ", "barycenter"),
+            ],
+        ),
     ] {
         let render = RenderConfig {
             render_backend: Some(main.into()),

@@ -1722,10 +1722,10 @@ struct BackendKey {
     known: fn(&str, &OptionEnv) -> bool,
 }
 
-/// A hybrid leg takes the id as written ([`configured_hybrid_leg`]). A nested
-/// hybrid is a known backend, though not one a leg can be.
+/// A hybrid leg takes the id as written ([`configured_hybrid_leg`]). `hybrid`
+/// itself is registered: known, though not a backend a leg can be.
 fn hybrid_leg_known(id: &str, env: &OptionEnv) -> bool {
-    env.has_backend(id) || resolve_backend(id, env).as_deref() == Some("hybrid")
+    env.has_backend(id)
 }
 
 const BACKEND_KEYS: [BackendKey; 3] = [
@@ -2463,6 +2463,12 @@ mod tests {
             ]
         );
         assert_eq!(saved_as("hybrid", &[]), [some("hybrid"), None, None]);
+        for spelled in ["Hybrid", " hybrid "] {
+            assert_eq!(
+                saved_as(spelled, &[]),
+                [some("hybrid"), some(spelled), some(spelled)]
+            );
+        }
         assert_eq!(saved_as(" ", &[]), [None, None, None]);
 
         // One the host registered is as known as a built-in.
