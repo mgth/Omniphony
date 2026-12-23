@@ -30,22 +30,31 @@ use runtime_control::HostControlHandler;
 use runtime_control::command_table::{self, Command};
 use runtime_control::live_control::WireValue;
 use runtime_control::osc::{
-    BroadcastUpdate, BroadcastValue, ControlEffects, Notify, parse_json_string_arg,
+    BroadcastUpdate, BroadcastValue, ControlEffects, Notify, double_option, parse_json_string_arg,
 };
 use runtime_control::osc_contract;
 use serde::Deserialize;
 use serde_json::json;
 
 // ─── Patch structs (deserialised from /control/config/{audio,input} JSON) ──────
+//
+// A nullable field needs `double_option`: serde's derive alone reads `null` as
+// the outer `None`, the same as a field left out.
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AudioConfigPatch {
+    #[serde(default, deserialize_with = "double_option")]
     output_device: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     output_backend: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     output_file: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     output_file_format: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     sample_rate: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "double_option")]
     latency_target_ms: Option<Option<u32>>,
 }
 
@@ -54,7 +63,9 @@ struct AudioConfigPatch {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LiveInputPatch {
+    #[serde(default, deserialize_with = "double_option")]
     node: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     description: Option<Option<String>>,
 }
 
@@ -704,6 +715,10 @@ mod tests {
             )
             .is_some()
         );
+        // Unsetting either is a write like another.
+        for patch in [r#"{"outputFile":null}"#, r#"{"outputBackend":null}"#] {
+            assert!(refusal(osc_contract::CONTROL_CONFIG_AUDIO, vec![s(patch)]).is_some());
+        }
         assert!(
             refusal(
                 osc_contract::CONTROL_CONFIG_AUDIO,
@@ -814,6 +829,105 @@ mod tests {
         assert_eq!(requested.output_device.as_deref(), Some("hw:2"));
         assert_eq!(requested.output_sample_rate_hz, None, "0 unsets the rate");
         assert_eq!(requested.latency_target_ms, Some(80));
+    }
+
+    /// Every nullable field of the two JSON patches, sent on its own: `null`
+    /// unsets its option, and a field left out leaves it alone.
+    #[test]
+    fn a_null_unsets_its_option_and_an_absent_field_leaves_it() {
+        use serde_json::{Value, json};
+        let audio = osc_contract::CONTROL_CONFIG_AUDIO;
+        let input = osc_contract::CONTROL_CONFIG_INPUT;
+        // Address, field, option, a value to set, the option once unset.
+        let fields: [(&str, &str, &str, Value, Value); 8] = [
+            (
+                audio,
+                "outputDevice",
+                "output_device",
+                json!("hw:2"),
+                json!(""),
+            ),
+            (
+                audio,
+                "outputBackend",
+                "output_backend",
+                json!("file"),
+                json!(""),
+            ),
+            (
+                audio,
+                "outputFile",
+                "output_file",
+                json!("out.raw"),
+                json!(""),
+            ),
+            (
+                audio,
+                "outputFileFormat",
+                "output_file_format",
+                json!("wav"),
+                json!(""),
+            ),
+            (
+                audio,
+                "sampleRate",
+                "output_sample_rate",
+                json!(96_000),
+                Value::Null,
+            ),
+            (
+                audio,
+                "latencyTargetMs",
+                "latency_target",
+                json!(80),
+                Value::Null,
+            ),
+            (input, "node", "live_input_node", json!("den"), json!("")),
+            (
+                input,
+                "description",
+                "live_input_description",
+                json!("The den"),
+                json!(""),
+            ),
+        ];
+        let host = host();
+        let send = |addr: &str, fields: Value| {
+            let patch = if addr == input {
+                json!({ "liveInput": fields })
+            } else {
+                fields
+            };
+            host.handle(addr, &msg("", vec![s(&patch.to_string())]))
+                .expect("a host address")
+        };
+        for (addr, field, option, value, _) in &fields {
+            send(addr, json!({ *field: value }));
+            assert_eq!(host.options_json()[*option], *value, "{field} is set");
+        }
+        let all_set = host.options_json();
+        for (addr, field, ..) in &fields {
+            let effects = send(addr, json!({}));
+            assert_eq!(host.options_json(), all_set, "{field} left out");
+            assert!(!effects.mark_dirty, "{field} left out lights no Save");
+        }
+        let mut wrong = Vec::new();
+        for (addr, field, option, value, unset) in &fields {
+            // Its option alone is unset: every other field is left out.
+            let mut expected = all_set.clone();
+            expected.insert(option.to_string(), unset.clone());
+            let effects = send(addr, json!({ *field: null }));
+            if host.options_json() != expected || !effects.mark_dirty {
+                wrong.push(format!(
+                    "{field}: null left {}",
+                    host.options_json()[*option]
+                ));
+            }
+            let effects = send(addr, json!({ *field: null }));
+            assert!(!effects.mark_dirty, "{field} unset again changes nothing");
+            send(addr, json!({ *field: value }));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The live input is staged: a patch (with the fields of an older client

@@ -5,8 +5,8 @@
 //! corrected configuration and hands it back, so what the user sees after an
 //! edit is what the renderer was actually told.
 //!
-//! A non-finite value is dropped instead of propagating: sent as JSON `null`,
-//! the renderer would read it as "absent" without anyone having decided so.
+//! A value that is not usable (non-finite, not positive, an empty name) is an
+//! unset one, sent as JSON `null`: the renderer unsets the setting.
 
 use serde::{Deserialize, Serialize};
 
