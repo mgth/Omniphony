@@ -965,8 +965,9 @@ mod tests {
     /// config.yaml as NaN, an infinity or 1e30, or a count past what its table
     /// or its type holds, never reaches the live state outside its bounds —
     /// not through the values the renderer is built with, not through the
-    /// copies the boot makes before and after the registry seed. A file that
-    /// is refused, or a renderer that refuses to build, is an answer too.
+    /// copies the boot makes before and after the registry seed, not through
+    /// a profile switch to the same section. A file that is refused, or a
+    /// renderer that refuses to build, is an answer too.
     #[test]
     fn a_hostile_float_in_the_file_never_reaches_the_live_state() {
         use renderer::options::{LIVE_OPTIONS, OptionKind};
@@ -1039,8 +1040,9 @@ mod tests {
                 .any(|extra| !extra.is_empty())
         }
 
-        /// Boot from `yaml` as a host does; the options outside their kind, or
-        /// `None` when the file is refused or the renderer does not build.
+        /// Boot from `yaml` as a host does, then switch to it from an empty
+        /// section; the options outside their kind after either, or `None` when
+        /// the file is refused or the renderer does not build.
         fn boot(yaml: &str) -> Option<Vec<String>> {
             let config = serde_yaml_ng::from_str::<renderer::config::Config>(yaml).ok()?;
             let render = config.render.unwrap_or_default();
@@ -1056,14 +1058,19 @@ mod tests {
             .ok()?;
             let control = renderer.renderer_control();
             seed_runtime_state_from_render_config(&control, Some(&render));
-            let live = control.live.read();
-            Some(
+            let outside = |when: &str| {
+                let live = control.live.read();
                 LIVE_OPTIONS
                     .iter()
                     .filter(|spec| !spec.kind.admits(&(spec.get_json)(&live)))
-                    .map(|spec| format!("{} = {}", spec.key, (spec.get_json)(&live)))
-                    .collect(),
-            )
+                    .map(|spec| format!("{} = {} {when}", spec.key, (spec.get_json)(&live)))
+                    .collect::<Vec<_>>()
+            };
+            let mut bad = outside("after a boot");
+            apply_render_config_live(&control, &RenderConfig::default()).expect("a switch");
+            apply_render_config_live(&control, &render).expect("a switch");
+            bad.extend(outside("after a switch"));
+            Some(bad)
         }
 
         let violations = Mutex::new(Vec::new());

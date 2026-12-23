@@ -159,10 +159,6 @@ export VCPKG_ROOT="C:/dev/vcpkg"
 export SAF_ROOT="C:/dev/SAF"
 export CPAL_ASIO_DIR="C:/dev/asio_sdk"
 
-# SAF-backed VBAP + ASIO + Windows Service (full Windows build)
-cargo build --release --features saf_vbap,asio
-
-# SAF-backed VBAP only (no ASIO, no Windows Service)
 cargo build --release --features saf_vbap
 ```
 
@@ -184,13 +180,12 @@ commit of that repository; see the "Setup ASIO SDK" step in
 single-licence SDK: it is proprietary, and linking it into a GPL binary is what
 kept ASIO out of free audio software for twenty years.
 
-### Feature combinations
+### ASIO and the Windows service
 
-| Features | Commands available |
-|---|---|
-| `saf_vbap` | default render flow, `generate-vbap` |
-| `asio` | default render flow, `list-asio-devices` (`--output-backend asio`; falls back to WASAPI shared mode at run time when no ASIO driver is installed) |
-| `saf_vbap,asio` | All of the above |
+Both are in every Windows build, with or without `saf_vbap`: no Cargo feature
+selects them. `list-asio-devices` lists the ASIO devices and `--output-backend
+asio` plays through one. When no ASIO driver is installed, the list shows the
+WASAPI devices and output falls back to WASAPI shared mode, at run time.
 
 ### Building from a different directory
 
@@ -198,7 +193,7 @@ If building from a directory other than the repo root (e.g., `C:\dev\Omniphony\o
 
 ```bash
 export SAF_ROOT="C:/dev/SAF"
-cargo build --features saf_vbap,asio --release
+cargo build --release --features saf_vbap
 ```
 
 ## Step 5: Verify
