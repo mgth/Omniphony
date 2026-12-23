@@ -657,9 +657,14 @@ macro_rules! nested_seed {
     };
     (grid $key:expr ; $live:ident . evaluation . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
         let grid: Option<EvaluationGrid> = seeded_grid($live, $render, $env);
+        let saved = $saved;
+        // A forced grid already has the key's value brought within its kind.
+        if let Some(saved) = saved.filter(|_| grid_is_forced($live)) {
+            noted($env, $key, &saved, Some(GridValue::within(saved, $kind)));
+        }
         let value = match grid {
             Some(grid) => Some(grid.$($field).+),
-            None => $saved,
+            None => saved,
         };
         if let Some(value) =
             value.and_then(|value| noted($env, $key, &value, Some(GridValue::within(value, $kind))))
@@ -2294,9 +2299,10 @@ declared_options! { @nested
             if let Some(db) = render.master_gain {
                 let saved = db_to_linear(db);
                 let seeded = saved.seeded(MASTER_GAIN_KIND, |_| true);
-                // The greatest gain, saved in decibels, reads back a rounding
-                // past itself.
-                if seeded.is_none_or(|gain| (gain - saved).abs() > 1e-3) {
+                // Judged in decibels, as a Save writes it: the greatest gain
+                // reads back a rounding past itself.
+                let greatest = linear_to_db(crate::live_params::MAX_LINEAR_GAIN);
+                if seeded.is_none() || db > greatest {
                     env.note("master_gain", format!("{db} dB, a gain of {saved},"));
                 }
                 if let Some(gain) = seeded {
