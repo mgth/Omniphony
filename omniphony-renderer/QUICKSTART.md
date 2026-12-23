@@ -39,8 +39,6 @@ cargo build --release -p orender_ffi         # liborender, the engine library mp
 workspace.) Nothing needs a feature flag: the platform's realtime output
 backend (PipeWire on Linux, ASIO on Windows with a WASAPI fallback, CoreAudio on macOS) and the
 native VBAP backend (pure Rust, no external library) are in the default build.
-The `pipewire` and `asio` features Cargo still accepts are empty aliases kept
-for old scripts.
 
 ### Linux
 
