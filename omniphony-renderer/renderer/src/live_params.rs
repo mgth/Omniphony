@@ -1356,6 +1356,22 @@ pub struct PolarEvaluationParams {
     pub distance_max: f32,
 }
 
+impl PolarEvaluationParams {
+    /// The azimuth step of its cells, in whole degrees; `None` without cells.
+    pub(crate) fn azimuth_step_deg(&self) -> Option<i32> {
+        (self.azimuth_values > 0)
+            .then(|| ((360.0f32 / self.azimuth_values as f32).round() as i32).clamp(1, 360))
+    }
+
+    /// The elevation step of its cells over the 180° (`negative_z`) or the
+    /// 90° rendered, in whole degrees; `None` without cells.
+    pub(crate) fn elevation_step_deg(&self, negative_z: bool) -> Option<i32> {
+        let span = if negative_z { 180 } else { 90 };
+        (self.elevation_values > 0)
+            .then(|| ((span as f32 / self.elevation_values as f32).round() as i32).clamp(1, span))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct EvaluationLiveParams {
     pub mode: LiveEvaluationMode,
@@ -1827,7 +1843,7 @@ impl BackendRebuildParams {
 /// The evaluation layer's build config: the request template carries `room`,
 /// the room the topology being planned pans in, so a sampled table reads
 /// its positions in the room its speakers were placed in.
-fn evaluation_build_config_from_live(
+pub(crate) fn evaluation_build_config_from_live(
     live: &LiveParams,
     room: RoomRatios,
     allow_negative_z: bool,

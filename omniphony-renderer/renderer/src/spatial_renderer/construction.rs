@@ -7,21 +7,26 @@
 //! These are `&mut self`/associated methods that do not hold the live or
 //! channel-state guards, so unlike `render_frame` they extract cleanly.
 
-use super::{SpatialRenderer, evaluation_build_config};
+use super::SpatialRenderer;
+use crate::evaluation_grid::EvaluationGrid;
 use crate::live_params::{
     CartesianEvaluationParams, EvaluationLiveParams, LiveEvaluationMode, LiveParams,
-    PolarEvaluationParams, PreferredEvaluationMode, RenderTopology, RendererControl,
+    PolarEvaluationParams, PreferredEvaluationMode, RenderTopology, RendererControl, RoomRatios,
+    VbapModelRebuildParams, evaluation_build_config_from_live,
 };
 use crate::render_backend::{
-    DegenerateVbapBackend, EffectiveEvaluationMode, GainModel, RenderRequest, VbapBackend,
-    build_decorated_model, wrap_unsampled_engine,
+    DegenerateVbapBackend, EffectiveEvaluationMode, GainModel, VbapBackend, build_decorated_model,
+    wrap_unsampled_engine,
 };
 use crate::spatial_vbap::{DistanceModel, VbapPanner, VbapTableMode};
 use crate::speaker_layout::SpeakerLayout;
 use anyhow::Result;
 use std::sync::Arc;
 
-/// Everything [`SpatialRenderer::new`] builds a renderer from. Named fields
+/// Everything [`SpatialRenderer::new`] builds a renderer from, settings
+/// included, for a caller with no config (tests, examples); a host on a config
+/// seeds the live params and builds from them
+/// ([`SpatialRenderer::from_live`]). Named fields
 /// rather than positional arguments: most are `f32` or `bool`, so a swapped
 /// pair would compile.
 ///
@@ -90,63 +95,77 @@ pub struct RendererSpec {
     pub cartesian_default_z_neg_size: usize,
 }
 
+/// What a renderer is built with beside its live params
+/// ([`SpatialRenderer::from_live`]): the facts of its host, no settings.
+pub struct RendererBuild {
+    pub speaker_layout: SpeakerLayout,
+    /// Sample rate in Hz (ramp timing, crossover design).
+    pub sample_rate: u32,
+    /// The evaluation mode the bridge prefers (what `auto` resolves to).
+    pub preferred_evaluation_mode: PreferredEvaluationMode,
+    /// Log every object's position (debug).
+    pub log_object_positions: bool,
+}
+
 impl SpatialRenderer {
-    /// Create a spatial renderer: a VBAP backend triangulated over the
-    /// layout's spatializable speakers (or, when the geometry cannot be
-    /// triangulated, the directional fallback), wrapped in the evaluation
-    /// layer [`RendererSpec`] describes, and the live params it starts with.
+    /// Create a spatial renderer from a [`RendererSpec`]: the live params the
+    /// spec describes, and the topology they ask for on the spec's table.
     pub fn new(spec: RendererSpec) -> Result<Self> {
-        // The live params the renderer starts with, from the same spec.
-        let live_params = Self::initial_live_params(&spec);
-        let RendererSpec {
+        let live = Self::initial_live_params(&spec);
+        let grid = EvaluationGrid {
+            mode: match spec.table_mode {
+                VbapTableMode::Polar => LiveEvaluationMode::PrecomputedPolar,
+                VbapTableMode::Cartesian { .. } => LiveEvaluationMode::PrecomputedCartesian,
+            },
+            ..EvaluationGrid::of_live(&live, spec.preferred_evaluation_mode)
+        };
+        let build = RendererBuild {
+            speaker_layout: spec.speaker_layout,
+            sample_rate: spec.sample_rate,
+            preferred_evaluation_mode: spec.preferred_evaluation_mode,
+            log_object_positions: spec.log_object_positions,
+        };
+        Self::construct(build, live, grid)
+    }
+
+    /// Create a spatial renderer from the live params it starts with, those a
+    /// host seeded from its config
+    /// ([`crate::options::construction_live_params`]): the first topology is
+    /// the one they ask for.
+    pub fn from_live(build: RendererBuild, live: LiveParams) -> Result<Self> {
+        let grid = EvaluationGrid::of_live(&live, build.preferred_evaluation_mode);
+        Self::construct(build, live, grid)
+    }
+
+    /// A VBAP backend triangulated over the layout's spatializable speakers
+    /// (or, when the geometry cannot be triangulated, the directional
+    /// fallback) with the settings of `live`, wrapped in the evaluation
+    /// `grid` names. Another backend than VBAP is the host's to select on
+    /// the control, whose registry it completes first.
+    fn construct(build: RendererBuild, live: LiveParams, grid: EvaluationGrid) -> Result<Self> {
+        let RendererBuild {
             speaker_layout,
             sample_rate,
-            az_res_deg,
-            el_res_deg,
-            spread_resolution,
-            distance_max,
-            table_mode,
-            allow_negative_z,
-            vbap_position_interpolation,
-            distance_model,
-            spread_from_distance,
-            spread_distance_range,
-            spread_distance_curve,
-            spread_min,
-            spread_max,
-            log_object_positions,
-            room_ratio,
-            room_ratio_rear,
-            room_ratio_lower,
-            room_ratio_center_blend,
-            master_gain_db,
-            auto_gain: _,
-            use_loudness: _,
-            distance_diffuse,
-            distance_diffuse_threshold,
-            distance_diffuse_curve,
             preferred_evaluation_mode,
-            initial_evaluation_mode: _,
-            cartesian_default_x_size,
-            cartesian_default_y_size,
-            cartesian_default_z_size,
-            cartesian_default_z_neg_size,
-        } = spec;
+            log_object_positions,
+        } = build;
         let num_speakers = speaker_layout.num_speakers();
+        let room = RoomRatios::of_live(&live);
         let spatializable_positions = speaker_layout
-            .spatializable_positions_for_room(
-                room_ratio,
-                room_ratio_rear,
-                room_ratio_lower,
-                room_ratio_center_blend,
-            )
+            .spatializable_positions_for_room(room.ratio, room.rear, room.lower, room.center_blend)
             .0;
         let num_vbap_speakers = spatializable_positions.len();
 
-        let distance_step = if spread_resolution > 0.0 {
-            spread_resolution
-        } else {
-            0.25
+        // What a rebuild falls back on; the live grid it reads first is laid
+        // out in the same steps.
+        let allow_negative_z = live.evaluation.allow_negative_z;
+        let polar = live.evaluation.polar;
+        let rebuild = VbapModelRebuildParams {
+            az_res_deg: polar.azimuth_step_deg().unwrap_or(1),
+            el_res_deg: polar.elevation_step_deg(allow_negative_z).unwrap_or(1),
+            spread_resolution: polar.distance_max / polar.distance_res.max(1) as f32,
+            distance_max: polar.distance_max,
+            allow_negative_z,
         };
         // Build the full triangulating panner; if the geometry is degenerate
         // (collinear/coplanar, or a speaker at the listener) and can't be
@@ -157,8 +176,8 @@ impl SpatialRenderer {
         let (model, vbap_triangles, vbap_centres): (Box<dyn GainModel>, usize, usize) =
             match VbapPanner::new(
                 &spatializable_positions,
-                az_res_deg,
-                el_res_deg,
+                rebuild.az_res_deg,
+                rebuild.el_res_deg,
                 0.0,
                 Default::default(),
             ) {
@@ -169,14 +188,8 @@ impl SpatialRenderer {
                     (
                         Box::new(VbapBackend::new(
                             panner,
-                            crate::render_backend::VbapSpreadParams {
-                                spread_min,
-                                spread_max,
-                                spread_from_distance,
-                                spread_distance_range,
-                                spread_distance_curve,
-                                size_to_spread_mode: Default::default(),
-                            },
+                            // No param bag yet: the live values.
+                            crate::backend_registry::resolve_vbap_spread_params(&live, None),
                         )),
                         triangles,
                         centres,
@@ -211,42 +224,19 @@ impl SpatialRenderer {
         // The published topology's engine samples no table: the speaker
         // stage's band engines do, on the first frame (see
         // `wrap_unsampled_engine`).
-        let room = crate::live_params::RoomRatios {
-            ratio: room_ratio,
-            rear: room_ratio_rear,
-            lower: room_ratio_lower,
-            center_blend: room_ratio_center_blend,
-        };
-        let build_config = evaluation_build_config(
-            RenderRequest {
-                adm_position: [0.0, 0.0, 0.0],
-                event_size: [0.0, 0.0, 0.0],
-                room_ratio,
-                room_ratio_rear,
-                room_ratio_lower,
-                room_ratio_center_blend,
-                use_distance_diffuse: distance_diffuse,
-                diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes::default(),
-                distance_diffuse_threshold,
-                distance_diffuse_curve,
-                distance_model,
-            },
-            vbap_position_interpolation,
-            table_mode,
-            az_res_deg,
-            el_res_deg,
-            distance_step,
-            distance_max,
-            allow_negative_z,
-        );
+        let build_config = evaluation_build_config_from_live(&live, room, allow_negative_z);
         let topology = RenderTopology::new(
             Arc::new(wrap_unsampled_engine(
                 build_decorated_model(model, &build_config),
-                match table_mode {
-                    VbapTableMode::Polar => EffectiveEvaluationMode::PrecomputedPolar,
-                    VbapTableMode::Cartesian { .. } => {
+                match grid.mode {
+                    LiveEvaluationMode::Realtime => EffectiveEvaluationMode::Realtime,
+                    LiveEvaluationMode::PrecomputedPolar => {
+                        EffectiveEvaluationMode::PrecomputedPolar
+                    }
+                    LiveEvaluationMode::PrecomputedCartesian => {
                         EffectiveEvaluationMode::PrecomputedCartesian
                     }
+                    LiveEvaluationMode::Auto => unreachable!("a grid's mode is concrete"),
                 },
             )),
             speaker_layout,
@@ -258,34 +248,19 @@ impl SpatialRenderer {
         // The room the speakers were placed in above, which the objects
         // pan in.
         .with_room(room)
-        // The grid the live params below describe, so a grid request can
-        // take this topology back as it is (`crate::evaluation_grid`).
-        .with_grid(
-            Some(crate::evaluation_grid::EvaluationGrid {
-                mode: match table_mode {
-                    VbapTableMode::Polar => LiveEvaluationMode::PrecomputedPolar,
-                    VbapTableMode::Cartesian { .. } => LiveEvaluationMode::PrecomputedCartesian,
-                },
-                cartesian: CartesianEvaluationParams {
-                    x_size: cartesian_default_x_size.max(1),
-                    y_size: cartesian_default_y_size.max(1),
-                    z_size: cartesian_default_z_size.max(1),
-                    z_neg_size: cartesian_default_z_neg_size,
-                },
-                allow_negative_z,
-            }),
-            0,
-        );
+        // The grid the live params describe, so a grid request can take this
+        // topology back as it is (`crate::evaluation_grid`).
+        .with_grid(Some(grid), 0);
 
         log::info!(
-            "Created spatial renderer: {} total speakers, {} spatializable, {} triangles ({} virtual face centres), spread_res={}, table_mode={:?}, distance_model={}",
+            "Created spatial renderer: {} total speakers, {} spatializable, {} triangles ({} virtual face centres), spread_res={}, evaluation={}, distance_model={}",
             num_speakers,
             num_vbap_speakers,
             vbap_triangles,
             vbap_centres,
-            spread_resolution,
-            table_mode,
-            distance_model
+            rebuild.spread_resolution,
+            grid.mode.as_str(),
+            live.distance_model
         );
 
         let excluded: Vec<&str> = topology
@@ -295,38 +270,27 @@ impl SpatialRenderer {
             .filter(|s| !s.spatialize)
             .map(|s| s.name.as_str())
             .collect();
-        Self::log_construction(
-            &live_params,
-            master_gain_db,
-            &excluded,
-            &topology.label_to_speaker,
-        );
+        Self::log_construction(&live, &excluded, &topology.label_to_speaker);
         let editable_layout = topology.speaker_layout.clone();
         let control = RendererControl::new(
-            live_params,
+            live,
             topology,
             editable_layout,
             Some(crate::live_params::BackendRebuildParams {
                 backend_id: "vbap",
                 preferred_evaluation_mode,
                 allow_negative_z,
-                vbap: Some(crate::live_params::VbapModelRebuildParams {
-                    az_res_deg,
-                    el_res_deg,
-                    spread_resolution,
-                    distance_max,
-                    allow_negative_z,
-                }),
+                vbap: Some(rebuild),
             }),
         );
 
-        Ok(Self::finish_construction(
+        Self::finish_construction(
             num_speakers,
-            spread_resolution,
+            rebuild.spread_resolution,
             sample_rate,
             log_object_positions,
             control,
-        )?)
+        )
     }
 
     /// The live params a renderer built from `spec` starts with: the
@@ -463,7 +427,6 @@ impl SpatialRenderer {
     /// The construction's log lines on the values the renderer starts with.
     fn log_construction(
         live: &LiveParams,
-        master_gain_db: f32,
         excluded: &[&str],
         label_to_speaker: &std::collections::HashMap<bridge_api::RChannelLabel, usize>,
     ) {
@@ -502,7 +465,7 @@ impl SpatialRenderer {
         );
         log::info!(
             "Master gain: {:.1} dB (linear: {:.4}), auto-gain: {}",
-            master_gain_db,
+            crate::dsp::db::linear_to_db(live.master_gain),
             live.master_gain,
             live.options.auto_gain
         );

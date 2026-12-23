@@ -55,9 +55,9 @@ mod components;
 mod construction;
 mod layout_follower;
 mod schedule;
-pub use construction::RendererSpec;
+pub use construction::{RendererBuild, RendererSpec};
 mod speaker_stage;
-use components::{ChannelState, evaluation_build_config};
+use components::ChannelState;
 pub use components::{GAIN_DB_NEG_INF, RenderedFrame, SpatialChannelEvent, gain_db_to_linear};
 use speaker_stage::SpeakerRenderStage;
 

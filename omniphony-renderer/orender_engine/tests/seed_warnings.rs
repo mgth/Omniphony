@@ -72,6 +72,7 @@ fn a_value_out_of_range_is_logged_once_with_the_value_in_use() {
         ("vbap_distance_max", ".nan", "NaN", f64::from(0.01f32)),
         ("vbap_distance_max", "1e12", "1000000000000", 1000.0),
         ("vbap_distance_res", "0", "0", 1.0),
+        ("evaluation_cartesian_x_size", "0", "0", 1.0),
     ] {
         let yaml = format!("render:\n  {key}: {value}\n");
         let config: Config = serde_yaml_ng::from_str(&yaml).expect("config");
