@@ -1307,10 +1307,10 @@ fn binaural_object_ramp_advances_and_lateralizes() {
     // Let the ramp finish and the ITD delay lines / HRIR tails settle, then
     // measure ear energies over a few blocks.
     let (mut e_l, mut e_r) = (0.0f32, 0.0f32);
-    for i in 0..8 {
+    for i in 0..PAST_HEADPHONE_LATENCY + 4 {
         let pcm = noise_block();
         let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
-        if i >= 4 {
+        if i >= PAST_HEADPHONE_LATENCY {
             for s in out.samples.chunks_exact(2) {
                 e_l += s[0] * s[0];
                 e_r += s[1] * s[1];
@@ -1368,7 +1368,8 @@ fn render_binaural_object(
         object_id: None,
     }];
     let mut out = Vec::new();
-    for i in 0..6 {
+    // Six blocks of sound, after the three the headphone latency takes.
+    for i in 0..9 {
         let events: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
         let pcm = noise_block();
         out.extend(
@@ -1517,6 +1518,10 @@ fn binaural_sphere_reading_leaves_the_virtual_room_alone() {
     assert_eq!(on, off);
 }
 
+/// Blocks of 40 samples that reach past the latency of a headphone render
+/// (193 samples at 48 kHz): what the first one carries is heard by then.
+const PAST_HEADPHONE_LATENCY: usize = 8;
+
 /// Regression: the master gain must scale the binaural output exactly like
 /// it scales the speaker path (it used to be applied only in the VBAP
 /// branch, so the master control was inert on headphones).
@@ -1547,7 +1552,7 @@ fn binaural_output_follows_master_gain() {
             live.master_gain = master;
         }
         let mut out = Vec::new();
-        for i in 0..4 {
+        for i in 0..PAST_HEADPHONE_LATENCY {
             let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
             out = r
                 .render_frame(&pcm, 1, ev, Vec::new(), false)
@@ -1594,7 +1599,7 @@ fn binaural_ear_mute_uses_dedicated_ear_params() {
         object_id: None,
     }];
     let mut out = Vec::new();
-    for i in 0..4 {
+    for i in 0..PAST_HEADPHONE_LATENCY {
         let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
         out = r
             .render_frame(&pcm, 1, ev, Vec::new(), false)
@@ -1648,7 +1653,7 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
     };
     let render = |auto_gain: bool| -> SpatialRenderer {
         let mut r = hot(auto_gain);
-        frames(&mut r, 4);
+        frames(&mut r, PAST_HEADPHONE_LATENCY);
         r
     };
 
@@ -1682,7 +1687,7 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
     let mut r = hot(true);
     let control = r.renderer_control();
     let held = control.live.write();
-    frames(&mut r, 4);
+    frames(&mut r, PAST_HEADPHONE_LATENCY);
     assert!(
         matches!(r.control.take_clip_pending(), Some(0) | Some(1)),
         "clip flag not raised while a write is held"
@@ -1738,19 +1743,16 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
         .samples;
 
     assert_eq!(out.len(), n * 2);
-    // Delayed by the HRTF stage's lookahead, like the spatialized channels
-    // it plays with — the latency `output_latency_samples` reports.
-    let at = r.output_latency_samples() * 2;
-    assert_eq!(at, crate::binaural::itd_delay::LOOKAHEAD * 2);
-    // The impulse's low-pass at the LFE level, both ears alike: anything
-    // else (an HRIR, an ITD) would show as a difference.
+    // The impulse's low-pass at the LFE level, both ears alike and at once
+    // (the other channels wait for it): anything else (an HRIR, an ITD)
+    // would show as a difference.
     let gain = r.binaural.lfe_ear_gain();
     let mut lp = crate::binaural::lfe::LfeFilter::new(48_000);
     let feed: Vec<f32> = (0..n)
         .map(|i| lp.process(if i == 0 { 0.8 } else { 0.0 }) * gain)
         .collect();
     for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
-        let want = t.checked_sub(at / 2).map_or(0.0, |k| feed[k]);
+        let want = feed[t];
         assert!(
             (f[0] - want).abs() < 1e-6 && f[0] == f[1],
             "sample {t}: {f:?}, the LFE feed {want} in both ears expected"
@@ -2187,7 +2189,7 @@ fn cascaded_binaural_follows_master_gain() {
             live.master_gain = master;
         }
         let mut out = Vec::new();
-        for i in 0..4 {
+        for i in 0..PAST_HEADPHONE_LATENCY {
             let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
             out = r
                 .render_frame(&pcm, 1, ev, Vec::new(), false)
@@ -2257,6 +2259,192 @@ fn cascaded_lfe_routes_direct_to_both_ears() {
             (s[0] - expected).abs() < 1e-3 * expected,
             "LFE must land at its level, dry: got {} expected {expected}",
             s[0]
+        );
+    }
+}
+
+/// The three headphone renders: the HRTFs on their own, on virtual speakers,
+/// and a room of plain impulses.
+fn headphone_renderer(render: &str) -> SpatialRenderer {
+    use crate::binaural::brir::{BrirPair, BrirSet};
+    let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.options.binaural_lfe_gain_db = 0.0;
+        match render {
+            "direct" => {}
+            "cascaded" => live.binaural.mode = crate::live_params::BinauralMode::Cascaded,
+            "brir" => {
+                live.binaural.hrir_source =
+                    crate::binaural::HrirSource::Brir("impulses (installed below)".into());
+            }
+            other => panic!("no headphone render named {other}"),
+        }
+    }
+    if render == "brir" {
+        let emitters: Vec<[f32; 3]> = [0.0f32, 30.0, -30.0, 90.0, -90.0, 150.0, -150.0]
+            .iter()
+            .map(|az| [az.to_radians().sin(), az.to_radians().cos(), 0.0])
+            .collect();
+        let mut impulse = vec![0.0f32; 64];
+        impulse[0] = 1.0;
+        let pairs = emitters
+            .iter()
+            .map(|_| BrirPair {
+                left: impulse.clone(),
+                right: impulse.clone(),
+            })
+            .collect();
+        let set = BrirSet::from_pairs(emitters, vec![(0.0, 0.0)], pairs);
+        r.brir.install_set(std::sync::Arc::new(set), 12);
+    }
+    r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::LFE)]);
+    r
+}
+
+/// The left ear of a headphone render of two channels, the LFE's bed and an
+/// object straight ahead, fed `pcm` (interleaved) after half a second of
+/// silence that lets their gains fade in; and the latency it reports.
+fn left_ear(render: &str, pcm: &[f32]) -> (Vec<f32>, usize) {
+    const BLOCK: usize = 480;
+    let event = |channel_idx: usize, is_bed: bool| SpatialChannelEvent {
+        channel_idx,
+        is_bed,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: (!is_bed).then_some([0.0, 0.0, 0.0]),
+        position: (!is_bed).then_some([0.0, 1.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    };
+    let mut r = headphone_renderer(render);
+    let mut fed = vec![0.0f32; 2 * 50 * BLOCK];
+    fed.extend_from_slice(pcm);
+    let mut left = Vec::new();
+    for (i, block) in fed.chunks_exact(2 * BLOCK).enumerate() {
+        let events = [event(0, true), event(1, false)];
+        let events = if i == 0 { &events[..] } else { &[] };
+        let out = r.render_frame(block, 2, events, Vec::new(), false).unwrap();
+        left.extend(out.samples.iter().step_by(2));
+    }
+    (left.split_off(50 * BLOCK), r.output_latency_samples())
+}
+
+/// In headphones the LFE keeps its place in the mix: a bass tone in the LFE
+/// comes out in step with the same tone in another channel, in every render,
+/// so bass that a film puts in both adds up. Before, the LFE's low-pass
+/// played it 4 ms late against everything else: 55 degrees at 40 Hz, 118 at
+/// 80 Hz, where two equal tones together are no louder than one.
+#[test]
+fn in_headphones_the_lfe_is_in_step_with_the_mains_bass() {
+    const TONES: [f64; 5] = [25.0, 40.0, 60.0, 80.0, 100.0];
+    let fs = 48_000.0f64;
+    let angle = |t: usize, hz: f64| std::f64::consts::TAU * hz * t as f64 / fs;
+    // All the tones at once, on one of the two channels: seven tenths of a
+    // second, of which the last four are measured (whole periods of each).
+    let tones_on = |channel: usize| -> Vec<f32> {
+        let mut pcm = vec![0.0f32; 2 * 33_600];
+        for (t, frame) in pcm.chunks_exact_mut(2).enumerate() {
+            frame[channel] = TONES
+                .iter()
+                .map(|&hz| 0.1 * angle(t, hz).sin())
+                .sum::<f64>() as f32;
+        }
+        pcm
+    };
+    let phase = |out: &[f32], hz: f64| -> f64 {
+        let (mut s, mut c) = (0.0f64, 0.0f64);
+        for (t, &v) in out.iter().enumerate().skip(33_600 - 19_200) {
+            s += v as f64 * angle(t, hz).sin();
+            c += v as f64 * angle(t, hz).cos();
+        }
+        assert!(s.hypot(c) > 1.0, "no {hz} Hz in the output");
+        c.atan2(s).to_degrees()
+    };
+    let mut off = Vec::new();
+    for render in ["direct", "cascaded", "brir"] {
+        let (lfe, _) = left_ear(render, &tones_on(0));
+        let (main, _) = left_ear(render, &tones_on(1));
+        for hz in TONES {
+            let late = (phase(&main, hz) - phase(&lfe, hz) + 540.0).rem_euclid(360.0) - 180.0;
+            if late.abs() >= 8.0 {
+                off.push(format!("{render} {hz} Hz {late:+.0}"));
+            }
+        }
+    }
+    assert!(
+        off.is_empty(),
+        "degrees the LFE is behind the same tone in the main channel: {off:?}"
+    );
+}
+
+/// The latency reported for a headphone render, which a host takes off its
+/// timestamps, is where the mix comes out: an impulse on an object straight
+/// ahead lands on that very sample.
+#[test]
+fn the_headphone_latency_is_where_the_mix_lands() {
+    let mut impulse = vec![0.0f32; 2 * 1_920];
+    impulse[1] = 1.0;
+    for render in ["direct", "cascaded", "brir"] {
+        let (out, latency) = left_ear(render, &impulse);
+        let onset = out.iter().position(|v| v.abs() > 1e-5);
+        assert_eq!(onset, Some(latency), "{render}");
+    }
+}
+
+/// A headphone path that fades in after a switch from the speakers does so
+/// from where its sound starts: it is behind its input by its latency, most
+/// of the fade's own length, and a ramp that ran meanwhile would let the
+/// sound in at nearly full level.
+#[test]
+fn a_headphone_path_fades_in_where_its_sound_starts() {
+    let event = SpatialChannelEvent {
+        channel_idx: 1,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([0.0, 1.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    };
+    // A steady level on the object, nothing on the LFE.
+    let pcm = [0.0f32, 0.5].repeat(40);
+    for render in ["direct", "cascaded", "brir"] {
+        let mut r = headphone_renderer(render);
+        let set_mode =
+            |r: &SpatialRenderer, mode| r.control.live.write().binaural.output_mode = mode;
+        set_mode(&r, crate::live_params::OutputMode::SpeakerArray);
+        let block = |r: &mut SpatialRenderer, i: usize| {
+            let events = std::slice::from_ref(&event);
+            let events = if i == 0 { events } else { &[] };
+            r.render_frame(&pcm, 2, events, Vec::new(), false).unwrap()
+        };
+        for i in 0..50 {
+            block(&mut r, i);
+        }
+        set_mode(&r, crate::live_params::OutputMode::Binaural);
+        let mut left = Vec::new();
+        for i in 1..200 {
+            let out = block(&mut r, i);
+            if out.n_channels == 2 {
+                left.extend(out.samples.iter().step_by(2).map(|v| v.abs()));
+            }
+        }
+        let settled = left[left.len() - 1];
+        assert!(settled > 0.1, "{render}: silent at {settled}");
+        // The first tenth of the 5 ms ramp, from where the sound starts.
+        let sound = r.output_latency_samples();
+        let start = left[..sound + 24].iter().fold(0.0f32, |m, v| m.max(*v));
+        assert!(
+            start < 0.15 * settled,
+            "{render}: the sound starts at {start} of {settled}"
+        );
+        let end = left[sound + 480..].iter().fold(f32::MAX, |m, v| m.min(*v));
+        assert!(
+            end > 0.9 * settled,
+            "{render}: {end} of {settled} after the ramp"
         );
     }
 }
@@ -2784,10 +2972,18 @@ fn an_output_mode_change_is_ramped_not_stepped() {
          (tail {tail_peak:.5} vs steady {steady_peak:.5})"
     );
 
-    let head_peak = first_new.samples[..2]
-        .iter()
-        .fold(0.0f32, |m, s| m.max(s.abs()));
-    let new_peak = first_new.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    // The incoming path is behind its input: on to the block its sound
+    // starts in, `sound` samples from the switch.
+    let sound = r.output_latency_samples();
+    let mut incoming = first_new.samples;
+    while incoming.len() < 2 * (sound + frames) {
+        let out = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+        incoming.extend(out.samples);
+    }
+    let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let head_peak = peak(&incoming[..2 * (sound + 1)]);
+    let new_peak = peak(&incoming[..2 * (sound + frames)]);
+    assert!(new_peak > 1e-3, "the incoming path must produce signal");
     assert!(
         head_peak <= new_peak * 0.5,
         "the incoming path must start from silence, not at full level \
@@ -3809,8 +4005,8 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
     );
     assert_eq!(
         r.output_latency_samples(),
-        BRIR_BLOCK - 1,
-        "the BRIR stage's block is reported as latency"
+        crate::binaural::lfe::delay_samples(48_000) + BRIR_BLOCK - 1,
+        "the wait for the LFE and the BRIR stage's block are reported as latency"
     );
     assert_eq!(
         r.brir.bus_emitters().iter().filter(|e| e.is_none()).count(),

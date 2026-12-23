@@ -1,8 +1,9 @@
-//! The LFE in headphones: its level and its band (#891).
+//! The LFE in headphones: its level, its band and its timing (#891).
 //!
 //! A bed routed to a `spatialize: false` speaker (the LFE) skips the HRTF:
 //! sub-bass carries no usable direction, so it is fed to both ears alike,
-//! dry (#156). What this module settles is how loud and over which band.
+//! dry (#156). What this module settles is how loud, over which band and
+//! when.
 //!
 //! **Level.** On loudspeakers the engine sends the LFE out at unity, and the
 //! +10 dB in-band gain the LFE channel is mixed for is added after it, by the
@@ -21,6 +22,15 @@
 //! low-passed the same way, at [`LOWPASS_HZ`] (4th-order Linkwitz-Riley),
 //! before the gain: the +10 dB is the LFE band's, not a boost of whatever
 //! leaked into the channel above it.
+//!
+//! **Timing.** The low-pass plays the LFE late: by 3.8 ms at 20 Hz, 4.0 ms
+//! at 60 Hz, 4.2 ms at 100 Hz. A mix often has the same bass in the LFE and
+//! in the mains, and with the LFE alone late the two partly cancel: nearly
+//! 10 dB at 40-60 Hz in one film scene. So the stages play everything else
+//! as late ([`delay_samples`]) and report that delay with their latency.
+//! Hosoi, Sawaguchi and Kameyama ("Methods to Eliminate the Bass
+//! Cancellation between LFE and Main Channels", AES 28th conference, 2006,
+//! section 4.2) have the same filter and the same remedy.
 
 use crate::dsp::iir::{Biquad, BiquadCoeffs};
 
@@ -30,6 +40,22 @@ pub const DEFAULT_GAIN_DB: f32 = 10.0;
 
 /// Corner of the LFE feed's low-pass: the top of the LFE band.
 pub const LOWPASS_HZ: f32 = 120.0;
+
+/// Where the other channels' delay matches the low-pass's exactly: the
+/// middle of the LFE band. The filter's phase then stays within 2.5 degrees
+/// of that delay's from 20 to 60 Hz, and within 7.5 up to the corner.
+const ALIGN_HZ: f32 = LOWPASS_HZ / 2.0;
+
+/// How late the low-pass plays the LFE, in samples: its phase delay at
+/// [`ALIGN_HZ`] (4.0 ms). What the other channels wait for it.
+pub fn delay_samples(sample_rate: u32) -> usize {
+    use std::f32::consts::{PI, SQRT_2};
+    // Each of the two Butterworth sections turns by `atan2(√2·r, 1 - r²)` at
+    // `r` times the corner.
+    let r = ALIGN_HZ / LOWPASS_HZ;
+    let section = (SQRT_2 * r).atan2(1.0 - r * r);
+    (section / (PI * ALIGN_HZ) * sample_rate as f32).round() as usize
+}
 
 /// How long the low-pass keeps ringing once its input stops, in seconds: a
 /// channel going silent runs that much silence through it, so it holds
@@ -119,6 +145,36 @@ pub(crate) fn lowpass_response_db(hz: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The delay the other channels get is the low-pass's own through the
+    /// LFE band, at every rate a stream has: a tone through the filter is in
+    /// step with the same tone that much later.
+    #[test]
+    fn the_delay_follows_the_low_pass_through_the_lfe_band() {
+        for fs in [44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000] {
+            let delay = delay_samples(fs);
+            for hz in (20..=120).step_by(10) {
+                let angle = |t: usize| std::f64::consts::TAU * hz as f64 * t as f64 / fs as f64;
+                let mut f = LfeFilter::new(fs);
+                let (mut s, mut c) = (0.0f64, 0.0f64);
+                // Half a second to settle, then whole periods of the tone.
+                for t in 0..fs as usize {
+                    let y = f.process(angle(t).sin() as f32) as f64;
+                    if t >= fs as usize / 2 {
+                        s += y * angle(t).sin();
+                        c += y * angle(t).cos();
+                    }
+                }
+                let lag = (-c).atan2(s).to_degrees();
+                let off = (lag - angle(delay).to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+                let limit = if hz <= 60 { 2.5 } else { 7.5 };
+                assert!(
+                    off.abs() < limit,
+                    "{hz} Hz at {fs} Hz: {off:+.1} degrees off a delay of {delay} samples"
+                );
+            }
+        }
+    }
 
     /// Steady-state gain of the filter at `hz` (a long sine, the last
     /// periods' peak).

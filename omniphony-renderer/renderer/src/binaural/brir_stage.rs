@@ -11,7 +11,8 @@
 //! HRTF path ([`super::ChannelFeed`]): the LFE low-passed and leveled
 //! ([`super::lfe`]), then through the room's LFE loudspeakers where it
 //! measures them or to both ears; any other bus dry to both ears at
-//! constant power.
+//! constant power. Every bus but the LFE's waits on its way in for the LFE's
+//! low-pass.
 //!
 //! # Streaming
 //!
@@ -26,9 +27,9 @@
 //! spreading the work of one of its blocks over the head blocks of that
 //! period, and add their share of the output to every head block. The
 //! host's frames are decoupled from the block: samples are pushed one at a
-//! time and the output is read from a block-sized FIFO, so the stage adds
-//! exactly `BRIR_BLOCK − 1` samples of latency, reported through
-//! [`BrirStage::latency_samples`].
+//! time and the output is read from a block-sized FIFO, so the convolution
+//! adds exactly `BRIR_BLOCK − 1` samples of latency to the wait for the
+//! LFE's low-pass, both reported through [`BrirStage::latency_samples`].
 //!
 //! # Kernels and the worker
 //!
@@ -54,14 +55,15 @@ use arc_swap::ArcSwapOption;
 
 use super::brir::{BrirLoadOptions, BrirSet};
 use super::head_pose::HeadPose;
-use super::lfe::{LfeFilter, LfeGain};
+use super::lfe::{self, LfeFilter, LfeGain};
 use super::{ChannelFeed, DIRECT_EAR_GAIN};
+use crate::delay_line::IntegerDelay;
 use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
 use crate::partitioned_conv::{InputHistory, OutputScratch};
 
 /// Partition size of the head of the BRIR convolution, in samples. Sets the
-/// stage's own latency (`BRIR_BLOCK − 1`) and the grain the work is done
-/// in: the stage computes once per `BRIR_BLOCK` samples.
+/// convolution's own latency (`BRIR_BLOCK − 1`) and the grain the work is
+/// done in: the stage computes once per `BRIR_BLOCK` samples.
 pub const BRIR_BLOCK: usize = 128;
 
 /// Block sizes the responses are partitioned on: the head, then the tail
@@ -200,6 +202,10 @@ struct Streams {
     taps: usize,
     /// One head history per bus.
     inputs: Vec<InputHistory>,
+    /// Per bus, holds it back until the LFE is through its low-pass (see
+    /// [`lfe::delay_samples`]). The LFE's own line runs unread, so a bus
+    /// whose feed changes finds nothing stale in it.
+    lfe_waits: Vec<IntegerDelay>,
     tails: TailStreams,
     /// One entry per tail segment.
     tail_banks: Vec<TailBanks>,
@@ -211,14 +217,22 @@ impl Streams {
         Self {
             taps: 0,
             inputs: Vec::new(),
+            lfe_waits: Vec::new(),
             tails: TailStreams::empty(),
             tail_banks: Vec::new(),
         }
     }
 
     /// Silent state for `buses` buses convolved with `bank`, a bank of a
-    /// set whose longest kernel is `taps` samples (allocating).
-    fn new(plan: &NonUniformPlan, taps: usize, bank: &Arc<KernelBank>, buses: usize) -> Self {
+    /// set whose longest kernel is `taps` samples, each held back `lfe_wait`
+    /// samples (allocating).
+    fn new(
+        plan: &NonUniformPlan,
+        taps: usize,
+        bank: &Arc<KernelBank>,
+        buses: usize,
+        lfe_wait: usize,
+    ) -> Self {
         let levels = plan.levels_for(taps);
         let capacity = plan.partitions_for(0, levels, taps);
         Self {
@@ -226,6 +240,7 @@ impl Streams {
             inputs: (0..buses)
                 .map(|_| plan.head().make_input(capacity))
                 .collect(),
+            lfe_waits: (0..buses).map(|_| IntegerDelay::new(lfe_wait)).collect(),
             tails: plan.make_tails(levels, taps, buses, 2),
             tail_banks: (1..levels)
                 .map(|_| TailBanks {
@@ -290,6 +305,9 @@ pub struct BrirStage {
     bus_feed: Vec<ChannelFeed>,
     /// Per bus: the LFE's low-pass (unused on the others).
     lfe_lp: Vec<LfeFilter>,
+    /// What that low-pass delays the LFE by, in samples, and the other buses
+    /// with it ([`lfe::delay_samples`]).
+    lfe_wait: usize,
     /// The LFE's level over the mains (see [`super::lfe`]).
     lfe_gain: LfeGain,
     /// Identity of the bus geometry `bus_emitter` was built for.
@@ -361,6 +379,7 @@ impl BrirStage {
             bus_emitter: Vec::new(),
             bus_feed: Vec::new(),
             lfe_lp: Vec::new(),
+            lfe_wait: lfe::delay_samples(sample_rate),
             lfe_gain: LfeGain::default(),
             geometry_id: usize::MAX,
             mapped_set_id: 0,
@@ -444,7 +463,8 @@ impl BrirStage {
                 let (yaw, pitch) = (0.0, 0.0);
                 let front = set.nearest_orientation(yaw, pitch);
                 let bank = Arc::new(build_bank(plan, &set, front));
-                let streams = Streams::new(plan, set.max_taps(), &bank, buses);
+                let wait = lfe::delay_samples(sample_rate);
+                let streams = Streams::new(plan, set.max_taps(), &bank, buses, wait);
                 sink(BrirStatus {
                     path: key.path.clone(),
                     loaded: Some(BrirSummary::of(&set)),
@@ -503,9 +523,10 @@ impl BrirStage {
         self.sample_rate
     }
 
-    /// Samples the stage delays the buses by: `BRIR_BLOCK − 1`.
+    /// Samples the stage delays the buses by: the wait for the LFE's
+    /// low-pass (see [`super::lfe`]), then the convolution's `BRIR_BLOCK − 1`.
     pub fn latency_samples(&self) -> usize {
-        self.plan.head().latency_samples()
+        self.lfe_wait + self.plan.head().latency_samples()
     }
 
     /// Whether a set and its bank are resident: the stage can render.
@@ -626,7 +647,7 @@ impl BrirStage {
     pub(crate) fn install_set(&mut self, set: Arc<BrirSet>, buses: usize) {
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
-        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses);
+        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses, self.lfe_wait);
         self.adopt(Loaded {
             key: LoadKey {
                 path: String::new(),
@@ -657,7 +678,7 @@ impl BrirStage {
         };
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
-        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses);
+        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses, self.lfe_wait);
         (self.sink)(BrirStatus {
             path: key.path.clone(),
             loaded: Some(BrirSummary::of(&set)),
@@ -793,7 +814,7 @@ impl BrirStage {
             let Some(bank) = self.bank.as_ref() else {
                 return;
             };
-            let streams = Streams::new(&self.plan, set.max_taps(), bank, total);
+            let streams = Streams::new(&self.plan, set.max_taps(), bank, total, self.lfe_wait);
             let old = std::mem::replace(&mut self.streams, streams);
             if !old.inputs.is_empty() {
                 self.retire(Box::new(old));
@@ -815,6 +836,9 @@ impl BrirStage {
     pub fn clear_history(&mut self) {
         for input in &mut self.streams.inputs {
             input.reset();
+        }
+        for wait in &mut self.streams.lfe_waits {
+            wait.clear();
         }
         self.streams.tails.reset();
         if let Some(bank) = self.bank.as_ref() {
@@ -874,12 +898,18 @@ impl BrirStage {
         for i in 0..sample_length {
             let frame = &bus[i * total..(i + 1) * total];
             let mut complete = false;
-            for (b, (input, &x)) in self.streams.inputs.iter_mut().zip(frame).enumerate() {
+            let Streams {
+                inputs, lfe_waits, ..
+            } = &mut self.streams;
+            for (b, ((input, wait), &x)) in inputs.iter_mut().zip(lfe_waits).zip(frame).enumerate()
+            {
+                let held = wait.push(x);
                 // The LFE's bus enters low-passed and at its level, the
-                // same for the room's LFE loudspeakers and both ears.
+                // same for the room's LFE loudspeakers and both ears; the
+                // others as late as that low-pass plays it.
                 let x = match (self.bus_feed.get(b), self.lfe_lp.get_mut(b)) {
                     (Some(ChannelFeed::Lfe), Some(lp)) => lp.process(x) * lfe_gain,
-                    _ => x,
+                    _ => held,
                 };
                 complete = input.push(x);
             }
@@ -1362,8 +1392,8 @@ mod tests {
             assert!((r[k + lat] - pair.right[k]).abs() < 1e-4, "right tap {k}");
         }
         assert!(
-            l[..lat].iter().all(|&v| v == 0.0),
-            "nothing before the latency"
+            l[..lat].iter().all(|v| v.abs() < 1e-6),
+            "nothing before the latency but the transform's rounding"
         );
     }
 
@@ -1390,7 +1420,8 @@ mod tests {
             stage.set_lfe_gain_db(db);
             let len = 3 * BRIR_BLOCK;
             let (l, r) = run(&mut stage, &impulse_on(2, len), 64, HeadPose::identity());
-            let lat = stage.latency_samples();
+            // The block alone: the others wait for the LFE, not it for them.
+            let lat = BRIR_BLOCK - 1;
             let want = lfe_feed(len - lat, db);
             assert!(l[..lat].iter().chain(&r[..lat]).all(|&v| v == 0.0));
             for (k, &w) in want.iter().enumerate() {
@@ -1439,6 +1470,34 @@ mod tests {
         }
     }
 
+    /// A bus that is the LFE's for a while comes back to its loudspeaker with
+    /// nothing from before: an impulse still waiting for the LFE when the bus
+    /// became the LFE's is not played when it stops being that.
+    #[test]
+    fn a_bus_back_from_the_lfe_replays_nothing() {
+        let set = synth_set(&[30.0, -30.0], &[0.0], 100);
+        let mut stage = BrirStage::new(48000);
+        stage.install_set(Arc::clone(&set), 3);
+        let (positions, lfe) = buses();
+        let placed = [ChannelFeed::Spatialized; 3];
+        let silence = vec![0.0f32; 3 * 4 * BRIR_BLOCK];
+        let mut impulse = silence.clone();
+        *impulse.last_mut().unwrap() = 1.0;
+        let heard = |stage: &mut BrirStage, feed: &[ChannelFeed], bus: &[f32], id: usize| {
+            stage.configure_buses(&positions, feed, id);
+            let (l, r) = run(stage, bus, 64, HeadPose::identity());
+            l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()))
+        };
+        assert_eq!(heard(&mut stage, &placed, &impulse, 1), 0.0, "not yet due");
+        heard(&mut stage, &lfe, &silence, 2);
+        let replayed = heard(&mut stage, &placed, &silence, 3);
+        assert!(replayed < 1e-6, "an impulse from before at {replayed}");
+        // The same without the LFE in between: there it is due, and comes.
+        heard(&mut stage, &placed, &impulse, 3);
+        let due = heard(&mut stage, &placed, &silence, 3);
+        assert!(due > 0.1, "the impulse at {due}");
+    }
+
     /// A 22.2 room's LFE bus plays through its two LFE loudspeakers, each at
     /// half so that the two sum to one loudspeaker's level, and no panned
     /// bus is rendered from either of them. The bus enters low-passed and at
@@ -1482,7 +1541,8 @@ mod tests {
         let mut bus = vec![0.0f32; total * len];
         bus[total - 1] = 1.0;
         let (l, r) = render(&mut stage, &bus, total, 64, HeadPose::identity());
-        let lat = stage.latency_samples();
+        // The block alone: the others wait for the LFE, not it for them.
+        let lat = BRIR_BLOCK - 1;
         let feed = lfe_feed(len, crate::binaural::lfe::DEFAULT_GAIN_DB);
         let at = |i: usize, d: usize| i.checked_sub(lat + d).map_or(0.0, |k| feed[k]);
         for (i, (&x, &y)) in l.iter().zip(&r).enumerate() {
@@ -1540,7 +1600,8 @@ mod tests {
     }
 
     /// The pair of a bus comes back whole and in place across every level of
-    /// the ladder, `BRIR_BLOCK − 1` samples late and not one more.
+    /// the ladder, the LFE's low-pass and `BRIR_BLOCK − 1` samples late and
+    /// not one more.
     #[test]
     fn a_long_pair_comes_back_whole_at_the_head_latency() {
         let (positions, direct) = ring_buses(3, &[2]);
@@ -1548,13 +1609,17 @@ mod tests {
         let set = noise_set(&positions, &[taps; 3], &[0.0], 7);
         let mut stage = stage_on(&BRIR_LADDER, &set, &positions, &direct);
         assert_eq!(stage.plan.levels_for(taps), BRIR_LADDER.len());
-        assert_eq!(stage.latency_samples(), BRIR_BLOCK - 1);
-        let len = taps + 3 * BRIR_BLOCK;
+        assert_eq!(
+            stage.latency_samples(),
+            lfe::delay_samples(48_000) + BRIR_BLOCK - 1
+        );
+        let len = taps + 5 * BRIR_BLOCK;
         let (l, r) = render(&mut stage, &impulse_on(1, len), 3, 40, HeadPose::identity());
         let pair = set.pair(1, 0);
         let lat = stage.latency_samples();
         let peak = pair.left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(l[..lat].iter().chain(&r[..lat]).all(|&v| v == 0.0));
+        let mut before = l[..lat].iter().chain(&r[..lat]);
+        assert!(before.all(|v| v.abs() < 1e-4 * peak));
         for k in 0..taps {
             assert!(
                 (l[k + lat] - pair.left[k]).abs() < 1e-4 * peak,
@@ -1988,7 +2053,10 @@ mod tests {
     fn unready_stage_is_silent_and_reports_its_latency() {
         let mut stage = BrirStage::new(48000);
         assert!(!stage.is_ready());
-        assert_eq!(stage.latency_samples(), BRIR_BLOCK - 1);
+        assert_eq!(
+            stage.latency_samples(),
+            lfe::delay_samples(48_000) + BRIR_BLOCK - 1
+        );
         let mut out = vec![0.0f32; 80];
         stage.render_frame(&[1.0; 120], 3, 40, HeadPose::identity(), &mut out);
         assert!(out.iter().all(|&v| v == 0.0));

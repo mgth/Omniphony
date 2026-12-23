@@ -180,7 +180,8 @@ pub enum ChannelRoute {
 /// mode changes at the bottom, and the new one ramps back up. Both halves use
 /// the same length.
 struct OutputModeFade {
-    /// Samples left in the current ramp.
+    /// Samples left in the current ramp, and before it: more than `total`
+    /// while an incoming path is still silent.
     remaining: usize,
     /// Ramp length, so a partial frame can compute its gain.
     total: usize,
@@ -1158,11 +1159,11 @@ impl SpatialRenderer {
         // Latency of the path this frame takes: the speaker path and the
         // cascaded binaural path both mix through the main speaker stage
         // (crossover included); the plain binaural path bypasses the
-        // crossover entirely; the HRTF stage adds its ITD interpolator's
-        // lookahead, the BRIR stage its own block in its place, and the
-        // output correction its own on the speaker path. Cached for
+        // crossover entirely; either headphone stage adds the wait for the
+        // LFE's low-pass, the BRIR stage its block on top, and the output
+        // correction its own on the speaker path. Cached for
         // [`Self::output_latency_samples`].
-        let hrtf_stage_latency = crate::binaural::itd_delay::LOOKAHEAD;
+        let hrtf_stage_latency = self.binaural.latency_samples();
         self.last_output_latency = if binaural_active && !(cascade_active && self.cascade.is_some())
         {
             hrtf_stage_latency
@@ -2013,9 +2014,9 @@ impl SpatialRenderer {
     /// sample rate: input PCM fed to [`Self::render_frame`] emerges this many
     /// samples later in the rendered stream. 0 for the default filters;
     /// non-zero when the linear-phase FIR crossover sits on the rendered path,
-    /// on the HRTF binaural paths (the ITD interpolator's lookahead, see
-    /// [`crate::binaural::itd_delay`]), or when the cascaded binaural path
-    /// convolves a BRIR set.
+    /// and on the headphone paths, where everything waits for the LFE's
+    /// low-pass (see [`crate::binaural::lfe`]), a BRIR set's convolution on
+    /// top.
     /// Reflects the path the LAST rendered frame took (0 before the first
     /// frame) and may change mid-stream when the crossover engine or the
     /// output mode is switched live. Hosts subtract `latency / sample_rate`
@@ -2094,8 +2095,9 @@ impl SpatialRenderer {
         let total = fade.total as f32;
         for f in 0..frames {
             // `remaining` counts down through the ramp; a frame past the end
-            // holds the endpoint gain rather than overshooting.
-            let left = fade.remaining.saturating_sub(f) as f32;
+            // or before its start holds the endpoint gain rather than
+            // overshooting.
+            let left = fade.remaining.saturating_sub(f).min(fade.total) as f32;
             let ramp = left / total; // 1 → 0 across the ramp
             let gain = if fade.fading_out { ramp } else { 1.0 - ramp };
             let base = f * n_channels;
@@ -2112,8 +2114,16 @@ impl SpatialRenderer {
             // chains here is inaudible. Re-read the request rather than caching
             // it — the user may have flipped again mid-fade, and the newest
             // intent is the right one to land on.
-            self.active_output_mode = self.control.live.read().binaural.output_mode;
-            fade.remaining = fade.total;
+            let live = self.control.live.read();
+            self.active_output_mode = live.binaural.output_mode;
+            // A headphone stage first plays its latency: silence, or what it
+            // held when it was last in use. The ramp up starts at its sound.
+            let silent = match (self.active_output_mode, &live.binaural.hrir_source) {
+                (crate::live_params::OutputMode::SpeakerArray, _) => 0,
+                (_, crate::binaural::HrirSource::Brir(_)) => self.brir.latency_samples(),
+                _ => self.binaural.latency_samples(),
+            };
+            fade.remaining = silent + fade.total;
             fade.fading_out = false;
         } else {
             self.mode_fade = None;
