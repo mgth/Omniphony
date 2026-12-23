@@ -706,27 +706,44 @@ mod tests {
         }
     }
 
-    /// A stale `vbap_allow_negative_z` next to a grid that follows a bridge
-    /// without negative elevations: the polar cells are laid out as the
-    /// registry lays them (over the key's 180°), and the steps a rebuild falls
-    /// back on are those cells', not a second layout's.
+    /// A `vbap_allow_negative_z` left over next to a grid that follows the
+    /// bridge: the polar cells span the elevations rendered, not the key's.
+    /// So a start whose host settled the grid (which drops the key), one
+    /// whose host did not, and a profile switch (which never does) lay out
+    /// the same cells, and the steps a rebuild falls back on are theirs.
     #[test]
-    fn the_polar_steps_are_those_of_the_live_grid() {
-        let cfg = RenderConfig {
-            evaluation_grid: Some("bridge".into()),
-            vbap_allow_negative_z: Some(true),
-            vbap_elevation_resolution: Some(70),
-            ..RenderConfig::default()
-        };
-        let hint = RVbapCartesianDefaults {
-            allow_negative_z: false,
-            ..HINT
-        };
-        let (live, topology, captured) = first_build(&cfg, hint);
-        assert!(!live.evaluation.allow_negative_z);
-        assert!(!topology.grid.expect("a grid").allow_negative_z);
-        assert_eq!(live.evaluation.polar.elevation_values, 60, "steps of 3°");
-        assert_eq!(captured.el_res_deg, 2, "90° in 60 cells, to a whole degree");
+    fn the_polar_cells_span_the_elevations_rendered() {
+        for (hinted, values) in [(false, 90), (true, 180)] {
+            let hint = RVbapCartesianDefaults {
+                allow_negative_z: hinted,
+                ..HINT
+            };
+            let stale = RenderConfig {
+                evaluation_grid: Some("bridge".into()),
+                vbap_allow_negative_z: Some(!hinted),
+                ..RenderConfig::default()
+            };
+            let mut settled = stale.clone();
+            renderer::evaluation_grid::settle_config(
+                &mut settled,
+                EvaluationGrid::from_hint(hint, RVbapTableMode::Cartesian),
+            );
+            assert_eq!(settled.vbap_allow_negative_z, None);
+            for cfg in [&settled, &stale] {
+                let (live, topology, captured) = first_build(cfg, hint);
+                assert_eq!(live.evaluation.allow_negative_z, hinted);
+                assert_eq!(topology.grid.expect("a grid").allow_negative_z, hinted);
+                assert_eq!(live.evaluation.polar.elevation_values, values, "a start");
+                assert_eq!(captured.el_res_deg, 1);
+            }
+
+            let switched = constructed(None, hint, RVbapTableMode::Cartesian).expect("renderer");
+            let control = switched.renderer_control();
+            apply_render_config_live(&control, &stale).expect("a switch");
+            let live = control.live.read();
+            assert_eq!(live.evaluation.allow_negative_z, hinted);
+            assert_eq!(live.evaluation.polar.elevation_values, values, "a switch");
+        }
     }
 
     /// A room given in metres only, in a section that never went through a

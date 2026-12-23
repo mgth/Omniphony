@@ -790,21 +790,19 @@ fn polar_distance_within(range: f32) -> f32 {
     }
 }
 
-/// The polar grid laid out for a config: the cell counts become
-/// integer degree / distance steps and back, so e.g. 100
-/// azimuth cells land as 90 values (a 4° step). Negative elevations follow
-/// the config's pin, else what the live params render (the bridge's hint or
-/// the forced grid's, seeded before the polar rows). The range is read
-/// within its bounds before the distance cells are laid over it; an infinite
-/// one is no range, and leaves the live one. The renderer is built on this
-/// grid, and a profile switch seeds the same.
+/// The polar grid laid out for a config: the cell counts become integer
+/// degree / distance steps and back, so e.g. 100 azimuth cells land as 90
+/// values (a 4° step). The elevations span what the live params render (the
+/// bridge's hint or the forced grid's, seeded before the polar rows), not a
+/// `vbap_allow_negative_z` left over next to a grid that follows the bridge.
+/// The range is read within its bounds before the distance cells are laid
+/// over it; an infinite one is no range, and leaves the live one. The
+/// renderer is built on this grid, and a profile switch seeds the same.
 fn configured_polar_grid(
     render: &RenderConfig,
     live: &LiveParams,
 ) -> crate::live_params::PolarEvaluationParams {
-    let allow_negative_z = render
-        .vbap_allow_negative_z
-        .unwrap_or(live.evaluation.allow_negative_z);
+    let allow_negative_z = live.evaluation.allow_negative_z;
     let azimuth_cells = render
         .vbap_azimuth_resolution
         .unwrap_or(nested_defaults::vbap_azimuth_resolution);
