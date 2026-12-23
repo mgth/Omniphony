@@ -1067,7 +1067,11 @@ fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
         return Ok(Step::Speed(one(named(&calls, "speed"), "`.speed(…)`")?));
     }
     let mut steps = Vec::new();
-    let head = code[body..start].trim_end().trim_end_matches("egui::");
+    // `stepped(` may end a line, before or after the slider's `egui::`.
+    let head = code[body..start]
+        .trim_end()
+        .trim_end_matches("egui::")
+        .trim_end();
     if head.ends_with("stepped(") && code[end..].trim_start().starts_with(',') {
         let comma = end + code[end..].find(',').expect("just seen");
         steps.push(argument(comma + 1));
@@ -1664,11 +1668,16 @@ fn steps_are_read_beside_their_range() {
         grid("0.2")
     );
     assert!(step("ui.add(egui::Slider::new(&mut v, 0.0..=2.0));").is_err());
+    assert_eq!(
+        step("ui.add(widgets::stepped(\n    egui::Slider::new(&mut v, 0.0..=2.0),\n    0.01,\n));"),
+        grid("0.01")
+    );
     // Two steps, or two speeds: the last would win.
     for twice in [
         "ui.add(stepped(egui::Slider::new(&mut v, 0.0..=2.0), 0.01).step_by(0.5));",
         "ui.add(stepped(egui::Slider::new(&mut v, 0.0..=2.0).step_by(0.5), 0.01));",
         "ui.add(egui::DragValue::new(&mut v).speed(0.1).range(0.0..=2.0).speed(1.0));",
+        "ui.add(widgets::stepped(\n    egui::Slider::new(&mut v, 0.0..=2.0).step_by(0.5),\n    0.01,\n));",
     ] {
         assert!(step(twice).is_err_and(|e| e.contains("2 times")), "{twice}");
     }
