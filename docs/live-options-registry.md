@@ -274,7 +274,8 @@ What the implementation settled on, where it differs from the proposal below:
   option's own address (its alias, or another address that sets it) rather
   than the generic setter, and the exceptions to the check that
   holds a Studio widget's range to the schema (known drifts, `unchecked`
-  rows of `UI_ROWS`, extra places in `UI_SITES`). A count that falls is
+  rows of `UI_ROWS`, extra places in `UI_SITES`), its step and its default
+  (`option_registry_ratchets/steps_and_defaults.rs`). A count that falls is
   recorded with `UPDATE_OPTION_REGISTRY_BASELINE=1`.
 - **Not built**: the phase-3 check "a config key outside the registry and the
   known legacy list fails" does not exist; the conformance net only proves
