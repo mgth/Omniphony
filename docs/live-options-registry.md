@@ -235,19 +235,22 @@ What the implementation settled on, where it differs from the proposal below:
   default; a config value is bounded like a client write). A row may
   replace any of them (`set:` / `store:` / `seed:`) for a legacy wire shape
   or a value always written. The other options sit inside a larger structure
-  (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
-  declared through the macro's `@nested` form, which names the live field and
-  the saved field (the binaural late reverb, scalars and HRIR lattice, the head
-  tracking, the room, the distance, the evaluation and the backend groups, and
-  the gains, so far), or still written by hand there. A live value that is no
-  single field (the two ears' gains, the tracker's OSC address) names the
-  functions that read and write it instead.
+  (binaural, room, evaluation, hybrid) and are listed in `NESTED_ROWS`, each
+  declared through the macro's `@nested` form, which names the live field, or
+  the element of an array (a dimension of the listening room), and the saved
+  field. No row of the renderer is written by hand any more. A live value that
+  is no single field (the two ears' gains, the tracker's OSC address) names the
+  functions that read and write it instead; a row that sets, saves and seeds
+  its value itself names only the one that reads it (the HRIR source, the BRIR
+  head tracking).
   An enum may be saved in a `String` field, a port in an `i64` one (so that one
   out of range does not fail the file), and `options::nested_defaults` names
   these rows' defaults for the renderer build. A row saved or seeded with
   others as a whole (the room), or in another unit (the master gain, in
   decibels), or with a state of its own (the tracker source, of which the file
-  may hold one this build does not know), is `save: joint` and gives its own
+  may hold one this build does not know; the HRIR source, with the files it
+  names), or in another shape (the BRIR head tracking, a boolean absent for
+  `auto`), is `save: joint` and gives its own
   `store:` and `seed:`. A value of the evaluation grid is `save: grid`: written
   only while the grid is forced, by a renderer that settled its grid against a
   bridge, and seeded as the grid the config says
@@ -487,9 +490,9 @@ Why these are not options:
    field, the config key, the default and the registry row. (An option inside the binaural, room,
    evaluation or hybrid structures is a row of the macro's `@nested` form,
    which names its live field and its saved field, listed by name in
-   `HAND_WIRED_ROWS` at its place, with a `seed:` of its own where a saved
-   value is taken unbounded; one the form cannot express, such as an array
-   element, is a hand-written `OptionSpec` there.) Regenerate the options
+   `NESTED_ROWS` at its place, with a `seed:` of its own where a saved value
+   is taken unbounded. A hand-written `OptionSpec` in the renderer fails the
+   ratchet.) Regenerate the options
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test
    fails in CI when they drift).

@@ -29,9 +29,8 @@
 //! option whose value is a field inside a larger structure (binaural, room,
 //! evaluation, hybrid) can be a row of the macro's `@nested` form, which
 //! names the field's live and config paths and generates the registry row
-//! alone, listed in `HAND_WIRED_ROWS` in its place; the rows not folded yet,
-//! and those the form cannot express (an array element), are written there
-//! by hand.
+//! alone, listed in `NESTED_ROWS` in its place. No row is written by hand
+//! any more, and a ratchet (`tests/option_registry_ratchets.rs`) keeps it so.
 //!
 //! A kind is published in one shape, [`SchemaKind`] (shared with the
 //! plugins' [`ParamKind`](crate::backend_params::ParamKind)); the flat shape
@@ -48,7 +47,6 @@
 
 use crate::config::RenderConfig;
 use crate::live_params::{LiveParams, PhantomExtractMode};
-use omniphony_osc_contract as osc_contract;
 
 mod declared;
 pub mod doc_table;
@@ -843,10 +841,6 @@ fn non_negative(v: f32) -> bool {
     v >= 0.0
 }
 
-fn any_value(_: f32) -> bool {
-    true
-}
-
 fn binaural_cfg(render: &RenderConfig) -> Option<&crate::config::BinauralConfig> {
     render.binaural.as_ref()
 }
@@ -942,14 +936,20 @@ fn hrir_selector(source: &crate::binaural::HrirSource) -> String {
     }
 }
 
-/// `auto` (follow the head-tracking address), `on` (every orientation) or
-/// `off` (the front one only).
-fn brir_head_tracking_str(value: Option<bool>) -> &'static str {
-    match value {
+/// The selector of the HRIR source in use: the live value of `hrir_source`.
+fn hrir_source_text(live: &LiveParams) -> String {
+    hrir_selector(&live.binaural.hrir_source)
+}
+
+/// The live value of `brir_head_tracking`: `auto` (follow the head-tracking
+/// input), `on` (every orientation) or `off` (the front one only).
+fn brir_tracking_text(live: &LiveParams) -> String {
+    match live.binaural.brir.head_tracking {
         None => "auto",
         Some(true) => "on",
         Some(false) => "off",
     }
+    .to_string()
 }
 
 const BRIR_MAX_LENGTH_KIND: OptionKind = OptionKind::Float {
@@ -1074,12 +1074,12 @@ fn round6(v: f32) -> f32 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// Every live option: the flat `declared` rows, then `HAND_WIRED_ROWS`.
+/// Every live option: the flat `declared` rows, then `NESTED_ROWS`.
 /// Iterated by the OSC dispatcher, persistence, seeding, the snapshot, the
 /// schema dump, and the conformance net.
 pub static LIVE_OPTIONS: &[OptionSpec] = &concat_rows::<
-    { declared::DECLARED_ROWS.len() + HAND_WIRED_ROWS.len() },
->(declared::DECLARED_ROWS, HAND_WIRED_ROWS);
+    { declared::DECLARED_ROWS.len() + NESTED_ROWS.len() },
+>(declared::DECLARED_ROWS, NESTED_ROWS);
 
 const fn concat_rows<const N: usize>(a: &[OptionSpec], b: &[OptionSpec]) -> [OptionSpec; N] {
     let mut rows = [a[0]; N];
@@ -1098,10 +1098,9 @@ const fn concat_rows<const N: usize>(a: &[OptionSpec], b: &[OptionSpec]) -> [Opt
 
 /// The options whose live value sits inside a larger structure (the binaural
 /// stage, the room, the evaluation layer, the hybrid backend), in schema
-/// order: written by hand here, or declared once at their nested path
-/// (`declared::nested`, the `@nested` form of [`declared`]) and listed here
-/// by name, where the hand-written row was.
-const HAND_WIRED_ROWS: &[OptionSpec] = &[
+/// order: each declared once at its nested path (`declared::nested`, the
+/// `@nested` form of [`declared`]) and listed here by name.
+const NESTED_ROWS: &[OptionSpec] = &[
     declared::nested::hrir_update_lattice,
     // ── Room ────────────────────────────────────────────────────────────
     //
@@ -1179,184 +1178,13 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // lattice above), the BRIR load options, the head-tracking input and the
     // crossover (above). The rest are independent scalars read every block.
     // The dedicated addresses stay as aliases; the snapshot keeps its
-    // `binaural` block. Kept hand-wired: the ear mutes, the manual head pose,
-    // the recenter / axis calibration (written at once, by exception) and
-    // the SOFA upload.
-    OptionSpec {
-        key: "output_mode",
-        kind: OptionKind::Enum(&["speaker", "binaural"]),
-        default: OptionDefault::Str("speaker"),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "outputMode.selectTitle",
-        help_i18n_key: Some("help.outputMode"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_OUTPUT_MODE),
-        set: |live, raw, _env| {
-            let mode = crate::live_params::OutputMode::from_str(raw_str(raw)?)?;
-            live.binaural.output_mode = mode;
-            Some(mode.as_str().to_string())
-        },
-        get_json: |live| live.binaural.output_mode.as_str().into(),
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).output_mode =
-                Some(live.binaural.output_mode.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(mode) = binaural_cfg(render)
-                .and_then(|b| b.output_mode.as_deref())
-                .and_then(crate::live_params::OutputMode::from_str)
-            {
-                live.binaural.output_mode = mode;
-            }
-        },
-    },
-    OptionSpec {
-        key: "binaural_mode",
-        kind: OptionKind::Enum(&["direct", "cascaded"]),
-        default: OptionDefault::Str("direct"),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.mode",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_MODE),
-        set: |live, raw, _env| {
-            let mode = crate::live_params::BinauralMode::from_str(raw_str(raw)?)?;
-            live.binaural.mode = mode;
-            Some(mode.as_str().to_string())
-        },
-        get_json: |live| live.binaural.mode.as_str().into(),
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).mode = Some(live.binaural.mode.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(mode) = binaural_cfg(render)
-                .and_then(|b| b.mode.as_deref())
-                .and_then(crate::live_params::BinauralMode::from_str)
-            {
-                live.binaural.mode = mode;
-            }
-        },
-    },
-    OptionSpec {
-        key: "hrir_source",
-        kind: OptionKind::Str,
-        default: OptionDefault::Str("saf"),
-        flags: OptionFlags::NONE,
-        group: Some(&HRIR_SOURCE),
-        i18n_key: "binaural.hrtfSource",
-        help_i18n_key: Some("help.binaural.hrtf"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HRIR_SOURCE),
-        set: |live, raw, _env| {
-            use crate::binaural::HrirSource;
-            let raw = raw_str(raw)?.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            // A bare `sofa` / `brir` reopens the file last named for it (a
-            // selector, or the config); without one it stays bare, and the
-            // embedded KEMAR set plays while the status says why.
-            let source = match HrirSource::from_str(raw)? {
-                HrirSource::Sofa(p) if p.is_empty() => {
-                    HrirSource::Sofa(live.binaural.last_sofa_path.clone())
-                }
-                HrirSource::Brir(p) if p.is_empty() => {
-                    HrirSource::Brir(live.binaural.last_brir_path.clone())
-                }
-                other => other,
-            };
-            remember_hrir_file(&mut live.binaural, &source);
-            let canonical = hrir_selector(&source);
-            live.binaural.hrir_source = source;
-            Some(canonical)
-        },
-        get_json: |live| hrir_selector(&live.binaural.hrir_source).into(),
-        // The selector, with the SOFA and BRIR files in their own keys: the
-        // file in use, else the one last named, so a save while another
-        // source renders keeps the file for the next time it is chosen.
-        config_store: |render, live, _env| {
-            use crate::binaural::HrirSource;
-            let (selector, sofa, brir) = match &live.binaural.hrir_source {
-                HrirSource::Sofa(p) if !p.is_empty() => ("sofa".to_string(), Some(p), None),
-                HrirSource::Brir(p) if !p.is_empty() => ("brir".to_string(), None, Some(p)),
-                other => (hrir_selector(other), None, None),
-            };
-            let file = |active: Option<&String>, last: &String| {
-                active
-                    .or_else(|| (!last.is_empty()).then_some(last))
-                    .map(std::path::PathBuf::from)
-            };
-            let bin = binaural_cfg_mut(render);
-            bin.hrir_source = Some(selector);
-            bin.hrtf_sofa_path = file(sofa, &live.binaural.last_sofa_path);
-            bin.brir_sofa_path = file(brir, &live.binaural.last_brir_path);
-        },
-        // The two file keys are remembered whatever the selector says; a
-        // bare "sofa" / "brir" then takes its file from its own key, and
-        // falls back to the embedded KEMAR set without one.
-        config_seed: |live, render, _env| {
-            use crate::binaural::HrirSource;
-            let Some(bin) = binaural_cfg(render) else {
-                return;
-            };
-            let file =
-                |path: Option<&std::path::PathBuf>| path.map(|p| p.to_string_lossy().into_owned());
-            if let Some(path) = file(bin.hrtf_sofa_path.as_ref()) {
-                live.binaural.last_sofa_path = path;
-            }
-            if let Some(path) = file(bin.brir_sofa_path.as_ref()) {
-                live.binaural.last_brir_path = path;
-            }
-            let Some(source) = bin.hrir_source.as_deref().and_then(HrirSource::from_str) else {
-                return;
-            };
-            let source =
-                match source {
-                    HrirSource::Sofa(p) if p.is_empty() => file(bin.hrtf_sofa_path.as_ref())
-                        .map_or(HrirSource::SafKemar, HrirSource::Sofa),
-                    HrirSource::Brir(p) if p.is_empty() => file(bin.brir_sofa_path.as_ref())
-                        .map_or(HrirSource::SafKemar, HrirSource::Brir),
-                    other => other,
-                };
-            remember_hrir_file(&mut live.binaural, &source);
-            live.binaural.hrir_source = source;
-        },
-    },
-    OptionSpec {
-        key: "brir_head_tracking",
-        kind: OptionKind::Enum(&["auto", "on", "off"]),
-        default: OptionDefault::Str("auto"),
-        flags: OptionFlags::NONE,
-        group: Some(&BRIR),
-        i18n_key: "binaural.brirHeadTracking",
-        help_i18n_key: Some("help.binaural.brirHeadTracking"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_HEAD_TRACKING),
-        // `auto` follows whether head tracking is in use (an OSC address
-        // with the `osc` source, or a helper source); a bool (or on / off)
-        // forces every orientation resident, or only the front one.
-        set: |live, raw, _env| {
-            let value = match raw {
-                RawOptionValue::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
-                    "auto" => None,
-                    "on" | "true" | "all" => Some(true),
-                    "off" | "false" | "front" => Some(false),
-                    _ => return None,
-                },
-                other => Some(raw_bool(other)?),
-            };
-            live.binaural.brir.head_tracking = value;
-            Some(brir_head_tracking_str(value).to_string())
-        },
-        get_json: |live| brir_head_tracking_str(live.binaural.brir.head_tracking).into(),
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).brir_head_tracking = live.binaural.brir.head_tracking;
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_head_tracking) {
-                live.binaural.brir.head_tracking = Some(v);
-            }
-        },
-    },
-    // Binaural scalars: declared once (`declared::nested`).
+    // `binaural` block. Declared once (`declared::nested`). Not options, and
+    // kept hand-wired: the ear mutes, the manual head pose, the recenter /
+    // axis calibration (written at once, by exception) and the SOFA upload.
+    declared::nested::output_mode,
+    declared::nested::binaural_mode,
+    declared::nested::hrir_source,
+    declared::nested::brir_head_tracking,
     declared::nested::brir_max_length_s,
     declared::nested::brir_tail_floor_db,
     declared::nested::brir_room_level_db,
@@ -1365,190 +1193,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     declared::nested::binaural_air_absorption,
     declared::nested::binaural_diffuse_field_eq,
     declared::nested::binaural_sphere_coordinates,
-    OptionSpec {
-        key: "reflections_enabled",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.earlyReflections",
-        help_i18n_key: Some("help.binaural.earlyReflections"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REFLECTIONS_ENABLED),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.binaural.reflections.enabled = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.binaural.reflections.enabled.into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).enabled = Some(live.binaural.reflections.enabled);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.enabled) {
-                live.binaural.reflections.enabled = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_level",
-        kind: UNIT_LEVEL_KIND,
-        default: OptionDefault::Float(0.5),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reflectionLevel",
-        help_i18n_key: Some("help.binaural.reflectionLevel"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REFLECTIONS_LEVEL),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, UNIT_LEVEL_KIND, any_value)?;
-            live.binaural.reflections.level = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.level.into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).level = Some(live.binaural.reflections.level);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.level)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.reflections.level = v.clamp(0.0, 1.0);
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_wall_cutoff_hz",
-        kind: WALL_CUTOFF_KIND,
-        default: OptionDefault::Float(6000.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.wallDamping",
-        help_i18n_key: Some("help.binaural.wallDamping"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_WALL_CUTOFF,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, WALL_CUTOFF_KIND, any_value)?;
-            live.binaural.reflections.wall_cutoff_hz = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.wall_cutoff_hz.into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).wall_cutoff_hz =
-                Some(live.binaural.reflections.wall_cutoff_hz);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.wall_cutoff_hz)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.reflections.wall_cutoff_hz = v.clamp(
-                    crate::binaural::reflections::MIN_WALL_CUTOFF_HZ,
-                    crate::binaural::reflections::MAX_WALL_CUTOFF_HZ,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_room_width_m",
-        kind: REFLECTION_ROOM_KIND,
-        default: OptionDefault::Float(4.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.roomWidth",
-        help_i18n_key: Some("help.binaural.room"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_ROOM_WIDTH,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REFLECTION_ROOM_KIND, positive)?;
-            live.binaural.reflections.room_size_m[0] = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.room_size_m[0].into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).room_width_m =
-                Some(live.binaural.reflections.room_size_m[0]);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.room_width_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reflections.room_size_m[0] = v.clamp(
-                    crate::binaural::reflections::MIN_ROOM_M,
-                    crate::binaural::reflections::MAX_ROOM_M,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_room_depth_m",
-        kind: REFLECTION_ROOM_KIND,
-        default: OptionDefault::Float(5.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.roomDepth",
-        help_i18n_key: Some("help.binaural.room"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_ROOM_DEPTH,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REFLECTION_ROOM_KIND, positive)?;
-            live.binaural.reflections.room_size_m[1] = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.room_size_m[1].into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).room_depth_m =
-                Some(live.binaural.reflections.room_size_m[1]);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.room_depth_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reflections.room_size_m[1] = v.clamp(
-                    crate::binaural::reflections::MIN_ROOM_M,
-                    crate::binaural::reflections::MAX_ROOM_M,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_room_height_m",
-        kind: REFLECTION_ROOM_KIND,
-        default: OptionDefault::Float(2.7),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.roomHeight",
-        help_i18n_key: Some("help.binaural.room"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_ROOM_HEIGHT,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REFLECTION_ROOM_KIND, positive)?;
-            live.binaural.reflections.room_size_m[2] = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.room_size_m[2].into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).room_height_m =
-                Some(live.binaural.reflections.room_size_m[2]);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.room_height_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reflections.room_size_m[2] = v.clamp(
-                    crate::binaural::reflections::MIN_ROOM_M,
-                    crate::binaural::reflections::MAX_ROOM_M,
-                );
-            }
-        },
-    },
-    // Late reverb: declared once (`declared::nested`).
+    declared::nested::reflections_enabled,
+    declared::nested::reflections_level,
+    declared::nested::reflections_wall_cutoff_hz,
+    declared::nested::reflections_room_width_m,
+    declared::nested::reflections_room_depth_m,
+    declared::nested::reflections_room_height_m,
     declared::nested::reverb_enabled,
     declared::nested::reverb_level,
     declared::nested::reverb_rt60_s,
@@ -1556,7 +1206,6 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     declared::nested::reverb_size,
     declared::nested::reverb_rt60_low_ratio,
     declared::nested::reverb_rt60_high_ratio,
-    // The head-tracking input: declared once (`declared::nested`).
     declared::nested::head_tracking_smoothing,
     declared::nested::head_tracking_invert,
     declared::nested::head_tracking_osc_address,

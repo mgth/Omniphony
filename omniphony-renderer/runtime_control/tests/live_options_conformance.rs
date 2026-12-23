@@ -589,6 +589,16 @@ mod registry {
         "head_tracking_sony_port",
         "binaural_ear_gains",
         "master_gain",
+        "output_mode",
+        "binaural_mode",
+        "hrir_source",
+        "brir_head_tracking",
+        "reflections_enabled",
+        "reflections_level",
+        "reflections_wall_cutoff_hz",
+        "reflections_room_width_m",
+        "reflections_room_depth_m",
+        "reflections_room_height_m",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a
