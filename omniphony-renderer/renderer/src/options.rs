@@ -430,7 +430,11 @@ pub struct OptionSpec {
     /// the key out of the file at the default).
     pub config_store: fn(&mut RenderConfig, &LiveParams, &OptionEnv),
     /// Seed the live value from a loaded config; an absent key is a no-op
-    /// (the constructed default stays).
+    /// (the constructed default stays). `config.yaml` is edited by hand and
+    /// copied between machines, so its values are no more trusted than an OSC
+    /// argument: a NaN gain read from the file would render NaN on every
+    /// speaker. The row brings what it reads within [`Self::kind`], or keeps
+    /// the live value; nothing checks it again.
     pub config_seed: fn(&mut LiveParams, &RenderConfig, &OptionEnv),
 }
 
@@ -490,7 +494,7 @@ pub struct OptionEnv<'a> {
 
 /// The saved values a seed changed or refused, each once: the option's key
 /// and the value as the file has it. Collected over a whole seed, so that the
-/// log says what each option ended on, whatever settled it.
+/// log says what each option ended on.
 #[derive(Default)]
 struct SeedNotes(std::cell::RefCell<Vec<(&'static str, String)>>);
 
@@ -521,7 +525,8 @@ impl<'a> OptionEnv<'a> {
     }
 
     /// Report that `key`'s saved value was not taken as it is. The first
-    /// report of a key stands: it is the row's, which read the file.
+    /// report of a key stands: a row of a forced grid reports the value the
+    /// file has, then the one it became in that grid.
     fn note(&self, key: &'static str, saved: String) {
         if let Some(notes) = self.notes {
             let mut notes = notes.0.borrow_mut();
@@ -1440,46 +1445,6 @@ pub fn reset_live_to_defaults(live: &mut LiveParams, env: &OptionEnv) {
     live.placement.reset_settings();
 }
 
-/// Seed one option from a loaded config, within the bounds its setter
-/// enforces on the wire.
-///
-/// `config.yaml` is edited by hand and copied between machines, so its values
-/// are no more trusted than an OSC argument: a NaN gain read from the file
-/// would render NaN on every speaker. Every row's `config_seed` brings what it
-/// reads within the option's kind. This is the guard behind them: a value
-/// outside it all the same is clamped by the setter when finite, and else
-/// gets what the option held before, or the declared default; it is noted
-/// ([`OptionEnv::note`]).
-fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
-    let before = (spec.get_json)(live);
-    (spec.config_seed)(live, render, env);
-    let seeded = (spec.get_json)(live);
-    if spec.kind.admits(&seeded) {
-        return;
-    }
-    let clamped = set_from_json(spec, live, &seeded, env).is_some()
-        && spec.kind.admits(&(spec.get_json)(live));
-    // What the option held before is not necessarily sound either. Failing
-    // that, the declared default.
-    if !clamped
-        && !(set_from_json(spec, live, &before, env).is_some()
-            && spec.kind.admits(&(spec.get_json)(live)))
-    {
-        let _ = set_from_json(spec, live, &spec.default.to_json(), env);
-    }
-    env.note(spec.key, seeded.to_string());
-}
-
-/// Apply a `get_json`-shaped value through the option's setter.
-fn set_from_json(
-    spec: &OptionSpec,
-    live: &mut LiveParams,
-    value: &serde_json::Value,
-    env: &OptionEnv,
-) -> Option<String> {
-    with_raw_of(value, |raw| (spec.set)(live, raw, env))
-}
-
 /// Run `f` on the raw form of a `get_json`-shaped value.
 fn with_raw_of<T>(
     value: &serde_json::Value,
@@ -1499,10 +1464,9 @@ fn with_raw_of<T>(
     }
 }
 
-/// Bring every host option back within its kind: `seed_option`'s guard,
-/// for a host whose state was built straight from the config (the standalone
-/// renderer's audio output and live input are) rather than seeded through
-/// the rows. A value its kind does not admit goes through the row's setter,
+/// Bring every host option back within its kind, for a host whose state was
+/// built straight from the config (the standalone renderer's audio output and
+/// live input are) rather than seeded through the rows. A value its kind does not admit goes through the row's setter,
 /// which clamps a finite number; what the setter refuses gets the declared
 /// default. Returns the keys it changed, each also logged.
 pub fn bound_host_options<H>(host: &H, specs: &[HostOptionSpec<H>]) -> Vec<&'static str> {
@@ -1533,8 +1497,12 @@ pub fn bound_host_options<H>(host: &H, specs: &[HostOptionSpec<H>]) -> Vec<&'sta
 /// (`seed_plugin_params(PluginParams::from_config(..))`). Shared by the CLI bootstrap and `Engine::from_paths` so the
 /// two boot paths cannot drift (the FFI/CLI parity bug class).
 ///
-/// Logs each saved value outside what its option accepts, once, with the one
-/// the option ends on.
+/// `live` comes from a construction ([`construction_live_params`]) or a reset
+/// ([`reset_live_to_defaults`]) of such a state: a row that refuses a saved
+/// value keeps the live one, and nothing brings that one within its kind.
+///
+/// Logs each value a row reports as outside what its option accepts
+/// ([`OptionEnv::note`]), once, with the one the option ends on.
 pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     let notes = SeedNotes::default();
     seed_all(live, render, &env.noting(&notes));
@@ -1551,7 +1519,7 @@ pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: 
 /// values nothing runs on.
 fn seed_all(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     for spec in LIVE_OPTIONS {
-        seed_option(spec, live, render, env);
+        (spec.config_seed)(live, render, env);
     }
     // Migrate the old phantom boolean + `phantom_params.method` split into the
     // explicit three-position mode. A remembered method remains available even
@@ -1634,7 +1602,7 @@ pub fn construction_live_params(
     for spec in LIVE_OPTIONS {
         let backend = spec.group.is_some_and(|group| group.key == BACKEND.key);
         if (rebuild_for(spec) != Rebuild::None && !backend) || STARTING.contains(&spec.key) {
-            seed_option(spec, &mut live, render, &env);
+            (spec.config_seed)(&mut live, render, &env);
         }
     }
     seed_spread_fallbacks(&mut live, render);
@@ -1678,7 +1646,7 @@ pub fn seed_rebuilding_rows_from_config(
             continue;
         }
         let before = (spec.get_json)(live);
-        seed_option(spec, live, render, env);
+        (spec.config_seed)(live, render, env);
         if (spec.get_json)(live) != before {
             rebuild = rebuild.max(effect);
         }

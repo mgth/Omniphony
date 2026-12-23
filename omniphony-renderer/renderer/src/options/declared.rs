@@ -2623,7 +2623,8 @@ mod nested_tests {
 
     use super::*;
     use crate::options::{
-        LIVE_OPTIONS, SeedNotes, reset_live_to_defaults, schema_entry, seed_option, set_from_json,
+        LIVE_OPTIONS, SeedNotes, reset_live_to_defaults, schema_entry, seed_live_from_config,
+        with_raw_of,
     };
 
     /// A float of a section, absent at its default (no registry row saves this
@@ -5096,6 +5097,35 @@ mod nested_tests {
         "vbap_distance_max",
     ];
 
+    /// Apply a `get_json`-shaped value through the option's setter.
+    fn set_from_json(
+        spec: &OptionSpec,
+        live: &mut LiveParams,
+        value: &serde_json::Value,
+        env: &OptionEnv,
+    ) -> Option<String> {
+        with_raw_of(value, |raw| (spec.set)(live, raw, env))
+    }
+
+    /// Seed a replaced row as it was seeded: it took some values as written
+    /// and left them to a guard behind every row, which put them through the
+    /// setter, and what the setter refused back to the value held before.
+    fn seed_replaced(
+        hand: &OptionSpec,
+        live: &mut LiveParams,
+        render: &RenderConfig,
+        env: &OptionEnv,
+    ) {
+        let before = (hand.get_json)(live);
+        (hand.config_seed)(live, render, env);
+        let seeded = (hand.get_json)(live);
+        if !hand.kind.admits(&seeded) && set_from_json(hand, live, &seeded, env).is_none() {
+            set_from_json(hand, live, &before, env).expect("a sound value before");
+        }
+        let value = (hand.get_json)(live);
+        assert!(hand.kind.admits(&value), "{} ends at {value}", hand.key);
+    }
+
     /// Bring an option left blank within its kind, as
     /// a running renderer holds it.
     fn settle(spec: &OptionSpec, live: &mut LiveParams, env: &OptionEnv) {
@@ -5206,24 +5236,12 @@ mod nested_tests {
                         (hand.set)(&mut by_generated, start, env);
                         (hand.set)(&mut by_hand, start, env);
                     }
-                    // The replaced row took some values as written and left
-                    // them to `seed_option`: from a sound value, the row
-                    // alone now ends where both did.
-                    // From one the build has yet to fill, both behind the
-                    // guard.
-                    let mut guarded = by_generated.clone();
-                    let mut guarded_hand = by_hand.clone();
-                    seed_option(generated, &mut guarded, &render, env);
-                    seed_option(hand, &mut guarded_hand, &render, env);
-                    assert_eq!(
-                        (generated.get_json)(&guarded),
-                        (hand.get_json)(&guarded_hand),
-                        "{key}: guarded seed {value:?}"
-                    );
+                    // From a sound value, as every seed starts, the row
+                    // alone ends where the replaced one and its guard did.
                     settle(hand, &mut by_generated, env);
                     settle(hand, &mut by_hand, env);
                     (generated.config_seed)(&mut by_generated, &render, env);
-                    seed_option(hand, &mut by_hand, &render, env);
+                    seed_replaced(hand, &mut by_hand, &render, env);
                     let (seeded, expected) = (
                         (generated.get_json)(&by_generated),
                         (hand.get_json)(&by_hand),
@@ -5311,9 +5329,10 @@ mod nested_tests {
         lives
     }
 
-    /// Every numeric row brings what a file holds within its kind by itself,
-    /// without `seed_option` behind it: whatever it reads, and wherever it
-    /// starts from, the live value stays one the option accepts.
+    /// Every numeric row brings what a file holds within its kind, with
+    /// nothing behind it to check: whatever it reads, and wherever it starts
+    /// from, the live value stays one the option accepts, and is noted once at
+    /// most.
     #[test]
     fn every_numeric_row_bounds_its_own_seed() {
         let env = OptionEnv::detached();
@@ -5337,7 +5356,10 @@ mod nested_tests {
                     render.evaluation_grid = source.map(str::to_owned);
                     for start in &lives {
                         let mut live = start.clone();
-                        (spec.config_seed)(&mut live, &render, &env);
+                        let notes = SeedNotes::default();
+                        (spec.config_seed)(&mut live, &render, &env.noting(&notes));
+                        let notes = notes.take();
+                        assert!(notes.len() <= 1, "{}: {value}: {notes:?}", spec.key);
                         let read = (spec.get_json)(&live);
                         if !spec.kind.admits(&read) {
                             violations.push(format!("{}: {value} left {read}", spec.key));
@@ -5350,6 +5372,106 @@ mod nested_tests {
         }
         violations.dedup();
         assert!(violations.is_empty(), "{}", violations.join("\n"));
+    }
+
+    /// The same for a text a file may hold, in every row that is not a number.
+    #[test]
+    fn every_text_row_keeps_to_what_its_option_accepts() {
+        let env = OptionEnv::detached();
+        let lives = sound_lives(&env);
+        let mut rows = 0;
+        for spec in LIVE_OPTIONS {
+            let numeric = matches!(
+                spec.kind,
+                OptionKind::Float { .. } | OptionKind::FloatArray { .. } | OptionKind::Int { .. }
+            );
+            if numeric || spec.kind == OptionKind::Bool {
+                continue;
+            }
+            // Its own spellings too: no list above has them all.
+            let own: &[&str] = match spec.kind {
+                OptionKind::Enum(allowed) => allowed,
+                _ => &[],
+            };
+            let mut seeded = 0;
+            for text in TEXTS.iter().chain(&["", "\u{0}", "nan"]).chain(own) {
+                let mut render = RenderConfig::default();
+                if !poke_text(spec.key, &mut render, text) {
+                    // A flat row reads its own key.
+                    let yaml = format!("{}: {text:?}", spec.key);
+                    let Ok(read) = serde_yaml_ng::from_str(&yaml) else {
+                        continue;
+                    };
+                    render = read;
+                    if !render.extra.is_empty() {
+                        // Saved elsewhere, as a boolean (the BRIR's tracking),
+                        // or a value the file's reader kept as unknown.
+                        continue;
+                    }
+                }
+                seeded += 1;
+                for start in &lives {
+                    let mut live = start.clone();
+                    (spec.config_seed)(&mut live, &render, &env);
+                    let read = (spec.get_json)(&live);
+                    assert!(
+                        spec.kind.admits(&read),
+                        "{}: {text:?} left {read}",
+                        spec.key
+                    );
+                }
+            }
+            assert!(
+                seeded > 0 || spec.key == "brir_head_tracking",
+                "{}: nothing seeded",
+                spec.key
+            );
+            rows += usize::from(seeded > 0);
+        }
+        assert!(rows > 20, "only {rows} rows seeded");
+    }
+
+    /// The options a reset leaves alone hold what the bridge hinted, whatever
+    /// that is, when a profile switch seeds them: each is within its kind
+    /// after its seed, its key in the file or not.
+    #[test]
+    fn a_seed_bounds_the_grid_a_bridge_left_in_the_live_state() {
+        let env = OptionEnv::detached();
+        let mut seeded = 0;
+        for cells in [0, usize::MAX] {
+            let hint = EvaluationGrid {
+                mode: LiveEvaluationMode::PrecomputedCartesian,
+                cartesian: crate::live_params::CartesianEvaluationParams {
+                    x_size: cells,
+                    y_size: cells,
+                    z_size: cells,
+                    z_neg_size: cells,
+                },
+                allow_negative_z: true,
+            };
+            for source in [None, Some("bridge"), Some("custom")] {
+                let mut live = LiveParams::default();
+                live.evaluation.bridge_hint = Some(hint);
+                hint.apply(&mut live);
+                reset_live_to_defaults(&mut live, &env);
+                assert_eq!(live.evaluation.cartesian.x_size, cells, "left alone");
+                let render = RenderConfig {
+                    evaluation_grid: source.map(str::to_owned),
+                    ..RenderConfig::default()
+                };
+                seed_live_from_config(&mut live, &render, &env);
+                for spec in LIVE_OPTIONS {
+                    let read = (spec.get_json)(&live);
+                    seeded += 1;
+                    assert!(
+                        spec.kind.admits(&read),
+                        "{}: {cells} cells, {source:?} left {read}",
+                        spec.key
+                    );
+                }
+            }
+        }
+        assert_eq!(seeded, 6 * LIVE_OPTIONS.len());
     }
 
     /// The same for a room given in metres, which the room rows read when no
@@ -5492,22 +5614,6 @@ mod nested_tests {
             };
             assert_eq!(notes.take(), [(key, saved)]);
         }
-    }
-
-    /// An option that already held the file's unsound value, and whose row
-    /// refuses it, is settled by `seed_option` and noted once, as the file has
-    /// it.
-    #[test]
-    fn a_refused_value_the_option_already_held_is_noted_once() {
-        let env = OptionEnv::detached();
-        let mut live = sound_lives(&env).remove(0);
-        live.distance_diffuse_curve = f32::NAN;
-        let render = hostile_section("distance_diffuse_curve", f64::NAN).expect("a section");
-        let notes = SeedNotes::default();
-        let spec = &nested::distance_diffuse_curve;
-        seed_option(spec, &mut live, &render, &env.noting(&notes));
-        assert_eq!(live.distance_diffuse_curve, 1.0);
-        assert_eq!(notes.take(), [(spec.key, "NaN".to_owned())]);
     }
 
     /// A file a save wrote is read back without a word, at the defaults and
@@ -5963,7 +6069,7 @@ mod nested_tests {
                         settle(hand, &mut start, env);
                         let (mut by_generated, mut by_hand) = (start.clone(), start);
                         (generated.config_seed)(&mut by_generated, render, env);
-                        seed_option(hand, &mut by_hand, render, env);
+                        seed_replaced(hand, &mut by_hand, render, env);
                         assert_eq!(state(&by_generated), state(&by_hand), "{key}: seed");
                     }
                 }
