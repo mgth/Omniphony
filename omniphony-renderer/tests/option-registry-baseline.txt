@@ -12,6 +12,9 @@
 #   known-drift                 18
 #   unchecked-ui-row            5
 #   extra-ui-site               1
+#   known-step-drift            4
+#   known-default-drift         14
+#   unchecked-ui-step           2
 #
 # rule                        file   count
 dedicated-address             omniphony-studio-egui/core/src/host/commands/audio.rs 5
@@ -24,5 +27,8 @@ dedicated-address             omniphony-studio-egui/core/src/host/commands/resam
 dedicated-address             omniphony-studio-egui/core/src/host/commands/speakers.rs 4
 extra-ui-site                 omniphony-renderer/tests/option_registry_ratchets.rs 1
 hand-wired-row                omniphony-renderer/host_audio/src/options.rs 13
+known-default-drift           omniphony-renderer/tests/option_registry_ratchets/steps_and_defaults.rs 14
 known-drift                   omniphony-renderer/tests/option_registry_ratchets.rs 18
+known-step-drift              omniphony-renderer/tests/option_registry_ratchets/steps_and_defaults.rs 4
 unchecked-ui-row              omniphony-renderer/tests/option_registry_ratchets.rs 5
+unchecked-ui-step             omniphony-renderer/tests/option_registry_ratchets/steps_and_defaults.rs 2
