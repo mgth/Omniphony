@@ -7,7 +7,7 @@
 # and commit this file with the change.
 #
 # toolchain: 1.99.0
-# total: 197
+# total: 194
 #
 # crate lint count
 audio_input clippy::too_many_arguments 1
@@ -16,7 +16,7 @@ audio_output clippy::type_complexity 1
 diag clippy::collapsible_if 2
 dsp_fixtures clippy::chunks_exact_to_as_chunks 2
 dsp_fixtures clippy::identity_op 2
-omniphony-renderer clippy::collapsible_if 6
+omniphony-renderer clippy::collapsible_if 3
 omniphony-renderer clippy::derivable_impls 2
 orender_engine clippy::assign_op_pattern 1
 orender_engine clippy::chunks_exact_to_as_chunks 5

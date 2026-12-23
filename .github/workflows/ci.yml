@@ -243,6 +243,13 @@ jobs:
           ORENDER_PREVIOUS_RELEASE_BRIDGE="$target/debug/libreference_bridge.so" \
             cargo test --locked -p orender_engine --test previous_release_bridge -- --ignored --nocapture
 
+      # The engine without its Lua backend, for constrained targets. The step
+      # above has just compiled it so: `-p orender_engine` alone turns none of
+      # its features on, where a workspace build has the hosts' defaults.
+      - name: Test the engine without the script backend
+        working-directory: omniphony-renderer
+        run: cargo test --locked -p orender_engine --test script_backend_feature
+
       # The renderer's unit tests, optimised. Its hot loops have CPU-specific
       # builds picked at run time (AVX2 today, wider where a CPU has it), each
       # pinned to return the portable build's bits; the speaker-major mix, the
@@ -719,8 +726,8 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-windows (draft, not run)' || 'build-windows' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
-    # (audio_output enables the feature per-target; the workspace `asio` feature
-    # is a legacy no-op alias), so this is the only job that exercises asio-sys:
+    # (audio_output enables the feature per-target; no feature of the workspace
+    # selects it), so this is the only job that exercises asio-sys:
     # fetching the SDK, running bindgen over asio.h, compiling the SDK's C++ into
     # libasio.a, and linking it. Until this job existed, that whole path was only
     # ever built by the tag-triggered release.yml — a broken SDK setup surfaced at
