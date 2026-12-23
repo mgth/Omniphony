@@ -1525,16 +1525,21 @@ pub fn bound_host_options<H>(host: &H, specs: &[HostOptionSpec<H>]) -> Vec<&'sta
 /// the option ends on.
 pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     let notes = SeedNotes::default();
-    let env = &env.noting(&notes);
-    for spec in LIVE_OPTIONS {
-        seed_option(spec, live, render, env);
-    }
+    seed_all(live, render, &env.noting(&notes));
     for (key, saved) in notes.take() {
         let used = find(key).map(|spec| (spec.get_json)(live));
         log::warn!(
             "config: {key} = {saved} is outside what the option accepts; using {}",
             used.unwrap_or_default()
         );
+    }
+}
+
+/// [`seed_live_from_config`] without its log: for a scratch state, whose
+/// values nothing runs on.
+fn seed_all(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
+    for spec in LIVE_OPTIONS {
+        seed_option(spec, live, render, env);
     }
     // Migrate the old phantom boolean + `phantom_params.method` split into the
     // explicit three-position mode. A remembered method remains available even
@@ -1619,7 +1624,8 @@ pub fn store_client_values(
 ) -> Vec<String> {
     let mut live = LiveParams::default();
     reset_live_to_defaults(&mut live, env);
-    seed_live_from_config(&mut live, render, env);
+    // The renderer built on the section says what it does not take of it.
+    seed_all(&mut live, render, env);
     let mut refused = Vec::new();
     let mut applied = Vec::new();
     for (key, raw) in values {
