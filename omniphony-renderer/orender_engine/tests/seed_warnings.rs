@@ -172,6 +172,33 @@ fn a_value_out_of_range_is_logged_once_with_the_value_in_use() {
         }
     }
 
+    // Past the greatest size of a forced grid, next to the polar table (a
+    // Cartesian one of that size is refused): the row reads the key and the
+    // grid it is part of, and one line says it.
+    for key in [
+        "evaluation_cartesian_x_size",
+        "evaluation_cartesian_y_size",
+        "evaluation_cartesian_z_size",
+        "evaluation_cartesian_z_neg_size",
+    ] {
+        let yaml = format!(
+            "render:\n  evaluation_grid: custom\n  \
+             render_evaluation_mode: precomputed_polar\n  {key}: 3000000000\n"
+        );
+        let config: Config = serde_yaml_ng::from_str(&yaml).expect("config");
+        on_boot_and_switch(&config.render.expect("a section"), |control, logged| {
+            assert_eq!(used(control, key).as_i64(), Some(i64::from(i32::MAX)));
+            assert_eq!(
+                logged,
+                [format!(
+                    "config: {key} = 3000000000 is outside what the option accepts; \
+                     using 2147483647"
+                )],
+                "{yaml}"
+            );
+        });
+    }
+
     // A host settles the grid against its bridge first: said there, once.
     let mut render = RenderConfig {
         evaluation_cartesian_y_size: Some(0),
