@@ -8,11 +8,8 @@ use clap::{
 
 use renderer::live_params::ChannelRenderMode;
 
-pub const VERSION_INFO: &str = concat!(
-    env!("VERGEN_GIT_DESCRIBE"),
-    " Built: ",
-    env!("BUILD_TIMESTAMP")
-);
+/// The build, as the engine stamps it for both hosts.
+pub use runtime_control::CLI_VERSION as VERSION_INFO;
 
 /// What `--version` prints: the build, then what it pairs with, so a
 /// mismatch can be read off before anything plays (`docs/installer.md`,

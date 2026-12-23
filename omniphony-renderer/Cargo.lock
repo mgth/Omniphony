@@ -1765,8 +1765,6 @@ dependencies = [
  "serde_yaml_ng",
  "spdif",
  "sys",
- "time",
- "vergen-gitcl",
 ]
 
 [[package]]
