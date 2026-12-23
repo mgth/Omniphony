@@ -149,8 +149,6 @@ serde_yaml_ng.workspace = true
 
 [build-dependencies]
 anyhow.workspace = true
-vergen-gitcl.workspace = true
-time.workspace = true
 
 [profile.release-deploy]
 inherits = "release"
