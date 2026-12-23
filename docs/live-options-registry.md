@@ -490,8 +490,9 @@ Why these are not options:
    field, the config key, the default and the registry row. (An option inside the binaural, room,
    evaluation or hybrid structures is a row of the macro's `@nested` form,
    which names its live field and its saved field, listed by name in
-   `NESTED_ROWS` at its place, with a `seed:` of its own where a saved value
-   is taken unbounded. A hand-written `OptionSpec` in the renderer fails the
+   `NESTED_ROWS` at its place. The generated seed brings a saved value within
+   the row's kind and says so in the log; a `seed:` of the row's own must bound
+   what it reads too. A hand-written `OptionSpec` in the renderer fails the
    ratchet.) Regenerate the options
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test

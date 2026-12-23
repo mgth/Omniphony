@@ -72,6 +72,11 @@ pub trait DeclaredValue: Clone + Sized {
     fn bounded(self, _kind: OptionKind) -> Self {
         self
     }
+    /// A config value as a flat row seeds it: bounded, an infinity to the
+    /// bound it is past, or `None` (the live value kept) for no number.
+    fn clamped(self, kind: OptionKind) -> Option<Self> {
+        Some(self.bounded(kind))
+    }
     /// A client value for a nested row: as [`from_raw`](Self::from_raw),
     /// refused unless a float passes the row's `accept` predicate before it
     /// is bounded ([`raw_float_if`]). Other types have no predicate.
@@ -133,6 +138,10 @@ impl DeclaredValue for f32 {
     fn bounded(self, kind: OptionKind) -> Self {
         clamp_to(kind, self)
     }
+    /// A clamp keeps a NaN.
+    fn clamped(self, kind: OptionKind) -> Option<Self> {
+        (!self.is_nan()).then(|| self.bounded(kind))
+    }
     fn from_raw_if(
         raw: &RawOptionValue,
         kind: OptionKind,
@@ -173,6 +182,9 @@ impl<const N: usize> DeclaredValue for [f32; N] {
     fn bounded(self, kind: OptionKind) -> Self {
         self.map(|value| clamp_to(kind, value))
     }
+    fn clamped(self, kind: OptionKind) -> Option<Self> {
+        (!self.iter().any(|value| value.is_nan())).then(|| self.bounded(kind))
+    }
     fn seeded(self, kind: OptionKind, _accept: fn(f32) -> bool) -> Option<Self> {
         self.iter()
             .all(|value| value.is_finite())
@@ -197,10 +209,13 @@ impl DeclaredValue for usize {
     fn to_json(&self) -> serde_json::Value {
         (*self).into()
     }
-    /// Through `i64`: a value from 2^63 up wraps to the kind's minimum.
+    /// A value past `i64` is past every kind's greatest.
     fn bounded(self, kind: OptionKind) -> Self {
         match kind {
-            OptionKind::Int { min, max } => (self as i64).clamp(min, max) as usize,
+            OptionKind::Int { min, max } => {
+                let value = i64::try_from(self).unwrap_or(i64::MAX).clamp(min, max);
+                usize::try_from(value).unwrap_or(0)
+            }
             _ => self,
         }
     }
@@ -384,43 +399,27 @@ fn parsed<T: std::str::FromStr>(value: &str) -> Option<T> {
 /// a field of the live evaluation layer that [`EvaluationGrid`] holds under
 /// the same path, or of the polar grid (`save: polar`).
 trait GridValue: DeclaredValue + Copy {
-    /// Raised to the least its kind takes (a grid has a cell at least). Not
-    /// bounded above: `seed_option` does it, and says so.
-    fn floored(self, _kind: OptionKind) -> Self {
-        self
+    /// Brought within its kind (a grid has a cell at least).
+    fn within(self, kind: OptionKind) -> Self {
+        self.bounded(kind)
     }
     /// The value a save writes while the grid is forced; `None` keeps the key
     /// out of the file.
     fn forced(self, kind: OptionKind) -> Option<Self> {
-        Some(self.floored(kind))
+        Some(self.within(kind))
     }
 }
 
 impl GridValue for bool {}
-
-impl GridValue for usize {
-    fn floored(self, kind: OptionKind) -> Self {
-        match kind {
-            OptionKind::Int { min, .. } => self.max(usize::try_from(min).unwrap_or(0)),
-            _ => self,
-        }
-    }
-}
-
-impl GridValue for i32 {
-    fn floored(self, kind: OptionKind) -> Self {
-        match kind {
-            OptionKind::Int { min, .. } => self.max(i32::try_from(min).unwrap_or(0)),
-            _ => self,
-        }
-    }
-}
+impl GridValue for usize {}
+impl GridValue for i32 {}
 
 impl GridValue for f32 {
-    fn floored(self, kind: OptionKind) -> Self {
+    /// No number is the kind's least.
+    fn within(self, kind: OptionKind) -> Self {
         match kind {
-            OptionKind::Float { min, .. } => self.max(min),
-            _ => self,
+            OptionKind::Float { min, .. } if self.is_nan() => min,
+            _ => self.bounded(kind),
         }
     }
 }
@@ -430,6 +429,21 @@ impl GridValue for LiveEvaluationMode {
     fn forced(self, _kind: OptionKind) -> Option<Self> {
         (self != Self::Auto).then_some(self)
     }
+}
+
+/// `seeded`, what a row made of the value `saved` in the file; noted for the
+/// log when that is not the value itself ([`OptionEnv::note`]).
+fn noted<T: DeclaredValue>(
+    env: &OptionEnv,
+    key: &'static str,
+    saved: &T,
+    seeded: Option<T>,
+) -> Option<T> {
+    let saved = saved.canonical();
+    if seeded.as_ref().map(T::canonical).as_ref() != Some(&saved) {
+        env.note(key, saved);
+    }
+    seeded
 }
 
 /// Reads an enum-typed config value through [`DeclaredEnum::from_str`]; a
@@ -628,38 +642,48 @@ macro_rules! nested_live_set {
     };
 }
 
-/// Seed a nested row's live value: from its saved value alone (`$saved`,
-/// bounded by `$bounded`), or for a `grid` row from the grid the config says
-/// ([`seeded_grid`]), and only when it says none from the row's own saved
-/// value: otherwise the build's stays. A `polar` row is always seeded, from
-/// the polar grid as the renderer build lays it out for the config
-/// ([`configured_polar_grid`]). A compile error for a `joint` row, which must
-/// give its own seed.
+/// Seed a nested row's live value, within its kind whatever the file holds
+/// and noted for the log when the kind changes it: from its saved value alone
+/// (`$saved`, bounded by `$bounded`), or for a `grid` row from the grid the
+/// config says ([`seeded_grid`]), and only when it says none from the row's
+/// own saved value: otherwise the build's stays. A `polar` row is seeded even
+/// from an empty section, from the polar grid as the renderer build lays it
+/// out for the config ([`configured_polar_grid`]); an infinite one keeps the
+/// live value. A compile error for a `joint` row, which must give its own
+/// seed.
 macro_rules! nested_seed {
-    (joint ; $($rest:tt)*) => {
+    (joint $($rest:tt)*) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
     };
-    (grid ; $live:ident . evaluation . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
+    (grid $key:expr ; $live:ident . evaluation . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
         let grid: Option<EvaluationGrid> = seeded_grid($live, $render, $env);
         let value = match grid {
             Some(grid) => Some(grid.$($field).+),
-            None => $saved.map(|value| GridValue::floored(value, $kind)),
+            None => $saved,
         };
-        if let Some(value) = value {
+        if let Some(value) =
+            value.and_then(|value| noted($env, $key, &value, Some(GridValue::within(value, $kind))))
+        {
             $live.evaluation.$($field).+ = value;
         }
     };
-    (grid ; $($rest:tt)*) => {
+    (grid $($rest:tt)*) => {
         compile_error!("a `save: grid` row's value is a field of `evaluation`")
     };
-    (polar ; $live:ident . evaluation . polar . $field:ident ; $kind:expr, $render:ident, $env:ident ; $($rest:tt)*) => {
-        $live.evaluation.polar.$field = configured_polar_grid($render, $live).$field;
+    (polar $key:expr ; $live:ident . evaluation . polar . $field:ident ; $kind:expr, $render:ident, $env:ident ; $($rest:tt)*) => {
+        let value = configured_polar_grid($render, $live).$field;
+        if let Some(value) = noted($env, $key, &value, value.seeded($kind, |_| true)) {
+            $live.evaluation.polar.$field = value;
+        }
     };
-    (polar ; $($rest:tt)*) => {
+    (polar $($rest:tt)*) => {
         compile_error!("a `save: polar` row's value is a field of `evaluation.polar`")
     };
-    ($save:ident ; $live:ident . $first:tt $(. $field:ident)* ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
-        if let Some(value) = $saved.and_then($bounded) {
+    ($save:ident $key:expr ; $live:ident . $first:tt $(. $field:ident)* ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
+        if let Some(value) = $saved.and_then(|value| {
+            let seeded = $bounded(value.clone());
+            noted($env, $key, &value, seeded)
+        }) {
             nested_live_set!($live . $first $(. $field)*, value);
         }
     };
@@ -684,8 +708,8 @@ macro_rules! nested_seed {
 /// written while the grid is forced and absent while it follows the bridge
 /// ([`grid_is_forced`]); a renderer that never settled its grid against a
 /// bridge (the standby runtime) keeps the key as the file has it. `polar`: a
-/// value of the polar grid (a field of the config only), raised to the least
-/// its kind takes, then absent at the default and saved unrounded.
+/// value of the polar grid (a field of the config only), brought within its
+/// kind, then absent at the default and saved unrounded.
 macro_rules! nested_store {
     (joint, $render:ident, $value:expr, $default:expr, $context:tt ; $($config:tt)+) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
@@ -699,7 +723,7 @@ macro_rules! nested_store {
         }
     };
     (polar, $render:ident, $value:expr, $default:expr, ($live:ident, $env:ident, $kind:expr) ; $field:ident) => {
-        let value = GridValue::floored(*$value, $kind);
+        let value = GridValue::within(*$value, $kind);
         $render.$field = (!value.is_default($default)).then(|| SavedAs::to_saved(&value));
     };
     (always, $render:ident, $value:expr, $default:expr, $context:tt ; $field:ident) => {
@@ -761,10 +785,11 @@ macro_rules! declared_options {
     // `nested_defaults` (each row's `$default`, which the renderer build
     // reads).
     //
-    // The generated seed bounds a float to its kind after `accept:` (a `grid`
-    // or `polar` one only raises it to the kind's least: `seed_option` bounds
-    // it above, and says so); a row
-    // whose saved value is taken unbounded keeps its own `seed:`.
+    // The generated seed brings a saved value within the row's kind, a float
+    // after `accept:`, and notes it for the log when that changes it (not what the
+    // reading before it changed: a port past `u16`, a grid of no cell). A
+    // row's own `seed:` must bound what it reads as well: no value a file
+    // holds reaches the live state out of its kind.
     (@nested $(
         $(#[doc = $doc:literal])*
         $name:ident: $cat:ident $(($ety:ty))? $(= $default:expr)? => {
@@ -829,7 +854,7 @@ macro_rules! declared_options {
                     }),
                     config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
                         nested_seed!(
-                            $save ; live . $first $(. $live)* ; $kind, render, _env ;
+                            $save stringify!($name) ; live . $first $(. $live)* ; $kind, render, _env ;
                             nested_saved!(render ; $($config)+)
                                 .and_then(<declared_ty!($cat $(($ety))?) as SavedAs<_>>::from_saved) ;
                             |value| <declared_ty!($cat $(($ety))?) as DeclaredValue>::seeded(
@@ -986,8 +1011,10 @@ macro_rules! declared_options {
                     render.options.$name = (!value.is_default(defaults::$name)).then(|| value.stored());
                 }),
                 config_seed: given_or!($($seed)? ; |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-                    if let Some(value) = render.options.$name.clone() {
-                        live.options.$name = value.bounded($kind);
+                    if let Some(value) = render.options.$name.clone().and_then(|value| {
+                        noted(_env, stringify!($name), &value, value.clone().clamped($kind))
+                    }) {
+                        live.options.$name = value;
                     }
                 }),
             },
@@ -1179,9 +1206,12 @@ declared_options! {
         i18n: "autoGain.ceiling",
         help: Some("help.master.ceiling"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_AUTO_GAIN_CEILING),
-        // Seeded as configured (not clamped); only a client write is bounded.
-        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-            if let Some(db) = render.options.auto_gain_ceiling_db {
+        // An infinity is refused, not brought to a bound as most flat rows
+        // bring it.
+        seed: |live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv| {
+            if let Some(db) = render.options.auto_gain_ceiling_db.and_then(|db| {
+                noted(env, "auto_gain_ceiling_db", &db, db.seeded(AUTO_GAIN_CEILING_DB_KIND, |_| true))
+            }) {
                 live.options.auto_gain_ceiling_db = db;
             }
         },
@@ -1241,6 +1271,14 @@ declared_options! {
         i18n: "input.drc_weight",
         help: Some("help.drc.weight"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_INPUT_DRC_WEIGHT),
+        // An infinity is refused, as no number is.
+        seed: |live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv| {
+            if let Some(weight) = render.options.drc_weight.and_then(|weight| {
+                noted(env, "drc_weight", &weight, weight.seeded(DRC_WEIGHT_KIND, |_| true))
+            }) {
+                live.options.drc_weight = weight;
+            }
+        },
     }
 
     /// Room correction: run each output's correction filter
@@ -1296,8 +1334,7 @@ declared_options! {
 // Most binaural rows are saved always, as the hand-written rows were: the
 // early reflections in `binaural.reflections`, the late reverb in
 // `binaural.reverb`, the scalars and the two modes in `binaural`. A client
-// value is bounded by its kind, a saved one too after its predicate, except
-// where a row's `seed:` takes it unbounded as before.
+// value is bounded by its kind, a saved one too after its predicate.
 // The tracker's OSC address and port are absent at their default, in a section
 // written all the same; its source gives its own store and seed, for the
 // unknown one a file may hold. So do the HRIR source, for the SOFA and BRIR
@@ -1406,9 +1443,7 @@ declared_options! { @nested
         help: Some("help.binaural.reverbTrebleDecay"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REVERB_RT60_HIGH_RATIO),
     }
-    /// The longest response kept, in seconds (`0` = whole responses): a
-    /// client write is bounded, a saved value is taken as written when it
-    /// is not negative (unbounded).
+    /// The longest response kept, in seconds (`0` = whole responses).
     brir_max_length_s: Float = 2.0 => {
         live: binaural.brir.max_length_s,
         config: (binaural_cfg / binaural_cfg_mut . brir_max_length_s),
@@ -1420,14 +1455,6 @@ declared_options! { @nested
         i18n: "binaural.brirMaxLength",
         help: Some("help.binaural.brirMaxLength"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_MAX_LENGTH),
-        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-            if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_max_length_s)
-                && v.is_finite()
-                && v >= 0.0
-            {
-                live.binaural.brir.max_length_s = v;
-            }
-        },
     }
     /// Decibels below a response's total energy at which its tail is cut:
     /// positive.
@@ -1456,8 +1483,7 @@ declared_options! { @nested
         help: Some("help.binaural.brirRoomLevel"),
         alias: LegacyAddr::None,
     }
-    /// The metres one ADM unit stands for: a client write is bounded, a
-    /// saved value is taken as written when it is positive (unbounded).
+    /// The metres one ADM unit stands for.
     binaural_unit_scale_m: Float = 1.0 => {
         live: binaural.unit_scale_m,
         config: (binaural_cfg / binaural_cfg_mut . unit_scale_m),
@@ -1469,14 +1495,6 @@ declared_options! { @nested
         i18n: "binaural.distanceScale",
         help: Some("help.binaural.distanceScale"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_UNIT_SCALE),
-        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-            if let Some(v) = binaural_cfg(render).and_then(|b| b.unit_scale_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.unit_scale_m = v;
-            }
-        },
     }
     /// The effective head radius for the ITD model, in metres: positive.
     binaural_head_radius_m: Float = crate::binaural::itd::DEFAULT_HEAD_RADIUS_M => {
@@ -1671,13 +1689,6 @@ declared_options! { @nested
             prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
             tail: "threshold",
         },
-        // Seeded as configured, as the renderer build reads it: `seed_option`
-        // bounds it, and says so.
-        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-            if let Some(v) = render.distance_diffuse_threshold {
-                live.distance_diffuse_threshold = v;
-            }
-        },
     }
     /// The curve exponent of the blend.
     distance_diffuse_curve: Float = 1.0 => {
@@ -1692,13 +1703,6 @@ declared_options! { @nested
         alias: LegacyAddr::Prefixed {
             prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
             tail: "curve",
-        },
-        // Seeded as configured, as the renderer build reads it: `seed_option`
-        // bounds it, and says so.
-        seed: |live: &mut LiveParams, render: &RenderConfig, _env: &OptionEnv| {
-            if let Some(v) = render.distance_diffuse_curve {
-                live.distance_diffuse_curve = v;
-            }
         },
     }
     /// The metric the diffuse reads a position with.
@@ -1821,12 +1825,6 @@ declared_options! { @nested
         i18n: "evaluation.objectSizeIntervals",
         help: Some("help.eval.objectSizeIntervals"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS),
-        // Seeded as configured: `seed_option` bounds it, and says so.
-        seed: |live, render, _env| {
-            if let Some(intervals) = render.evaluation_object_size_intervals {
-                live.evaluation.object_size_intervals = intervals;
-            }
-        },
     }
     /// The cells of the cartesian grid across the room.
     evaluation_cartesian_x_size: Int => {
@@ -2085,12 +2083,16 @@ declared_options! { @nested
             }
             Some(v.canonical())
         },
-        // Always seeded: absent is the default.
-        seed: |live, render, _env| {
-            live.hybrid.curve_smoothing = render
+        // Always seeded, absent as the default; but for no number, which
+        // keeps the live value.
+        seed: |live, render, env| {
+            let saved = render
                 .hybrid_curve_smoothing
-                .map(|v| v.bounded(HYBRID_CURVE_SMOOTHING_KIND))
                 .unwrap_or(nested_defaults::hybrid_curve_smoothing);
+            let seeded = saved.clamped(HYBRID_CURVE_SMOOTHING_KIND);
+            if let Some(value) = noted(env, "hybrid_curve_smoothing", &saved, seeded) {
+                live.hybrid.curve_smoothing = value;
+            }
         },
     }
     /// The metric it reduces a position to the blend distance with: Chebyshev
@@ -2605,7 +2607,9 @@ mod nested_tests {
     //!   a row declared here under test (`sparse`).
 
     use super::*;
-    use crate::options::{LIVE_OPTIONS, schema_entry, set_from_json};
+    use crate::options::{
+        LIVE_OPTIONS, SeedNotes, reset_live_to_defaults, schema_entry, seed_option, set_from_json,
+    };
 
     /// A float of a section, absent at its default (no registry row saves this
     /// way: proven on its own below).
@@ -5077,6 +5081,21 @@ mod nested_tests {
         "vbap_distance_max",
     ];
 
+    /// Bring an option the renderer build has yet to fill within its kind, as
+    /// a running renderer holds it.
+    fn settle(spec: &OptionSpec, live: &mut LiveParams, env: &OptionEnv) {
+        if spec.kind.admits(&(spec.get_json)(live)) {
+            return;
+        }
+        let value = match spec.default {
+            OptionDefault::Build => serde_json::json!(7),
+            default => default.to_json(),
+        };
+        set_from_json(spec, live, &value, env).expect("accepted");
+        let value = (spec.get_json)(live);
+        assert!(spec.kind.admits(&value), "{} settled at {value}", spec.key);
+    }
+
     /// `generated` behaves as `hand` on every layer.
     fn assert_behaves_as(generated: &OptionSpec, hand: &OptionSpec, env: &OptionEnv) {
         let populated = populated();
@@ -5172,8 +5191,24 @@ mod nested_tests {
                         (hand.set)(&mut by_generated, start, env);
                         (hand.set)(&mut by_hand, start, env);
                     }
+                    // The replaced row took some values as written and left
+                    // them to `seed_option`: from a sound value, the row
+                    // alone now ends where both did.
+                    // From one the build has yet to fill, both behind the
+                    // guard.
+                    let mut guarded = by_generated.clone();
+                    let mut guarded_hand = by_hand.clone();
+                    seed_option(generated, &mut guarded, &render, env);
+                    seed_option(hand, &mut guarded_hand, &render, env);
+                    assert_eq!(
+                        (generated.get_json)(&guarded),
+                        (hand.get_json)(&guarded_hand),
+                        "{key}: guarded seed {value:?}"
+                    );
+                    settle(hand, &mut by_generated, env);
+                    settle(hand, &mut by_hand, env);
                     (generated.config_seed)(&mut by_generated, &render, env);
-                    (hand.config_seed)(&mut by_hand, &render, env);
+                    seed_option(hand, &mut by_hand, &render, env);
                     let (seeded, expected) = (
                         (generated.get_json)(&by_generated),
                         (hand.get_json)(&by_hand),
@@ -5182,6 +5217,324 @@ mod nested_tests {
                 }
             }
         }
+    }
+
+    /// What a hand-edited file may hold for a number: past either end of every
+    /// kind, past an `i32` and an `i64`, no number.
+    const HOSTILE: [f64; 15] = [
+        -1e30,
+        -1.0,
+        0.0,
+        0.05,
+        1.0,
+        33.0,
+        150.0,
+        8_000.0,
+        3e9,
+        1e12,
+        1e19,
+        1e30,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+
+    /// A section whose option `key` holds `value`: a nested row's field poked,
+    /// a flat row's read from YAML. `None` when the file itself is refused (a
+    /// negative count).
+    fn hostile_section(key: &str, value: f64) -> Option<RenderConfig> {
+        let mut render = RenderConfig::default();
+        if nested::ROWS.iter().any(|spec| spec.key == key) {
+            poke(key, &mut render, value);
+            return Some(render);
+        }
+        let value = if value.is_nan() {
+            ".nan".to_owned()
+        } else if value.is_infinite() {
+            format!("{}.inf", if value < 0.0 { "-" } else { "" })
+        } else if value.abs() < 2e19 {
+            value.to_string()
+        } else {
+            // Past every integer the reader knows: a float, or refused.
+            format!("{value:e}")
+        };
+        render = serde_yaml_ng::from_str(&format!("{key}: {value}")).ok()?;
+        assert!(render.extra.is_empty(), "{key} is no key of the section");
+        Some(render)
+    }
+
+    /// Live states as a renderer holds them, every option within its kind:
+    /// following a bridge not known yet, one that hints a grid past any
+    /// table, and forcing the grid.
+    fn sound_lives(env: &OptionEnv) -> Vec<LiveParams> {
+        let mut live = LiveParams::default();
+        reset_live_to_defaults(&mut live, env);
+        for spec in LIVE_OPTIONS {
+            settle(spec, &mut live, env);
+        }
+        let mut hinted = live.clone();
+        let cells = usize::MAX;
+        hinted.evaluation.bridge_hint = Some(EvaluationGrid {
+            mode: LiveEvaluationMode::PrecomputedCartesian,
+            cartesian: crate::live_params::CartesianEvaluationParams {
+                x_size: cells,
+                y_size: cells,
+                z_size: cells,
+                z_neg_size: cells,
+            },
+            allow_negative_z: true,
+        });
+        let mut forced = live.clone();
+        forced.evaluation.source = EvaluationGridSource::Custom;
+        let lives = vec![live, hinted, forced];
+        for live in &lives {
+            for spec in LIVE_OPTIONS {
+                let value = (spec.get_json)(live);
+                assert!(spec.kind.admits(&value), "{} starts at {value}", spec.key);
+            }
+        }
+        lives
+    }
+
+    /// Every numeric row brings what a file holds within its kind by itself,
+    /// without `seed_option` behind it: whatever it reads, and wherever it
+    /// starts from, the live value stays one the option accepts.
+    #[test]
+    fn every_numeric_row_bounds_its_own_seed() {
+        let env = OptionEnv::detached();
+        let lives = sound_lives(&env);
+        let mut violations = Vec::new();
+        for spec in LIVE_OPTIONS {
+            if !matches!(
+                spec.kind,
+                OptionKind::Float { .. } | OptionKind::FloatArray { .. } | OptionKind::Int { .. }
+            ) {
+                continue;
+            }
+            let mut seeded = 0;
+            for value in HOSTILE {
+                let Some(stated) = hostile_section(spec.key, value) else {
+                    continue;
+                };
+                seeded += 1;
+                for source in [None, Some("bridge"), Some("custom")] {
+                    let mut render = stated.clone();
+                    render.evaluation_grid = source.map(str::to_owned);
+                    for start in &lives {
+                        let mut live = start.clone();
+                        (spec.config_seed)(&mut live, &render, &env);
+                        let read = (spec.get_json)(&live);
+                        if !spec.kind.admits(&read) {
+                            violations.push(format!("{}: {value} left {read}", spec.key));
+                        }
+                    }
+                }
+            }
+            // The six counts an unsigned 32-bit field can hold, at least.
+            assert!(seeded >= 6, "{}: only {seeded} sections", spec.key);
+        }
+        violations.dedup();
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+    }
+
+    /// The same for a room given in metres, which the room rows read when no
+    /// ratio key is there.
+    #[test]
+    fn the_room_rows_bound_a_room_in_metres() {
+        let env = OptionEnv::detached();
+        let metres: [fn(&mut RenderConfig) -> &mut Option<f32>; 5] = [
+            |render| &mut render.room_width_m,
+            |render| &mut render.room_front_m,
+            |render| &mut render.room_height_m,
+            |render| &mut render.room_rear_m,
+            |render| &mut render.room_lower_m,
+        ];
+        let mut seeded = 0;
+        for value in HOSTILE {
+            // One measure hostile, then all of them.
+            for hostile in 0..=metres.len() {
+                let mut render = RenderConfig::default();
+                for (index, field) in metres.iter().enumerate() {
+                    let whole = hostile == metres.len();
+                    *field(&mut render) = Some(if whole || index == hostile {
+                        value as f32
+                    } else {
+                        4.0
+                    });
+                }
+                for spec in LIVE_OPTIONS {
+                    if spec.group.is_none_or(|group| group.key != ROOM.key) {
+                        continue;
+                    }
+                    for mut live in sound_lives(&env) {
+                        (spec.config_seed)(&mut live, &render, &env);
+                        seeded += 1;
+                        let read = (spec.get_json)(&live);
+                        assert!(
+                            spec.kind.admits(&read),
+                            "{}: measure {hostile} at {value} left {read}",
+                            spec.key
+                        );
+                    }
+                }
+            }
+        }
+        // Four rows, from three live states.
+        assert_eq!(seeded, HOSTILE.len() * (metres.len() + 1) * 4 * 3);
+    }
+
+    /// Where a value out of its kind ends: a number at the bound it is past,
+    /// no number nowhere (the live value stays), but for the polar grid's
+    /// range, whose layout reads it as the least. An infinity is a number past
+    /// the bound for most flat rows and the hybrid smoothing, and none for
+    /// the others.
+    #[test]
+    fn a_hostile_value_ends_where_its_row_says() {
+        let env = OptionEnv::detached();
+        let seeded = |key: &str, value: f64| {
+            let mut live = sound_lives(&env).remove(0);
+            let spec = crate::options::find(key).expect("a row");
+            // Off its default and off its bounds, so that "kept" shows.
+            let start = RawOptionValue::Number(if key == "auto_gain_ceiling_db" {
+                -3.0
+            } else {
+                0.7
+            });
+            (spec.set)(&mut live, &start, &env).expect("accepted");
+            let kept = (spec.get_json)(&live);
+            let render = hostile_section(key, value).expect("a section");
+            (spec.config_seed)(&mut live, &render, &env);
+            let read = (spec.get_json)(&live);
+            (read != kept).then(|| read.as_f64().expect("a number") as f32)
+        };
+        for (key, least, greatest) in [
+            ("crossover_fir_transition_ratio", 0.05, 2.0),
+            ("dialogue_gain_db", -12.0, 12.0),
+            ("binaural_lfe_gain_db", -20.0, 15.0),
+            ("hybrid_curve_smoothing", 0.0, 1.0),
+        ] {
+            assert_eq!(seeded(key, f64::NAN), None, "{key}");
+            assert_eq!(seeded(key, 1e30), Some(greatest), "{key}");
+            assert_eq!(seeded(key, f64::INFINITY), Some(greatest), "{key}");
+            assert_eq!(seeded(key, f64::NEG_INFINITY), Some(least), "{key}");
+        }
+        for (key, greatest) in [
+            ("auto_gain_ceiling_db", 0.0),
+            ("drc_weight", 1.0),
+            ("distance_diffuse_threshold", 100.0),
+            ("distance_diffuse_curve", 100.0),
+            ("brir_max_length_s", 10.0),
+            ("binaural_unit_scale_m", 100.0),
+            ("vbap_distance_max", 1000.0),
+        ] {
+            let no_number = (key == "vbap_distance_max").then_some(0.01);
+            assert_eq!(seeded(key, f64::NAN), no_number, "{key}");
+            assert_eq!(seeded(key, f64::INFINITY), None, "{key}");
+            assert_eq!(seeded(key, 1e30), Some(greatest), "{key}");
+        }
+        // A count from 2^63 up once wrapped to the least.
+        for value in [33.0, 9_223_372_036_854_775_808.0, 1e19] {
+            if value > usize::MAX as f64 {
+                // The file is refused where a `usize` cannot hold it.
+                continue;
+            }
+            assert_eq!(seeded("sample_ramp_stride", value), Some(32.0), "{value}");
+        }
+    }
+
+    /// Each row that brings a saved value within its kind notes it, once, as
+    /// the file has it.
+    #[test]
+    fn a_row_that_bounds_a_saved_value_notes_it() {
+        let env = OptionEnv::detached();
+        for (key, value) in [
+            ("crossover_fir_transition_ratio", f64::NAN),
+            ("drc_weight", f64::NAN),
+            ("dialogue_gain_db", f64::NAN),
+            ("binaural_lfe_gain_db", f64::NAN),
+            ("hybrid_curve_smoothing", f64::NAN),
+            ("auto_gain_ceiling_db", 3.0),
+            ("distance_diffuse_threshold", 1e12),
+            ("distance_diffuse_curve", 1e12),
+            ("brir_max_length_s", 150.0),
+            ("binaural_unit_scale_m", 150.0),
+            ("evaluation_object_size_intervals", 3e9),
+            ("evaluation_cartesian_x_size", 3e9),
+            ("evaluation_cartesian_y_size", 3e9),
+            ("evaluation_cartesian_z_size", 3e9),
+            ("evaluation_cartesian_z_neg_size", 3e9),
+            ("vbap_distance_max", 1e12),
+            ("sample_ramp_stride", 150.0),
+        ] {
+            let spec = crate::options::find(key).expect("a row");
+            let mut live = sound_lives(&env).remove(0);
+            let render = hostile_section(key, value).expect("a section");
+            let notes = SeedNotes::default();
+            (spec.config_seed)(&mut live, &render, &env.noting(&notes));
+            let saved = match spec.kind {
+                OptionKind::Int { .. } => value.to_string(),
+                _ => (value as f32).to_string(),
+            };
+            assert_eq!(notes.take(), [(key, saved)]);
+        }
+    }
+
+    /// An option that already held the file's unsound value, and whose row
+    /// refuses it, is settled by `seed_option` and noted once, as the file has
+    /// it.
+    #[test]
+    fn a_refused_value_the_option_already_held_is_noted_once() {
+        let env = OptionEnv::detached();
+        let mut live = sound_lives(&env).remove(0);
+        live.distance_diffuse_curve = f32::NAN;
+        let render = hostile_section("distance_diffuse_curve", f64::NAN).expect("a section");
+        let notes = SeedNotes::default();
+        let spec = &nested::distance_diffuse_curve;
+        seed_option(spec, &mut live, &render, &env.noting(&notes));
+        assert_eq!(live.distance_diffuse_curve, 1.0);
+        assert_eq!(notes.take(), [(spec.key, "NaN".to_owned())]);
+    }
+
+    /// A file a save wrote is read back without a word, at the defaults and
+    /// with every numeric option at either end of its kind.
+    #[test]
+    fn a_saved_config_is_seeded_without_a_note() {
+        let env = OptionEnv::detached();
+        let mut stored = 0;
+        for end in [None, Some(false), Some(true)] {
+            for start in sound_lives(&env) {
+                if start.evaluation.bridge_hint.is_some() {
+                    // Its hint is past any table: not one a save follows.
+                    continue;
+                }
+                let mut live = start.clone();
+                for spec in LIVE_OPTIONS {
+                    let Some(greatest) = end else { continue };
+                    let pick = |min: f64, max: f64| if greatest { max } else { min };
+                    let bound = match spec.kind {
+                        OptionKind::Float { min, max, .. } => pick(min.into(), max.into()),
+                        OptionKind::Int { min, max } => pick(min as f64, max as f64),
+                        _ => continue,
+                    };
+                    (spec.set)(&mut live, &RawOptionValue::Number(bound), &env).expect("accepted");
+                    stored += 1;
+                }
+                let mut render = RenderConfig::default();
+                for spec in LIVE_OPTIONS {
+                    (spec.config_store)(&mut render, &live, &env);
+                }
+                // Through the file.
+                let yaml = serde_yaml_ng::to_string(&render).expect("yaml");
+                let render: RenderConfig = serde_yaml_ng::from_str(&yaml).expect("read back");
+                let mut reloaded = start;
+                let notes = SeedNotes::default();
+                for spec in LIVE_OPTIONS {
+                    (spec.config_seed)(&mut reloaded, &render, &env.noting(&notes));
+                }
+                assert_eq!(notes.take(), [], "greatest: {end:?}");
+            }
+        }
+        assert!(stored > 100, "{stored}");
     }
 
     /// The backend rows take any registered backend, not the built-in ones
@@ -5589,9 +5942,13 @@ mod nested_tests {
                             format!("{by_hand:?}"),
                             "{key}: store"
                         );
-                        let (mut by_generated, mut by_hand) = (live.clone(), live.clone());
+                        // The row alone, against the replaced one and the
+                        // guard it relied on (as above).
+                        let mut start = live.clone();
+                        settle(hand, &mut start, env);
+                        let (mut by_generated, mut by_hand) = (start.clone(), start);
                         (generated.config_seed)(&mut by_generated, render, env);
-                        (hand.config_seed)(&mut by_hand, render, env);
+                        seed_option(hand, &mut by_hand, render, env);
                         assert_eq!(state(&by_generated), state(&by_hand), "{key}: seed");
                     }
                 }
@@ -5653,6 +6010,11 @@ mod nested_tests {
             Some([0.5, 5.0, 10.0])
         );
         assert_eq!([1.0_f32, f32::NAN, 1.0].seeded(kind, any), None);
+        assert_eq!([1.0_f32, f32::NAN, 1.0].clamped(kind), None);
+        assert_eq!(
+            [0.1_f32, 5.0, f32::INFINITY].clamped(kind),
+            Some([0.5, 5.0, 10.0])
+        );
         assert_eq!([1.0_f32, 1.0, f32::INFINITY].seeded(kind, any), None);
         assert_eq!(value.canonical(), "1.2345679,2,3");
         assert_eq!(
