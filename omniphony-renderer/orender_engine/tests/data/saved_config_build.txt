@@ -1,0 +1,132 @@
+== defaults
+backend vbap evaluated PrecomputedCartesian
+grid EvaluationGrid { mode: PrecomputedCartesian, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.38925 0.34816 0.00000 0.00000 0.00000 0.00000 0.00000 0.85280 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.30508 0.05869 0.18992 0.00000 0.32315 0.13809 0.76502 0.39831
+at [0.8, 0.1, -0.6]: 0.00000 0.30429 0.00000 0.00000 0.00000 0.00000 0.95258 0.00000 0.00000 0.00000 0.00000
+== polar
+backend vbap evaluated PrecomputedPolar
+grid EvaluationGrid { mode: PrecomputedPolar, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: true }
+polar 90 45 5 3
+steps VbapModelRebuildParams { az_res_deg: 4, el_res_deg: 4, spread_resolution: 0.6, distance_max: 3.0, allow_negative_z: true }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.38925 0.34816 0.00000 0.00000 0.00000 0.00000 0.00000 0.85280 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.30508 0.05869 0.18992 0.00000 0.32315 0.13809 0.76502 0.39831
+at [0.8, 0.1, -0.6]: 0.12376 0.36781 0.12376 0.12376 0.12376 0.12376 0.88777 0.00000 0.00000 0.00000 0.00000
+== cartesian
+backend vbap evaluated PrecomputedCartesian
+grid EvaluationGrid { mode: PrecomputedCartesian, cartesian: CartesianEvaluationParams { x_size: 7, y_size: 6, z_size: 4, z_neg_size: 2 }, allow_negative_z: true }
+polar 360 180 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: true }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated false
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.38925 0.34816 0.00000 0.00000 0.00000 0.00000 0.00000 0.85280 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.30508 0.05869 0.18992 0.00000 0.32315 0.13809 0.76502 0.39831
+at [0.8, 0.1, -0.6]: 0.12376 0.36781 0.12376 0.12376 0.12376 0.12376 0.88777 0.00000 0.00000 0.00000 0.00000
+== realtime
+backend vbap evaluated Realtime
+grid EvaluationGrid { mode: Realtime, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.38925 0.34816 0.00000 0.00000 0.00000 0.00000 0.00000 0.85280 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.30508 0.05869 0.18992 0.00000 0.32315 0.13809 0.76502 0.39831
+at [0.8, 0.1, -0.6]: 0.00000 0.30429 0.00000 0.00000 0.00000 0.00000 0.95258 0.00000 0.00000 0.00000 0.00000
+== room and distance
+backend vbap evaluated Realtime
+grid EvaluationGrid { mode: Realtime, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 1.5, 0.7], rear: 1.2, lower: 0.3, center_blend: 0.2 }
+distance DistanceSettings { model: Linear, model_metric: Spherical, diffuse: true, diffuse_threshold: 0.5, diffuse_curve: 2.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 0.40000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.24637 0.15776 0.00000 0.00000 0.00000 0.00000 0.00000 0.52859 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00084 0.00084 0.00084 0.14814 0.02701 0.09056 0.00084 0.14899 0.06200 0.37696 0.15274
+at [0.8, 0.1, -0.6]: 0.00000 0.11743 0.00000 0.00000 0.00000 0.00000 0.53358 0.00000 0.00000 0.00000 0.00000
+== metrics
+backend vbap evaluated PrecomputedCartesian
+grid EvaluationGrid { mode: PrecomputedCartesian, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: Quadratic, model_metric: Chebyshev, diffuse: true, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: false, y: false, z: true }, diffuse_metric: Chebyshev }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 0.20000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.43324 0.22808 0.00000 0.00000 0.00000 0.00000 0.00000 0.36343 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00864 0.00864 0.00864 0.20027 0.05184 0.12338 0.00864 0.14508 0.05979 0.36763 0.17863
+at [0.8, 0.1, -0.6]: 0.00000 0.16733 0.00000 0.00000 0.00000 0.00000 0.55801 0.00000 0.14654 0.00000 0.10467
+== gains
+backend vbap evaluated PrecomputedCartesian
+grid EvaluationGrid { mode: PrecomputedCartesian, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 0.5011872 auto true loudness true interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.38925 0.34816 0.00000 0.00000 0.00000 0.00000 0.00000 0.85280 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.30508 0.05869 0.18992 0.00000 0.32315 0.13809 0.76502 0.39831
+at [0.8, 0.1, -0.6]: 0.00000 0.30429 0.00000 0.00000 0.00000 0.00000 0.95258 0.00000 0.00000 0.00000 0.00000
+== spread
+backend vbap evaluated PrecomputedCartesian
+grid EvaluationGrid { mode: PrecomputedCartesian, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.10564 0.10564 0.98339 0.01847 0.01847 0.01847 0.01847 0.06805 0.06805 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00429 0.49342 0.36901 0.00429 0.00429 0.00429 0.08155 0.14474 0.76968 0.00786 0.01489
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.00000 0.00000 0.01384 0.00000 0.20636 0.07164 0.97261 0.07823
+at [0.8, 0.1, -0.6]: 0.03385 0.25750 0.03385 0.03385 0.04016 0.03385 0.94491 0.00000 0.17597 0.00000 0.06061
+== backend
+backend hybrid evaluated Realtime
+grid EvaluationGrid { mode: Realtime, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000
+at [0.3, 0.4, 0.2]: 0.00000 0.32896 0.53281 0.00000 0.00000 0.00000 0.29745 0.00000 0.72071 0.00000 0.00000
+at [-0.7, -0.5, 0.9]: 0.00000 0.00000 0.00000 0.45257 0.01722 0.41877 0.00000 0.09484 0.04053 0.77150 0.11690
+at [0.8, 0.1, -0.6]: 0.00000 0.19010 0.00000 0.00000 0.00000 0.00000 0.98176 0.00000 0.00000 0.00000 0.00000
+== defaults, two loudspeakers
+backend vbap evaluated PrecomputedCartesian
+grid EvaluationGrid { mode: PrecomputedCartesian, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.70711 0.70711
+at [0.3, 0.4, 0.2]: 0.20783 0.97816
+at [-0.7, -0.5, 0.9]: 1.00000 0.00000
+at [0.8, 0.1, -0.6]: 0.00000 1.00000
+== realtime, two loudspeakers
+backend vbap evaluated Realtime
+grid EvaluationGrid { mode: Realtime, cartesian: CartesianEvaluationParams { x_size: 9, y_size: 9, z_size: 5, z_neg_size: 0 }, allow_negative_z: false }
+polar 360 90 8 2
+steps VbapModelRebuildParams { az_res_deg: 1, el_res_deg: 1, spread_resolution: 0.25, distance_max: 2.0, allow_negative_z: false }
+room RoomRatios { ratio: [1.0, 2.0, 1.0], rear: 2.0, lower: 0.5, center_blend: 0.5 }
+distance DistanceSettings { model: None, model_metric: Spherical, diffuse: false, diffuse_threshold: 1.0, diffuse_curve: 1.0, diffuse_mirror_axes: MirrorAxes { x: true, y: true, z: false }, diffuse_metric: Spherical }
+gain 1 auto false loudness false interpolated true
+at [0.0, 1.0, 0.0]: 0.70711 0.70711
+at [0.3, 0.4, 0.2]: 0.20783 0.97816
+at [-0.7, -0.5, 0.9]: 1.00000 0.00000
+at [0.8, 0.1, -0.6]: 0.00000 1.00000

@@ -782,11 +782,20 @@ const EVALUATION_MODES: &[&str] = &[
     "precomputed_cartesian",
 ];
 
-/// The polar grid as the renderer build lays it out for a config: the cell
-/// counts become integer degree / distance steps and back, so e.g. 100
+/// `range` within what the polar grid covers; no number is the least.
+fn polar_distance_within(range: f32) -> f32 {
+    match POLAR_DISTANCE_MAX_KIND {
+        OptionKind::Float { min, .. } if range.is_nan() => min,
+        kind => clamp_to(kind, range),
+    }
+}
+
+/// The polar grid laid out for a config: the cell counts become integer degree / distance steps and back, so e.g. 100
 /// azimuth cells land as 90 values (a 4° step). Negative elevations follow
 /// the config's pin, else what the live params render (the bridge's hint or
-/// the forced grid's, seeded before the polar rows). The seed
+/// the forced grid's, seeded before the polar rows). The range is read
+/// within its bounds before the distance cells are laid over it; an infinite
+/// one is no range, and leaves the live one. The seed
 /// must round-trip exactly like the build, or a profile switch and a restart
 /// into the same profile disagree on the grid.
 fn configured_polar_grid(
@@ -805,10 +814,18 @@ fn configured_polar_grid(
     let distance_cells = render
         .vbap_distance_res
         .unwrap_or(nested_defaults::vbap_distance_res);
-    let distance_max = render
-        .vbap_distance_max
-        .unwrap_or(nested_defaults::vbap_distance_max)
-        .max(0.01);
+    let distance_max = match render.vbap_distance_max {
+        None => nested_defaults::vbap_distance_max,
+        Some(range) if range == f32::INFINITY => {
+            let held = live.evaluation.polar.distance_max;
+            if held.is_finite() {
+                polar_distance_within(held)
+            } else {
+                nested_defaults::vbap_distance_max
+            }
+        }
+        Some(range) => polar_distance_within(range),
+    };
     let azimuth_step_deg = (360.0f32 / (azimuth_cells.max(1) as f32)).max(1.0).round() as i32;
     let elevation_range = if allow_negative_z { 180.0f32 } else { 90.0 };
     let elevation_step_deg = (elevation_range / (elevation_cells.max(1) as f32))

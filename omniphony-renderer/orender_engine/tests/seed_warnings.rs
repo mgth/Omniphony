@@ -9,6 +9,7 @@ use orender_engine::renderer_build::{
     seed_runtime_state_from_render_config,
 };
 use renderer::config::{Config, RenderConfig};
+use renderer::evaluation_grid::{EvaluationGrid, settle_config};
 use renderer::live_params::RendererControl;
 use renderer::speaker_layout::SpeakerLayout;
 
@@ -42,6 +43,16 @@ fn a_value_out_of_range_is_logged_once_with_the_value_in_use() {
         ("auto_gain_ceiling_db", ".nan", "NaN", -1.0),
         ("auto_gain_ceiling_db", "3", "3", 0.0),
         ("sample_ramp_stride", "4000", "4000", 32.0),
+        // In decibels in the file, linear in use.
+        ("master_gain", ".nan", "NaN dB, a gain of NaN,", 1.0),
+        ("master_gain", ".inf", "inf dB, a gain of inf,", 1.0),
+        ("master_gain", "120", "120 dB, a gain of 1000000,", 4.0),
+        // The polar range alone is at fault, not the cells laid over it
+        // (https://github.com/mgth/review-followups/issues/404).
+        ("vbap_distance_max", ".inf", "inf", 2.0),
+        ("vbap_distance_max", ".nan", "NaN", f64::from(0.01f32)),
+        ("vbap_distance_max", "1e12", "1000000000000", 1000.0),
+        ("vbap_distance_res", "0", "0", 1.0),
     ] {
         let yaml = format!("render:\n  {key}: {value}\n");
         let config: Config = serde_yaml_ng::from_str(&yaml).expect("config");
@@ -65,21 +76,48 @@ fn a_value_out_of_range_is_logged_once_with_the_value_in_use() {
         assert_eq!(used(&control, key).as_f64(), Some(expected), "{yaml}");
         assert_eq!(logged, [line(&used(&control, key))], "a switch to\n{yaml}");
     }
+
+    // The greatest gain a Save writes is no value out of range.
+    let greatest = RenderConfig {
+        master_gain: Some(renderer::dsp::db::linear_to_db(4.0)),
+        ..RenderConfig::default()
+    };
+    let logged = warnings(|| {
+        assert_eq!(used(&boot(&greatest), "master_gain").as_f64(), Some(4.0));
+    });
+    assert_eq!(logged, Vec::<String>::new());
+
+    // A host settles the grid against its bridge first: said there, once.
+    let mut render = RenderConfig {
+        evaluation_cartesian_y_size: Some(0),
+        ..RenderConfig::default()
+    };
+    let logged = warnings(|| {
+        settle_config(&mut render, EvaluationGrid::from_hint(HINT, PREFERRED));
+        boot(&render);
+    });
+    assert_eq!(
+        logged,
+        ["config: evaluation_cartesian_y_size = 0 is outside what the option accepts; using 1"]
+    );
 }
+
+const HINT: bridge_api::RVbapCartesianDefaults = bridge_api::RVbapCartesianDefaults {
+    x_size: 5,
+    y_size: 5,
+    z_size: 3,
+    z_neg_size: 0,
+    allow_negative_z: false,
+};
+const PREFERRED: bridge_api::RVbapTableMode = bridge_api::RVbapTableMode::Cartesian;
 
 fn boot(render: &RenderConfig) -> std::sync::Arc<RendererControl> {
     let renderer = build_spatial_renderer(
         &HostBuildOptions::default(),
         SpeakerLayout::preset("5.1").expect("preset layout"),
         48_000,
-        bridge_api::RVbapCartesianDefaults {
-            x_size: 5,
-            y_size: 5,
-            z_size: 3,
-            z_neg_size: 0,
-            allow_negative_z: false,
-        },
-        bridge_api::RVbapTableMode::Cartesian,
+        HINT,
+        PREFERRED,
         Some(render),
     )
     .expect("renderer");
