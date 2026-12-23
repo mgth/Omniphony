@@ -646,11 +646,10 @@ macro_rules! nested_live_set {
 /// and noted for the log when the kind changes it: from its saved value alone
 /// (`$saved`, bounded by `$bounded`), or for a `grid` row from the grid the
 /// config says ([`seeded_grid`]), and only when it says none from the row's
-/// own saved value: otherwise the build's stays. A `polar` row is seeded even
-/// from an empty section, from the polar grid as the renderer build lays it
-/// out for the config ([`configured_polar_grid`]); an infinite one keeps the
-/// live value. A compile error for a `joint` row, which must give its own
-/// seed.
+/// own saved value: otherwise the live one stays. A `polar` row is seeded even
+/// from an empty section, from the polar grid laid out for the config
+/// ([`configured_polar_grid`]); an infinite one keeps the live value. A
+/// compile error for a `joint` row, which must give its own seed.
 macro_rules! nested_seed {
     (joint $($rest:tt)*) => {
         compile_error!("a `save: joint` row gives its own `store:` and `seed:`")
@@ -786,12 +785,11 @@ macro_rules! declared_options {
     // default and the section are the structure's, so `$default` must be the
     // structure's default, or for the room, which the structure only holds
     // once seeded, the room an empty section seeds (the tests check it), or
-    // for the values the renderer build fills from `nested_defaults`: the
-    // distance diffuse's threshold and curve, the polar grid, the position
-    // interpolation and the master gain (and the backend it starts on). One
+    // for the values the structure leaves blank, which a renderer starts on
+    // from here: the distance diffuse's threshold and curve, the polar grid,
+    // the position interpolation, the master gain and the backend. One
     // invocation per module: it defines the modules `nested` and
-    // `nested_defaults` (each row's `$default`, which the renderer build
-    // reads).
+    // `nested_defaults` (each row's `$default`).
     //
     // The generated seed brings a saved value within the row's kind, a float
     // after `accept:`, and notes it for the log when that changes it (not what the
@@ -818,9 +816,9 @@ macro_rules! declared_options {
         }
     )*) => {
         /// The declared defaults of the options that live in a larger
-        /// structure, for the readers outside the registry (the renderer
-        /// build). The structure's own `Default` must agree with them, but
-        /// for the values the build fills from here.
+        /// structure, for the readers outside the rows. The structure's own
+        /// `Default` must agree with them, but for the values it leaves
+        /// blank, which a renderer starts on from here.
         #[allow(non_upper_case_globals, dead_code)]
         pub mod nested_defaults {
             use super::*;
@@ -1336,8 +1334,8 @@ declared_options! {
 // `BinauralLiveParams::default`), and for the room the room an empty
 // section seeds (`config_fields::room`): the tests check it. The distance
 // diffuse's threshold and curve, the polar grid, the position interpolation
-// and the master gain are filled by the renderer build, from
-// `nested_defaults`; the backend, by the one it starts on.
+// and the master gain are blank there: a renderer starts on the declared
+// defaults (`construction_live_params`).
 //
 // Most binaural rows are saved always, as the hand-written rows were: the
 // early reflections in `binaural.reflections`, the late reverb in
@@ -1350,14 +1348,14 @@ declared_options! {
 // boolean in the file.
 // The room rows give their own store and seed (`save: joint`): the room is
 // saved whole by `room_ratio`'s row (the centre blend on its own) and every
-// room row is seeded from the room as the renderer build reads it.
+// room row is seeded from the whole room (`config_fields::room::resolve`).
 // The distance rows and the HRIR lattice are absent at their default; their
 // enums are strings in the file.
 // The evaluation grid (`save: grid`: the mode, the cartesian sizes and the
 // negative z) is the user's only while it is forced, so it is saved then
 // alone, and seeded as the grid the config says. The polar grid (`save:
 // polar`) is the user's whatever the source; its step count is quantized, so
-// it is seeded laid out as the renderer build lays it out.
+// it is seeded laid out (`configured_polar_grid`).
 // The hybrid rows are always seeded, an absent key as the default. The backend
 // ids are checked against the registered backends, so their rows give their own
 // set and seed; the master gain, saved in decibels, its own store and seed.
@@ -1556,8 +1554,8 @@ declared_options! { @nested
     /// The room every position is scaled by before panning:
     /// `[width, length (front), height]`. Saved whole (rear and lower
     /// included) by this row, in metres or in ratios next to their scale
-    /// (`config_fields::room::store`), and seeded as the renderer build reads
-    /// the room (`config_fields::room::resolve`), each ratio bounded as a
+    /// (`config_fields::room::store`), and seeded from the whole
+    /// room (`config_fields::room::resolve`), each ratio bounded as a
     /// client write is.
     room_ratio: FloatArray([f32; 3]) = [1.0, 2.0, 1.0] => {
         live: room_ratio,
@@ -5079,8 +5077,8 @@ mod nested_tests {
         assert!(rows.is_empty(), "a folded row in no group");
     }
 
-    /// Rows whose live field is zero, or empty, until the renderer build sets
-    /// it.
+    /// Rows whose live field is zero, or empty, until a renderer's live
+    /// params are seeded.
     const SET_BY_THE_BUILD: &[&str] = &[
         "distance_diffuse_threshold",
         "distance_diffuse_curve",
@@ -5098,7 +5096,7 @@ mod nested_tests {
         "vbap_distance_max",
     ];
 
-    /// Bring an option the renderer build has yet to fill within its kind, as
+    /// Bring an option left blank within its kind, as
     /// a running renderer holds it.
     fn settle(spec: &OptionSpec, live: &mut LiveParams, env: &OptionEnv) {
         if spec.kind.admits(&(spec.get_json)(live)) {
@@ -5140,7 +5138,7 @@ mod nested_tests {
                     "{key}: an empty section seeds nothing"
                 );
             }
-            // Blank in `LiveParams` until the renderer build fills it: a
+            // Blank in `LiveParams` until a renderer is built: a
             // reset (the setter given the default) must land on the default.
             if SET_BY_THE_BUILD.contains(&key) {
                 let default = generated.default.to_json();

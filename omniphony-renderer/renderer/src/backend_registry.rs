@@ -657,24 +657,20 @@ fn build_vbap_build_plan(
             _ => layout.spatializable_listener_layer(&positions),
         },
     };
-    let azimuth_resolution = if live.evaluation.polar.azimuth_values > 0 {
-        ((360.0f32 / (live.evaluation.polar.azimuth_values as f32)).round() as i32).clamp(1, 360)
-    } else {
-        rebuild.az_res_deg.clamp(1, 360)
-    };
-    let elevation_resolution = if live.evaluation.polar.elevation_values > 0 {
-        (((if rebuild.allow_negative_z {
-            180.0
-        } else {
-            90.0
-        }) / (live.evaluation.polar.elevation_values as f32))
-            .round() as i32)
-            .clamp(1, if rebuild.allow_negative_z { 180 } else { 90 })
-    } else {
-        rebuild
-            .el_res_deg
-            .clamp(1, if rebuild.allow_negative_z { 180 } else { 90 })
-    };
+    let azimuth_resolution = live
+        .evaluation
+        .polar
+        .azimuth_step_deg()
+        .unwrap_or_else(|| rebuild.az_res_deg.clamp(1, 360));
+    let elevation_resolution = live
+        .evaluation
+        .polar
+        .elevation_step_deg(rebuild.allow_negative_z)
+        .unwrap_or_else(|| {
+            rebuild
+                .el_res_deg
+                .clamp(1, if rebuild.allow_negative_z { 180 } else { 90 })
+        });
     let distance_max = if live.evaluation.polar.distance_max > 0.0 {
         live.evaluation.polar.distance_max
     } else {

@@ -245,8 +245,8 @@ What the implementation settled on, where it differs from the proposal below:
   head tracking).
   An enum may be saved in a `String` field, a port in an `i64` one (so that one
   out of range does not fail the file), and `options::nested_defaults` names
-  these rows' defaults for the renderer build. A row saved or seeded with
-  others as a whole (the room), or in another unit (the master gain, in
+  these rows' defaults for the readers outside the registry. A row saved or
+  seeded with others as a whole (the room), or in another unit (the master gain, in
   decibels), or with a state of its own (the tracker source, of which the file
   may hold one this build does not know; the HRIR source, with the files it
   names), or in another shape (the BRIR head tracking, a boolean absent for
@@ -313,19 +313,24 @@ rebuilds.
 The profile switch and a config load already apply a whole config as one
 batch: `apply_render_config_live` resets and seeds every option, then
 `apply_switched_profile` triggers a single rebuild; at boot the renderer is
-built from the resolved config and seeded before its first rebuild.
+built from live settings the same rows seeded.
 
-The rows whose group asks for a rebuild must be in place before that first
-rebuild, and must say whether they call for it. `seed_control_from_render_config`
+There is one reading of a section. `options::construction_live_params` seeds
+the rows whose group asks for a rebuild, and the few others a renderer starts
+on, over the declared defaults and the first bridge's grid, and
+`SpatialRenderer::from_live` builds the first topology from that state. So a
+value the rows bound, or read against another key, is the one the renderer is
+built with. Only the backend rows wait: they need the backends the host
+registers on the control.
+
+These rows must also say whether they call for a rebuild. `seed_control_from_render_config`
 (the construction path, replayed by the profile switch) therefore runs
 `options::seed_rebuilding_rows_from_config`, which seeds those rows and
-returns the widest `Rebuild` their changes ask for: a backend, hybrid leg or
-metric the construction did not apply forces the models to be rebuilt, a
-realtime evaluation or object-size intervals the evaluation layer. What the
-construction already applied (the room, the distance model and diffuse, the
-grids — the polar grid laid out with the build's own quantization) seeds to
-the same values and asks for nothing, so a boot is not rebuilt twice
-(`renderer_build` tests: `the_seed_rebuilds_only_for_what_the_construction_left_out`,
+returns the widest `Rebuild` their changes ask for: at a boot, the topology
+for a backend or a hybrid setting. What the construction already applied (the
+room, the distance rows, the evaluation) seeds to the same values and asks for
+nothing, so a boot is not rebuilt twice
+(`renderer_build` tests: `the_seed_rebuilds_only_for_the_backends`,
 and `a_profile_switch_lands_where_a_boot_on_the_same_config_lands`).
 
 The binaural groups' effect is `Reload`: the HRIR grid, the BRIR set and
@@ -417,7 +422,7 @@ nothing of their own), in metres against the layout radius, or in its ratio
 keys next to `room_scale_m` when a load would not read the metres back within
 the bounds (see `docs/persistence-policy.md`), and `config_fields::room`
 reads ratios back through `room::resolve`, the single reading shared by the
-renderer build, the live seed and the profile switch — so the dependent
+build's check, the live seed and the profile switch — so the dependent
 default (an absent rear follows the length) lives in one place. The scale
 those ratios play at is read once too, by `RenderConfig::room_scale` (half
 the width in metres, or `room_scale_m` next to a room kept in ratios), and

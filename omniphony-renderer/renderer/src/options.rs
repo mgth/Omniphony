@@ -790,14 +790,14 @@ fn polar_distance_within(range: f32) -> f32 {
     }
 }
 
-/// The polar grid laid out for a config: the cell counts become integer degree / distance steps and back, so e.g. 100
+/// The polar grid laid out for a config: the cell counts become
+/// integer degree / distance steps and back, so e.g. 100
 /// azimuth cells land as 90 values (a 4° step). Negative elevations follow
 /// the config's pin, else what the live params render (the bridge's hint or
 /// the forced grid's, seeded before the polar rows). The range is read
 /// within its bounds before the distance cells are laid over it; an infinite
-/// one is no range, and leaves the live one. The seed
-/// must round-trip exactly like the build, or a profile switch and a restart
-/// into the same profile disagree on the grid.
+/// one is no range, and leaves the live one. The renderer is built on this
+/// grid, and a profile switch seeds the same.
 fn configured_polar_grid(
     render: &RenderConfig,
     live: &LiveParams,
@@ -1448,11 +1448,10 @@ pub fn reset_live_to_defaults(live: &mut LiveParams, env: &OptionEnv) {
 /// `config.yaml` is edited by hand and copied between machines, so its values
 /// are no more trusted than an OSC argument: a NaN gain read from the file
 /// would render NaN on every speaker. Every row's `config_seed` brings what it
-/// reads within the option's kind. What is left to do here is an option that
-/// already held an unsound value (a host's boot copied it from the same file
-/// before the seed) and whose row refused the file's: the setter clamps a
-/// finite one, and any other gets the declared default. A value a row let
-/// through all the same is treated alike, and noted ([`OptionEnv::note`]).
+/// reads within the option's kind. This is the guard behind them: a value
+/// outside it all the same is clamped by the setter when finite, and else
+/// gets what the option held before, or the declared default; it is noted
+/// ([`OptionEnv::note`]).
 fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     let before = (spec.get_json)(live);
     (spec.config_seed)(live, render, env);
@@ -1462,10 +1461,8 @@ fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, 
     }
     let clamped = set_from_json(spec, live, &seeded, env).is_some()
         && spec.kind.admits(&(spec.get_json)(live));
-    // What the option held before is not necessarily sound either: a host's
-    // boot copies some values from the same file before seeding (the master
-    // gain into the renderer it builds, say). Failing that, the declared
-    // default.
+    // What the option held before is not necessarily sound either. Failing
+    // that, the declared default.
     if !clamped
         && !(set_from_json(spec, live, &before, env).is_some()
             && spec.kind.admits(&(spec.get_json)(live)))
@@ -1602,10 +1599,73 @@ fn seed_all(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     }
 }
 
+/// The live params a renderer on `layout` is built with
+/// ([`crate::spatial_renderer::SpatialRenderer::from_live`]): the declared
+/// defaults, the first bridge's `hint` for the grid, and over them what
+/// `render` says, read by the same rows that seed a running control. So the
+/// first topology is the one the live state describes, whatever the file
+/// holds.
+///
+/// Two kinds of settings are left at their defaults for the seeds that
+/// follow the construction: the backends, which need the ones the host
+/// registers on the control ([`seed_rebuilding_rows_from_config`] then asks
+/// for a rebuild), and what a frame reads and no topology is built with
+/// ([`seed_live_from_config`], which also logs what the file had wrong).
+pub fn construction_live_params(
+    layout: &crate::speaker_layout::SpeakerLayout,
+    render: &RenderConfig,
+    hint: crate::evaluation_grid::EvaluationGrid,
+) -> LiveParams {
+    /// No rebuild applies these, but the renderer starts on them.
+    const STARTING: [&str; 4] = [
+        "render_evaluation_position_interpolation",
+        "master_gain",
+        "auto_gain",
+        "use_loudness",
+    ];
+    let env = OptionEnv::detached();
+    let mut live = LiveParams {
+        speakers: crate::live_params::speaker_live_from_layout(layout),
+        output_filters: crate::output_correction::OutputFilters::from_layout(layout),
+        ..LiveParams::default()
+    };
+    reset_live_to_defaults(&mut live, &env);
+    live.evaluation.bridge_hint = Some(hint);
+    live.evaluation.bridge_index = Some(0);
+    hint.apply(&mut live);
+    for spec in LIVE_OPTIONS {
+        let backend = spec.group.is_some_and(|group| group.key == BACKEND.key);
+        if (rebuild_for(spec) != Rebuild::None && !backend) || STARTING.contains(&spec.key) {
+            seed_option(spec, &mut live, render, &env);
+        }
+    }
+    seed_spread_fallbacks(&mut live, render);
+    live
+}
+
+/// The spread tuning used where the `vbap` parameters say nothing: the
+/// config's keys from before those parameters, else the defaults. No row
+/// declares them; the parameters themselves are migrated from the same keys.
+pub fn seed_spread_fallbacks(live: &mut LiveParams, render: &RenderConfig) {
+    use crate::config_fields::{
+        spread_distance_curve, spread_distance_range, spread_from_distance, vbap_spread_max,
+        vbap_spread_min,
+    };
+    live.spread_min = vbap_spread_min::get(render).unwrap_or(vbap_spread_min::DEFAULT);
+    live.spread_max = vbap_spread_max::get(render).unwrap_or(vbap_spread_max::DEFAULT);
+    live.spread_from_distance =
+        spread_from_distance::get(render).unwrap_or(spread_from_distance::DEFAULT);
+    live.spread_distance_range =
+        spread_distance_range::get(render).unwrap_or(spread_distance_range::DEFAULT);
+    live.spread_distance_curve =
+        spread_distance_curve::get(render).unwrap_or(spread_distance_curve::DEFAULT);
+}
+
 /// Seed the options whose groups shape the topology or the evaluation layer
 /// — the part of a config the renderer must hold before its first rebuild —
 /// and report the one rebuild the seeded changes ask for. Called by the
-/// construction path before it decides whether to rebuild; the full
+/// construction path before it decides whether to rebuild (the renderer was
+/// built with all but the backends, [`construction_live_params`]); the full
 /// [`seed_live_from_config`] that follows seeds these rows again, to the
 /// same values, and logs those of the file it did not take.
 pub fn seed_rebuilding_rows_from_config(
@@ -1664,7 +1724,7 @@ pub fn store_client_values(
 /// metres when they read back (width being the reference, so a width other
 /// than 1 is folded into the radius when the file is loaded again), else in
 /// ratios next to `room_scale_m`; a launch never reloads, and the
-/// renderer build reads the ratio keys (which win over the metres in a loaded
+/// renderer is built on the ratio keys (which win over the metres in a loaded
 /// config, `config_fields::room::resolve`). `false` for any other key.
 fn pin_room_ratio(render: &mut RenderConfig, live: &LiveParams, key: &str) -> bool {
     match key {
