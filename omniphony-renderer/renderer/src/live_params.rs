@@ -2362,6 +2362,9 @@ pub struct RendererControl {
     /// Behind a lock because registration happens after construction (the control
     /// is already shared); only read off the audio hot path (topology rebuild).
     backend_registry: RwLock<BackendRegistry>,
+    /// Backends the host was built without, as `(id, why)`
+    /// ([`RendererControl::declare_absent_backend`]).
+    absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
 
     /// Every plugin's host-set parameter values — backends, object generators,
     /// the phantom-extraction stage — keyed by kind, plugin id, then param key
@@ -2546,6 +2549,7 @@ impl RendererControl {
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
+            absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
             object_generator_listings: RwLock::new(Vec::new()),
@@ -2606,6 +2610,23 @@ impl RendererControl {
     /// rebuild through it.
     pub fn register_backend(&self, factory: Box<dyn crate::backend_registry::BackendFactory>) {
         self.backend_registry.write().register(factory);
+    }
+
+    /// Declare a backend this build leaves out, with the reason a user reads.
+    /// A config that names it is then reported, and a save keeps the name for
+    /// a build that has the backend. Call at startup, where
+    /// [`Self::register_backend`] would have registered it.
+    pub fn declare_absent_backend(&self, id: &'static str, reason: &'static str) {
+        self.absent_backends.write().push((id, reason));
+    }
+
+    /// Why this build has no backend `id`, if it declared so.
+    pub fn absent_backend(&self, id: &str) -> Option<&'static str> {
+        self.absent_backends
+            .read()
+            .iter()
+            .find(|(absent, _)| *absent == id)
+            .map(|(_, reason)| *reason)
     }
 
     /// Set the object-generator listings (called by the engine from its

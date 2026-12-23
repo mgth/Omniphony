@@ -136,7 +136,13 @@ fn construct(
     control.register_backend(Box::new(example_backend::ExampleFactory));
     // User-scriptable (Lua) backend; selecting `backend_id = "script"` routes
     // a rebuild through it, reading its `.lua` path from the param store.
+    #[cfg(feature = "script-backend")]
     control.register_backend(Box::new(script_backend::ScriptFactory));
+    #[cfg(not(feature = "script-backend"))]
+    control.declare_absent_backend(
+        "script",
+        "the Lua script backend, left out: no `script-backend` feature",
+    );
     Ok(renderer)
 }
 
@@ -279,6 +285,11 @@ pub fn seed_control_from_render_config(
                     renderer::options::Rebuild::Evaluation => requires_rebuild = true,
                     renderer::options::Rebuild::None => {}
                 }
+                renderer::options::warn_absent_backends(
+                    &live,
+                    render,
+                    &renderer::options::OptionEnv::of(control),
+                );
             }
             // Per-frame live params (no topology rebuild): seed from config so a
             // saved value is honoured at startup, not only after an OSC tweak.
