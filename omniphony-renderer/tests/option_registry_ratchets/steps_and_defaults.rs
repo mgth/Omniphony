@@ -25,7 +25,8 @@
 use super::*;
 
 /// `(file, key, the Studio's, the schema's)`, in the option's unit, as
-/// [`shown`] prints them.
+/// [`shown`] prints them. Once per place that spells it, so that correcting
+/// one of two copies shows.
 type Drift = (&'static str, &'static str, &'static str, &'static str);
 
 /// Steps that differ from the schema's.
@@ -66,7 +67,8 @@ pub(super) const KNOWN_DEFAULT_DRIFT: &[Drift] = &[
         "\"raw_f32\"",
         "\"\"",
     ),
-    // The model's room before the first snapshot.
+    // The model's room before the first snapshot, spelled in two places.
+    ("core/src/model/app_state.rs", "room_ratio_rear", "1", "2"),
     ("core/src/model/app_state.rs", "room_ratio_rear", "1", "2"),
     (
         "src/panels/renderer.rs",
@@ -142,10 +144,43 @@ const PAIR_STEPS: &[(&str, &str, &str)] = &[
         r#"(SyncSetting::RealignThresholdMs, "sync.realignThreshold", "help.sync.realignThreshold", {},"#,
     ),
 ];
-/// How the pairs' widget takes that step.
-const PAIR_STEP_USES: &[&str] = &[
-    "for (index, (setting, label, help, speed, decimals, suffix)) in ROWS",
-    ".speed(speed)",
+/// How the pairs' widget gets that step from the table.
+const PAIR_STEP_FROM: &str = "for (index, (setting, label, help, speed, decimals, suffix)) in \
+     ROWS.into_iter().enumerate()";
+/// The range of the pairs' widget.
+const PAIR_RANGE: &str = ".range(min..=max)";
+
+/// The functions of `src/ui/widgets.rs` a checked slider goes through, each with
+/// the text that hands its `step` on, the only place it names it: the literal a
+/// panel passes is then the grid its slider has.
+const FORWARDS: &[(&str, &str)] = &[
+    (
+        "stepped",
+        "{ slider.step_by(step).clamping(egui::SliderClamping::Edits) }",
+    ),
+    (
+        "slider_row",
+        "let slider = egui::Slider::new(value, range).logarithmic(logarithmic); \
+         let response = stepped(slider, step).show_value(false).ui(ui); \
+         name_control(&response, label); response.changed()",
+    ),
+    (
+        "value_slider",
+        "{ slider_row(ui, label, None, value, range, step, format, None, false) }",
+    ),
+    (
+        "value_slider_help",
+        "{ value_slider_help_inactive(ui, label, help, value, range, step, format, None) }",
+    ),
+    (
+        "value_slider_help_inactive",
+        "slider_row(ui, label, Some(Trigger::Card(help)), value, range, step, format, inactive, \
+         false)",
+    ),
+    (
+        "log_slider_help",
+        "slider_row(ui, label, Some(Trigger::Card(help)), value, range, step, format, None, true)",
+    ),
 ];
 
 /// Where the Studio spells an option's default.
@@ -165,27 +200,62 @@ const fn at(file: &'static str, keys: &'static [&'static str], text: &'static st
 
 const AUDIO: &str = "src/panels/audio.rs";
 const BINAURAL: &str = "src/panels/binaural.rs";
+/// The Studio's model, and the ratios of its room in the order it spells them.
+const MODEL: &str = "core/src/model/app_state.rs";
+const ROOM: &[&str] = &[
+    "room_ratio[0]",
+    "room_ratio[1]",
+    "room_ratio[2]",
+    "room_ratio_rear",
+    "room_ratio_lower",
+    "room_ratio_center_blend",
+];
+/// The function that gives the model its first values: a `Some(…)` there is
+/// shown in place of the panel's own fallback, so each is quoted in
+/// [`DEFAULTS`] or listed in [`MODEL_STATE`].
+const MODEL_START: &str = "impl Default for AppState { fn default() -> Self {";
+/// The model's first values that are no option's.
+const MODEL_STATE: &[&str] = &[
+    // What the renderer runs, not what is asked of it.
+    "input_active_mode: Some(",
+    "input_apply_pending: Some(",
+    // The Studio's own metering setting, and the log level: neither is in the
+    // registry.
+    "osc_metering_enabled: Some(",
+    "log_level: Some(",
+];
 const DRC: &str = "src/panels/drc.rs";
 const HYBRID: &str = "src/panels/hybrid.rs";
 const RENDERER: &str = "src/panels/renderer.rs";
 const SOURCES: &str = "src/panels/sources_2d.rs";
 
 const DEFAULTS: &[Spelled] = &[
+    // The live model at startup and on a reset, then the two it is made from.
     at(
-        "core/src/model/app_state.rs",
-        &[
-            "room_ratio[0]",
-            "room_ratio[1]",
-            "room_ratio[2]",
-            "room_ratio_rear",
-            "room_ratio_lower",
-            "room_ratio_center_blend",
-        ],
+        MODEL,
+        ROOM,
+        "layouts, selected_layout_key: None, room_ratio: RoomRatio { width: {}, length: {}, \
+         height: {}, rear: {}, lower: {}, center_blend: {}, scale_m",
+    ),
+    at(
+        MODEL,
+        ROOM,
         "impl Default for RoomRatio { fn default() -> Self { Self { width: {}, length: {}, \
          height: {}, rear: {}, lower: {}, center_blend: {}, scale_m",
     ),
     at(
-        "core/src/model/app_state.rs",
+        MODEL,
+        &["ramp_mode"],
+        "audio: RuntimeAudioState { ramp_mode: Some({}.to_string()), ..",
+    ),
+    at(
+        MODEL,
+        &["input_mode"],
+        "live_options: LiveOptionsState::default(), input_mode: Some({}.to_string()),",
+    ),
+    at(MODEL, &["drc_weight"], "drc_weight: Some({}),"),
+    at(
+        MODEL,
         &["evaluation_object_size_intervals"],
         "object_size_intervals: {}, binaural: None",
     ),
@@ -588,27 +658,56 @@ const NOT_HELD: &[(&str, &str)] = &[
     ("output_file", "a file picker, empty without a path"),
 ];
 
-/// Generic reads of the binaural document that are not registry options.
+/// Generic reads that spell no option's default.
 const NOT_OPTIONS: &[(&str, &str)] = &[
     (
         BINAURAL,
         r#"number(doc, &["tracking", "calibrationStep"], "#,
     ),
     (BINAURAL, r#"flag(doc, &["tracking", "axesCalibrated"], "#),
+    // Whether the source is that one: no value is "not that one", which says
+    // nothing of the default.
+    (
+        BINAURAL,
+        r#"text(doc, &["hrirSource"]).as_deref() == Some("brir")"#,
+    ),
+    // A closure over a diagnostic metric's own fields.
+    ("src/panels/diag_plot.rs", r#"text("tier") == "base""#),
 ];
 
 /// What a grid field shows without a value.
 const GRID_DEFAULT: &str = "let mut value = current.unwrap_or(floor);";
 
-/// `text` without its white space, nor the comma that rustfmt puts after the
-/// last item of a list it breaks over several lines.
+/// `text` without what formatting changes: its white space, but for one space
+/// between two words, and the comma that rustfmt puts after the last item of a
+/// list it breaks over several lines. String literals are kept as written.
 fn compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars().filter(|c| !c.is_whitespace()) {
-        if matches!(c, ')' | ']' | '}') && out.ends_with(',') {
-            out.pop();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            rest = rest.trim_start();
+            let word = |c: Option<char>| c.is_some_and(|c| c == '_' || c.is_alphanumeric());
+            if word(out.chars().last()) && word(rest.chars().next()) {
+                out.push(' ');
+            }
+            continue;
         }
-        out.push(c);
+        let len = if c == '"' {
+            let bytes = rest.as_bytes();
+            let mut k = 1;
+            while k < bytes.len() && bytes[k] != b'"' {
+                k += if bytes[k] == b'\\' { 2 } else { 1 };
+            }
+            (k + 1).min(bytes.len())
+        } else {
+            if matches!(c, ')' | ']' | '}') && out.ends_with(',') {
+                out.pop();
+            }
+            c.len_utf8()
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
     }
     out
 }
@@ -754,12 +853,14 @@ fn generic_fallbacks(source: &str) -> Vec<usize> {
         "option_bool",
         "option_str",
     ] {
-        // `fn number(` compacts to `fnnumber(`, one word, and is passed over.
         for k in word_positions(source, reader) {
             let open = k + reader.len();
             let method = k > 0 && source.as_bytes()[k - 1] == b'.';
-            // `painter.text(…)` is no reader, nor is a path's `Help::text(…)`.
-            let other = method != reader.starts_with("option_") || source[..k].ends_with("::");
+            // `painter.text(…)` is no reader, nor is a path's `Help::text(…)`,
+            // nor the definition.
+            let other = method != reader.starts_with("option_")
+                || source[..k].ends_with("::")
+                || source[..k].ends_with("fn ");
             if other || !source[open..].starts_with('(') {
                 continue;
             }
@@ -804,7 +905,12 @@ fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
     let before = &code[body..op];
     let drag = before.rfind("DragValue::new(");
     let own = before.rfind("Slider::new(");
-    let helper = before.rfind("slider_help(").max(before.rfind("_slider("));
+    let helper = FORWARDS
+        .iter()
+        .filter_map(|(name, _)| word_positions(before, name).last())
+        .filter(|&k| before[k + ident_at(before, k).len()..].starts_with('('))
+        .filter(|&k| ident_at(before, k) != "stepped")
+        .max();
     let mut last = [
         (drag, "DragValue::new("),
         (own, "Slider::new("),
@@ -862,6 +968,60 @@ fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
     })
 }
 
+/// That the pairs' widget takes the step its table gives, as it is: the one
+/// `.speed(…)` of the field that has [`PAIR_RANGE`] is the loop's `speed`, which
+/// its function names nowhere else.
+fn pair_step_reaches_widget(scanned: &Scanned) -> Result<(), String> {
+    let ranges: Vec<usize> = scanned
+        .code
+        .match_indices(PAIR_RANGE)
+        .map(|(k, _)| k)
+        .collect();
+    let [range] = ranges[..] else {
+        return Err(format!("{} {PAIR_RANGE:?}, not one", ranges.len()));
+    };
+    let body = functions(scanned)
+        .into_iter()
+        .find(|f| f.body.contains(&range))
+        .ok_or("the pairs' widget is outside any function")?
+        .body;
+    let op = range + PAIR_RANGE.find("..=").expect("a range");
+    match step_beside(&scanned.code, body.start, op)? {
+        Step::Speed(Some(speed)) if speed == "speed" => {}
+        other => return Err(format!("the pairs' widget takes {other:?}, not `speed`")),
+    }
+    let code = &scanned.code[body];
+    // The loop's pattern, the method and its argument.
+    let named = word_positions(code, "speed").count();
+    if !compact(code).contains(&compact(PAIR_STEP_FROM)) || named != 3 {
+        return Err(format!(
+            "`speed` no longer goes from {PAIR_STEP_FROM:?} to the widget as it is"
+        ));
+    }
+    Ok(())
+}
+
+/// That each of [`FORWARDS`] still hands its step on unchanged.
+fn forwarding_problems(widgets: &Scanned) -> Vec<String> {
+    let functions = functions(widgets);
+    let mut problems = Vec::new();
+    for (name, text) in FORWARDS {
+        let found: Vec<&Function> = functions.iter().filter(|f| f.name == *name).collect();
+        let [function] = found[..] else {
+            problems.push(format!("{} `fn {name}`, not one", found.len()));
+            continue;
+        };
+        let code = &widgets.code[function.body.clone()];
+        if !compact(code).contains(&compact(text)) || word_positions(code, "step").count() != 1 {
+            problems.push(format!(
+                "`fn {name}` no longer hands its step on by {text:?} alone: check that the \
+                 grid is still the step a panel passes, then quote how it does now"
+            ));
+        }
+    }
+    problems
+}
+
 /// The step of a row's widget in the option's unit, `None` where there is
 /// nothing to compare.
 fn read_step(
@@ -880,14 +1040,9 @@ fn read_step(
                 .iter()
                 .find(|(key, ..)| *key == row.key)
                 .ok_or("PAIR_STEPS does not say where its step is")?;
-            let source = compact(&studio_file(files, file)?.text);
-            if let Some(gone) = PAIR_STEP_USES
-                .iter()
-                .find(|text| !source.contains(&compact(text)))
-            {
-                return Err(format!("{file} no longer spells {gone:?}"));
-            }
-            let (values, _) = read_template(&source, text)?;
+            let scanned = studio_file(files, file)?;
+            pair_step_reaches_widget(scanned).map_err(|e| format!("{file}: {e}"))?;
+            let (values, _) = read_template(&compact(&scanned.text), text)?;
             return Ok(values[0].as_f64());
         }
         // Integers in a drag field without a speed.
@@ -933,33 +1088,42 @@ fn studio_files() -> BTreeMap<String, Scanned> {
     files
 }
 
+/// What differs, and in how many places.
+type Found = BTreeMap<[String; 4], usize>;
+
 /// Both ways between what differs and what is recorded.
 fn compare(
     list: &str,
     known: &[Drift],
-    found: &BTreeSet<[String; 4]>,
+    found: &Found,
     unread: &BTreeSet<&str>,
     problems: &mut Vec<String>,
 ) {
-    let recorded: BTreeSet<[String; 4]> = known
-        .iter()
-        .map(|&(file, key, studio, schema)| [file, key, studio, schema].map(str::to_owned))
-        .collect();
-    if recorded.len() != known.len() {
-        problems.push(format!("{list} lists an entry twice"));
+    let mut recorded = Found::new();
+    for &(file, key, studio, schema) in known {
+        *recorded
+            .entry([file, key, studio, schema].map(str::to_owned))
+            .or_default() += 1;
     }
-    for [file, key, studio, schema] in found.difference(&recorded) {
-        problems.push(format!(
-            "{file}: `{key}` is {studio} in the Studio and {schema} in the schema: write the \
-             schema's ({list} only shrinks)"
-        ));
-    }
-    for [file, key, studio, schema] in recorded.difference(found) {
-        if !unread.contains(key.as_str()) {
+    for (entry, places) in found {
+        let [file, key, studio, schema] = entry;
+        let listed = recorded.get(entry).copied().unwrap_or(0);
+        if *places > listed {
             problems.push(format!(
-                "{list} records {file}: `{key}` as {studio} against {schema}, which is no \
-                 longer so: remove the entry if the two agree now, or decide which side is \
-                 right"
+                "{file}: `{key}` is {studio} in the Studio and {schema} in the schema, at \
+                 {places} place(s) where {list} has {listed}: write the schema's ({list} only \
+                 shrinks)"
+            ));
+        }
+    }
+    for (entry, listed) in &recorded {
+        let [file, key, studio, schema] = entry;
+        let places = found.get(entry).copied().unwrap_or(0);
+        if places < *listed && !unread.contains(key.as_str()) {
+            problems.push(format!(
+                "{list} records {file}: `{key}` as {studio} against {schema} at {listed} place(s), \
+                 which is so at {places} now: remove the entry if the two agree, or \
+                 decide which side is right"
             ));
         }
     }
@@ -970,7 +1134,7 @@ fn studio_widget_steps_follow_the_schema() {
     let schema = published_schema();
     let files = studio_files();
     let mut problems = Vec::new();
-    let mut found = BTreeSet::new();
+    let mut found = Found::new();
     let mut unread = BTreeSet::new();
     let mut compared = 0;
     for row in UI_ROWS {
@@ -992,12 +1156,14 @@ fn studio_widget_steps_follow_the_schema() {
                 compared += 1;
                 let published = published.unwrap_or(1.0);
                 if !same(step, published) {
-                    found.insert([
-                        row.file.to_owned(),
-                        row.key.to_owned(),
-                        bound(step),
-                        bound(published),
-                    ]);
+                    *found
+                        .entry([
+                            row.file.to_owned(),
+                            row.key.to_owned(),
+                            bound(step),
+                            bound(published),
+                        ])
+                        .or_default() += 1;
                 }
             }
             Ok(None) => {}
@@ -1034,6 +1200,9 @@ fn studio_widget_steps_follow_the_schema() {
         &mut problems,
     );
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+    let widgets = studio_file(&files, "src/ui/widgets.rs").expect("the row helpers");
+    let problems = forwarding_problems(widgets);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
     assert!(compared >= 20, "only {compared} steps read: the scan broke");
 }
 
@@ -1048,7 +1217,7 @@ fn studio_defaults_follow_the_schema() {
     let source_of = |file: &str| sources.get(format!("omniphony-studio-egui/{file}").as_str());
 
     let mut problems = Vec::new();
-    let mut found = BTreeSet::new();
+    let mut found = Found::new();
     let mut unread = BTreeSet::new();
     let mut spans: BTreeMap<&str, Vec<std::ops::Range<usize>>> = BTreeMap::new();
     let mut check = |file: &str, key: &str, value: &serde_json::Value| -> Option<String> {
@@ -1067,12 +1236,14 @@ fn studio_defaults_follow_the_schema() {
             ));
         };
         if !agrees(value, default) {
-            found.insert([
-                file.to_owned(),
-                key.to_owned(),
-                shown(value),
-                shown(default),
-            ]);
+            *found
+                .entry([
+                    file.to_owned(),
+                    key.to_owned(),
+                    shown(value),
+                    shown(default),
+                ])
+                .or_default() += 1;
         }
         None
     };
@@ -1194,6 +1365,34 @@ fn studio_defaults_follow_the_schema() {
             }
         }
     }
+    // Every value the model starts with is one of those above.
+    let model = source_of(MODEL).expect("the Studio's model");
+    let start = model
+        .find(&compact(MODEL_START))
+        .expect("where the model gets its first values");
+    let open = start + compact(MODEL_START).len() - 1;
+    let end = call_end(model, open).expect("the function's end");
+    let mut starting = 0;
+    for (k, _) in model[open..end].match_indices("Some(") {
+        let k = open + k;
+        starting += 1;
+        let held = spans[MODEL].iter().any(|span| span.contains(&k));
+        let state = MODEL_STATE
+            .iter()
+            .any(|text| model[..k + "Some(".len()].ends_with(&format!(",{}", compact(text))));
+        if !held && !state {
+            let field = model[..k].rfind([',', '{']).map_or(0, |at| at + 1);
+            problems.push(format!(
+                "{MODEL}: the model starts with `{}…`: quote it in DEFAULTS if it is an \
+                 option's, or list it in MODEL_STATE",
+                model[field..].chars().take(60).collect::<String>()
+            ));
+        }
+    }
+    assert!(
+        starting >= 4,
+        "only {starting} first values: the scan broke"
+    );
     for (file, text) in NOT_OPTIONS {
         if !source_of(file).is_some_and(|source| source.contains(&compact(text))) {
             problems.push(format!("NOT_OPTIONS quotes {text:?}, gone from {file}"));
@@ -1261,7 +1460,9 @@ fn steps_are_read_beside_their_range() {
     );
     // The nearest widget owns the range.
     assert_eq!(
-        step("a(DragValue::new(&mut v).speed(0.1)); b_slider(ui, &mut w, 0.0..=2.0, 0.5, f);"),
+        step(
+            "a(DragValue::new(&mut v).speed(0.1)); value_slider(ui, t, &mut w, 0.0..=2.0, 0.5, f);"
+        ),
         grid("0.5")
     );
 }
@@ -1288,6 +1489,13 @@ fn defaults_are_read_where_a_template_matches_once() {
     assert!(!agrees(&off, &serde_json::Value::Null));
     assert!(!agrees(&"exact".into(), &"balanced".into()));
 
+    // What a string holds is not formatting.
+    let spaced = compact("a.unwrap_or( \"Off \" , )");
+    assert_eq!(
+        read_template(&spaced, "a.unwrap_or({})").map(|(values, _)| values),
+        Ok(vec!["Off ".into()])
+    );
+    assert_eq!(compact("if  text(\n a , )"), "if text(a)");
     // A call rustfmt broke over several lines is the same text.
     let broken = compact("number(\n    doc,\n    &[\"a\", \"b\"],\n    2.0,\n)");
     assert_eq!(
@@ -1308,6 +1516,9 @@ fn a_generic_reader_with_a_fallback_is_found_however_it_falls_back() {
         "live.option_bool(KEY).unwrap_or_default()",
         "live.option_bool(KEY) == Some(true)",
         "live.option_str(\"a(\").unwrap_or(D)",
+        "if text(doc, &[\"b\"]).as_deref().unwrap_or(\"c\") == \"c\" {}",
+        "if flag(doc, &[\"b\"], true) {}",
+        "return number(doc, &[\"b\"], 1.0)",
     ] {
         assert_eq!(generic_fallbacks(&compact(read)).len(), 1, "{read}");
     }
