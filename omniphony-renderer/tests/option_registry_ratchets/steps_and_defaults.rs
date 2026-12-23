@@ -11,8 +11,9 @@
 //! - **Defaults**: the value a widget shows before the renderer has published
 //!   one, and the one a double click puts back. They are spelled in too many
 //!   ways to be derived from the widget, so [`DEFAULTS`] quotes them. The test
-//!   asks that every option the Studio UI writes be quoted there or excused in
-//!   [`NOT_HELD`], those of the [`DOCUMENTS`] it sends whole included, and finds by itself the fallbacks read through the panels'
+//!   asks that every option the Studio UI writes, those of the [`DOCUMENTS`]
+//!   it sends whole included, be quoted there or excused in [`NOT_HELD`], and
+//!   finds by itself the fallbacks read through the panels'
 //!   generic readers (`number`, `flag`, `text`, `option_f64`, `option_bool`,
 //!   `option_str`). It does not see a second fallback on a typed mirror
 //!   (`live.app.x.unwrap_or(…)`) of an option already quoted, nor one applied
@@ -60,6 +61,8 @@ pub(super) const KNOWN_DEFAULT_DRIFT: &[Drift] = &[
         "\"exact\"",
     ),
     ("src/panels/latency.rs", "latency_target", "500", "null"),
+    // Standard output, which the schema leaves unset.
+    ("src/panels/audio_output.rs", "output_file", "\"-\"", "\"\""),
     // The first format of the list, for a renderer left to its own.
     (
         "src/panels/audio_output.rs",
@@ -321,6 +324,8 @@ const DEFAULTS: &[Spelled] = &[
         &["input_mode"],
         "live.app.input_mode.clone().unwrap_or_else(|| {}.to_owned())",
     ),
+    // The two fields' placeholders, the renderer's own names, are not held: the
+    // schema publishes an empty default.
     at(
         "src/panels/audio_input.rs",
         &["live_input_node"],
@@ -330,6 +335,11 @@ const DEFAULTS: &[Spelled] = &[
         "src/panels/audio_input.rs",
         &["live_input_description"],
         "live.app.live_input.description.clone().{},",
+    ),
+    at(
+        "src/panels/audio_output.rs",
+        &["output_file"],
+        "let file = audio.audio_output_file.clone().unwrap_or_else(|| {}.into());",
     ),
     // The row, then the section's summary.
     at(
@@ -690,11 +700,10 @@ const NOT_HELD: &[(&str, &str)] = &[
         "output_backend",
         "a choice between a file and the rest; no value is the rest",
     ),
-    ("output_file", "a file picker, empty without a path"),
 ];
 
 /// The literal by which the Studio says an optional option is unset, and the
-/// text that makes it so.
+/// text that makes it so in its model.
 const UNSET: &[(&str, f64, &str, &str)] = &[(
     "output_sample_rate",
     0.0,
@@ -706,29 +715,48 @@ const UNSET: &[(&str, f64, &str, &str)] = &[(
 /// writes. The scan of the commands follows addresses and keys, and a document
 /// names neither: its fields are listed here.
 struct Document {
-    file: &'static str,
     /// The function that sends the document's address.
     sender: &'static str,
-    /// The one place that builds it, every field in it.
-    built: &'static str,
+    /// `(file, text)`: the document from its fields to its sender, nothing
+    /// between the two adding one.
+    built: &'static [(&'static str, &'static str)],
     /// The options those fields write.
     keys: &'static [&'static str],
 }
 
 const DOCUMENTS: &[Document] = &[
     Document {
-        file: "core/src/host/commands/audio.rs",
         sender: "control_audio_config",
-        built: "serde_json::json!({ \"outputDevice\": a.audio.audio_output_device, \
-                \"sampleRate\": a.audio.audio_sample_rate, \"latencyTargetMs\": \
-                a.latency.latency_requested_ms.or(a.latency.latency_target_ms), })",
+        built: &[
+            (
+                "core/src/host/commands/audio.rs",
+                "let payload = { let live = state.inner.lock().unwrap(); let a = &live.app; \
+                 serde_json::json!({ \"outputDevice\": a.audio.audio_output_device, \
+                 \"sampleRate\": a.audio.audio_sample_rate, \"latencyTargetMs\": \
+                 a.latency.latency_requested_ms.or(a.latency.latency_target_ms), }) }; \
+                 if control_audio_config(state, payload)",
+            ),
+            // What the sender makes of it.
+            (
+                "core/src/host/audio_config.rs",
+                "let whole = |value: Option<f64>| { value.filter(|v| v.is_finite() && *v > 0.0) \
+                 .map(|v| v.round() as u32) }; EffectiveAudioConfig { output_device: \
+                 self.output_device.as_ref().map(|d| d.trim().to_string()) \
+                 .filter(|d| !d.is_empty()), sample_rate: whole(self.sample_rate), \
+                 latency_target_ms: whole(self.latency_target_ms), } }",
+            ),
+        ],
         keys: &["output_device", "output_sample_rate", "latency_target"],
     },
     Document {
-        file: "core/src/host/commands/input.rs",
         sender: "control_input_config",
-        built: "serde_json::json!({ \"mode\": live.app.input_mode, \"liveInput\": { \
-                \"node\": input.node, \"description\": input.description, } })",
+        built: &[(
+            "core/src/host/commands/input.rs",
+            "let payload = { let live = state.inner.lock().unwrap(); \
+             let input = &live.app.live_input; serde_json::json!({ \"mode\": \
+             live.app.input_mode, \"liveInput\": { \"node\": input.node, \
+             \"description\": input.description, } }) }; control_input_config(state, payload);",
+        )],
         keys: &["input_mode", "live_input_node", "live_input_description"],
     },
 ];
@@ -1303,18 +1331,19 @@ fn document_problems(sources: &BTreeMap<&str, String>) -> Vec<String> {
     };
     let mut problems = Vec::new();
     for Document {
-        file,
         sender,
         built,
         keys,
     } in DOCUMENTS
     {
-        let source = sources.get(format!("omniphony-studio-egui/{file}").as_str());
-        if !source.is_some_and(|source| source.contains(&compact(built))) {
-            problems.push(format!(
-                "{file}: the document that writes {keys:?} is built otherwise: quote it in \
-                 DOCUMENTS, with the option each of its fields writes"
-            ));
+        for (file, text) in *built {
+            let source = sources.get(format!("omniphony-studio-egui/{file}").as_str());
+            if !source.is_some_and(|source| source.contains(&compact(text))) {
+                problems.push(format!(
+                    "{file}: the document that writes {keys:?} is built otherwise: quote it in \
+                     DOCUMENTS, with the option each of its fields writes"
+                ));
+            }
         }
         // Its definition and its call.
         let named = uses(sender);
@@ -1366,11 +1395,9 @@ fn studio_defaults_follow_the_schema() {
             ));
         };
         let unset = default.is_null()
-            && UNSET.iter().any(|(option, literal, file, text)| {
-                *option == key
-                    && value.as_f64() == Some(*literal)
-                    && source_of(file).is_some_and(|source| source.contains(&compact(text)))
-            });
+            && UNSET
+                .iter()
+                .any(|(option, literal, ..)| *option == key && value.as_f64() == Some(*literal));
         if !unset && !agrees(value, default) {
             *found
                 .entry([
@@ -1546,6 +1573,13 @@ fn studio_defaults_follow_the_schema() {
         starting >= 4,
         "only {starting} first values: the scan broke"
     );
+    for (key, _, file, text) in UNSET {
+        if !source_of(file).is_some_and(|source| source.contains(&compact(text))) {
+            problems.push(format!(
+                "UNSET quotes {text:?} for `{key}`, gone from {file}: quote how it is spelled now"
+            ));
+        }
+    }
     for (file, text) in NOT_OPTIONS {
         if !source_of(file).is_some_and(|source| source.contains(&compact(text))) {
             problems.push(format!("NOT_OPTIONS quotes {text:?}, gone from {file}"));
@@ -1574,13 +1608,8 @@ fn a_field_added_to_a_document_is_found() {
         .map(|(path, scanned)| (path.as_str(), compact(&scanned.text)))
         .collect();
     assert_eq!(document_problems(&sources), Vec::<String>::new());
-    for Document {
-        file,
-        sender,
-        built,
-        ..
-    } in DOCUMENTS
-    {
+    for Document { sender, built, .. } in DOCUMENTS {
+        let (file, text) = built[0];
         let path = format!("omniphony-studio-egui/{file}");
         let edited = |from: &str, to: &str| {
             let mut sources = sources.clone();
@@ -1589,9 +1618,15 @@ fn a_field_added_to_a_document_is_found() {
             *source = source.replacen(from, to, 1);
             document_problems(&sources)
         };
-        let built = compact(built);
-        let more = built.replacen("json!({", "json!({\"more\":a.more,", 1);
-        assert_eq!(edited(&built, &more).len(), 1, "{file}: a field");
+        let text = compact(text);
+        // In the literal, or put in afterwards.
+        for (from, to) in [
+            ("json!({", "json!({\"more\":a.more,"),
+            ("})};", "})};payload[\"more\"]=more;"),
+        ] {
+            let more = text.replacen(from, to, 1);
+            assert_eq!(edited(&text, &more).len(), 1, "{file}: {to}");
+        }
         let again = format!("fn other(){{{sender}(state,json!({{}}));}}fn {sender}(");
         assert_eq!(
             edited(&format!("fn {sender}("), &again).len(),
