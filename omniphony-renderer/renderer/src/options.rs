@@ -1718,6 +1718,14 @@ struct BackendKey {
     key: &'static str,
     get: fn(&RenderConfig) -> Option<&str>,
     set: fn(&mut RenderConfig, Option<String>),
+    /// Whether this build knows the id, as the field's row reads it.
+    known: fn(&str, &OptionEnv) -> bool,
+}
+
+/// A hybrid leg takes the id as written ([`configured_hybrid_leg`]). `hybrid`
+/// itself is registered: known, though not a backend a leg can be.
+fn hybrid_leg_known(id: &str, env: &OptionEnv) -> bool {
+    env.has_backend(id)
 }
 
 const BACKEND_KEYS: [BackendKey; 3] = [
@@ -1725,43 +1733,53 @@ const BACKEND_KEYS: [BackendKey; 3] = [
         key: "render_backend",
         get: |render| render.render_backend.as_deref(),
         set: |render, id| render.render_backend = id,
+        known: |id, env| resolve_backend(id, env).is_some(),
     },
     BackendKey {
         key: "hybrid_external_backend",
         get: |render| render.hybrid_external_backend.as_deref(),
         set: |render, id| render.hybrid_external_backend = id,
+        known: hybrid_leg_known,
     },
     BackendKey {
         key: "hybrid_internal_backend",
         get: |render| render.hybrid_internal_backend.as_deref(),
         set: |render, id| render.hybrid_internal_backend = id,
+        known: hybrid_leg_known,
     },
 ];
 
-/// The keys of a config that name a backend this build was made without
-/// ([`crate::live_params::RendererControl::declare_absent_backend`]), with the
-/// id and the reason. None in a build that has every backend.
+/// The keys of a config that name a backend this build does not have, with
+/// the id and, for one its host declared left out
+/// ([`crate::live_params::RendererControl::declare_absent_backend`]), the
+/// reason. The host registers its backends before it reads a config, so none
+/// of them is reported here.
 fn absent_backends_named(
     render: &RenderConfig,
     env: &OptionEnv,
-) -> Vec<(&'static BackendKey, String, &'static str)> {
+) -> Vec<(&'static BackendKey, String, Option<&'static str>)> {
     BACKEND_KEYS
         .iter()
         .filter_map(|field| {
             let id = (field.get)(render)?;
-            Some((field, id.to_string(), env.absent_backend(id)?))
+            // A blank value names nothing.
+            let absent = !id.trim().is_empty() && !(field.known)(id, env);
+            absent.then(|| (field, id.to_string(), env.absent_backend(id)))
         })
         .collect()
 }
 
-/// Log each backend a config names that this build was made without, and the
+/// Log each backend a config names that this build does not have, and the
 /// one `live`, seeded from that config, uses instead.
 pub fn warn_absent_backends(live: &LiveParams, render: &RenderConfig, env: &OptionEnv) {
     for (field, id, reason) in absent_backends_named(render, env) {
+        let why = match reason {
+            Some(reason) => format!("is not in this build ({reason})"),
+            None => "is not the id of a backend in this build".to_string(),
+        };
         let used = find(field.key).map(|spec| (spec.get_json)(live));
         log::warn!(
-            "config: {} = {id:?} is not in this build ({reason}); using {}. \
-             The config file keeps the setting",
+            "config: {} = {id:?} {why}; using {}. The config file keeps the setting",
             field.key,
             used.unwrap_or_default()
         );
@@ -1773,7 +1791,7 @@ pub fn warn_absent_backends(live: &LiveParams, render: &RenderConfig, env: &Opti
 /// `PluginParams::store_to_config`). Used by the full live-state save; the OSC targeted
 /// persist stores single options through `OptionSpec::config_store`.
 ///
-/// A backend the config names and this build was made without stays named,
+/// A backend the config names and this build does not have stays named,
 /// unless another than the default was chosen in its place: the rule of the
 /// enum values a build does not know (`config::unknown_values`).
 pub fn store_live_to_config(render: &mut RenderConfig, live: &LiveParams, env: &OptionEnv) {
@@ -2384,11 +2402,12 @@ mod tests {
         assert_eq!(stored(&plain), None, "the other profile's unknown value");
     }
 
-    /// A backend its host declared left out of the build keeps its place in a
-    /// saved config, until another than the default is chosen; an id nobody
-    /// declared does not, nor one a build has.
+    /// A backend this build does not have, declared left out by its host or
+    /// unknown altogether, keeps its place in a saved config until another
+    /// than the default is chosen. One a build has does not, nor a nested
+    /// hybrid, nor a blank.
     #[test]
-    fn a_save_keeps_the_backends_this_build_leaves_out() {
+    fn a_save_keeps_the_backends_this_build_does_not_have() {
         let control = crate::test_support::fixture_control();
         control.declare_absent_backend("lua", "left out");
         let env = OptionEnv::of(&control);
@@ -2414,21 +2433,72 @@ mod tests {
         };
         let some = |id: &str| Some(id.to_string());
 
+        for absent in ["lua", "nobody"] {
+            assert_eq!(
+                saved_as(absent, &[]),
+                [some(absent), some(absent), some(absent)]
+            );
+            assert_eq!(
+                saved_as(
+                    absent,
+                    &[
+                        ("render_backend", "barycenter"),
+                        ("hybrid_internal_backend", "vbap")
+                    ]
+                ),
+                [some("barycenter"), some(absent), some("vbap")]
+            );
+            assert_eq!(
+                saved_as(absent, &[("hybrid_external_backend", "barycenter")]),
+                [some(absent), some("barycenter"), some(absent)]
+            );
+        }
+        // An alias is known where the row reads aliases: the main field.
         assert_eq!(
-            saved_as("lua", &[]),
-            [some("lua"), some("lua"), some("lua")]
+            saved_as("distance", &[]),
+            [
+                some("experimental_distance"),
+                some("distance"),
+                some("distance")
+            ]
         );
+        assert_eq!(saved_as("hybrid", &[]), [some("hybrid"), None, None]);
+        for spelled in ["Hybrid", " hybrid "] {
+            assert_eq!(
+                saved_as(spelled, &[]),
+                [some("hybrid"), some(spelled), some(spelled)]
+            );
+        }
+        assert_eq!(saved_as(" ", &[]), [None, None, None]);
+
+        // One the host registered is as known as a built-in.
+        struct Plugin;
+        impl crate::plugin::PluginFactory for Plugin {
+            fn id(&self) -> &'static str {
+                "nobody"
+            }
+        }
+        impl crate::backend_registry::BackendFactory for Plugin {
+            fn build_plan(
+                &self,
+                _ctx: &crate::backend_registry::BackendBuildCtx<'_>,
+            ) -> Option<crate::backend_registry::BackendBuildPlan> {
+                None
+            }
+        }
+        let named = RenderConfig {
+            render_backend: Some("nobody".into()),
+            hybrid_external_backend: Some("nobody".into()),
+            hybrid_internal_backend: Some("nobody".into()),
+            ..RenderConfig::default()
+        };
+        assert_eq!(absent_backends_named(&named, &env).len(), 3);
+        control.register_backend(Box::new(Plugin));
+        assert_eq!(absent_backends_named(&named, &env).len(), 0);
         assert_eq!(
-            saved_as(
-                "lua",
-                &[
-                    ("render_backend", "barycenter"),
-                    ("hybrid_internal_backend", "vbap")
-                ]
-            ),
-            [some("barycenter"), some("lua"), some("vbap")]
+            saved_as("nobody", &[("render_backend", "vbap")]),
+            [None, some("nobody"), some("nobody")]
         );
-        assert_eq!(saved_as("nobody", &[]), [None, None, None]);
         assert_eq!(
             saved_as("barycenter", &[]),
             [some("barycenter"), some("barycenter"), None]
