@@ -657,9 +657,14 @@ macro_rules! nested_seed {
     };
     (grid $key:expr ; $live:ident . evaluation . $($field:ident).+ ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
         let grid: Option<EvaluationGrid> = seeded_grid($live, $render, $env);
+        let saved = $saved;
+        // A forced grid already has the key's value brought within its kind.
+        if let Some(saved) = saved.filter(|_| grid_is_forced($live)) {
+            noted($env, $key, &saved, Some(GridValue::within(saved, $kind)));
+        }
         let value = match grid {
             Some(grid) => Some(grid.$($field).+),
-            None => $saved,
+            None => saved,
         };
         if let Some(value) =
             value.and_then(|value| noted($env, $key, &value, Some(GridValue::within(value, $kind))))
@@ -670,11 +675,14 @@ macro_rules! nested_seed {
     (grid $($rest:tt)*) => {
         compile_error!("a `save: grid` row's value is a field of `evaluation`")
     };
-    (polar $key:expr ; $live:ident . evaluation . polar . $field:ident ; $kind:expr, $render:ident, $env:ident ; $($rest:tt)*) => {
-        let value = configured_polar_grid($render, $live).$field;
-        if let Some(value) = noted($env, $key, &value, value.seeded($kind, |_| true)) {
-            $live.evaluation.polar.$field = value;
+    (polar $key:expr ; $live:ident . evaluation . polar . $field:ident ; $kind:expr, $render:ident, $env:ident ; $saved:expr ; $bounded:expr) => {
+        // The key's own value is what is noted: laying the grid out moves a
+        // sound one onto whole steps, and reads the other keys.
+        if let Some(saved) = $saved {
+            noted($env, $key, &saved, Some(GridValue::within(saved, $kind)));
         }
+        let value = configured_polar_grid($render, $live).$field;
+        $live.evaluation.polar.$field = GridValue::within(value, $kind);
     };
     (polar $($rest:tt)*) => {
         compile_error!("a `save: polar` row's value is a field of `evaluation.polar`")
@@ -2285,12 +2293,21 @@ declared_options! { @nested
             let at_default = (db - default_db).abs() <= 0.01;
             render.master_gain = (!at_default).then_some(db);
         },
-        seed: |live, render, _env| {
-            if let Some(gain) = render
-                .master_gain
-                .and_then(|db| db_to_linear(db).seeded(MASTER_GAIN_KIND, |_| true))
-            {
-                live.master_gain = gain;
+        // The file has decibels, the option (and the log's "using") a linear
+        // gain: a value not taken is noted in both.
+        seed: |live, render, env| {
+            if let Some(db) = render.master_gain {
+                let saved = db_to_linear(db);
+                let seeded = saved.seeded(MASTER_GAIN_KIND, |_| true);
+                // Judged in decibels, as a Save writes it: the greatest gain
+                // reads back a rounding past itself.
+                let greatest = linear_to_db(crate::live_params::MAX_LINEAR_GAIN);
+                if seeded.is_none() || db > greatest {
+                    env.note("master_gain", format!("{db} dB, a gain of {saved},"));
+                }
+                if let Some(gain) = seeded {
+                    live.master_gain = gain;
+                }
             }
         },
     }
