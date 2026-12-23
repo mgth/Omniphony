@@ -265,9 +265,9 @@ fn resolve_evaluation_table_mode(
                 .unwrap_or(vbap_cartesian_defaults.z_neg_size as usize);
             check_cartesian_cells(x_cells, y_cells, z_cells)?;
             VbapTableMode::Cartesian {
-                x_size: x_cells + 1,
-                y_size: y_cells + 1,
-                z_size: z_cells + 1,
+                x_size: x_cells.saturating_add(1),
+                y_size: y_cells.saturating_add(1),
+                z_size: z_cells.saturating_add(1),
                 z_neg_size: z_neg_cells,
             }
         }
@@ -1152,20 +1152,89 @@ mod tests {
     }
 
     /// The boot path a host takes, end to end: a float option written into
-    /// config.yaml as NaN, an infinity or 1e30 never reaches the live state
-    /// outside its bounds — not through the values the renderer is built
-    /// with, not through the copies the boot makes before and after the
-    /// registry seed. A renderer that refuses to build is an answer too.
+    /// config.yaml as NaN, an infinity or 1e30, or a count past what its table
+    /// or its type holds, never reaches the live state outside its bounds —
+    /// not through the values the renderer is built with, not through the
+    /// copies the boot makes before and after the registry seed. A file that
+    /// is refused, or a renderer that refuses to build, is an answer too.
     #[test]
     fn a_hostile_float_in_the_file_never_reaches_the_live_state() {
         use renderer::options::{LIVE_OPTIONS, OptionKind};
         use std::sync::Mutex;
+
+        /// Where the file holds an option: the section under `render`
+        /// (dotted), and its key there. The headphone options sit in
+        /// `binaural`, under shorter names.
+        fn place(key: &'static str) -> (&'static str, &'static str) {
+            const SECTIONS: [(&str, &str); 3] = [
+                ("reverb_", "binaural.reverb"),
+                ("reflections_", "binaural.reflections"),
+                ("head_tracking_", "binaural.head_tracking"),
+            ];
+            for (prefix, section) in SECTIONS {
+                if let Some(field) = key.strip_prefix(prefix) {
+                    return (section, field);
+                }
+            }
+            match key {
+                "binaural_lfe_gain_db" => ("", key),
+                "binaural_ear_gains" => ("binaural", "ear_gains"),
+                "binaural_unit_scale_m" => ("binaural", "unit_scale_m"),
+                "binaural_head_radius_m" => ("binaural", "head_radius_m"),
+                _ if key.starts_with("brir_") => ("binaural", key),
+                _ => ("", key),
+            }
+        }
+
+        /// The file whose `key` is `value`, over a small grid.
+        fn file(key: &'static str, value: &str) -> String {
+            let mut yaml = "render:\n".to_owned();
+            for (axis, cells) in [
+                ("evaluation_cartesian_x_size", 5),
+                ("evaluation_cartesian_y_size", 5),
+                ("evaluation_cartesian_z_size", 3),
+            ] {
+                if axis != key {
+                    yaml.push_str(&format!("  {axis}: {cells}\n"));
+                }
+            }
+            let (section, field) = place(key);
+            let mut indent = "  ".to_owned();
+            for name in section.split('.').filter(|name| !name.is_empty()) {
+                yaml.push_str(&format!("{indent}{name}:\n"));
+                indent.push_str("  ");
+            }
+            yaml.push_str(&format!("{indent}{field}: {value}\n"));
+            yaml
+        }
+
+        /// Whether the section holds a key nothing reads: the option was
+        /// written in the wrong place, and its boot checks nothing.
+        fn unread(render: &RenderConfig) -> bool {
+            let binaural = render.binaural.as_ref();
+            let sections = [
+                Some(&render.extra),
+                binaural.map(|b| &b.extra),
+                binaural.and_then(|b| b.reverb.as_ref()).map(|r| &r.extra),
+                binaural
+                    .and_then(|b| b.reflections.as_ref())
+                    .map(|r| &r.extra),
+                binaural
+                    .and_then(|b| b.head_tracking.as_ref())
+                    .map(|h| &h.extra),
+            ];
+            sections
+                .into_iter()
+                .flatten()
+                .any(|extra| !extra.is_empty())
+        }
 
         /// Boot from `yaml` as a host does; the options outside their kind, or
         /// `None` when the file is refused or the renderer does not build.
         fn boot(yaml: &str) -> Option<Vec<String>> {
             let config = serde_yaml_ng::from_str::<renderer::config::Config>(yaml).ok()?;
             let render = config.render.unwrap_or_default();
+            assert!(!unread(&render), "an option in the wrong place:\n{yaml}");
             let params = ConfiguredBuild::from_render_config(Some(&render));
             let renderer = build_from(
                 &params,
@@ -1194,35 +1263,43 @@ mod tests {
         // One thread per option: each boot builds a renderer.
         std::thread::scope(|scope| {
             for spec in LIVE_OPTIONS {
-                if !matches!(
-                    spec.kind,
-                    OptionKind::Float { .. } | OptionKind::FloatArray { .. }
-                ) {
-                    continue;
-                }
+                let values: &[&str] = match spec.kind {
+                    OptionKind::Float { .. } => &[".nan", ".inf", "-.inf", "1e30", "-1e30"],
+                    // A room is a text in the file, the ears a list.
+                    OptionKind::FloatArray { .. } => &[
+                        "[.nan, .nan]",
+                        "[.inf, -.inf]",
+                        "[1e30, -1e30]",
+                        "nan,nan,nan",
+                        "inf,1,1",
+                        "1e30,-1e30,1e30",
+                    ],
+                    // Past an `i32`, an `i64` and a `u64`.
+                    OptionKind::Int { .. } => &[
+                        "-1",
+                        "0",
+                        "2147483647",
+                        "2147483648",
+                        "9223372036854775808",
+                        "18446744073709551615",
+                        "18446744073709551616",
+                    ],
+                    _ => continue,
+                };
                 let (violations, booted) = (&violations, &booted);
                 scope.spawn(move || {
-                    for value in [
-                        ".nan",
-                        ".inf",
-                        "-.inf",
-                        "1e30",
-                        "-1e30",
-                        "[.nan, .nan, .nan]",
-                    ] {
-                        let yaml = format!(
-                            "render:\n  evaluation_cartesian_x_size: 5\n  \
-                             evaluation_cartesian_y_size: 5\n  evaluation_cartesian_z_size: 3\n  \
-                             {}: {}\n",
-                            spec.key, value
-                        );
+                    let mut seeded = 0;
+                    for value in values {
+                        let yaml = file(spec.key, value);
                         let Some(bad) = boot(&yaml) else { continue };
                         *booted.lock().unwrap() += 1;
+                        seeded += 1;
                         violations.lock().unwrap().extend(
                             bad.into_iter()
                                 .map(|b| format!("{}: {value} left {b}", spec.key)),
                         );
                     }
+                    assert!(seeded > 0, "{}: no file booted", spec.key);
                 });
             }
         });
@@ -1233,7 +1310,7 @@ mod tests {
             violations.join("\n")
         );
         let booted = booted.into_inner().unwrap();
-        assert!(booted > 50, "too few boots to mean anything: {booted}");
+        assert!(booted > 150, "too few boots to mean anything: {booted}");
     }
 
     /// A config-set evaluation table mode is where the live mode starts, so

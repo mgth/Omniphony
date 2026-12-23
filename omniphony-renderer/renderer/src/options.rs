@@ -1388,14 +1388,13 @@ pub fn reset_live_to_defaults(live: &mut LiveParams, env: &OptionEnv) {
 /// enforces on the wire.
 ///
 /// `config.yaml` is edited by hand and copied between machines, so its values
-/// are no more trusted than an OSC argument; but the rows' `config_seed`
-/// copy them as they are. A value the option's kind does not admit goes
-/// through the setter instead, which clamps a finite number as it would one
-/// from the wire; what the setter refuses (NaN, an infinity) leaves the
-/// option as it was before the file was read. A NaN gain read from the file
-/// would otherwise render NaN on every speaker. If the option already held
-/// an unsound value — a host's boot copied it from the same file before the
-/// seed — it gets its declared default.
+/// are no more trusted than an OSC argument: a NaN gain read from the file
+/// would render NaN on every speaker. Every row's `config_seed` brings what it
+/// reads within the option's kind. What is left to do here is an option that
+/// already held an unsound value (a host's boot copied it from the same file
+/// before the seed) and whose row refused the file's: the setter clamps a
+/// finite one, and any other gets the declared default. A value a row let
+/// through all the same is treated alike.
 fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     let before = (spec.get_json)(live);
     (spec.config_seed)(live, render, env);
