@@ -14,6 +14,7 @@ pub(crate) mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
+mod guard;
 #[cfg(test)]
 mod handoff_tests;
 mod hrtf_upload;
@@ -695,6 +696,7 @@ fn report_control_outcome(
         ControlOutcome::Invalid(reason) => (osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS, reason),
         ControlOutcome::NotApplied(reason) => (osc_contract::CONTROL_ERROR_NOT_APPLIED, reason),
         ControlOutcome::NotAllowed(reason) => (osc_contract::CONTROL_ERROR_NOT_ALLOWED, reason),
+        ControlOutcome::Stale(reason) => (osc_contract::CONTROL_ERROR_STALE_DESTINATION, reason),
         ControlOutcome::Unhandled if osc_contract::is_known_control(addr) => (
             osc_contract::CONTROL_ERROR_NOT_APPLIED,
             "not applied: its arguments were refused, or this engine host does not \
@@ -835,6 +837,9 @@ impl OscSender {
         let host_handler = self.host_handler.clone();
         let force_full_next = Arc::clone(&self.force_full_next);
         let instance_epoch = self.instance_epoch;
+        if let Some(ctrl) = &control {
+            ctrl.set_instance_epoch(instance_epoch);
+        }
         let stop = Arc::clone(&self.listener_stop);
 
         // Out of the same-process registry first, whatever it still says of
@@ -1328,31 +1333,58 @@ impl OscSender {
                                 }
 
                                 // ── Live-parameter control messages ─────────────────────────────────
-                                Ok((_, OscPacket::Message(msg)))
-                                    if msg.addr.starts_with("/omniphony/control/") =>
-                                {
+                                // One alone, or all of a guarded bundle's:
+                                // the same checks for each (`guard`).
+                                Ok((_, packet)) if guard::carries_controls(&packet, &bytes) => {
                                     if let Some(ref ctrl) = control {
-                                        let outcome = if measurement.as_ref().is_some_and(|service| service.active()) {
-                                            ControlOutcome::NotAllowed("a measurement session owns the renderer; end it before changing settings".into())
-                                        } else { handle_control_message(
-                                            &msg,
-                                            src,
-                                            ctrl,
-                                            host_handler.as_ref(),
-                                            &mut realtime_seq,
-                                            &mut hrtf_upload,
-                                            &mut store_upload,
-                                            &socket,
-                                            &clients,
-                                            &gaintable_cache,
-                                        ) };
-                                        report_control_outcome(
-                                            &socket,
-                                            src,
-                                            &msg.addr,
-                                            outcome,
-                                            &mut control_errors,
-                                        );
+                                        let current = guard::Current {
+                                            instance_epoch,
+                                            profile_generation: ctrl.profile_generation(),
+                                            discarding: sys::ShutdownHandle::is_restart_from_config_requested()
+                                                && !sys::ShutdownHandle::is_restart_keeping_live(),
+                                        };
+                                        let controls = guard::controls(packet, &bytes, current)
+                                            .unwrap_or_else(|refused| {
+                                                report_control_outcome(
+                                                    &socket,
+                                                    src,
+                                                    osc_contract::CONTROL_GUARD,
+                                                    refused,
+                                                    &mut control_errors,
+                                                );
+                                                Vec::new()
+                                            });
+                                        for msg in controls {
+                                            #[cfg(test)]
+                                            guard::tests::about_to_dispatch(src);
+                                            // Revoked since the bundle's first
+                                            // control: the rest is dropped, as
+                                            // the packets behind it are.
+                                            if src.is_revoked() {
+                                                break;
+                                            }
+                                            let outcome = if measurement.as_ref().is_some_and(|service| service.active()) {
+                                                ControlOutcome::NotAllowed("a measurement session owns the renderer; end it before changing settings".into())
+                                            } else { handle_control_message(
+                                                &msg,
+                                                src,
+                                                ctrl,
+                                                host_handler.as_ref(),
+                                                &mut realtime_seq,
+                                                &mut hrtf_upload,
+                                                &mut store_upload,
+                                                &socket,
+                                                &clients,
+                                                &gaintable_cache,
+                                            ) };
+                                            report_control_outcome(
+                                                &socket,
+                                                src,
+                                                &msg.addr,
+                                                outcome,
+                                                &mut control_errors,
+                                            );
+                                        }
                                     }
                                 }
 

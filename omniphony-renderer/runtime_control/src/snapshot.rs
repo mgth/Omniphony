@@ -770,7 +770,7 @@ fn correction_json(
 /// are passed in (`has_audio`/`has_input`) by the engine wrapper, derived from
 /// whether a `HostControlHandler` is attached.
 /// JSON payload of [`crate::osc_contract::STATE_PROFILES`]:
-/// `{"active": "...", "names": ["..."]}`.
+/// `{"active": "...", "names": ["..."], "generation": n, "instance_epoch": e}`.
 /// `/omniphony/state/render/bridges`: the bridges asked for, then what the
 /// host loaded and what failed.
 pub fn bridges_state_json(control: &RendererControl) -> String {
@@ -786,10 +786,13 @@ pub fn bridges_state_json(control: &RendererControl) -> String {
 }
 
 pub fn profiles_state_json(control: &RendererControl) -> String {
-    let info = control.profiles_info();
+    let (info, generation) = control.profiles_view();
     json!({
         "active": info.active,
         "names": info.names,
+        // The pair a guard names (`osc_contract::CONTROL_GUARD`).
+        "generation": generation,
+        "instance_epoch": control.instance_epoch(),
     })
     .to_string()
 }

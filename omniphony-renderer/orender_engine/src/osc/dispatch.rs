@@ -52,6 +52,9 @@ pub(crate) enum ControlOutcome {
     /// Refused because of who sent it, for this reason
     /// ([`osc_contract::CONTROL_ERROR_NOT_ALLOWED`]).
     NotAllowed(String),
+    /// Validated for another engine instance or profile state than this one
+    /// ([`super::guard`], [`osc_contract::CONTROL_ERROR_STALE_DESTINATION`]).
+    Stale(String),
 }
 
 impl ControlOutcome {

@@ -18,7 +18,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
 pub use crate::live_cell::LiveCell;
@@ -2376,6 +2376,16 @@ pub struct RendererControl {
     /// `None` until a host sets it: a control nobody seeded runs no profile
     /// of its own ([`RendererControl::running_profile`]).
     profiles_info: Mutex<Option<ProfilesInfo>>,
+    /// Counts what replaced the profiles view or the state behind it
+    /// ([`Self::move_profile_generation`]); wraps. Moved under
+    /// `profiles_info`'s lock where the view changes, so that the pair is
+    /// read whole ([`Self::profiles_view`]).
+    profile_generation: AtomicU32,
+    /// The OSC listener's instance epoch (what its heartbeat acknowledgement
+    /// carries), published beside the profile generation: a client holds the
+    /// pair a guard names (`osc_contract::CONTROL_GUARD`) from one message.
+    /// 0 until a listener starts.
+    instance_epoch: AtomicI32,
     /// Why the layout this host was given explicitly did not load, when a
     /// runtime came up without it ([`Self::set_host_layout_unavailable`]).
     host_layout_unavailable: Mutex<Option<String>>,
@@ -2529,6 +2539,8 @@ impl RendererControl {
                     .to_string(),
             ),
             profiles_info: Mutex::new(None),
+            profile_generation: AtomicU32::new(0),
+            instance_epoch: AtomicI32::new(0),
             host_layout_unavailable: Mutex::new(None),
             layout_substitute: Mutex::new(None),
             stand_in_room: Mutex::new(None),
@@ -2538,9 +2550,39 @@ impl RendererControl {
 
     /// Set the client-visible profiles view (boot seed and OSC profile ops),
     /// whose active name is the profile this engine runs
-    /// ([`RendererControl::running_profile`]).
+    /// ([`RendererControl::running_profile`]). Moves the profile generation:
+    /// every path that changes the profile or the list goes through here.
     pub fn set_profiles_info(&self, info: ProfilesInfo) {
-        *self.profiles_info.lock() = Some(info);
+        let mut view = self.profiles_info.lock();
+        *view = Some(info);
+        self.move_profile_generation();
+    }
+
+    /// Say that what a client validated an edit against is gone though the
+    /// profiles view may read the same: a guarded edit made before is
+    /// refused (`osc_contract::CONTROL_GUARD`).
+    pub fn move_profile_generation(&self) {
+        self.profile_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn profile_generation(&self) -> u32 {
+        self.profile_generation.load(Ordering::Relaxed)
+    }
+
+    /// The profiles view with its generation.
+    pub fn profiles_view(&self) -> (ProfilesInfo, u32) {
+        let view = self.profiles_info.lock();
+        (view.clone().unwrap_or_default(), self.profile_generation())
+    }
+
+    /// Set by the OSC listener when it starts.
+    pub fn set_instance_epoch(&self, epoch: i32) {
+        self.instance_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// See the field.
+    pub fn instance_epoch(&self) -> i32 {
+        self.instance_epoch.load(Ordering::Relaxed)
     }
 
     /// Drop every host-set plugin parameter. The live profile switch calls

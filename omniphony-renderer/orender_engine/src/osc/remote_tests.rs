@@ -590,6 +590,115 @@ fn a_viewer_watches_and_an_operator_keeps_to_the_live_controls() {
     drop(bench);
 }
 
+impl<S: Read + Write> Wire<S> {
+    /// These controls, guarded for what `bench` runs.
+    fn send_guarded(&mut self, bench: &Bench, controls: Vec<(&str, Vec<OscType>)>) {
+        let guard = (
+            osc_contract::CONTROL_GUARD,
+            vec![
+                OscType::Int(bench.control.instance_epoch()),
+                OscType::Int(bench.control.profile_generation() as i32),
+            ],
+        );
+        let content = std::iter::once(guard).chain(controls);
+        let bundle = super::guard::tests::bundle(
+            content
+                .map(|(addr, args)| {
+                    OscPacket::Message(OscMessage {
+                        addr: addr.into(),
+                        args,
+                    })
+                })
+                .collect(),
+        );
+        self.stream.write_all(&frame(&bundle).unwrap()).unwrap();
+        self.stream.flush().unwrap();
+    }
+}
+
+/// A guard gives no right: each control of a guarded bundle is refused to a
+/// role that may not send it alone, whatever its place, and the others are
+/// applied as they would be alone.
+#[test]
+fn a_guarded_bundle_gives_no_more_than_its_controls_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("guarded-roles");
+    let before = bench.control.live.read().master_gain;
+    let gain = |value: f32| (osc_contract::CONTROL_GAIN, vec![OscType::Float(value)]);
+    let bridge = (
+        osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+        vec![s("/usr/lib/evil.so")],
+    );
+    let save = (osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+    let refused = |addrs: &[&str]| -> Vec<(String, String)> {
+        let code = osc_contract::CONTROL_ERROR_NOT_ALLOWED;
+        addrs.iter().map(|a| (a.to_string(), code.into())).collect()
+    };
+    let bridges = bench.control.bridge_paths();
+
+    let (mut viewer, ..) = bench.pair("wall display", "viewer");
+    viewer.send_guarded(&bench, vec![gain(0.1), save.clone()]);
+    assert_eq!(
+        refusals(&mut viewer),
+        refused(&[
+            osc_contract::CONTROL_GAIN,
+            osc_contract::CONTROL_SAVE_CONFIG
+        ])
+    );
+    assert_eq!(bench.control.live.read().master_gain, before);
+
+    let (mut operator, ..) = bench.pair("phone", "operator");
+    operator.send_guarded(&bench, vec![bridge.clone(), gain(0.5), save]);
+    assert_eq!(
+        refusals(&mut operator),
+        refused(&[
+            osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+            osc_contract::CONTROL_SAVE_CONFIG
+        ])
+    );
+    assert_eq!(bench.control.live.read().master_gain, 0.5);
+
+    // A session relayed for a remote client keeps to that client's role.
+    let mut relayed = bench.relayed("admin", "tablet");
+    relayed.send_guarded(&bench, vec![bridge, gain(0.25)]);
+    assert_eq!(
+        refusals(&mut relayed),
+        refused(&[osc_contract::CONTROL_RENDER_BRIDGE_PATH])
+    );
+    assert_eq!(bench.control.live.read().master_gain, 0.25);
+    assert_eq!(bench.control.bridge_paths(), bridges);
+    drop(bench);
+}
+
+/// A credential revoked while its client's bundle is being applied ends the
+/// bundle there, as it would the same controls sent one by one.
+#[test]
+fn a_revocation_ends_the_bundle_being_applied() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("guarded-revoked");
+    let (mut operator, ..) = bench.pair("phone", "operator");
+    let gain = |value: f32| (osc_contract::CONTROL_GAIN, vec![OscType::Float(value)]);
+    let reached = std::sync::atomic::AtomicUsize::new(0);
+    let revoked = super::guard::tests::BetweenControls::run(move |from| {
+        // Before the second control.
+        if let super::peer::Peer::Tcp(peer) = from
+            && reached.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            peer.revoke();
+        }
+    });
+    operator.send_guarded(&bench, vec![gain(0.5), gain(0.25), gain(0.125)]);
+    assert!(operator.is_disconnected());
+    bench.local.send(osc_contract::SYNC, vec![OscType::Int(7)]);
+    bench
+        .local
+        .until(osc_contract::SYNC_ACK)
+        .expect("the dispatcher goes on");
+    drop(revoked);
+    assert_eq!(bench.control.live.read().master_gain, 0.5);
+    drop(bench);
+}
+
 /// A client that pins another certificate does not talk to this engine, and
 /// one that says nothing is not kept.
 #[test]
