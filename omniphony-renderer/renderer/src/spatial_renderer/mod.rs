@@ -511,11 +511,12 @@ impl SpatialRenderer {
         self.speaker_stage.hold_band_switch = self.has_rendered_frame
             && self.active_output_mode != self.control.live.read().binaural.output_mode;
         // Here, unlike a frame, the build may hold the caller.
-        let synchronous = std::mem::replace(&mut self.speaker_stage.synchronous_builds, true);
+        let synchronous = self.speaker_stage.builds_synchronously();
+        self.speaker_stage.set_synchronous_builds(true);
         let refreshed = self
             .speaker_stage
             .refresh_for_topology(&self.control, &topology);
-        self.speaker_stage.synchronous_builds = synchronous;
+        self.speaker_stage.set_synchronous_builds(synchronous);
         if refreshed? {
             self.speaker_stage_builds += 1;
         }
@@ -646,7 +647,7 @@ impl SpatialRenderer {
     /// nothing per frame either way. Set it before the first frame.
     pub fn set_synchronous_stage_builds(&mut self, on: bool) {
         self.synchronous_stage_builds = on;
-        self.speaker_stage.synchronous_builds = on;
+        self.speaker_stage.set_synchronous_builds(on);
         self.binaural.set_synchronous_builds(on);
         self.brir.set_synchronous_builds(on);
         self.output_correction.set_synchronous_builds(on);
@@ -1086,15 +1087,8 @@ impl SpatialRenderer {
         // the set could not be built. Kept in sync only while the mode is
         // active. Must run before the live snapshot below, which borrows
         // `self` fields for the rest of the frame.
-        if binaural_active
-            && cascade_active
-            && let Some(installed) = self.speaker_stage.installed_topology()
-        {
-            cascade::CascadeStage::follow(
-                &mut self.cascade,
-                installed,
-                self.speaker_stage.num_speakers,
-            );
+        if binaural_active && cascade_active {
+            cascade::CascadeStage::follow(&mut self.cascade, &self.speaker_stage);
         }
 
         // Bands built for a BRIR set's virtual loudspeakers, or for the
