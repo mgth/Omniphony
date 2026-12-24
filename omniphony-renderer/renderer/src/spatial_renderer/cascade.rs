@@ -41,8 +41,6 @@
 //! loudspeaker, and the mode is implied by the source — a room response only
 //! knows its loudspeakers, so it is the virtual room whatever `mode` says.
 
-use std::sync::Arc;
-
 use crate::binaural::brir::{BrirLoadOptions, OrientationSelection};
 use crate::live_params::{BinauralLiveParams, RenderTopology};
 
@@ -55,8 +53,6 @@ use super::speaker_stage::{SpeakerRenderStage, SpeakerStageDiagnostics, SpeakerS
 /// where the gains feeding them place them, and the render thread makes none.
 #[derive(Default)]
 pub(super) struct VirtualSpeakers {
-    /// Identity of the topology this geometry was derived from.
-    pub(super) topology_identity: usize,
     /// One entry per speaker of the app layout. Non-spatialized entries are
     /// fed direct: both ears, no HRTF (issue #156). The speaker the LFE
     /// labels map to is low-passed and at the LFE level (#891, see
@@ -76,7 +72,7 @@ impl VirtualSpeakers {
     /// than the width it was opened with (a BRIR set's loudspeakers, an
     /// edited layout) leaves the last ones silent. They are direct buses,
     /// so no convolver is spent on them.
-    pub(super) fn of_topology(topology: &Arc<RenderTopology>, width: usize) -> Self {
+    pub(super) fn of_topology(topology: &RenderTopology, width: usize) -> Self {
         let speakers = &topology.speaker_layout.speakers;
         let total = width.max(speakers.len());
         // Where the stage pans onto each speaker, so the binaural stages
@@ -116,7 +112,6 @@ impl VirtualSpeakers {
         bin_pos.resize(total, [0.0, 1.0, 0.0]);
         bin_direct.resize(total, crate::binaural::ChannelFeed::Dry);
         Self {
-            topology_identity: Arc::as_ptr(topology) as usize,
             bin_pos,
             // Per-channel level shaping happens in the virtual mix (including
             // the per-speaker rows); the binaural stage sees unity buses.
@@ -227,7 +222,7 @@ pub(super) fn render_cascade_frame(
             brir.configure_buses(
                 &speakers.bin_pos,
                 &speakers.bin_direct,
-                speakers.topology_identity,
+                stage.layout_serial(),
             );
             brir.render_frame(bus, total, sample_length, binaural_params.head_pose, output);
         }

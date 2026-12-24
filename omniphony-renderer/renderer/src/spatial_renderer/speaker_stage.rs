@@ -157,6 +157,8 @@ pub(super) struct SpeakerRenderStage {
     /// key — stays unique while they are installed, and to tell a build
     /// whether it can take them over.
     built_topology: Option<Arc<RenderTopology>>,
+    /// Counts the topologies installed: see [`Self::layout_serial`].
+    layout_serial: usize,
     /// The set last asked of the worker and not answered yet.
     requested: Option<BandSetKey>,
     /// The set wanted could not be asked for, the worker's queue being full:
@@ -1691,6 +1693,7 @@ impl SpeakerRenderStage {
             band_scratches: Vec::new(),
             built: None,
             built_topology: None,
+            layout_serial: 0,
             requested: None,
             refused: false,
             landed: None,
@@ -1758,6 +1761,7 @@ impl SpeakerRenderStage {
     ) -> Self {
         let mut stage = Self::unbuilt(control, layout, previous.num_speakers, sample_rate);
         stage.built_topology = previous.built_topology.take();
+        stage.layout_serial = previous.layout_serial;
         stage.render_bands = std::mem::take(&mut previous.render_bands);
         stage
     }
@@ -1941,6 +1945,14 @@ impl SpeakerRenderStage {
         self.built.and(self.built_topology.as_ref())
     }
 
+    /// Which [`installed_topology`](Self::installed_topology) this is, for
+    /// what derives from it to tell whether it is up to date: never the same
+    /// for two of them. The address of a topology is, once the first is freed,
+    /// and what is not in use follows none and keeps none alive.
+    pub(super) fn layout_serial(&self) -> usize {
+        self.layout_serial
+    }
+
     /// Whether the installed bands are the headphones' virtual room's, which
     /// lift the speakers' bass limits: never meant for physical speakers.
     pub(super) fn virtual_room_bands_installed(&self) -> bool {
@@ -2008,6 +2020,14 @@ impl SpeakerRenderStage {
                 key.crossover_type == set.key.crossover_type && key.fir_ratio == set.key.fir_ratio
             })
             && self.bank_cutoffs == set.bank_cutoffs;
+        // Both are held here, so two addresses are two topologies.
+        if !self
+            .built_topology
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, &set.topology))
+        {
+            self.layout_serial += 1;
+        }
         // Only the synchronous first install lacks a previous topology.
         let topology = self
             .built_topology

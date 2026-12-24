@@ -29,6 +29,8 @@ use std::sync::Arc;
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
+use crate::dsp::gcd;
+
 use super::hrir::{HRIR_LEN, HrirPair, HrirProvider};
 
 /// Embedded SAF default HRIRs: Genelec Aural ID of a KEMAR dummy head @48 kHz,
@@ -1056,10 +1058,6 @@ impl ResampleKernel {
         self.resample_into(x, &mut out);
         out
     }
-}
-
-fn gcd(a: u32, b: u32) -> u32 {
-    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 fn sinc(x: f64) -> f64 {
