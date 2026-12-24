@@ -11,6 +11,7 @@ pub mod layout_transfer;
 pub mod markup;
 pub mod meter;
 pub mod overlay;
+pub mod profile_edits;
 pub mod scene;
 pub mod section;
 pub mod text_draft;
