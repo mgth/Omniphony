@@ -5,7 +5,7 @@
 //! path then does nothing but walk an array. File I/O on the render thread would
 //! be a dropout waiting for a cold cache.
 //!
-//! The file itself is read by [`crate::wav`].
+//! The file itself is read by `crate::wav`.
 
 use crate::binaural::measured::ResampleKernel;
 use crate::wav::parse_wav;
