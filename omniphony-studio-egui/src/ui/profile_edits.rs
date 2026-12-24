@@ -25,8 +25,11 @@ pub struct ProfileEdits {
     /// one that last changed them.
     pub room: Option<crate::panels::room::RoomDimensions>,
     pub room_editing: bool,
-    /// A drag was ended with the context: the pass it happens in is not drawn.
+    /// A drag or a number being typed was ended with the context: the pass it
+    /// happens in is not drawn.
     skip_pass: bool,
+    /// The field that had the keyboard then, until the next pass.
+    refocus: Option<egui::Id>,
 }
 
 impl ProfileEdits {
@@ -44,6 +47,7 @@ impl ProfileEdits {
             room: None,
             room_editing: false,
             skip_pass: false,
+            refocus: None,
         }
     }
 
@@ -51,24 +55,38 @@ impl ProfileEdits {
     /// what was held for another renderer session or profile, and ends the
     /// drag in progress, whose next movement would carry the old value into
     /// the new profile. True when the context changed.
+    ///
+    /// A number field (`DragValue`) keeps what is typed in egui's memory and
+    /// commits it as long as the value under it is the same, which it often
+    /// is in the other profile. egui forgets the text of a field that gains
+    /// the keyboard and commits that of one that lost it, so the field loses
+    /// it for the pass not drawn and has it back in the next.
     pub fn follow(&mut self, host: &SharedState, ctx: &egui::Context) -> bool {
+        if let Some(field) = self.refocus.take() {
+            ctx.memory_mut(|memory| memory.request_focus(field));
+        }
         let context = SessionToken::new(host);
         if context == self.context {
             return false;
         }
         *self = Self::of(context);
-        self.skip_pass = ctx.dragged_id().is_some();
+        self.refocus = ctx.memory(|memory| memory.focused());
+        if let Some(field) = self.refocus {
+            ctx.memory_mut(|memory| memory.surrender_focus(field));
+        }
+        self.skip_pass = self.refocus.is_some() || ctx.dragged_id().is_some();
         ctx.stop_dragging();
         true
     }
 
-    /// True for the pass in which [`Self::follow`] ended a drag: draw nothing,
-    /// egui runs the pass again. egui tells the widget it was let go in that
-    /// one pass, and it would commit, or read the pointer once more.
+    /// True for the pass in which [`Self::follow`] ended a drag or took the
+    /// keyboard from a field: draw nothing, egui runs the pass again. egui
+    /// tells the widget it was let go in that one pass, and it would commit,
+    /// or read the pointer once more.
     pub fn skip_pass(&mut self, ctx: &egui::Context) -> bool {
         let skip = std::mem::take(&mut self.skip_pass);
         if skip {
-            ctx.request_discard("the profile changed during a drag");
+            ctx.request_discard("the profile changed during an edit");
         }
         skip
     }
@@ -198,6 +216,66 @@ mod tests {
         apply();
         assert!(test_host::sent(&rx).is_empty());
     }
+
+    /// A number typed under A and not entered yet, over a value that is the
+    /// same in B: neither the switch nor Enter gives it to B, and the field
+    /// goes on taking what is typed.
+    #[test]
+    fn a_number_being_typed_goes_with_the_profile_it_was_typed_in() {
+        let (host, live, _rx) = test_host::new();
+        test_host::announce(&live, "A");
+        let mut edits = ProfileEdits::new(&host);
+        let ctx = egui::Context::default();
+        let field = std::cell::Cell::new(None);
+        // One frame over a field holding 0: the value it has after it.
+        let mut run = |events: Vec<egui::Event>| {
+            let mut value = 0.0;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                edits.follow(&host, ui.ctx());
+                if edits.skip_pass(ui.ctx()) {
+                    return;
+                }
+                let drag = egui::DragValue::new(&mut value).update_while_editing(false);
+                field.set(Some(ui.add(drag).id));
+            });
+            output.textures_delta.clear();
+            value
+        };
+        let typed = |text: &str| vec![egui::Event::Text(text.into())];
+        let enter = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]
+        };
+        run(vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(field.get().unwrap()));
+        run(vec![]);
+        run(typed("12"));
+        assert_eq!(run(enter()), 12.0, "entered under A");
+
+        ctx.memory_mut(|memory| memory.request_focus(field.get().unwrap()));
+        run(vec![]);
+        run(typed("34"));
+        test_host::announce(&live, "B");
+        assert_eq!(run(vec![]), 0.0, "the switch");
+        assert_eq!(run(vec![]), 0.0, "after it");
+        assert_eq!(ctx.memory(|memory| memory.focused()), field.get());
+        assert_eq!(run(enter()), 0.0, "entered under B");
+
+        ctx.memory_mut(|memory| memory.request_focus(field.get().unwrap()));
+        run(vec![]);
+        run(typed("56"));
+        assert_eq!(run(enter()), 56.0, "typed and entered under B");
+    }
+
     /// A slider held while another client switches: neither the switch, nor
     /// the movements after it, nor the release writes to the new profile.
     #[test]

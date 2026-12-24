@@ -1038,8 +1038,11 @@ impl eframe::App for StudioSpike {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.profile_edits.follow(&self.host, ctx) {
-            // What a panel holds of a drag goes with it.
+            // What a panel holds of a drag goes with it, and the place the
+            // scene draws what was dragged at: only a release ends that.
             self.gizmo_drag = None;
+            self.speaker_edit_pin = None;
+            self.channel_edit_pin = None;
             self.speaker_drag = None;
             self.object_test_drag = None;
             self.source_bounds_grab = None;
