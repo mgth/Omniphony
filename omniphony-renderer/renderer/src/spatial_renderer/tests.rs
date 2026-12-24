@@ -403,16 +403,16 @@ fn the_published_topology_samples_no_gain_table() {
 }
 
 /// What [`FlakyFactory`] does with the next gain model it is asked for.
-const FLAKY_BUILDS: u8 = 0;
+pub(super) const FLAKY_BUILDS: u8 = 0;
 const FLAKY_FAILS: u8 = 1;
 const FLAKY_PANICS: u8 = 2;
 /// On a background thread, wait for another of these; [`FLAKY_WAITING`] tells
 /// that one does.
-const FLAKY_WAITS: u8 = 3;
-const FLAKY_WAITING: u8 = 4;
+pub(super) const FLAKY_WAITS: u8 = 3;
+pub(super) const FLAKY_WAITING: u8 = 4;
 
 /// A backend whose model build can be made to fail, to panic or to wait.
-struct FlakyFactory(Arc<std::sync::atomic::AtomicU8>);
+pub(super) struct FlakyFactory(pub(super) Arc<std::sync::atomic::AtomicU8>);
 
 impl crate::plugin::PluginFactory for FlakyFactory {
     fn id(&self) -> &'static str {
@@ -590,7 +590,7 @@ fn a_build_starts_from_the_last_bands_made() {
         control.publish_topology(topology);
     };
     let wait = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         while !done() {
             assert!(std::time::Instant::now() < deadline, "{what}");
             std::thread::sleep(std::time::Duration::from_millis(1));

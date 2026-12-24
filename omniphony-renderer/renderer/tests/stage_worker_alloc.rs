@@ -306,6 +306,57 @@ fn a_failed_or_panicking_build_leaves_the_worker_running() {
     assert_eq!(worker.take().expect("still there").id, 7);
 }
 
+/// A request, an outcome and a retired value whose destructors panic, as a
+/// contributed backend's may, cost neither thread anything: the request made
+/// after them is built and handed over.
+#[test]
+fn a_destructor_that_panics_costs_no_request() {
+    struct Bomb(usize);
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            assert!(self.0 == 0, "a destructor that panics, on purpose");
+        }
+    }
+    struct Bombs(Arc<Gate>);
+    impl StageBuilder for Bombs {
+        const WORKER_NAME: &'static str = "test-bomb-worker";
+        const RECLAIMER_NAME: &'static str = "test-bomb-reclaim";
+        type Request = Bomb;
+        type Status = ();
+        type Output = Bomb;
+        type Retired = Box<Bomb>;
+        fn build(&self, mut request: Bomb, _: &StoreRoot, _: &StatusSink<()>) -> Option<Bomb> {
+            self.0.pass();
+            Some(Bomb(std::mem::take(&mut request.0)))
+        }
+    }
+    let gate = Arc::new(Gate::default());
+    let mut worker = StageWorker::with_status_sink(Bombs(Arc::clone(&gate)), Arc::new(|()| {}));
+    for round in 0..3 {
+        // Held on a first build, with requests queued behind it: they are
+        // coalesced, then what they make replaces the first outcome.
+        gate.set_shut(true);
+        let arrivals = gate.arrivals();
+        assert!(worker.request(|| Bomb(1)));
+        wait_for("the worker at the gate", || gate.arrivals() > arrivals);
+        for id in 2..5 {
+            assert!(worker.request(|| Bomb(10 * round + id)));
+        }
+        gate.set_shut(false);
+        wait_for("both builds", || gate.arrivals() == arrivals + 2);
+        // The first outcome, unless the last one has replaced it, then the
+        // last: none is dropped here.
+        let mut taken = 0;
+        wait_for("the last request", || {
+            if let Some(bomb) = worker.take() {
+                taken = bomb.0;
+                worker.retire(bomb);
+            }
+            taken == 10 * round + 4
+        });
+    }
+}
+
 /// Dropped in the middle of a build, with requests queued and values
 /// retired: the drop waits for neither thread, and both end once they have
 /// built the latest request and freed everything.

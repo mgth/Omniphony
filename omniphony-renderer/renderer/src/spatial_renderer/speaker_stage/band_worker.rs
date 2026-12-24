@@ -21,7 +21,7 @@ use super::{BandSet, BandSetKey, PreviousBands, SpeakerRenderStage};
 use crate::live_params::{RenderTopology, RendererControl};
 use crate::managed_files::StoreRoot;
 use crate::spatial_renderer::components::BandRenderer;
-use crate::stage_worker::{StageBuilder, StageWorker, StatusSink};
+use crate::stage_worker::{StageBuilder, StageWorker, StatusSink, discard};
 
 pub(super) type BandWorker = StageWorker<BandBuilder>;
 
@@ -124,19 +124,22 @@ impl BandBuilder {
     }
 
     /// Remember the bands of a set built from `from`, unless some were seeded
-    /// since.
+    /// since. The bands let go of may be the last of a backend.
     fn remember(&self, from: LastBands, topology: &Arc<RenderTopology>, bands: &[BandRenderer]) {
         let built = LastBands {
             topology: Some(Arc::clone(topology)),
             bands: bands.to_vec(),
             seeds: from.seeds,
         };
+        discard(from);
         let mut last = self.last.lock();
-        if last.seeds == built.seeds {
-            let replaced = std::mem::replace(&mut *last, built);
-            drop(last);
-            drop(replaced);
-        }
+        let unused = if last.seeds == built.seeds {
+            std::mem::replace(&mut *last, built)
+        } else {
+            built
+        };
+        drop(last);
+        discard(unused);
     }
 }
 

@@ -141,6 +141,9 @@ pub(super) struct SpeakerRenderStage {
     built_topology: Option<Arc<RenderTopology>>,
     /// The set last asked of the worker and not answered yet.
     requested: Option<BandSetKey>,
+    /// The set wanted could not be asked for, the worker's queue being full:
+    /// asked again on the next frame.
+    refused: bool,
     /// The worker's last outcome, taken from its slot and not dealt with yet:
     /// kept over a frame only while the set wanted cannot be installed (see
     /// [`Self::hold_band_switch`] and
@@ -1636,6 +1639,7 @@ impl SpeakerRenderStage {
             built: None,
             built_topology: None,
             requested: None,
+            refused: false,
             landed: None,
             failed: None,
             worker: band_worker::spawn(Arc::clone(control), num_speakers, sample_rate),
@@ -1751,6 +1755,7 @@ impl SpeakerRenderStage {
         // published, or this one is taken as its answer.
         let current = control.topology_grid_is_current(topology);
         let mut installed = false;
+        self.refused = false;
         let synchronous = self.built.is_none() || self.builds_synchronously();
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
@@ -1860,13 +1865,14 @@ impl SpeakerRenderStage {
         }
         if self.requested != Some(wanted) && self.failed.is_none() {
             let filtered_channels = self.filtered_channels();
-            // Refused with the queue full: asked again on the next frame.
             if self.worker.request(|| BandRequest {
                 topology: Arc::clone(topology),
                 key: wanted,
                 filtered_channels,
             }) {
                 self.requested = Some(wanted);
+            } else {
+                self.refused = true;
             }
         }
         Ok(installed)
@@ -1900,9 +1906,9 @@ impl SpeakerRenderStage {
     }
 
     /// Whether a band set has been asked of the worker and not answered yet:
-    /// neither installed nor failed.
+    /// neither installed nor failed, or waits for a place in its queue.
     pub(super) fn rebuild_pending(&self) -> bool {
-        self.requested.is_some()
+        self.requested.is_some() || self.refused
     }
 
     /// Whether the worker failed to build the set the stage last wanted: the
@@ -1930,7 +1936,7 @@ impl SpeakerRenderStage {
         }
     }
 
-    /// Drop the remembered failure, its topology freed by the worker.
+    /// Drop the remembered failure, its topology freed by the reclaimer.
     fn forget_failure(&mut self) {
         if let Some(failed) = self.failed.take() {
             self.worker.retire(Retired::Failure(failed));

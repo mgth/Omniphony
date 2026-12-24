@@ -11,7 +11,9 @@ use crate::crossover::SmallBands;
 use crate::ramp_strategy::{ChannelRampState, PositionRampStrategy, RampRenderParams};
 use crate::render_backend::PreparedRenderEngine;
 use crate::spatial_renderer::schedule;
-use crate::spatial_renderer::tests::{build_table_renderer, noise_block};
+use crate::spatial_renderer::tests::{
+    FLAKY_BUILDS, FLAKY_WAITING, FLAKY_WAITS, FlakyFactory, build_table_renderer, noise_block,
+};
 use crate::spatial_renderer::{SpatialChannelEvent, SpatialRenderer};
 
 /// The reference keeps a source's gains as the mix it stands for did: one
@@ -1346,7 +1348,9 @@ fn stride_stays_close_to_a_lookup_per_sample_on_moving_objects() {
 /// its slot, unless a refresh has taken it already: waiting on the slot itself
 /// would hang whenever the worker beat the test to it.
 fn wait_for_answer(stage: &SpeakerRenderStage, n: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // The worker is in the idle class: a busy machine can leave it without a
+    // core for seconds on end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
     while stage.worker.landed() < n {
         assert!(
             std::time::Instant::now() < deadline,
@@ -1545,7 +1549,7 @@ fn speaker_delay_capacity_matches_advertised_limit_without_clamping_projector_al
     }
 }
 
-/// A busy control reader must leave the ready set in the slot. The next
+/// A busy control reader must leave the ready set waiting. The next
 /// block either installs it or discards it if the options have moved on.
 #[test]
 fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
@@ -1691,6 +1695,55 @@ fn a_newer_outcome_replaces_the_one_waiting() {
     assert_eq!(stage.built, Some(key));
 }
 
+/// A change the worker's full queue refuses is pending like one it took,
+/// also when no other request is out: the setting went back to the installed
+/// bands in between. It is asked for once there is a place.
+#[test]
+fn a_change_the_full_queue_refuses_is_pending() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let mut r = build_table_renderer(true, true);
+    let mode = Arc::new(AtomicU8::new(FLAKY_BUILDS));
+    r.control
+        .register_backend(Box::new(FlakyFactory(Arc::clone(&mode))));
+    r.control.live.write().backend_id = "flaky".to_string();
+    r.control.bump_geometry_generation();
+    let plan = r.control.prepare_topology_rebuild().expect("plan");
+    r.control
+        .publish_topology(plan.build_topology_reusing(None).expect("topology"));
+    r.prepare_speaker_stage().expect("bands");
+    // A new worker, with no bands to start from: it samples, and waits.
+    let _queue = unreclaimed(&mut r);
+    mode.store(FLAKY_WAITS, Ordering::Relaxed);
+
+    let topology = r.control.active_topology();
+    let stage = &mut r.speaker_stage;
+    let mut turn = |stage: &mut SpeakerRenderStage, to: CrossoverType| {
+        r.control.live.write().options.crossover_type = to;
+        stage.refresh_for_topology(&r.control, &topology).unwrap()
+    };
+    let since = std::time::Instant::now();
+    turn(stage, CrossoverType::Fir);
+    while mode.load(Ordering::Relaxed) != FLAKY_WAITING {
+        assert!(since.elapsed().as_secs() < 600, "the worker never started");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    while !stage.refused {
+        turn(stage, CrossoverType::Lr4);
+        assert!(!stage.rebuild_pending(), "on the installed bands");
+        turn(stage, CrossoverType::Fir);
+        assert!(stage.rebuild_pending());
+    }
+    assert!(stage.requested.is_none());
+
+    mode.store(FLAKY_BUILDS, Ordering::Relaxed);
+    while !turn(stage, CrossoverType::Fir) {
+        assert!(since.elapsed().as_secs() < 600, "never installed");
+        assert!(stage.rebuild_pending());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!stage.rebuild_pending());
+}
+
 /// With the reclaimer behind, the stage renders on the bands it has and
 /// leaves the worker's outcome where it is until there is room. Taken on the
 /// reserve, what it retires fits.
@@ -1726,7 +1779,8 @@ fn a_set_waits_for_room_to_retire_the_one_it_replaces() {
 
     // A synchronous build takes nothing from the worker, and waits for no
     // room: its output cannot depend on how fast the reclaimer is.
-    while stage.worker.has_room() {
+    // Nor does it leak what it replaces, the queue being full.
+    for _ in 0..RETIRE_CAPACITY {
         stage.worker.retire(Retired::Failure(failure()));
     }
     stage.set_synchronous_builds(true);

@@ -103,7 +103,7 @@ pub trait StageBuilder: Send + Sync + 'static {
     /// one, unless the stage says otherwise. Looked up in the stores set when
     /// the newer one was made.
     fn coalesce(older: Self::Request, newer: Self::Request) -> Self::Request {
-        drop(older);
+        discard(older);
         newer
     }
 
@@ -111,7 +111,7 @@ pub trait StageBuilder: Send + Sync + 'static {
     /// `newer` has been built: the newer one, unless the stage says
     /// otherwise. What this drops is freed on the thread that builds.
     fn merge(waiting: Self::Output, newer: Self::Output) -> Self::Output {
-        drop(waiting);
+        discard(waiting);
         newer
     }
 }
@@ -148,8 +148,7 @@ impl<B: StageBuilder> StageWorker<B> {
             spawn(B::RECLAIMER_NAME, move || {
                 let mut logged = 0;
                 while let Some(retired) = retired.recv() {
-                    // A panic in a destructor must not end the thread.
-                    let _ = catch_unwind(AssertUnwindSafe(|| drop(retired)));
+                    discard(retired);
                     let leaked = seen.load(Ordering::Relaxed);
                     if leaked != logged {
                         logged = leaked;
@@ -336,6 +335,15 @@ impl<B: StageBuilder> StageWorker<B> {
                 );
             }
         }
+    }
+}
+
+/// Drop `value` on a background thread. A panic in its destructor (a
+/// contributed backend's, say) must cost neither the thread nor the request or
+/// the outcome at hand.
+pub(crate) fn discard<T>(value: T) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
+        log::error!("a destructor panicked ({})", panic_message(&*panic));
     }
 }
 
