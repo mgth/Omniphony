@@ -154,8 +154,10 @@ impl BackendBuildPlan {
 
 #[derive(Clone)]
 pub struct DegenerateVbapBuildPlan {
-    /// Speaker `[azimuth, elevation]` in degrees (room-adjusted).
+    /// Speaker `[azimuth, elevation]` in degrees (room-adjusted), as
+    /// `listener_layer_mode` places them.
     pub positions: Vec<[f32; 2]>,
+    pub listener_layer_mode: crate::spatial_vbap::ListenerLayerMode,
     /// `omni[i]` marks speakers at the listener (no usable direction, e.g. a
     /// spatialised LFE) that take a constant baseline share. Same length / order
     /// as `positions`.
@@ -374,6 +376,9 @@ pub struct TopologyBuildPlan {
     /// records both. Set by `RendererControl::prepare_topology_rebuild_for_layout`.
     pub grid: Option<crate::evaluation_grid::EvaluationGrid>,
     pub grid_generation: u64,
+    /// Where a band built from this plan puts the table it samples, when the
+    /// control has one ([`crate::live_params::RendererControl::set_table_recorder`]).
+    pub table_recorder: Option<Arc<crate::gain_tables::TableRecorder>>,
 }
 
 #[cfg(test)]
@@ -468,7 +473,12 @@ impl TopologyBuildPlan {
         let engine = if sample {
             #[cfg(test)]
             TABLES_SAMPLED_HERE.with(|n| n.set(n.get() + 1));
-            wrap_prepared_engine(model, effective_mode, &self.evaluation_build_config)?
+            let engine =
+                wrap_prepared_engine(model, effective_mode, &self.evaluation_build_config)?;
+            if let Some(recorder) = &self.table_recorder {
+                recorder.record(self, &engine)?;
+            }
+            engine
         } else {
             wrap_unsampled_engine(model, effective_mode)
         };
@@ -664,6 +674,7 @@ fn build_vbap_build_plan(
     if positions.len() < 3 {
         return Some(BackendBuildPlan::Degenerate(DegenerateVbapBuildPlan {
             positions: listener_layer.effective_dirs(&positions),
+            listener_layer_mode: listener_layer.mode,
             omni: collect_omni_mask(layout),
         }));
     }
@@ -1085,6 +1096,7 @@ pub fn prepare_topology_build_plan(
         measured_room: None,
         grid: None,
         grid_generation: 0,
+        table_recorder: None,
     })
 }
 
@@ -1427,6 +1439,7 @@ mod tests {
                 measured_room: None,
                 grid: None,
                 grid_generation: 0,
+                table_recorder: None,
             };
             let published = plan
                 .build_topology()
