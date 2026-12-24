@@ -306,9 +306,10 @@ pub struct RenderArgs {
     #[arg(long, value_name = "LAYOUT")]
     pub speaker_layout: Option<PathBuf>,
 
-    /// Load pre-computed VBAP gain table from binary file (faster initialization)
-    /// If specified, --vbap-azimuth-resolution, --vbap-elevation-resolution,
-    /// and --vbap-distance-res are ignored
+    /// Start from the gain tables in FILE, made by `orender generate-vbap` with
+    /// this config, instead of computing them. A table that does not match the
+    /// config is computed, with a warning; a file that cannot be read is an
+    /// error
     #[arg(long, value_name = "FILE")]
     pub vbap_table: Option<PathBuf>,
 

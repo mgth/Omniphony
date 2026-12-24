@@ -65,6 +65,7 @@ pub(crate) fn of_plan(plan: &TopologyBuildPlan) -> Result<TableSettings, NoSetti
         grid: _,
         grid_generation: _,
         table_recorder: _,
+        table_file: _,
     } = plan;
     let mut settings = TableSettings::default();
     evaluation(&mut settings, *evaluation_mode, evaluation_build_config)?;
