@@ -1780,7 +1780,7 @@ fn a_failed_build_answers_though_the_bands_it_started_from_panic() {
     let request = BandRequest {
         topology: wanted,
         key: r.speaker_stage.built.expect("bands"),
-        filtered_channels: 0..0,
+        input: MixShape::default(),
     };
     let stores = crate::managed_files::StoreRoot::default();
     let outcome = builder.build(request, &stores, &(Arc::new(|()| {}) as _));
