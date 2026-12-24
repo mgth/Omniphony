@@ -569,7 +569,7 @@ impl SpatialRenderer {
     fn build_binaural_stage(
         control: &Arc<RendererControl>,
         sample_rate: u32,
-    ) -> crate::binaural::BinauralRenderer {
+    ) -> Box<crate::binaural::BinauralRenderer> {
         let status_control = Arc::clone(control);
         let diffuse_field_eq = control.live.read().binaural.diffuse_field_eq;
         let mut stage = crate::binaural::BinauralRenderer::with_status_sink(
@@ -582,7 +582,7 @@ impl SpatialRenderer {
         );
         // Its files from this engine's store, never another engine's.
         stage.set_stores(control.stores());
-        stage
+        Box::new(stage)
     }
 
     /// The BRIR stage of the cascaded path for `sample_rate`, reporting each
