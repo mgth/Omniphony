@@ -2322,7 +2322,7 @@ fn left_ear(render: &str, pcm: &[f32]) -> (Vec<f32>, usize) {
     let mut fed = vec![0.0f32; 2 * 50 * BLOCK];
     fed.extend_from_slice(pcm);
     let mut left = Vec::new();
-    for (i, block) in fed.chunks_exact(2 * BLOCK).enumerate() {
+    for (i, block) in fed.as_chunks::<{ 2 * BLOCK }>().0.iter().enumerate() {
         let events = [event(0, true), event(1, false)];
         let events = if i == 0 { &events[..] } else { &[] };
         let out = r.render_frame(block, 2, events, Vec::new(), false).unwrap();
@@ -2345,7 +2345,7 @@ fn in_headphones_the_lfe_is_in_step_with_the_mains_bass() {
     // second, of which the last four are measured (whole periods of each).
     let tones_on = |channel: usize| -> Vec<f32> {
         let mut pcm = vec![0.0f32; 2 * 33_600];
-        for (t, frame) in pcm.chunks_exact_mut(2).enumerate() {
+        for (t, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             frame[channel] = TONES
                 .iter()
                 .map(|&hz| 0.1 * angle(t, hz).sin())
