@@ -21,6 +21,11 @@
 //! - **After a reset** (a seek), the last route is the fallback: a push whose
 //!   first byte starts another bridge's stream moves the route, anything else
 //!   goes to the fallback bridge, as the bridges' own detection did before.
+//! - **An empty raw packet** is the end of the input (`BRIDGE_API.md`, "End of
+//!   raw input"): it goes to the active bridge if the last packet that bridge
+//!   took since it was opened or reset was raw, otherwise to none. It is never
+//!   probed and moves no route; bytes still held undecided or on probation are
+//!   not delivered.
 //!
 //! Nothing here may panic: the methods run on the decode path of a player.
 

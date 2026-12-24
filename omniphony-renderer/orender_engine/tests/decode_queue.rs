@@ -1133,3 +1133,34 @@ fn measurement_sweep_reaches_one_output_with_existing_gain_and_delay() {
     );
     control.measurement.end();
 }
+
+/// The end of the input for a host that has no `finish` (`ABI.md`, "End of
+/// stream"): a drain after each empty packet, because the decode thread may
+/// not have decoded it when the call that passes it returns.
+#[test]
+fn a_drain_after_each_empty_packet_gives_what_the_bridge_held_back() {
+    for thread in [true, false] {
+        for decode_ms in [0, 5] {
+            let (mut engine, _) = engine();
+            engine.set_decode_thread(thread).unwrap();
+            let held = |frames| {
+                let mut packet = held_packet(frames);
+                packet[2] = decode_ms;
+                packet
+            };
+            let mut played = feed(&mut engine, [packet(512, decode_ms)]);
+            played += feed(&mut engine, [held(100), held(200)]);
+            played += drain(&mut engine).iter().sum::<usize>();
+            assert_eq!(played, 512, "a drain does not end the input");
+            loop {
+                let mut round = feed(&mut engine, [[0u8; 0]]);
+                round += drain(&mut engine).iter().sum::<usize>();
+                if round == 0 {
+                    break;
+                }
+                played += round;
+            }
+            assert_eq!(played, 812, "thread {thread}, {decode_ms} ms");
+        }
+    }
+}
