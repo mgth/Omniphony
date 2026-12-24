@@ -1759,7 +1759,7 @@ impl SpeakerRenderStage {
             && self
                 .built
                 .is_some_and(|built| built.virtual_room != wanted.virtual_room);
-        if (synchronous || self.worker.has_room())
+        if self.worker.has_room()
             && let Some(newer) = self.worker.take()
             && let Some(older) = self.landed.replace(newer)
         {

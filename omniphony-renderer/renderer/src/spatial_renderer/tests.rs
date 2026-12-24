@@ -566,12 +566,13 @@ fn a_band_build_that_fails_on_the_worker_is_reported_and_not_awaited() {
     );
 }
 
-/// Bands the calling thread builds while the worker is on another set are
-/// what the worker starts from next, though its own build ends after them: a
-/// crossover change on their topology then samples no table. Started from
-/// the older bands it would render the same, after sampling every band again.
+/// A build starts from the last bands made, by the worker or by the calling
+/// thread: a crossover change on their topology samples no table. Bands the
+/// calling thread builds while the worker is on another set are the last ones,
+/// though the worker's build ends after them. Started from older bands it
+/// would render the same, after sampling every band again.
 #[test]
-fn bands_seeded_during_a_build_outlast_it() {
+fn a_build_starts_from_the_last_bands_made() {
     use crate::live_params::CrossoverType;
     use std::sync::atomic::Ordering;
     let mut r = build_table_renderer(true, true);
@@ -596,8 +597,31 @@ fn bands_seeded_during_a_build_outlast_it() {
         }
     };
     let pcm = vec![0.25f32; 40];
+    let engines = |r: &SpatialRenderer| -> Vec<_> {
+        let bands = &r.speaker_stage.render_bands;
+        bands.iter().map(|b| b.engine().cloned().unwrap()).collect()
+    };
+    // The other crossover, by the worker: it takes `last` over.
+    let assert_takes_over =
+        |r: &mut SpatialRenderer, last: &[Arc<crate::render_backend::PreparedRenderEngine>]| {
+            let builds = r.speaker_stage_builds();
+            let mut live = control.live.write();
+            live.options.crossover_type = match live.options.crossover_type {
+                CrossoverType::Lr4 => CrossoverType::Fir,
+                CrossoverType::Fir => CrossoverType::Lr4,
+            };
+            drop(live);
+            settle(r, &pcm);
+            assert_eq!(r.speaker_stage_builds(), builds + 1);
+            let shared = engines(r);
+            assert_eq!(shared.len(), last.len());
+            assert!(shared.iter().zip(last).all(|(a, b)| Arc::ptr_eq(a, b)));
+        };
     republish();
     settle(&mut r, &pcm);
+    let built = engines(&r);
+    assert!(built.len() > 1, "a crossover");
+    assert_takes_over(&mut r, &built);
 
     // The worker held on one topology, the next built here and seeded.
     let answered = r.speaker_stage.worker_answered();
@@ -609,30 +633,13 @@ fn bands_seeded_during_a_build_outlast_it() {
     });
     republish();
     r.prepare_speaker_stage().expect("built here");
-    let engines = |r: &SpatialRenderer| -> Vec<_> {
-        let bands = &r.speaker_stage.render_bands;
-        bands.iter().map(|b| b.engine().cloned().unwrap()).collect()
-    };
     let seeded = engines(&r);
-    assert!(seeded.len() > 1, "a crossover");
     mode.store(FLAKY_BUILDS, Ordering::Relaxed);
     wait("the worker never answered", &|| {
         r.speaker_stage.worker_answered() > answered
     });
 
-    let builds = r.speaker_stage_builds();
-    {
-        let mut live = control.live.write();
-        live.options.crossover_type = match live.options.crossover_type {
-            CrossoverType::Lr4 => CrossoverType::Fir,
-            CrossoverType::Fir => CrossoverType::Lr4,
-        };
-    }
-    settle(&mut r, &pcm);
-    assert_eq!(r.speaker_stage_builds(), builds + 1);
-    let shared = engines(&r);
-    assert_eq!(shared.len(), seeded.len());
-    assert!(shared.iter().zip(&seeded).all(|(a, b)| Arc::ptr_eq(a, b)));
+    assert_takes_over(&mut r, &seeded);
 }
 
 /// A grid size past the evaluation table budget — typed into config.yaml or

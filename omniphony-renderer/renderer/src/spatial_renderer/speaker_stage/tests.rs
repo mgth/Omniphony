@@ -1724,8 +1724,8 @@ fn a_set_waits_for_room_to_retire_the_one_it_replaces() {
     let queued = std::iter::from_fn(|| queue.try_recv()).count();
     assert_eq!(queued, RETIRE_CAPACITY - RETIRE_RESERVE + 1);
 
-    // A synchronous build does not wait: its output cannot depend on how
-    // fast the reclaimer is.
+    // A synchronous build takes nothing from the worker, and waits for no
+    // room: its output cannot depend on how fast the reclaimer is.
     while stage.worker.has_room() {
         stage.worker.retire(Retired::Failure(failure()));
     }
