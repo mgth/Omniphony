@@ -278,9 +278,8 @@ pub struct HostConfig {
     /// The file the config names for the `file` backend, if any: what a
     /// switch to it writes until a client names another.
     pub output_file: Option<String>,
-    /// A precomputed VBAP table to load, and whether the objects' positions
-    /// are logged: the renderer settings that are the command line's alone.
-    pub vbap_table: Option<PathBuf>,
+    /// Whether the objects' positions are logged: the renderer setting that
+    /// is the command line's alone.
     pub log_object_positions: bool,
     /// The clock the source is taken to run on, as asked for.
     pub source_clock: SourceClock,
@@ -427,7 +426,6 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             bridge_paths: &config.bridge_paths,
             input_codec: None,
             sample_rate: ENGINE_RATE,
-            vbap_table: config.vbap_table.clone(),
             log_object_positions: config.log_object_positions,
         }),
         None => Engine::from_paths(
@@ -912,7 +910,6 @@ pub fn no_bridge_runtime(
     // The renderer is built from `resolved`'s render section, the CLI's
     // flags already folded into it; its debug switches are no setting.
     let host_build = orender_engine::renderer_build::HostBuildOptions {
-        vbap_table: config.vbap_table.clone(),
         log_object_positions: config.log_object_positions,
     };
     let mut runtime = orender_engine::NoBridgeRuntime::build(orender_engine::NoBridgeSetup {
@@ -1079,7 +1076,6 @@ mod tests {
             input_path: None,
             drain_pipe: true,
             output_file: None,
-            vbap_table: None,
             log_object_positions: false,
             source,
             target_latency_ms,
