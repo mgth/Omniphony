@@ -1,0 +1,428 @@
+[
+  {
+    "id": "vbap",
+    "label": "VBAP",
+    "params": [
+      {
+        "key": "spread_min",
+        "label": "Spread min",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01
+        },
+        "default": 0.0,
+        "help": "Lower bound of the spread range. A point source (no size, no distance spread) pans at this value."
+      },
+      {
+        "key": "spread_max",
+        "label": "Spread max",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01
+        },
+        "default": 1.0,
+        "help": "Upper bound of the spread range, reached by a full-size object or, with distance spread, at the listener."
+      },
+      {
+        "key": "spread_from_distance",
+        "label": "Spread from distance",
+        "kind": {
+          "type": "bool"
+        },
+        "default": false,
+        "requires": "supports_spread_from_distance",
+        "help": "Derive spread from the object's distance instead of its size: closer objects spread wider. This is a pure function of position, so it is baked into the precomputed table."
+      },
+      {
+        "key": "spread_distance_range",
+        "label": "Distance range",
+        "kind": {
+          "type": "float",
+          "min": 0.01,
+          "max": 4.0,
+          "step": 0.01
+        },
+        "default": 1.0,
+        "requires": "supports_spread_from_distance",
+        "help": "Normalised distance at which distance-based spread falls back to zero."
+      },
+      {
+        "key": "spread_distance_curve",
+        "label": "Distance curve",
+        "kind": {
+          "type": "float",
+          "min": 0.1,
+          "max": 8.0,
+          "step": 0.1
+        },
+        "default": 1.0,
+        "requires": "supports_spread_from_distance",
+        "help": "Curve exponent applied to the distance-based spread ramp."
+      },
+      {
+        "key": "size_to_spread_mode",
+        "label": "Object-size policy",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "max",
+              "label": "Max axis"
+            },
+            {
+              "value": "mean",
+              "label": "Mean of axes"
+            },
+            {
+              "value": "projection_perpendicular",
+              "label": "Perpendicular projection"
+            }
+          ]
+        },
+        "default": "max",
+        "requires": "supports_event_size",
+        "help": "How a 3-D object-size triplet (w, d, h) is reduced to a scalar spread. Object-size spread is applied live and is honoured only in realtime evaluation."
+      },
+      {
+        "key": "out_of_hull_mode",
+        "label": "Out-of-hull mode",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "virtual_poles",
+              "label": "Virtual poles (BS.2127)"
+            },
+            {
+              "value": "blend",
+              "label": "Face blend"
+            },
+            {
+              "value": "fade",
+              "label": "Original (fade out)"
+            }
+          ]
+        },
+        "default": "virtual_poles",
+        "help": "How directions outside the speaker hull (overhead on layouts without heights, or below the listener) are rendered. Virtual poles (the default) follows ITU-R BS.2127: pole energy spreads evenly over the nearest speaker ring, at full level. Face blend also plays at full level but keeps the image as localised as the layout allows. Original is the historical behaviour: level fades with the fold angle, down to silence at an uncovered pole. A change rebuilds the topology."
+      },
+      {
+        "key": "fold_blend_power",
+        "label": "Blend sharpness",
+        "kind": {
+          "type": "float",
+          "min": 1.0,
+          "max": 64.0,
+          "step": 1.0
+        },
+        "default": 12.0,
+        "help": "Sharpness of the face blend (score exponent). Higher values snap to the closest boundary face for a tighter image; lower values blend more speakers near the poles. Only used in Face blend mode."
+      },
+      {
+        "key": "listener_layer_mode",
+        "label": "Listener layer",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "as_placed",
+              "label": "As placed"
+            },
+            {
+              "value": "flatten",
+              "label": "Flattened to ear level"
+            },
+            {
+              "value": "shadow",
+              "label": "Shadows below"
+            }
+          ]
+        },
+        "default": "as_placed",
+        "help": "How the ear-height speakers (L, C, R, surrounds, backs, wides) are panned when the room puts them off the horizon, L and R beside or above the screen for instance. As placed pans every speaker where it stands; with L higher than C, a film's L channel then plays largely from C and the surround. Flattened pans the ear-height speakers as if at 0° elevation: each channel plays on its speaker, but content a little above L already reaches the tops. Shadows below keeps the real elevations, hangs a virtual speaker under each raised ear-height one and closes the ear-height ring where the room leaves it open, all folded back onto the real speakers: each channel plays on its speaker and the heights blend from where the speakers really are. A change rebuilds the topology."
+      }
+    ]
+  },
+  {
+    "id": "volumetric",
+    "label": "Volumetric",
+    "params": [
+      {
+        "key": "central",
+        "label": "Central distribution",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "antipode",
+              "label": "Opposite wall"
+            },
+            {
+              "value": "uniform",
+              "label": "All speakers"
+            }
+          ]
+        },
+        "default": "antipode",
+        "help": "What plays the share an object loses from its VBAP face as it moves inside the room. Opposite wall: the speakers facing it across the listener, so a near and a far image meet at equal level at the listener. All speakers: equal power over the whole array, so the image dissolves into it. A change rebuilds the topology."
+      },
+      {
+        "key": "depth_curve",
+        "label": "Depth curve",
+        "kind": {
+          "type": "float",
+          "min": 0.25,
+          "max": 4.0,
+          "step": 0.05
+        },
+        "default": 1.0,
+        "help": "Exponent on the depth, measured along the ray from the listener: 0 on the speaker surface, 1 at the listener. 1 is linear; below 1 the centre takes over sooner, above 1 the wall holds on longer."
+      },
+      {
+        "key": "spread_min",
+        "label": "Spread min",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01
+        },
+        "default": 0.0,
+        "help": "Lower bound of the spread range. A point source (no size, no distance spread) pans at this value."
+      },
+      {
+        "key": "spread_max",
+        "label": "Spread max",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01
+        },
+        "default": 1.0,
+        "help": "Upper bound of the spread range, reached by a full-size object or, with distance spread, at the listener."
+      },
+      {
+        "key": "spread_from_distance",
+        "label": "Spread from distance",
+        "kind": {
+          "type": "bool"
+        },
+        "default": false,
+        "requires": "supports_spread_from_distance",
+        "help": "Derive spread from the object's distance instead of its size: closer objects spread wider. This is a pure function of position, so it is baked into the precomputed table."
+      },
+      {
+        "key": "spread_distance_range",
+        "label": "Distance range",
+        "kind": {
+          "type": "float",
+          "min": 0.01,
+          "max": 4.0,
+          "step": 0.01
+        },
+        "default": 1.0,
+        "requires": "supports_spread_from_distance",
+        "help": "Normalised distance at which distance-based spread falls back to zero."
+      },
+      {
+        "key": "spread_distance_curve",
+        "label": "Distance curve",
+        "kind": {
+          "type": "float",
+          "min": 0.1,
+          "max": 8.0,
+          "step": 0.1
+        },
+        "default": 1.0,
+        "requires": "supports_spread_from_distance",
+        "help": "Curve exponent applied to the distance-based spread ramp."
+      },
+      {
+        "key": "size_to_spread_mode",
+        "label": "Object-size policy",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "max",
+              "label": "Max axis"
+            },
+            {
+              "value": "mean",
+              "label": "Mean of axes"
+            },
+            {
+              "value": "projection_perpendicular",
+              "label": "Perpendicular projection"
+            }
+          ]
+        },
+        "default": "max",
+        "requires": "supports_event_size",
+        "help": "How a 3-D object-size triplet (w, d, h) is reduced to a scalar spread. Object-size spread is applied live and is honoured only in realtime evaluation."
+      },
+      {
+        "key": "out_of_hull_mode",
+        "label": "Out-of-hull mode",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "virtual_poles",
+              "label": "Virtual poles (BS.2127)"
+            },
+            {
+              "value": "blend",
+              "label": "Face blend"
+            },
+            {
+              "value": "fade",
+              "label": "Original (fade out)"
+            }
+          ]
+        },
+        "default": "virtual_poles",
+        "help": "How directions outside the speaker hull (overhead on layouts without heights, or below the listener) are rendered. Virtual poles (the default) follows ITU-R BS.2127: pole energy spreads evenly over the nearest speaker ring, at full level. Face blend also plays at full level but keeps the image as localised as the layout allows. Original is the historical behaviour: level fades with the fold angle, down to silence at an uncovered pole. A change rebuilds the topology."
+      },
+      {
+        "key": "fold_blend_power",
+        "label": "Blend sharpness",
+        "kind": {
+          "type": "float",
+          "min": 1.0,
+          "max": 64.0,
+          "step": 1.0
+        },
+        "default": 12.0,
+        "help": "Sharpness of the face blend (score exponent). Higher values snap to the closest boundary face for a tighter image; lower values blend more speakers near the poles. Only used in Face blend mode."
+      },
+      {
+        "key": "listener_layer_mode",
+        "label": "Listener layer",
+        "kind": {
+          "type": "enum",
+          "options": [
+            {
+              "value": "as_placed",
+              "label": "As placed"
+            },
+            {
+              "value": "flatten",
+              "label": "Flattened to ear level"
+            },
+            {
+              "value": "shadow",
+              "label": "Shadows below"
+            }
+          ]
+        },
+        "default": "as_placed",
+        "help": "How the ear-height speakers (L, C, R, surrounds, backs, wides) are panned when the room puts them off the horizon, L and R beside or above the screen for instance. As placed pans every speaker where it stands; with L higher than C, a film's L channel then plays largely from C and the surround. Flattened pans the ear-height speakers as if at 0° elevation: each channel plays on its speaker, but content a little above L already reaches the tops. Shadows below keeps the real elevations, hangs a virtual speaker under each raised ear-height one and closes the ear-height ring where the room leaves it open, all folded back onto the real speakers: each channel plays on its speaker and the heights blend from where the speakers really are. A change rebuilds the topology."
+      }
+    ]
+  },
+  {
+    "id": "barycenter",
+    "label": "Barycenter",
+    "params": [
+      {
+        "key": "localize",
+        "label": "Localize",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.05
+        },
+        "default": 0.0,
+        "help": "Higher values collapse energy more tightly toward the target point; lower values stay broader and softer. Barycenter blends nearby speakers around a weighted center instead of VBAP triplet selection."
+      }
+    ]
+  },
+  {
+    "id": "experimental_distance",
+    "label": "Distance",
+    "params": [
+      {
+        "key": "distance_floor",
+        "label": "Distance floor",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01
+        },
+        "default": 0.05,
+        "help": "Minimum distance used when scoring speakers, so a speaker right on the target point cannot dominate without bound."
+      },
+      {
+        "key": "min_active_speakers",
+        "label": "Min active speakers",
+        "kind": {
+          "type": "int",
+          "min": 1,
+          "max": 32
+        },
+        "default": 2,
+        "help": "Fewest speakers allowed to share energy for one object."
+      },
+      {
+        "key": "max_active_speakers",
+        "label": "Max active speakers",
+        "kind": {
+          "type": "int",
+          "min": 1,
+          "max": 32
+        },
+        "default": 8,
+        "help": "Most speakers allowed to share energy for one object."
+      },
+      {
+        "key": "position_error_floor",
+        "label": "Position error floor",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.01
+        },
+        "default": 0.08,
+        "help": "Position error tolerated before gains start to be clamped or spread wider."
+      },
+      {
+        "key": "position_error_nearest_scale",
+        "label": "Position error nearest scale",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.05
+        },
+        "default": 0.75,
+        "help": "How aggressively the nearest speakers dominate as position error grows."
+      },
+      {
+        "key": "position_error_span_scale",
+        "label": "Position error span scale",
+        "kind": {
+          "type": "float",
+          "min": 0.0,
+          "max": 4.0,
+          "step": 0.05
+        },
+        "default": 0.3,
+        "help": "How much energy spreads to more speakers as position error grows."
+      }
+    ]
+  },
+  {
+    "id": "hybrid",
+    "label": "Hybrid",
+    "params": []
+  }
+]

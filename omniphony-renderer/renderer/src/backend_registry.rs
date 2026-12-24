@@ -250,20 +250,12 @@ pub struct VbapTopologyBuildPlan {
     pub distance_res: f32,
     pub distance_max: f32,
     pub allow_negative_z: bool,
-    pub distance_model: crate::spatial_vbap::DistanceModel,
     pub spread_min: f32,
     pub spread_max: f32,
     pub spread_from_distance: bool,
     pub spread_distance_range: f32,
     pub spread_distance_curve: f32,
     pub size_to_spread_mode: crate::render_backend::SizeToSpreadMode,
-    pub room_ratio: [f32; 3],
-    pub room_ratio_rear: f32,
-    pub room_ratio_lower: f32,
-    pub room_ratio_center_blend: f32,
-    pub diffuse: bool,
-    pub diffuse_thr: f32,
-    pub diffuse_curve: f32,
     /// Out-of-hull rendering mode, baked into the panner at build (it shapes
     /// the triangulation in `VirtualPoles`). Sourced from the live options;
     /// a change rebuilds the topology (`OptionFlags::REBUILD`).
@@ -284,9 +276,6 @@ impl VbapTopologyBuildPlan {
     pub fn build_panner(&self) -> Result<crate::spatial_vbap::VbapPanner, String> {
         crate::spatial_vbap::VbapPanner::new_with_listener_layer(
             &self.positions,
-            self.azimuth_resolution,
-            self.elevation_resolution,
-            0.0,
             self.out_of_hull_mode,
             &self.listener_layer,
         )
@@ -704,20 +693,12 @@ fn build_vbap_build_plan(
         distance_res,
         distance_max,
         allow_negative_z: rebuild.allow_negative_z,
-        distance_model: live.distance_model,
         spread_min: spread.spread_min,
         spread_max: spread.spread_max,
         spread_from_distance: spread.spread_from_distance,
         spread_distance_range: spread.spread_distance_range,
         spread_distance_curve: spread.spread_distance_curve,
         size_to_spread_mode: spread.size_to_spread_mode,
-        room_ratio: room.ratio,
-        room_ratio_rear: room.rear,
-        room_ratio_lower: room.lower,
-        room_ratio_center_blend: room.center_blend,
-        diffuse: live.use_distance_diffuse,
-        diffuse_thr: live.distance_diffuse_threshold,
-        diffuse_curve: live.distance_diffuse_curve,
         out_of_hull_mode,
         listener_layer,
     }))
