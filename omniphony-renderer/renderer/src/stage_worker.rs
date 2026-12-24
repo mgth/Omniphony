@@ -15,7 +15,7 @@
 //!
 //! None of those calls allocates, frees, takes a lock or waits, whatever the
 //! two threads are doing. The queues are single-producer rings whose slots
-//! exist from the start, the slot is one atomic pointer, and waking a thread
+//! exist from the start, a slot is one atomic pointer, and waking a thread
 //! is an unpark. (A bounded `std::sync::mpsc` channel does not allocate
 //! either, but it takes a mutex to wake its receiver, which here is a thread
 //! of the idle scheduling class: preempted while it holds that mutex, it
@@ -34,6 +34,9 @@
 //!   keeps playing what it has. Should a stage retire more than the reserve
 //!   all the same, what does not fit is leaked rather than freed on the audio
 //!   thread, and counted ([`StageWorker::leaked`]); the reclaimer logs it.
+//!   With synchronous builds it is freed on the spot: that caller may free,
+//!   and a stage may then go on without room
+//!   ([`StageWorker::builds_synchronously`]).
 //!
 //! # Failures and the end
 //!
@@ -106,7 +109,11 @@ pub struct StageWorker<B: StageBuilder> {
     sink: StatusSink<B::Status>,
     stores: StoreRoot,
     synchronous_builds: bool,
+    /// The worker's last outcome, until the stage takes it.
     ready: Arc<Slot<B::Output>>,
+    /// The last synchronous build's: apart from the worker's, which would
+    /// otherwise replace it when it lands before the stage takes this one.
+    built_here: Slot<B::Output>,
     requests: Sender<Job<B::Request>>,
     retired: Sender<B::Retired>,
     /// Read by the reclaimer too, which logs what the audio thread cannot.
@@ -164,6 +171,7 @@ impl<B: StageBuilder> StageWorker<B> {
             stores: StoreRoot::default(),
             synchronous_builds: false,
             ready,
+            built_here: Slot::empty(),
             requests,
             retired: Sender::new(RETIRE_CAPACITY, start),
             leaked: Arc::default(),
@@ -180,10 +188,17 @@ impl<B: StageBuilder> StageWorker<B> {
     /// whose output must not depend on how fast the worker is; a live host
     /// leaves it off, as builds allocate and may read files. A build that
     /// panics then panics in the caller. Set it before the first request: a
-    /// build already with the worker lands whenever it ends, and may replace
-    /// one made here and not taken yet.
+    /// build already with the worker still lands, whenever it ends, and is
+    /// taken after the one made here.
     pub fn set_synchronous_builds(&mut self, on: bool) {
         self.synchronous_builds = on;
+    }
+
+    /// Whether builds run on the calling thread. A stage whose output must
+    /// not depend on how fast the reclaimer is either does not wait for
+    /// [`Self::has_room`] then.
+    pub fn builds_synchronously(&self) -> bool {
+        self.synchronous_builds
     }
 
     /// Ask for what `request` returns, in place of whatever was asked before
@@ -193,8 +208,7 @@ impl<B: StageBuilder> StageWorker<B> {
     pub fn request(&mut self, request: impl FnOnce() -> B::Request) -> bool {
         if self.synchronous_builds {
             if let Some(built) = self.builder.build(request(), &self.stores, &self.sink) {
-                // Through the worker's slot, so the stage takes it the same way.
-                drop(self.ready.put(Box::new(built)));
+                drop(self.built_here.put(Box::new(built)));
             }
             return true;
         }
@@ -209,10 +223,17 @@ impl<B: StageBuilder> StageWorker<B> {
         self.requests.send(job).is_ok()
     }
 
-    /// The last outcome, if it was not taken yet. The box goes back through
-    /// [`Self::retire`], like everything else.
+    /// The last outcome, if it was not taken yet; a synchronous build's
+    /// before the worker's. The box goes back through [`Self::retire`], like
+    /// everything else.
     pub fn take(&self) -> Option<Box<B::Output>> {
-        self.ready.take()
+        self.built_here.take().or_else(|| self.ready.take())
+    }
+
+    /// Whether the worker has left an outcome to take.
+    #[cfg(test)]
+    pub(crate) fn has_landed(&self) -> bool {
+        !self.ready.ptr.load(Ordering::Relaxed).is_null()
     }
 
     /// Whether the stage may take a new build: what adopting it retires, and
@@ -221,9 +242,13 @@ impl<B: StageBuilder> StageWorker<B> {
         self.retired.slots() >= RETIRE_RESERVE
     }
 
-    /// Hand `retired` to the reclaimer.
+    /// Hand `retired` to the reclaimer. With its queue full, `retired` is
+    /// leaked, or freed here when builds are synchronous.
     pub fn retire(&mut self, retired: B::Retired) {
         if let Err(retired) = self.retired.send(retired) {
+            if self.synchronous_builds {
+                return;
+            }
             // Out of reach of a stage that keeps to `has_room`.
             std::mem::forget(retired);
             self.leaked.fetch_add(1, Ordering::Relaxed);
