@@ -740,14 +740,15 @@ impl BrirStage {
     }
 
     /// Map the virtual speakers onto the set's emitters and size the
-    /// streams. `geometry_id` identifies the bus geometry (the cascade's
-    /// topology identity); steady state is two compares. A bus is rendered
-    /// from the emitter nearest to it in direction, never from an LFE
-    /// loudspeaker; mismatches beyond `MISMATCH_WARN_DEG` (10°) and emitters
-    /// shared by several buses are logged once per mapping. The LFE's bus
-    /// is rendered from the room's LFE loudspeakers where it measures them,
-    /// and fed to both ears otherwise; any other direct bus (a "fixed bed"
-    /// speaker) is fed to both ears, never through the LFE loudspeakers.
+    /// streams. `geometry_id` identifies the bus geometry: two geometries
+    /// never share one, however long ago the first was mapped, so it is no
+    /// address. Steady state is two compares. A bus is rendered from the
+    /// emitter nearest to it in direction, never from an LFE loudspeaker;
+    /// mismatches beyond `MISMATCH_WARN_DEG` (10°) and emitters shared by
+    /// several buses are logged once per mapping. The LFE's bus is rendered
+    /// from the room's LFE loudspeakers where it measures them, and fed to
+    /// both ears otherwise; any other direct bus (a "fixed bed" speaker) is
+    /// fed to both ears, never through the LFE loudspeakers.
     pub fn configure_buses(
         &mut self,
         positions: &[[f64; 3]],
@@ -2285,16 +2286,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!stage.load_due);
-        // The load under way, the last one queued, the last one wanted.
+        // The load under way, the last one queued, the last one wanted: the
+        // last two in one if the worker was still emptying the queue when the
+        // refused one was asked again.
         let queued = crate::stage_worker::REQUEST_CAPACITY - 1;
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                "/nonexistent/first.sofa".to_string(),
-                format!("/nonexistent/{queued}.sofa"),
-                path.to_string(),
-            ]
-        );
+        let mut expected = vec![
+            "/nonexistent/first.sofa".to_string(),
+            format!("/nonexistent/{queued}.sofa"),
+            path.to_string(),
+        ];
+        let seen = seen.lock().unwrap();
+        if seen.len() == 2 {
+            expected.remove(1);
+        }
+        assert_eq!(*seen, expected);
     }
 
     /// The reclaimer stalled under a turning head: the stage keeps the bank

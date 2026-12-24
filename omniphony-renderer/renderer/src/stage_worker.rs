@@ -103,7 +103,7 @@ pub trait StageBuilder: Send + Sync + 'static {
     /// one, unless the stage says otherwise. Looked up in the stores set when
     /// the newer one was made.
     fn coalesce(older: Self::Request, newer: Self::Request) -> Self::Request {
-        drop(older);
+        discard(older);
         newer
     }
 
@@ -111,7 +111,7 @@ pub trait StageBuilder: Send + Sync + 'static {
     /// `newer` has been built: the newer one, unless the stage says
     /// otherwise. What this drops is freed on the thread that builds.
     fn merge(waiting: Self::Output, newer: Self::Output) -> Self::Output {
-        drop(waiting);
+        discard(waiting);
         newer
     }
 }
@@ -148,8 +148,7 @@ impl<B: StageBuilder> StageWorker<B> {
             spawn(B::RECLAIMER_NAME, move || {
                 let mut logged = 0;
                 while let Some(retired) = retired.recv() {
-                    // A panic in a destructor must not end the thread.
-                    let _ = catch_unwind(AssertUnwindSafe(|| drop(retired)));
+                    discard(retired);
                     let leaked = seen.load(Ordering::Relaxed);
                     if leaked != logged {
                         logged = leaked;
@@ -255,6 +254,18 @@ impl<B: StageBuilder> StageWorker<B> {
         (self.sink)(status);
     }
 
+    /// The builder, for a stage that makes its synchronous builds itself.
+    pub(crate) fn builder(&self) -> &B {
+        &self.builder
+    }
+
+    /// How many outcomes the worker has left so far, taken or not: for the
+    /// tests that wait on it.
+    #[cfg(test)]
+    pub(crate) fn landed(&self) -> usize {
+        self.ready.puts.load(Ordering::Acquire)
+    }
+
     /// Whether the worker has left an outcome to take.
     #[cfg(test)]
     pub(crate) fn has_landed(&self) -> bool {
@@ -324,6 +335,15 @@ impl<B: StageBuilder> StageWorker<B> {
                 );
             }
         }
+    }
+}
+
+/// Drop `value` on a background thread. A panic in its destructor (a
+/// contributed backend's, say) must cost neither the thread nor the request or
+/// the outcome at hand.
+pub(crate) fn discard<T>(value: T) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
+        log::error!("a destructor panicked ({})", panic_message(&*panic));
     }
 }
 
@@ -423,6 +443,9 @@ impl<T> Receiver<T> {
 /// pointer: neither end ever waits for the other.
 struct Slot<T> {
     ptr: AtomicPtr<T>,
+    /// Values left so far, counted once they are in the slot.
+    #[cfg(test)]
+    puts: std::sync::atomic::AtomicUsize,
     /// Owns a `T` and hands it from thread to thread without sharing it: the
     /// auto traits of a `Mutex<Box<T>>` (`Sync` for a `T` that is `Send`).
     _owns: PhantomData<std::sync::Mutex<Box<T>>>,
@@ -432,13 +455,18 @@ impl<T> Slot<T> {
     fn empty() -> Self {
         Self {
             ptr: AtomicPtr::new(std::ptr::null_mut()),
+            #[cfg(test)]
+            puts: Default::default(),
             _owns: PhantomData,
         }
     }
 
     /// Leave `value` in the slot; returns the one it replaces.
     fn put(&self, value: Box<T>) -> Option<Box<T>> {
-        self.exchange(Box::into_raw(value))
+        let replaced = self.exchange(Box::into_raw(value));
+        #[cfg(test)]
+        self.puts.fetch_add(1, Ordering::Release);
+        replaced
     }
 
     /// Take what the slot holds: one load while it is empty.

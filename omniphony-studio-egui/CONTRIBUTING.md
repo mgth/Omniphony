@@ -127,17 +127,17 @@ CI also rejects UI crates in the core's dependency graph and toolkits in the
 scene's graph. A failed dependency inspection must fail the check, not yield
 an empty list treated as success.
 
-Two catalogue checks live in `scripts/`, plain Node with no `npm install`:
+Two catalogue checks are tests of their own:
 
 ```sh
-node omniphony-studio-egui/scripts/check-i18n.mjs --strict
-cargo run -q -p renderer --example dump_options_schema --locked \
-  --manifest-path omniphony-renderer/Cargo.toml > options-schema.json
-node omniphony-studio-egui/scripts/check-options-schema.mjs options-schema.json
+# from omniphony-studio-egui/
+I18N_STRICT=1 cargo test -p omniphony-studio-core --locked --test i18n_report -- --nocapture
+# from omniphony-renderer/
+cargo test -p host_audio --locked --test options_schema_contract
 ```
 
 The first compares every locale with `i18n/en.json`; CI runs it without
-`--strict`, as a diagnostic report with a heuristic for English leftovers.
+`I18N_STRICT`, as a diagnostic report with a heuristic for English leftovers.
 Missing keys, orphaned keys and mismatched `{placeholder}` sets are hard gates
 in the core's `every_catalogue_matches_english_structure` test. All locales
 are complete: add or remove keys in every catalogue together, and preserve
@@ -151,10 +151,9 @@ Use `tf` for named arguments. Names must be nonempty and contain no whitespace
 or braces. Each value is inserted literally, so a device called `USB {rate}`
 keeps its name. If an argument is supplied twice, the last value wins.
 
-The second script is a hard gate: every option the engine
-declares must resolve its label and help keys in `i18n/en.json`. CI runs it
-on the engine's schema and on the standalone host's (`host_audio`'s
-`dump_host_options_schema`).
+The second is a hard gate: every option the engine or the standalone host
+(`host_audio`) declares must resolve its label and help keys in
+`i18n/en.json`. It runs with the renderer workspace's tests.
 
 ## Upgrade a dependency or compiler
 

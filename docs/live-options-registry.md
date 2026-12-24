@@ -19,9 +19,9 @@ Progress:
   bootstrap and `Engine::from_paths`; one shared store used by the full save
   and the targeted persists; the snapshot `options` block + the
   `/state/options_schema` publication; and the options-schema ↔ Studio i18n
-  contract check in CI
-  (`omniphony-studio-egui/scripts/check-options-schema.mjs`, on the core's
-  and the standalone host's schemas). The plan
+  contract check
+  (`omniphony-renderer/host_audio/tests/options_schema_contract.rs`, on the
+  core's and the standalone host's schemas). The plan
   signatures compare `RendererControl::options_epoch` — bumped by
   `options::apply_to_control` only when a `REPLAN`-flagged option **actually
   changes value** (a redundant re-send must not re-prime the stages) — instead
@@ -652,9 +652,10 @@ Contributor cost for a new option: **one `OptionSpec` entry + i18n keys.**
 1. **Renderer conformance test**: iterate the registry; assert every key
    appears in the snapshot JSON, round-trips through config store/get, and is
    accepted by the OSC dispatcher. One test that grows automatically.
-2. **Studio contract check** (CI, node): the renderer build dumps
-   `options-schema.json`; a script asserts every key has i18n coverage and
-   either a bound control or an explicit "headless" annotation.
+2. **Studio contract check** (CI, Rust test
+   `omniphony-renderer/host_audio/tests/options_schema_contract.rs`): every
+   declared option must resolve its i18n keys. Still to do: that each also has
+   a bound control or an explicit "headless" annotation.
 3. **Dead-export lint**: add `knip` (or eslint `no-unused-modules`) to the
    Studio CI. The April orphaning of `runtime-audio-state.js` — the root
    enabler of the incident — would have failed CI the day it happened.
