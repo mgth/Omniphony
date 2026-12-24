@@ -113,7 +113,7 @@ pub(super) struct BandSet {
     /// The topology's speakers as the headphones' virtual ones.
     virtual_speakers: VirtualSpeakers,
     unified_table: Option<MultiBandTable>,
-    /// Each object channel's cell cache for that table, at its size.
+    /// Each channel's cell cache for that table, at its size.
     table_caches: Vec<CornerCache>,
     speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
     /// The cutoffs of `crossover_filter_bank` (empty without one).
@@ -2218,11 +2218,14 @@ impl SpeakerRenderStage {
         let mut table_caches = Vec::new();
         table_caches.resize_with(input.channels, CornerCache::default);
         if let Some(table) = &unified_table {
+            // Interpolated, whatever the setting: a read of the nearest cell
+            // leaves the cache as it is, and the setting changes with no new
+            // set. The stage puts it on the table on every frame, before the
+            // first read (`sync_position_interpolation`).
+            table.set_position_interpolation(true);
             let mut gains = BandGains::new();
-            for (cache, (_, object)) in table_caches.iter_mut().zip(input.channels()) {
-                if object {
-                    table.sample_cached(cache, [0.0; 3], &mut gains);
-                }
+            for cache in &mut table_caches {
+                table.sample_cached(cache, [0.0; 3], &mut gains);
             }
         }
         let band_scratches = render_bands.iter().map(BandRenderer::new_scratch).collect();

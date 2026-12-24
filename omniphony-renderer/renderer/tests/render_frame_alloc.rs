@@ -995,6 +995,54 @@ fn blocks_metered_now_and_then_stay_off_the_heap() {
     }
 }
 
+/// Position interpolation switched back on after a layout change made without
+/// it: it changes with no new bands, so theirs have the room it needs.
+#[test]
+fn interpolation_back_on_after_a_layout_change_stays_off_the_heap() {
+    for ramp in [RampMode::Off, RampMode::Sample] {
+        let mut r = renderer();
+        let control = r.renderer_control();
+        control.live.write().options.ramp_mode = ramp;
+        let mut host = Host::new();
+        host.render_until(&mut r, 400, "warm-up", &|r| {
+            !r.speaker_stage_rebuild_pending()
+        });
+        control.live.write().evaluation.position_interpolation = false;
+        let mut heap = host.render_until(&mut r, 100, "the nearest cells", &|_| true);
+        heap += limit_bass(&mut r, &mut host, &[90.0]);
+        control.live.write().evaluation.position_interpolation = true;
+        heap += host.render_until(&mut r, 100, "interpolation", &|_| true);
+        assert_eq!(heap, 0, "{ramp:?}");
+    }
+}
+
+/// An object routed straight to a speaker, then an object again, the layout
+/// having changed in between: the routing brings no new bands either.
+#[test]
+fn a_channel_that_is_an_object_again_after_a_layout_change_stays_off_the_heap() {
+    let mut r = renderer_of(SpeakerLayout::preset("7.1.4").unwrap());
+    let object = BEDS.len() + 1;
+    let route = |r: &SpatialRenderer, last: ChannelRoute| {
+        let mut routes = BEDS.map(ChannelRoute::Direct).to_vec();
+        routes.resize(object, ChannelRoute::Virtual);
+        routes.push(last);
+        r.configure_channel_routing(&routes);
+    };
+    // Unmetered: the lists of a metered block follow its object count.
+    let mut host = Host::new();
+    host.meters_every = usize::MAX;
+    host.block = 1;
+    host.render_until(&mut r, 400, "warm-up", &|r| {
+        !r.speaker_stage_rebuild_pending()
+    });
+    route(&r, ChannelRoute::Direct(RChannelLabel::C));
+    let mut heap = host.render_until(&mut r, 100, "the speaker", &|_| true);
+    heap += limit_bass(&mut r, &mut host, &[]);
+    route(&r, ChannelRoute::Virtual);
+    heap += host.render_until(&mut r, 100, "the object", &|_| true);
+    assert_eq!(heap, 0);
+}
+
 /// The channels of a stream in any order, its LFE among the objects: the
 /// delay that keeps it in step with a linear-phase crossover comes with the
 /// bands like the objects' filter memory.
