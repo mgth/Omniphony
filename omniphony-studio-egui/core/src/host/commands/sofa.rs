@@ -1051,24 +1051,13 @@ mod tests {
         /// On a port whose TCP side is free too, and not listening yet: a
         /// Studio that tries the stream is refused and uses datagrams.
         fn datagrams_only() -> Self {
-            for _ in 0..64 {
-                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let tcp = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::STREAM,
-                    Some(socket2::Protocol::TCP),
-                )
+            let (udp, tcp) = crate::osc::test_ports::datagram_renderer();
+            udp.set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .unwrap();
-                if tcp.bind(&udp.local_addr().unwrap().into()).is_ok() {
-                    udp.set_read_timeout(Some(std::time::Duration::from_millis(50)))
-                        .unwrap();
-                    return Self {
-                        udp,
-                        tcp: Some(tcp),
-                    };
-                }
+            Self {
+                udp,
+                tcp: Some(tcp),
             }
-            panic!("no port free over both UDP and TCP");
         }
 
         fn addr(&self) -> std::net::SocketAddr {
