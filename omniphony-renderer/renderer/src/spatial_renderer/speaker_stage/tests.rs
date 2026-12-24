@@ -1459,7 +1459,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
 }
 
 /// A set built by the worker comes with the crossover filter memory of the
-/// channels being filtered when it was asked for, made for its own bank: the
+/// object channels rendered before it was asked for, made for its own bank: the
 /// first block mixed on it allocates none (the FIR engine's is large), and
 /// the memory of the bank it replaces is not freed by the render thread.
 #[test]
@@ -1780,7 +1780,7 @@ fn a_failed_build_answers_though_the_bands_it_started_from_panic() {
     let request = BandRequest {
         topology: wanted,
         key: r.speaker_stage.built.expect("bands"),
-        filtered_channels: 0..0,
+        input: MixShape::default(),
     };
     let stores = crate::managed_files::StoreRoot::default();
     let outcome = builder.build(request, &stores, &(Arc::new(|()| {}) as _));
@@ -1815,7 +1815,7 @@ fn a_newer_outcome_replaces_the_one_waiting() {
     assert!(stage.worker.request(|| BandRequest {
         topology: Arc::clone(&topology),
         key,
-        filtered_channels: 0..0,
+        input: MixShape::default(),
     }));
     wait_for_answer(stage, 2);
     assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
