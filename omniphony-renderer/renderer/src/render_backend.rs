@@ -370,6 +370,11 @@ pub trait PreparedEvaluator: Send + Sync {
     fn polar_parts(&self) -> Option<PolarParts<'_>> {
         None
     }
+    /// The gains this evaluator sampled, one slice per object-size step; none
+    /// when it samples nothing.
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        Vec::new()
+    }
     /// Serialize the precomputed evaluation table (gains grid + metadata) to the
     /// portable artifact byte layout, so it can be shipped to clients (chunked) and
     /// rebuilt verbatim. Default: unsupported (realtime evaluators hold no table).
@@ -511,6 +516,10 @@ impl PreparedEvaluator for SampledCartesianEvaluator {
     #[allow(private_interfaces)]
     fn cartesian_parts(&self) -> Option<CartesianParts<'_>> {
         Some(self.parts())
+    }
+
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        vec![&self.gains]
     }
 
     fn compute_gains(&self, req: &RenderRequest, _scratch: &mut GainScratch, out: &mut [f32]) {
@@ -685,6 +694,10 @@ impl PreparedEvaluator for SampledPolarEvaluator {
         Some(self.parts())
     }
 
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        vec![&self.gains]
+    }
+
     fn compute_gains(&self, req: &RenderRequest, _scratch: &mut GainScratch, out: &mut [f32]) {
         let (azimuth, elevation, distance) = adm_to_spherical(
             req.adm_position[0] as f32,
@@ -792,6 +805,13 @@ impl PreparedEvaluator for SizeInterpolatingEvaluator {
         for inner in &self.inners {
             inner.set_position_interpolation(interpolate);
         }
+    }
+
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        self.inners
+            .iter()
+            .flat_map(|inner| inner.sampled_tables())
+            .collect()
     }
 
     fn new_scratch(&self) -> GainScratch {
@@ -1090,6 +1110,11 @@ impl PreparedRenderEngine {
 
     pub(crate) fn polar_parts(&self) -> Option<PolarParts<'_>> {
         self.evaluator.polar_parts()
+    }
+
+    /// See [`PreparedEvaluator::sampled_tables`].
+    pub(crate) fn sampled_tables(&self) -> Vec<&[f32]> {
+        self.evaluator.sampled_tables()
     }
 
     pub fn save_to_file(

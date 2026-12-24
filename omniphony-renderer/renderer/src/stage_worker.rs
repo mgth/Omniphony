@@ -26,8 +26,10 @@
 //!
 //! - **Requests** ([`REQUEST_CAPACITY`]): [`StageWorker::request`] makes and
 //!   sends nothing and returns `false`; the stage asks again on its next
-//!   frame. The worker only builds the latest request it finds (or what
-//!   [`StageBuilder::coalesce`] makes of them), so nothing is lost.
+//!   frame. The worker builds the latest of the requests it finds (or what
+//!   [`StageBuilder::coalesce`] makes of them), so nothing is lost. It
+//!   merges at most a queue's worth into one build; what is still queued
+//!   then is for the next one, which follows at once.
 //! - **Retirements** ([`RETIRE_CAPACITY`]): a stage takes a new build only
 //!   while [`StageWorker::has_room`] holds, which keeps [`RETIRE_RESERVE`]
 //!   slots for what adopting it retires. With the reclaimer behind, the stage
@@ -307,7 +309,7 @@ impl<B: StageBuilder> StageWorker<B> {
         drop(slot.put(Box::new(built)));
     }
 
-    /// The worker: builds the latest request there is, over and over.
+    /// The worker: builds what the requests waiting come to, over and over.
     fn run(
         mut rx: Receiver<Job<B::Request>>,
         builder: &B,
@@ -315,7 +317,10 @@ impl<B: StageBuilder> StageWorker<B> {
         ready: &Slot<B::Output>,
     ) {
         while let Some(mut latest) = rx.recv() {
-            while let Some(newer) = rx.try_recv() {
+            // No more than the queue holds: requests that keep coming as fast
+            // as they are merged must not put the build off for ever.
+            for _ in 1..REQUEST_CAPACITY {
+                let Some(newer) = rx.try_recv() else { break };
                 latest = Job {
                     request: B::coalesce(latest.request, newer.request),
                     stores: newer.stores,
@@ -347,7 +352,7 @@ pub(crate) fn discard<T>(value: T) {
     }
 }
 
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<&'static str>()
         .copied()
@@ -356,7 +361,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// A thread at background priority, detached: it ends with its queue.
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
+pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -370,7 +375,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
 
 /// The audio thread's end of a queue: a send never allocates, locks or
 /// waits.
-struct Sender<T> {
+pub(crate) struct Sender<T> {
     /// `None` only while dropping.
     tx: Option<rtrb::Producer<T>>,
     /// The thread draining the queue.
@@ -379,7 +384,7 @@ struct Sender<T> {
 
 impl<T> Sender<T> {
     /// A queue of `capacity` slots, drained by the thread `start` returns.
-    fn new(capacity: usize, start: impl FnOnce(Receiver<T>) -> Thread) -> Self {
+    pub(crate) fn new(capacity: usize, start: impl FnOnce(Receiver<T>) -> Thread) -> Self {
         let (tx, rx) = rtrb::RingBuffer::new(capacity);
         Self {
             tx: Some(tx),
@@ -393,7 +398,7 @@ impl<T> Sender<T> {
     }
 
     /// Queue `value`, or give it back when the queue is full.
-    fn send(&mut self, value: T) -> Result<(), T> {
+    pub(crate) fn send(&mut self, value: T) -> Result<(), T> {
         let Some(tx) = &mut self.tx else {
             return Err(value);
         };
@@ -422,7 +427,7 @@ impl<T> Receiver<T> {
 
     /// The next value, waiting for it on the thread the [`Sender`] wakes.
     /// `None` once the sender is gone and the queue empty.
-    fn recv(&mut self) -> Option<T> {
+    pub(crate) fn recv(&mut self) -> Option<T> {
         loop {
             // Read before the queue: a sender seen gone has sent everything.
             let closed = self.0.is_abandoned();

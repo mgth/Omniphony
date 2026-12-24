@@ -180,7 +180,7 @@ fn run() -> Result<()> {
 
     let result: Result<()> = match cli.command {
         Commands::Render(ref args) => cmd_render(args, &cli, &parsed.render_sources()),
-        Commands::GenerateVbap(ref args) => cmd_generate_vbap(args),
+        Commands::GenerateVbap(ref args) => cmd_generate_vbap(args, &cli),
         Commands::CheckBridges(ref args) => cli::check_bridges::cmd_check_bridges(args, &cli),
         Commands::Pair(ref args) => cli::pair::cmd_pair(args, &cli),
         Commands::WrapIec61937(ref args) => cli::wrap_iec61937::cmd_wrap_iec61937(args),
