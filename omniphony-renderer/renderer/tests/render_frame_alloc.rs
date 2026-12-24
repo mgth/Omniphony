@@ -519,9 +519,9 @@ fn a_warmed_up_binaural_render_does_not_allocate() {
 
 /// The HRIR grid changed on a running headphone render, its worker building
 /// as a live host has it: a parametric set, files that cannot be read (the
-/// fallback to the embedded set), the same file read again, and bursts of
-/// changes faster than the worker takes them, whose requests are superseded
-/// or refused. The render thread copies each source, takes the grids and
+/// fallback to the embedded set), the same file read again, and bursts of a
+/// change per block, whose requests are superseded or refused when the
+/// worker is slower than that. The render thread copies each source, takes the grids and
 /// lets go of what they replace without a heap event.
 #[test]
 fn hrir_grid_swaps_do_not_touch_the_heap_of_the_render_thread() {
@@ -547,9 +547,9 @@ fn hrir_grid_swaps_do_not_touch_the_heap_of_the_render_thread() {
             assert_eq!(events, 0, "heap events on the way to {source:?}");
             assert_eq!(control.binaural_hrir_status().requested, source);
         }
-        // A superseded request is dropped by the worker, and the live
-        // parameters have moved on: the render thread may be the last to
-        // hold the file it replaces.
+        // The worker drops a superseded request, and the live parameters
+        // have moved on: the render thread may then be the last to hold the
+        // file it replaces.
         for change in 0..12 {
             select(file(format!("/nonexistent/{round}-{change}.sofa")));
             let events = host.render_until(&mut r, 1, "one block", &|_| true);

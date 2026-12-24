@@ -15,7 +15,7 @@
 //!
 //! None of those calls allocates, frees, takes a lock or waits, whatever the
 //! two threads are doing. The queues are single-producer rings whose slots
-//! exist from the start, the slot is one atomic pointer, and waking a thread
+//! exist from the start, a slot is one atomic pointer, and waking a thread
 //! is an unpark. (A bounded `std::sync::mpsc` channel does not allocate
 //! either, but it takes a mutex to wake its receiver, which here is a thread
 //! of the idle scheduling class: preempted while it holds that mutex, it
@@ -34,6 +34,9 @@
 //!   keeps playing what it has. Should a stage retire more than the reserve
 //!   all the same, what does not fit is leaked rather than freed on the audio
 //!   thread, and counted ([`StageWorker::leaked`]); the reclaimer logs it.
+//!   With synchronous builds it is freed on the spot: that caller may free,
+//!   and a stage may then go on without room
+//!   ([`StageWorker::builds_synchronously`]).
 //!
 //! # Failures and the end
 //!
@@ -191,6 +194,13 @@ impl<B: StageBuilder> StageWorker<B> {
         self.synchronous_builds = on;
     }
 
+    /// Whether builds run on the calling thread. A stage whose output must
+    /// not depend on how fast the reclaimer is either does not wait for
+    /// [`Self::has_room`] then.
+    pub fn builds_synchronously(&self) -> bool {
+        self.synchronous_builds
+    }
+
     /// Ask for what `request` returns, in place of whatever was asked before
     /// and not started yet. `false` when the queue is full: `request` was not
     /// called, and the stage asks again on its next frame.
@@ -232,9 +242,13 @@ impl<B: StageBuilder> StageWorker<B> {
         self.retired.slots() >= RETIRE_RESERVE
     }
 
-    /// Hand `retired` to the reclaimer.
+    /// Hand `retired` to the reclaimer. With its queue full, `retired` is
+    /// leaked, or freed here when builds are synchronous.
     pub fn retire(&mut self, retired: B::Retired) {
         if let Err(retired) = self.retired.send(retired) {
+            if self.synchronous_builds {
+                return;
+            }
             // Out of reach of a stage that keeps to `has_room`.
             std::mem::forget(retired);
             self.leaked.fetch_add(1, Ordering::Relaxed);

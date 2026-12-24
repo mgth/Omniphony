@@ -610,7 +610,8 @@ impl Grid {
 /// One [`BinauralRenderer::ensure_source`] retires three at most, within
 /// [`crate::stage_worker::RETIRE_RESERVE`]: a grid it finds in the slot, or
 /// the one that replaces; the source a change replaces, whose file name may
-/// have no other holder left; and the grid a synchronous build replaces.
+/// have no other holder left; and the same again for a grid that is there
+/// once the change is asked for, as a synchronous build's is.
 #[allow(dead_code)]
 enum Retired {
     Grid(Box<Grid>),
@@ -677,6 +678,9 @@ pub struct BinauralRenderer {
     /// The request for the source above has not reached the worker yet: its
     /// queue was full. Sent again on the next frame.
     request_due: bool,
+    /// A change is waiting for room in the reclaimer's queue: none of the
+    /// fields above has taken it up yet.
+    held_back: bool,
     /// Builds the grids off the audio thread, and frees the replaced ones.
     worker: StageWorker<GridBuilder>,
     /// Per-input-channel DSP state, indexed directly by channel. The first
@@ -777,6 +781,7 @@ impl BinauralRenderer {
             diffuse_field_eq,
             file_generation: 0,
             request_due: false,
+            held_back: false,
             worker: start(builder, sink),
             // Every state a stream up to PREALLOC_CHANNELS wide can need,
             // built here on the control thread.
@@ -881,7 +886,7 @@ impl BinauralRenderer {
     /// and "live" are genuinely different questions. Anything that must
     /// attribute its output to a specific HRIR set has to wait on this.
     pub fn rebuild_pending(&self) -> bool {
-        !self.is_requested(&self.hrir)
+        self.held_back || !self.is_requested(&self.hrir)
     }
 
     /// Whether `grid` is the one last requested.
@@ -1038,8 +1043,8 @@ impl BinauralRenderer {
     ///
     /// Nothing here allocates or frees (synchronous builds aside): what is
     /// replaced goes to the reclaimer, and while that thread is behind the
-    /// renderer keeps the grid it has and looks at no change, rather than
-    /// run out of room for what a change replaces.
+    /// renderer keeps the grid it has and holds the change back, rather than
+    /// run out of room for what it replaces.
     pub fn ensure_source(
         &mut self,
         source: &HrirSource,
@@ -1047,12 +1052,6 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         file_generation: u64,
     ) {
-        if !self.worker.has_room() {
-            return;
-        }
-        // Before the change below is looked at: a grid landing on the frame
-        // of the next change plays until that one's lands.
-        self.take_grid();
         // The head radius only matters to the parametric sources: a measured
         // set was measured on its own head, and a live radius tweak must not
         // rebuild it for nothing.
@@ -1063,19 +1062,27 @@ impl BinauralRenderer {
         // its direct path is the embedded set).
         let file_replaced =
             file_generation != self.file_generation && matches!(source, HrirSource::Sofa(_));
+        let source_moved = &self.source != source;
+        let changed = source_moved || radius_moved || eq_moved || file_replaced;
+        // An offline render's output must not depend on the reclaimer.
+        if !self.worker.has_room() && !self.worker.builds_synchronously() {
+            self.held_back = changed;
+            return;
+        }
+        self.held_back = false;
+        // Before the change is taken up: a grid landing on the frame of the
+        // next change plays until that one's lands.
+        self.take_grid();
         self.file_generation = file_generation;
         // A measured source remembers the radius too, so a later switch to a
         // parametric one builds with the current head, not a stale one.
         self.head_radius_mm = radius_mm;
-        if &self.source != source {
+        self.diffuse_field_eq = diffuse_field_eq;
+        if source_moved {
             let replaced = std::mem::replace(&mut self.source, source.clone());
             self.worker.retire(Retired::Source(replaced));
-            self.request_due = true;
         }
-        if radius_moved || eq_moved || file_replaced {
-            self.diffuse_field_eq = diffuse_field_eq;
-            self.request_due = true;
-        }
+        self.request_due |= changed;
         if self.request_due {
             // Refused while the worker's queue is full: asked again on the
             // next frame.
@@ -2322,9 +2329,21 @@ mod tests {
     /// nothing would ask for the right grid again.
     #[test]
     fn a_superseded_worker_grid_is_not_installed() {
-        let mut r = BinauralRenderer::new(48_000);
+        // Holds the worker's builds, not those made here.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let sink: HrirStatusSink = {
+            let gate = Arc::clone(&gate);
+            let here = std::thread::current().id();
+            Arc::new(move |_| {
+                if std::thread::current().id() != here {
+                    drop(gate.lock().unwrap());
+                }
+            })
+        };
         let radius = itd::DEFAULT_HEAD_RADIUS_M;
         let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
+        let held = gate.lock().unwrap();
         // Request A on the worker.
         r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         assert!(r.rebuild_pending());
@@ -2333,7 +2352,8 @@ mod tests {
         r.ensure_source(&HrirSource::default(), radius, !eq, 0);
         r.set_synchronous_builds(false);
         let built = r.hrir_grid_id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         while !r.worker.has_landed() {
             assert!(std::time::Instant::now() < deadline, "A never landed");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2344,11 +2364,12 @@ mod tests {
         assert_eq!(r.grid_source(), &HrirSource::default());
     }
 
-    /// The reclaimer stalled: the renderer keeps its grid and looks at no
-    /// change while what one retires may not fit, and takes the change up
-    /// once there is room. The most one call retires - a grid that landed,
-    /// installed and then replaced by a synchronous build - is what
-    /// [`Retired`] says, and none of it leaks.
+    /// The reclaimer stalled: the renderer keeps its grid and holds a change
+    /// back, still saying it is pending, while what it retires may not fit,
+    /// and takes it up once there is room. The most one call retires - a
+    /// grid that landed, installed and then replaced by a synchronous build -
+    /// is what [`Retired`] says, and none of it leaks. An offline render does
+    /// not wait for room: what the queue cannot take is freed on the spot.
     #[test]
     fn a_stalled_reclaimer_holds_the_grid_until_there_is_room() {
         use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
@@ -2374,12 +2395,17 @@ mod tests {
             r.worker.retire(Retired::Source(HrirSource::SafKemar));
         }
         let file = HrirSource::Sofa("/nonexistent/listener.sofa".into());
-        r.set_synchronous_builds(true);
         let (generation, grid) = (r.hrir_generation, r.hrir_grid_id());
         for _ in 0..200 {
             r.ensure_source(&file, radius, eq, 0);
         }
         assert_eq!((r.hrir_generation, r.hrir_grid_id()), (generation, grid));
+        assert!(r.rebuild_pending());
+        // Back to what the renderer plays: only what it had asked for before
+        // the change is still on its way.
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        assert!(!r.held_back);
+        r.set_synchronous_builds(true);
         // Exactly the reserve is free.
         drop(queue.try_recv());
         assert!(r.worker.has_room());
@@ -2390,6 +2416,14 @@ mod tests {
         assert_eq!(r.worker.leaked(), 0);
         let queued = std::iter::from_fn(|| queue.try_recv()).count();
         assert_eq!(queued - (RETIRE_CAPACITY - RETIRE_RESERVE), 3);
+
+        for _ in 0..RETIRE_CAPACITY {
+            r.worker.retire(Retired::Source(HrirSource::SafKemar));
+        }
+        r.ensure_source(&HrirSource::SafKemar, radius, eq, 0);
+        assert_eq!(r.grid_source(), &HrirSource::SafKemar);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.worker.leaked(), 0);
     }
 
     /// More changes than the worker's queue holds while it is busy: the one
