@@ -190,6 +190,42 @@ pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
     );
 }
 
+/// Where the speaker at `index` of `rows` (the names then) is now, and the
+/// names now: rows move and go while a file is picked for one. `None` when it
+/// is gone, when which one it is is not known, or when the speakers can no
+/// longer be edited.
+pub(crate) fn locate_speaker(
+    state: &SharedState,
+    index: i32,
+    rows: &[String],
+) -> Option<(i32, Vec<String>)> {
+    let live = state.inner.lock().unwrap();
+    if live.app.speakers_read_only() {
+        return None;
+    }
+    let now: Vec<String> = live
+        .selected_speakers()
+        .iter()
+        .map(|speaker| speaker.id.clone())
+        .collect();
+    let at = usize::try_from(index).ok()?;
+    let name = rows.get(at)?;
+    let only = |list: &[String]| {
+        let mut found = (0..list.len()).filter(|&row| list[row] == *name);
+        found.next().filter(|_| found.next().is_none())
+    };
+    // Nothing moved, but for a new name on that very row.
+    let in_place = now.len() == rows.len()
+        && (0..now.len()).all(|row| row == at || now[row] == rows[row])
+        && !(now[at] != *name && now.contains(name));
+    let row = if in_place {
+        at
+    } else {
+        only(rows).and(only(&now))?
+    };
+    Some((i32::try_from(row).ok()?, now))
+}
+
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
 /// then the speaker reads as pending.

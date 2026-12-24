@@ -772,3 +772,44 @@ fn file_request_outcomes_survive_repeated_resets_until_consumed() {
         assert!(app::take_backend_file_error(&state, "script", "file").is_none());
     }
 }
+
+/// A file chosen under one profile, whose download or upload ends under
+/// another, or once Studio is pointed at another engine, is not used there.
+/// A reconnection in between, which says the same profile again, is no change.
+#[test]
+fn a_file_chosen_for_one_profile_or_engine_is_not_used_in_another() {
+    use crate::host::commands::engine_files::{reserve_choice, upload_ticket};
+    let state = crate::host::commands::tests::state();
+    let announce = |profile: &str| {
+        dispatch::apply_event(
+            &mut state.inner.lock().unwrap(),
+            parser::OscEvent::StateProfiles {
+                value: format!(r#"{{"active":"{profile}","names":["A","B"]}}"#),
+            },
+        );
+    };
+    announce("B");
+    announce("A");
+    let kept = upload_ticket(&state, Setting::Hrir);
+    reset_connection_model(&mut state.inner.lock().unwrap());
+    announce("A");
+    assert!(kept.select_if_latest(&state, || ()), "the same profile");
+    // The profile changed while the link was down.
+    reset_connection_model(&mut state.inner.lock().unwrap());
+    announce("B");
+    assert!(!kept.select_if_latest(&state, || panic!("used in B")));
+    announce("A");
+
+    for elsewhere in ["profile", "engine"] {
+        let uploaded = upload_ticket(&state, Setting::Hrir);
+        let downloaded = reserve_choice(&state, Setting::ObjectClip);
+        match elsewhere {
+            "profile" => announce("B"),
+            _ => *state.stats.target.lock().unwrap() = Some("192.0.2.1:9000".parse().unwrap()),
+        }
+        let used = || panic!("used under another {elsewhere}");
+        assert!(!uploaded.select_if_latest(&state, used));
+        assert!(!downloaded.enact(&state, used));
+        assert!(downloaded.renew(&state).is_none());
+    }
+}
