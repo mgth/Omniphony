@@ -1768,6 +1768,11 @@ const UI_ROWS: &[UiRow] = &[
         "live_input_carrier_channels",
         "a range named by a constant (`input::CARRIER_CHANNELS`)",
     ),
+    unchecked(
+        "panels/audio_output.rs",
+        "output_sample_rate",
+        "a text field; the renderer bounds the rate",
+    ),
     widget("panels/latency.rs", "latency_target", ".suffix(\" ms\"),"),
     pair(
         "panels/latency.rs",

@@ -1030,6 +1030,69 @@ mod tests {
         );
     }
 
+    /// The output's backend, file and format reach the file once asked for
+    /// live, and leave it once that is taken back; one nobody edited stays as
+    /// the file has it, a null it never needed included.
+    #[test]
+    fn a_save_drops_a_cleared_output_request_and_keeps_an_unedited_one() {
+        use renderer::config::RenderConfig;
+        let stored = |render: &RenderConfig| {
+            [
+                render.output_backend.clone(),
+                render.output_file.clone(),
+                render.output_file_format.clone(),
+            ]
+        };
+        let launch = || RenderConfig {
+            output_backend: Some("file".into()),
+            output_file: Some("launch.caf".into()),
+            output_file_format: Some("caf".into()),
+            ..Default::default()
+        };
+        let fields = [
+            ("outputBackend", "asio"),
+            ("outputFile", "out.w64"),
+            ("outputFileFormat", "w64"),
+        ];
+        for (edited, (field, value)) in fields.iter().enumerate() {
+            let host = host();
+            let send = |value: serde_json::Value| {
+                let patch = json!({ *field: value }).to_string();
+                host.handle(
+                    osc_contract::CONTROL_CONFIG_AUDIO,
+                    &msg("", vec![s(&patch)]),
+                )
+                .expect("a host address")
+            };
+            let mut render = launch();
+            let mut expected = stored(&render);
+
+            assert!(!send(json!(null)).mark_dirty, "{field}: nothing to unset");
+            host.amend_saved_config(&mut render);
+            assert_eq!(stored(&render), expected, "{field}: not edited");
+
+            send(json!(value));
+            host.amend_saved_config(&mut render);
+            expected[edited] = Some(value.to_string());
+            assert_eq!(stored(&render), expected, "{field}: asked for");
+
+            assert!(send(json!(null)).mark_dirty, "{field}: taken back");
+            // Sent again, it is still taken back.
+            send(json!(null));
+            expected[edited] = None;
+            // The Save, and the next one.
+            for _ in 0..2 {
+                host.amend_saved_config(&mut render);
+                assert_eq!(stored(&render), expected, "{field}: taken back");
+            }
+
+            send(json!(value));
+            host.amend_saved_config(&mut render);
+            expected[edited] = Some(value.to_string());
+            assert_eq!(stored(&render), expected, "{field}: asked for again");
+        }
+    }
+
     /// A carrier sink is asked for by its channels, staged like the rest of
     /// the live input: bounded, unset by a null or by a count too small to
     /// hold a burst's preamble in a frame, and written by a Save.

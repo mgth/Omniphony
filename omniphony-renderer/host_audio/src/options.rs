@@ -200,11 +200,13 @@ pub static HOST_OPTIONS: &[HostOptionSpec<HostIo>] = &[
         },
         get_json: |host| opt_string_json(&host.audio.requested_snapshot().output_backend),
         applied_json: None,
-        // Only a live request replaces what the file holds (the CLI resolves
-        // the backend at launch and keeps it in its runtime).
+        // Only a live request, or one taken back, replaces what the file
+        // holds (the CLI resolves the backend at launch and keeps it in its
+        // runtime). The same goes for the file and its format below.
         config_store: |render, host| {
-            if let Some(backend) = host.audio.requested_snapshot().output_backend {
-                render.output_backend = Some(backend);
+            let requested = host.audio.requested_snapshot();
+            if requested.output_backend.is_some() || requested.output_cleared.backend {
+                render.output_backend = requested.output_backend;
             }
         },
     },
@@ -226,8 +228,9 @@ pub static HOST_OPTIONS: &[HostOptionSpec<HostIo>] = &[
         applied_json: None,
         // `-` (stdout) is the default and leaves the file.
         config_store: |render, host| {
-            if let Some(file) = host.audio.requested_snapshot().output_file {
-                render.output_file = (file != "-").then_some(file);
+            let requested = host.audio.requested_snapshot();
+            if requested.output_file.is_some() || requested.output_cleared.file {
+                render.output_file = requested.output_file.filter(|file| file != "-");
             }
         },
     },
@@ -249,9 +252,11 @@ pub static HOST_OPTIONS: &[HostOptionSpec<HostIo>] = &[
         applied_json: None,
         // Raw samples are the default and leave the file.
         config_store: |render, host| {
-            if let Some(format) = host.audio.requested_snapshot().output_file_format {
-                let raw = matches!(format.as_str(), "raw_f32" | "rawf32" | "raw" | "f32");
-                render.output_file_format = (!raw).then_some(format);
+            let requested = host.audio.requested_snapshot();
+            if requested.output_file_format.is_some() || requested.output_cleared.file_format {
+                render.output_file_format = requested.output_file_format.filter(|format| {
+                    !matches!(format.as_str(), "raw_f32" | "rawf32" | "raw" | "f32")
+                });
             }
         },
     },

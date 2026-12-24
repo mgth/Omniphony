@@ -13,20 +13,40 @@ use crate::model::layouts::{Layout, Speaker};
 use omniphony_geometry::f64 as geometry;
 
 // ── domain-state payloads (`/omniphony/state/*` JSON documents) ──────────────
+/// A field that is there, `null` included: `Some(None)` is a value the renderer
+/// states as unset, `None` a field it left out, which says nothing.
+fn stated<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AudioDomainState {
     output_devices: Option<Vec<OutputDeviceOption>>,
-    output_device: Option<String>,
-    output_device_effective: Option<String>,
-    output_host: Option<String>,
-    output_backend: Option<String>,
-    output_file: Option<String>,
-    output_file_format: Option<String>,
-    sample_rate: Option<u32>,
-    sample_format: Option<String>,
-    error: Option<String>,
-    latency_target_ms: Option<u32>,
+    #[serde(default, deserialize_with = "stated")]
+    output_device: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    output_device_effective: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    output_host: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    output_backend: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    output_file: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    output_file_format: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    sample_rate: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "stated")]
+    sample_format: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    error: Option<Option<String>>,
+    #[serde(default, deserialize_with = "stated")]
+    latency_target_ms: Option<Option<u32>>,
     /// The latency held in place of the target when the stream needs more;
     /// absent or null while the target holds.
     latency_target_held_ms: Option<f64>,
@@ -429,36 +449,48 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
     if let Some(devices) = parsed.output_devices {
         s.set_audio_output_devices(devices);
     }
+    // A value stated as null is unset: the one held here does not outlive
+    // another client's clear.
     if let Some(output_device) = parsed.output_device {
-        s.set_audio_requested_output_device(&output_device);
+        s.set_audio_requested_output_device(&output_device.unwrap_or_default());
     }
     if let Some(output_device_effective) = parsed.output_device_effective {
-        s.set_audio_effective_output_device(&output_device_effective);
+        s.set_audio_effective_output_device(&output_device_effective.unwrap_or_default());
     }
     if let Some(output_host) = parsed.output_host {
-        s.set_audio_output_host(&output_host);
+        s.set_audio_output_host(&output_host.unwrap_or_default());
     }
     if let Some(output_backend) = parsed.output_backend {
-        s.set_audio_output_backend(Some(output_backend));
+        s.set_audio_output_backend(output_backend);
     }
+    // An empty path here is the named pipe switched on with no path typed
+    // yet, which the renderer was not told: its "none" does not end it.
+    let path_awaited = s.audio.audio_output_file.as_deref() == Some("");
     if let Some(output_file) = parsed.output_file {
-        s.set_audio_output_file(Some(output_file));
+        if output_file.is_some() || !path_awaited {
+            s.set_audio_output_file(output_file);
+        }
     }
     if let Some(output_file_format) = parsed.output_file_format {
-        s.set_audio_output_file_format(Some(output_file_format));
+        s.set_audio_output_file_format(output_file_format);
     }
     if let Some(sample_rate) = parsed.sample_rate {
-        s.set_audio_sample_rate_value(sample_rate);
+        s.set_audio_sample_rate_value(sample_rate.unwrap_or(0));
     }
     if let Some(sample_format) = parsed.sample_format {
-        s.set_audio_sample_format(sample_format);
+        s.audio.audio_sample_format = sample_format;
     }
     if let Some(error) = parsed.error {
-        s.set_audio_error(&error);
+        s.set_audio_error(&error.unwrap_or_default());
     }
     if let Some(latency_target_ms) = parsed.latency_target_ms {
-        s.latency.latency_target_ms = Some(latency_target_ms as i64);
-        s.latency.latency_requested_ms = Some(latency_target_ms as i64);
+        let requested = latency_target_ms.map(i64::from);
+        s.latency.latency_requested_ms = requested;
+        // Unset, the target in effect is the renderer's own default, which
+        // its `/state/latency_target` tells.
+        if requested.is_some() {
+            s.latency.latency_target_ms = requested;
+        }
     }
     // Every document says it: one without the field means the target holds.
     s.latency.latency_held_ms = parsed.latency_target_held_ms.map(|ms| ms.round() as i64);
@@ -1510,6 +1542,78 @@ mod audio_domain_tests {
             r#"{"latencyTargetMs": 120}"#
         ));
         assert_eq!(state.latency.latency_held_ms, None);
+    }
+
+    /// A null clears the value held here, which another client's edit may
+    /// have unset; a field left out keeps it.
+    #[test]
+    fn a_stated_null_clears_and_an_absent_field_keeps() {
+        let mut state = AppState::default();
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputDevice": "dac", "outputDeviceEffective": "dac", "outputHost": "ASIO",
+                "outputBackend": "file", "outputFile": "out.caf", "outputFileFormat": "caf",
+                "sampleRate": 96000, "sampleFormat": "f32", "error": "busy",
+                "latencyTargetMs": 80}"#
+        ));
+        let held = |state: &AppState| {
+            let a = &state.audio;
+            [
+                a.audio_output_device.clone(),
+                a.audio_output_device_effective.clone(),
+                a.audio_output_host.clone(),
+                a.audio_output_backend.clone(),
+                a.audio_output_file.clone(),
+                a.audio_output_file_format.clone(),
+                a.audio_sample_rate.map(|rate| rate.to_string()),
+                a.audio_sample_format.clone(),
+                a.audio_error.clone(),
+                state.latency.latency_requested_ms.map(|ms| ms.to_string()),
+            ]
+        };
+        let fields = [
+            "outputDevice",
+            "outputDeviceEffective",
+            "outputHost",
+            "outputBackend",
+            "outputFile",
+            "outputFileFormat",
+            "sampleRate",
+            "sampleFormat",
+            "error",
+            "latencyTargetMs",
+        ];
+        let mut expected = held(&state);
+        assert!(expected.iter().all(Option::is_some), "{expected:?}");
+        assert!(apply_audio_domain_state(&mut state, "{}"));
+        assert_eq!(held(&state), expected);
+        // Each on its own, the others left out.
+        for (field, value) in fields.iter().zip(0..) {
+            expected[value] = None;
+            let patch = format!(r#"{{"{field}": null}}"#);
+            assert!(apply_audio_domain_state(&mut state, &patch));
+            assert_eq!(held(&state), expected, "{field}");
+        }
+        // The target in effect is the renderer's to tell, by its own address.
+        assert_eq!(state.latency.latency_target_ms, Some(80));
+    }
+
+    /// The named pipe switched on with no path typed yet is not ended by a
+    /// renderer that says, as it does in every document, that it has no file.
+    #[test]
+    fn a_path_being_awaited_outlives_a_renderer_with_no_file() {
+        let mut state = AppState::default();
+        state.audio.audio_output_file = Some(String::new());
+        let none = r#"{"outputFile": null, "sampleRate": 48000}"#;
+        assert!(apply_audio_domain_state(&mut state, none));
+        assert_eq!(state.audio.audio_output_file.as_deref(), Some(""));
+        assert!(apply_audio_domain_state(
+            &mut state,
+            r#"{"outputFile": "/a.fifo"}"#
+        ));
+        assert_eq!(state.audio.audio_output_file.as_deref(), Some("/a.fifo"));
+        assert!(apply_audio_domain_state(&mut state, none));
+        assert_eq!(state.audio.audio_output_file, None);
     }
 }
 
