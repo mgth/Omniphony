@@ -1717,7 +1717,7 @@ fn a_change_the_full_queue_refuses_is_pending() {
 
     let topology = r.control.active_topology();
     let stage = &mut r.speaker_stage;
-    let mut turn = |stage: &mut SpeakerRenderStage, to: CrossoverType| {
+    let turn = |stage: &mut SpeakerRenderStage, to: CrossoverType| {
         r.control.live.write().options.crossover_type = to;
         stage.refresh_for_topology(&r.control, &topology).unwrap()
     };
