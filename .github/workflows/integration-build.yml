@@ -95,7 +95,8 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/install-linux-deps
         with:
-          mode: ppa-launchpad
+          mode: ppa-vendored-key
+          pipewire: require
           packages: |
             libpipewire-0.3-dev
             libasound2-dev

@@ -10,10 +10,11 @@ use egui::Ui;
 use crate::app::StudioSpike;
 use crate::host::commands::bridges::{self, Action, RowStatus};
 use crate::host::commands::input;
+use crate::host::commands::layout_io::SessionToken;
 use crate::i18n::{t, tf};
 use crate::ui::group::Group;
 use crate::ui::section::Section;
-use crate::ui::text_draft::TextDraft;
+use crate::ui::text_draft::{TextDraft, Typed};
 use crate::ui::{theme, widgets};
 
 #[derive(Default)]
@@ -114,6 +115,7 @@ impl StudioSpike {
                     None => {
                         if let Some(path) = text_row(
                             ui,
+                            self.profile_edits.context(),
                             "bridge-path",
                             t("input.bridgeBinary"),
                             "help.input.bridge",
@@ -121,7 +123,9 @@ impl StudioSpike {
                             &bridges.single_path,
                             t("input.autoDetect"),
                         ) {
-                            input::set_render_bridge_path(&self.host, path);
+                            path.commit(&self.host, |path| {
+                                input::set_render_bridge_path(&self.host, path)
+                            });
                         }
                     }
                 }
@@ -154,6 +158,7 @@ impl StudioSpike {
                         Group::new(t("input.liveSource")).show(ui, |ui| {
                             if let Some(node) = text_row(
                                 ui,
+                                self.profile_edits.context(),
                                 "input-node",
                                 t("input.node"),
                                 "help.input.node",
@@ -161,10 +166,13 @@ impl StudioSpike {
                                 &node,
                                 "omniphony",
                             ) {
-                                input::set_live_input_node(&self.host, node);
+                                node.commit(&self.host, |node| {
+                                    input::set_live_input_node(&self.host, node)
+                                });
                             }
                             if let Some(description) = text_row(
                                 ui,
+                                self.profile_edits.context(),
                                 "input-description",
                                 t("input.description"),
                                 "help.input.description",
@@ -172,7 +180,9 @@ impl StudioSpike {
                                 &description,
                                 "Omniphony Bridge Input",
                             ) {
-                                input::set_live_input_description(&self.host, description);
+                                description.commit(&self.host, |description| {
+                                    input::set_live_input_description(&self.host, description)
+                                });
                             }
                             // A carrier sink: its switch, then the channels
                             // it gates.
@@ -207,6 +217,7 @@ impl StudioSpike {
                         Group::new(t("input.bridgeInput")).show(ui, |ui| {
                             if let Some(path) = text_row(
                                 ui,
+                                self.profile_edits.context(),
                                 "input-pipe",
                                 t("input.pipe"),
                                 "help.input.pipe",
@@ -214,7 +225,9 @@ impl StudioSpike {
                                 &pipe,
                                 t("input.autoDetect"),
                             ) {
-                                input::set_orender_input_pipe(&self.host, path);
+                                path.commit(&self.host, |path| {
+                                    input::set_orender_input_pipe(&self.host, path)
+                                });
                             }
                         });
                     }
@@ -245,6 +258,7 @@ impl StudioSpike {
     /// (docs/persistence-policy.md).
     fn bridge_list_group(&mut self, ui: &mut Ui, list: &bridges::BridgeList, local: bool) {
         let mut action = None;
+        let mut added = None;
         let mut browse = false;
         let mut group = Group::new(t("input.bridges")).help("help.input.bridges");
         if list.restart_pending {
@@ -319,6 +333,7 @@ impl StudioSpike {
                 // which is not the renderer's when it runs elsewhere.
                 if let Some(path) = text_row(
                     ui,
+                    self.profile_edits.context(),
                     "bridge-add",
                     t("input.bridges.addPath"),
                     "help.input.bridgesAddPath",
@@ -326,11 +341,15 @@ impl StudioSpike {
                     "",
                     t("input.bridges.pathHint"),
                 ) {
-                    action = Some(Action::Add(path));
+                    added = Some(path);
                 }
                 widgets::note(ui, t("input.bridges.applyNote"));
             });
-        if let Some(action) = action {
+        if let Some(path) = added {
+            path.commit(&self.host, |path| {
+                bridges::apply(&self.host, Action::Add(path))
+            });
+        } else if let Some(action) = action {
             bridges::apply(&self.host, action);
         }
         if browse {
@@ -386,16 +405,18 @@ fn mode_label(mode: &str) -> &'static str {
 }
 
 /// Label plus a persistent text draft; paths can be empty to select auto.
+#[allow(clippy::too_many_arguments)]
 fn text_row(
     ui: &mut Ui,
+    context: &SessionToken,
     key: &str,
     label: &str,
     help: &str,
     draft: &mut TextDraft,
     source: &str,
     hint: &str,
-) -> Option<String> {
+) -> Option<Typed> {
     widgets::label_row_help(ui, label, help, |ui| {
-        draft.show(ui, key, source, hint, 170.0, true)
+        draft.show(ui, context, key, source, hint, 170.0, true)
     })
 }
