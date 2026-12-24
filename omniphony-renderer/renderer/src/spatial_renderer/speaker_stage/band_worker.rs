@@ -193,6 +193,7 @@ impl StageBuilder for BandBuilder {
                 log::error!("{message}");
                 self.control.report_band_build_error(message);
                 self.error_reported.store(true, Ordering::Relaxed);
+                discard(from);
                 Err(FailedBuild { key, topology })
             }
         })
