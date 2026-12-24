@@ -35,6 +35,11 @@ fn renderer_for(mut layout: SpeakerLayout) -> SpatialRenderer {
     for (speaker, cutoff) in layout.speakers.iter_mut().zip([80.0, 200.0, 500.0]) {
         speaker.freq_low = Some(cutoff);
     }
+    renderer_of(layout)
+}
+
+/// [`renderer`] on `layout` as it is.
+fn renderer_of(layout: SpeakerLayout) -> SpatialRenderer {
     let r = SpatialRenderer::new(RendererSpec {
         speaker_layout: layout,
         sample_rate: 48_000,
@@ -205,6 +210,10 @@ struct Host {
     evs: Vec<SpatialChannelEvent>,
     buf: Vec<f32>,
     block: usize,
+    /// The channels it feeds, the first of [`CHANNELS`].
+    channels: usize,
+    /// It meters one block in so many.
+    meters_every: usize,
 }
 
 impl Host {
@@ -216,6 +225,8 @@ impl Host {
             evs: Vec::with_capacity(CHANNELS),
             buf: Vec::new(),
             block: 0,
+            channels: CHANNELS,
+            meters_every: 1,
         }
     }
 
@@ -236,15 +247,17 @@ impl Host {
         let mut rendered = 0usize;
         loop {
             events(self.block, &mut self.evs);
+            self.evs.retain(|event| event.channel_idx < self.channels);
+            let metered = self.block.is_multiple_of(self.meters_every);
             self.block += 1;
             let ((), allocs, frees) = count_heap_events(|| {
                 let frame = r
                     .render_frame(
-                        &self.pcm,
-                        CHANNELS,
+                        &self.pcm[..BLOCK * self.channels],
+                        self.channels,
                         &self.evs,
                         std::mem::take(&mut self.buf),
-                        true,
+                        metered,
                     )
                     .unwrap();
                 self.buf = r.recycle_frame(frame);
@@ -260,6 +273,149 @@ impl Host {
                 guard.check();
             }
         }
+    }
+}
+
+/// A backend whose models the band worker waits for, or fails to get.
+struct Door(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+const OPEN: u8 = 0;
+const SHUT: u8 = 1;
+/// Shut, with the band worker at it.
+const WAITED_AT: u8 = 2;
+const FAILS: u8 = 3;
+
+impl renderer::plugin::PluginFactory for Door {
+    fn id(&self) -> &'static str {
+        "door"
+    }
+}
+
+impl renderer::backend_registry::BackendFactory for Door {
+    fn build_plan(
+        &self,
+        ctx: &renderer::backend_registry::BackendBuildCtx<'_>,
+    ) -> Option<renderer::backend_registry::BackendBuildPlan> {
+        use renderer::backend_registry::{BackendBuildPlan, DynamicBackendPlan};
+        use std::sync::atomic::Ordering::Relaxed;
+        let speakers = ctx.layout.spatializable_positions().1.len();
+        let door = std::sync::Arc::clone(&self.0);
+        let build = move || -> anyhow::Result<Box<dyn renderer::render_backend::GainModel>> {
+            if std::thread::current().name() == Some("speaker-band-worker") {
+                let _ = door.compare_exchange(SHUT, WAITED_AT, Relaxed, Relaxed);
+                let guard = HangGuard::new("the door");
+                while door.load(Relaxed) == WAITED_AT {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    guard.check();
+                }
+                anyhow::ensure!(door.load(Relaxed) != FAILS, "no model");
+            }
+            Ok(Box::new(EqualGains(speakers)))
+        };
+        Some(BackendBuildPlan::Dynamic(DynamicBackendPlan::new(
+            "door", build,
+        )))
+    }
+}
+
+/// The same gain on every speaker.
+struct EqualGains(usize);
+
+impl renderer::render_backend::GainModel for EqualGains {
+    fn backend_id(&self) -> &'static str {
+        "door"
+    }
+    fn backend_label(&self) -> &'static str {
+        "door"
+    }
+    fn capabilities(&self) -> renderer::render_backend::BackendCapabilities {
+        renderer::render_backend::BackendCapabilities {
+            supports_realtime: true,
+            supports_precomputed_cartesian: true,
+            ..Default::default()
+        }
+    }
+    fn speaker_count(&self) -> usize {
+        self.0
+    }
+    fn compute_gains(
+        &self,
+        _req: &renderer::render_backend::RenderRequest,
+        _scratch: &mut renderer::render_backend::GainScratch,
+        gains: &mut [f32],
+    ) {
+        gains.fill(1.0 / (self.0 as f32).sqrt());
+    }
+    fn save_to_file(&self, _: &std::path::Path, _: &SpeakerLayout) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// More changes than the band worker's queue holds while it is held up on a
+/// build, then builds that fail and are forgotten: the render thread asks,
+/// is refused, takes and hands back without a heap event, and ends on the
+/// bands last wanted.
+#[test]
+fn a_held_up_or_failing_band_worker_keeps_the_render_thread_off_the_heap() {
+    use renderer::stage_worker::REQUEST_CAPACITY;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut r = renderer();
+    let control = r.renderer_control();
+    let door = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(OPEN));
+    control.register_backend(Box::new(Door(std::sync::Arc::clone(&door))));
+    {
+        let mut live = control.live.write();
+        live.backend_id = "door".to_string();
+        live.options.crossover_type = CrossoverType::Fir;
+    }
+    let republish = || {
+        control.bump_geometry_generation();
+        let topology = control
+            .prepare_topology_rebuild()
+            .unwrap()
+            .build_topology_reusing(Some(&control.active_topology()))
+            .unwrap();
+        control.publish_topology(topology);
+    };
+    let ratio = |ratio: f32| {
+        control.live.write().options.crossover_fir_transition_ratio = ratio;
+    };
+    let mut host = Host::new();
+    let settled = |r: &SpatialRenderer| !r.speaker_stage_rebuild_pending();
+    republish();
+    host.render_until(&mut r, 400, "warm-up", &settled);
+    let builds = r.speaker_stage_builds();
+
+    door.store(SHUT, Relaxed);
+    republish();
+    let mut heap = host.render_until(&mut r, 1, "the worker at the door", &|_| {
+        door.load(Relaxed) == WAITED_AT
+    });
+    for change in 0..REQUEST_CAPACITY + 50 {
+        ratio(0.5 + 0.001 * change as f32);
+        heap += host.render_until(&mut r, 1, "a change", &|_| true);
+    }
+    assert_eq!(heap, 0, "asking a worker held up");
+    assert!(r.speaker_stage_rebuild_pending());
+    assert_eq!(r.speaker_stage_builds(), builds);
+    door.store(OPEN, Relaxed);
+    let heap = host.render_until(&mut r, 1, "the last bands wanted", &settled);
+    assert_eq!(heap, 0, "the held up builds landing");
+    assert_eq!(r.speaker_stage_builds(), builds + 1);
+    assert!(!r.speaker_stage_rebuild_failed());
+
+    for round in 0..20 {
+        door.store(FAILS, Relaxed);
+        republish();
+        let heap = host.render_until(&mut r, 1, "a failure", &|r| {
+            r.speaker_stage_rebuild_failed()
+        });
+        assert_eq!(heap, 0, "round {round}: a failure landing");
+        door.store(OPEN, Relaxed);
+        republish();
+        let heap = host.render_until(&mut r, 1, "a success", &settled);
+        assert_eq!(heap, 0, "round {round}: a failure forgotten");
+        assert!(!r.speaker_stage_rebuild_failed());
     }
 }
 
@@ -713,8 +869,7 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
     host.render_until(&mut r, 1, "the set and its layout", &|r| {
         control.active_topology().brir_layout && !r.speaker_stage_rebuild_pending()
     });
-    // The bands of that layout are asked for on the next frame, and their
-    // landing makes the virtual speakers' geometry anew: outside the count.
+    // The bands of that layout are asked for on the next frame.
     host.render_until(&mut r, 400, "warm-up", &|r| {
         !r.speaker_stage_rebuild_pending()
     });
@@ -739,6 +894,302 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
             (r.brir_bank_orientation() == front) == ahead
         });
         assert_eq!(heap, 0, "head at {yaw} degrees");
+    }
+}
+
+/// A room response selected on a running headphone render and left again, or
+/// left first by a render that started in it: the layout panned onto changes
+/// each time, with its bands, its virtual speakers and the crossover (the
+/// room has none). On headphones already rendered through virtual speakers,
+/// none of it touches the heap from the selection on.
+#[cfg(feature = "sofa")]
+#[test]
+fn a_room_taken_and_left_keeps_the_render_thread_off_the_heap() {
+    use renderer::binaural::HrirSource;
+    for (crossover, starts_in_room) in [
+        (Some(CrossoverType::Lr4), false),
+        (Some(CrossoverType::Fir), true),
+        (None, false),
+    ] {
+        let mut r = match crossover {
+            Some(_) => renderer(),
+            None => renderer_of(SpeakerLayout::preset("7.1.4").unwrap()),
+        };
+        let control = r.renderer_control();
+        let select = |in_room: bool| {
+            control.live.write().binaural.hrir_source = if in_room {
+                HrirSource::Brir(sofa_fixture("rows_multispeaker_brir.sofa"))
+            } else {
+                HrirSource::SafKemar
+            };
+        };
+        {
+            let mut live = control.live.write();
+            live.binaural.output_mode = OutputMode::Binaural;
+            live.binaural.mode = BinauralMode::Cascaded;
+            live.options.crossover_type = crossover.unwrap_or(CrossoverType::Lr4);
+        }
+        select(starts_in_room);
+        let mut host = Host::new();
+        let settled = |r: &SpatialRenderer| {
+            !r.speaker_stage_rebuild_pending() && !r.binaural_rebuild_pending()
+        };
+        host.render_until(&mut r, 1, "the first layout", &|_| {
+            control.active_topology().brir_layout == starts_in_room
+        });
+        host.render_until(&mut r, 400, "warm-up", &settled);
+        let mut in_room = starts_in_room;
+        for change in 0..3 {
+            in_room = !in_room;
+            let builds = r.speaker_stage_builds();
+            select(in_room);
+            let mut heap = host.render_until(&mut r, 1, "the layout and its bands", &|r| {
+                control.active_topology().brir_layout == in_room
+                    && r.speaker_stage_builds() != builds
+            });
+            heap += host.render_until(&mut r, 100, "its first blocks", &settled);
+            assert_eq!(
+                heap, 0,
+                "{crossover:?}, started in the room {starts_in_room}, change {change}"
+            );
+        }
+    }
+}
+
+/// Give the first speakers these bass limits, and the others none: the heap
+/// events of the render thread until their bands play, and over 100 blocks on.
+fn limit_bass(r: &mut SpatialRenderer, host: &mut Host, cutoffs: &[f32]) -> u64 {
+    let control = r.renderer_control();
+    control.with_editable_layout(|layout| {
+        for (i, speaker) in layout.speakers.iter_mut().enumerate() {
+            speaker.freq_low = cutoffs.get(i).copied();
+        }
+    });
+    control.bump_geometry_generation();
+    let topology = control
+        .prepare_topology_rebuild()
+        .expect("plan")
+        .build_topology_reusing(Some(&control.active_topology()))
+        .expect("topology");
+    let builds = r.speaker_stage_builds();
+    control.publish_topology(topology);
+    host.render_until(r, 1, "the bands", &|r| r.speaker_stage_builds() != builds)
+        + host.render_until(r, 100, "their first blocks", &|_| true)
+}
+
+/// A host that meters some blocks and not others, as when a client comes and
+/// goes: the metering lists wait for the next metered block, crossover or not.
+#[test]
+fn blocks_metered_now_and_then_stay_off_the_heap() {
+    let mut r = renderer();
+    let mut host = Host::new();
+    host.render_until(&mut r, 400, "warm-up", &|r| {
+        !r.speaker_stage_rebuild_pending()
+    });
+    host.meters_every = 3;
+    let heap = host.render_until(&mut r, 100, "with a crossover", &|_| true);
+    assert_eq!(heap, 0, "with a crossover");
+    for cutoffs in [&[][..], &[80.0]] {
+        let heap = limit_bass(&mut r, &mut host, cutoffs);
+        assert_eq!(heap, 0, "bass limits {cutoffs:?}");
+    }
+}
+
+/// Position interpolation switched back on after a layout change made without
+/// it: it changes with no new bands, so theirs have the room it needs.
+#[test]
+fn interpolation_back_on_after_a_layout_change_stays_off_the_heap() {
+    for ramp in [RampMode::Off, RampMode::Sample] {
+        let mut r = renderer();
+        let control = r.renderer_control();
+        control.live.write().options.ramp_mode = ramp;
+        let mut host = Host::new();
+        host.render_until(&mut r, 400, "warm-up", &|r| {
+            !r.speaker_stage_rebuild_pending()
+        });
+        control.live.write().evaluation.position_interpolation = false;
+        let mut heap = host.render_until(&mut r, 100, "the nearest cells", &|_| true);
+        heap += limit_bass(&mut r, &mut host, &[90.0]);
+        control.live.write().evaluation.position_interpolation = true;
+        heap += host.render_until(&mut r, 100, "interpolation", &|_| true);
+        assert_eq!(heap, 0, "{ramp:?}");
+    }
+}
+
+/// An object routed straight to a speaker, then an object again, the layout
+/// having changed in between: the routing brings no new bands either.
+#[test]
+fn a_channel_that_is_an_object_again_after_a_layout_change_stays_off_the_heap() {
+    let mut r = renderer_of(SpeakerLayout::preset("7.1.4").unwrap());
+    let object = BEDS.len() + 1;
+    let route = |r: &SpatialRenderer, last: ChannelRoute| {
+        let mut routes = BEDS.map(ChannelRoute::Direct).to_vec();
+        routes.resize(object, ChannelRoute::Virtual);
+        routes.push(last);
+        r.configure_channel_routing(&routes);
+    };
+    // Unmetered: the lists of a metered block follow its object count.
+    let mut host = Host::new();
+    host.meters_every = usize::MAX;
+    host.block = 1;
+    host.render_until(&mut r, 400, "warm-up", &|r| {
+        !r.speaker_stage_rebuild_pending()
+    });
+    route(&r, ChannelRoute::Direct(RChannelLabel::C));
+    let mut heap = host.render_until(&mut r, 100, "the speaker", &|_| true);
+    heap += limit_bass(&mut r, &mut host, &[]);
+    route(&r, ChannelRoute::Virtual);
+    heap += host.render_until(&mut r, 100, "the object", &|_| true);
+    assert_eq!(heap, 0);
+}
+
+/// The channels of a stream in any order, its LFE among the objects: the
+/// delay that keeps it in step with a linear-phase crossover comes with the
+/// bands like the objects' filter memory.
+#[test]
+fn a_direct_channel_among_the_objects_is_ready_for_a_new_crossover() {
+    let mut r = renderer();
+    let mut routes = [ChannelRoute::Virtual; 6];
+    routes[3] = ChannelRoute::Direct(RChannelLabel::LFE);
+    r.configure_channel_routing(&routes);
+    r.renderer_control().live.write().options.crossover_type = CrossoverType::Fir;
+    let mut host = Host::new();
+    host.render_until(&mut r, 400, "warm-up", &|r| {
+        !r.speaker_stage_rebuild_pending()
+    });
+    for cutoffs in [&[90.0][..], &[70.0, 250.0]] {
+        let heap = limit_bass(&mut r, &mut host, cutoffs);
+        assert_eq!(heap, 0, "bass limits {cutoffs:?}");
+    }
+}
+
+/// Objects gone from the stream when the layout changes find their memory
+/// when they come back.
+#[test]
+fn objects_that_come_back_after_a_layout_change_stay_off_the_heap() {
+    for engine in [CrossoverType::Lr4, CrossoverType::Fir] {
+        let mut r = renderer();
+        r.renderer_control().live.write().options.crossover_type = engine;
+        // Unmetered: the lists of a metered block follow its channel count.
+        let mut host = Host::new();
+        host.meters_every = usize::MAX;
+        host.block = 1;
+        host.render_until(&mut r, 400, "warm-up", &|r| {
+            !r.speaker_stage_rebuild_pending()
+        });
+        host.channels = BEDS.len();
+        let mut heap = limit_bass(&mut r, &mut host, &[90.0, 250.0]);
+        host.channels = CHANNELS;
+        heap += host.render_until(&mut r, 100, "the objects", &|_| true);
+        assert_eq!(heap, 0, "{engine:?}");
+    }
+}
+
+/// The filter memory of a finished object test goes with the bands it was
+/// for, to be freed elsewhere.
+#[test]
+fn a_finished_object_test_leaves_nothing_to_free_here() {
+    use renderer::live_params::{ObjectTest, ObjectTestSignal, TestIsolation};
+    let mut r = renderer();
+    let control = r.renderer_control();
+    let mut host = Host::new();
+    host.render_until(&mut r, 400, "warm-up", &|r| {
+        !r.speaker_stage_rebuild_pending()
+    });
+    control.live.write().object_test = Some(ObjectTest {
+        position: [0.5, 0.5, 0.0],
+        size: [0.0; 3],
+        level: 0.5,
+        isolation: TestIsolation::default(),
+        signal: ObjectTestSignal::default(),
+    });
+    host.render_until(&mut r, 100, "the test", &|_| true);
+    control.live.write().object_test = None;
+    host.render_until(&mut r, 100, "its end", &|_| true);
+    let heap = limit_bass(&mut r, &mut host, &[90.0]);
+    assert_eq!(heap, 0);
+}
+
+/// A room response picked on headphones that render every object directly,
+/// the default: the virtual room it brings makes its own small buffers the
+/// first time a session enters it, and a crossover adds nothing to them, its
+/// large filter memory least of all. From then on, nothing.
+#[cfg(feature = "sofa")]
+#[test]
+fn a_room_picked_from_direct_headphones_finds_the_crossover_ready() {
+    use renderer::binaural::HrirSource;
+    let entering = |mut r: SpatialRenderer| {
+        let control = r.renderer_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.output_mode = OutputMode::Binaural;
+            live.binaural.mode = BinauralMode::Direct;
+            live.options.crossover_type = CrossoverType::Fir;
+        }
+        let mut host = Host::new();
+        let settled = |r: &SpatialRenderer| {
+            !r.speaker_stage_rebuild_pending() && !r.binaural_rebuild_pending()
+        };
+        host.render_until(&mut r, 400, "warm-up", &settled);
+        [true, false].map(|in_room| {
+            let builds = r.speaker_stage_builds();
+            control.live.write().binaural.hrir_source = if in_room {
+                HrirSource::Brir(sofa_fixture("rows_multispeaker_brir.sofa"))
+            } else {
+                HrirSource::SafKemar
+            };
+            host.render_until(&mut r, 1, "the bands", &|r| {
+                r.speaker_stage_builds() != builds
+            }) + host.render_until(&mut r, 100, "their first blocks", &settled)
+        })
+    };
+    let without = entering(renderer_of(SpeakerLayout::preset("7.1.4").unwrap()));
+    assert_eq!(without[1], 0);
+    assert_eq!(entering(renderer()), without);
+}
+
+/// The first bass limit of a session, then more of them than ever before:
+/// the crossover they bring, its bands and what is metered of each touch the
+/// heap on no block, in any ramp mode.
+#[test]
+fn a_first_crossover_and_a_larger_one_stay_off_the_heap() {
+    use LiveEvaluationMode::{PrecomputedCartesian, Realtime};
+    let every = [
+        RampMode::Off,
+        RampMode::Frame,
+        RampMode::Sample,
+        RampMode::Interp,
+    ];
+    for (engine, evaluation, ramps) in [
+        (CrossoverType::Lr4, PrecomputedCartesian, &every[..]),
+        (CrossoverType::Lr4, Realtime, &[RampMode::Sample]),
+        (
+            CrossoverType::Fir,
+            PrecomputedCartesian,
+            &[RampMode::Sample],
+        ),
+    ] {
+        for &ramp in ramps {
+            let mut r = renderer_of(SpeakerLayout::preset("7.1.4").unwrap());
+            let control = r.renderer_control();
+            {
+                let mut live = control.live.write();
+                live.options.crossover_type = engine;
+                live.options.ramp_mode = ramp;
+                live.evaluation.mode = evaluation;
+            }
+            let mut host = Host::new();
+            host.render_until(&mut r, 400, "warm-up", &|r| {
+                !r.speaker_stage_rebuild_pending()
+            });
+            for cutoffs in [&[80.0][..], &[80.0, 200.0, 500.0], &[], &[80.0, 200.0]] {
+                let heap = limit_bass(&mut r, &mut host, cutoffs);
+                assert_eq!(
+                    heap, 0,
+                    "{engine:?}, {evaluation:?}, {ramp:?}, bass limits {cutoffs:?}"
+                );
+            }
+        }
     }
 }
 

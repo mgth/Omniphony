@@ -2330,6 +2330,12 @@ pub struct RendererControl {
     /// Behind a lock because registration happens after construction (the control
     /// is already shared); only read off the audio hot path (topology rebuild).
     backend_registry: RwLock<BackendRegistry>,
+    /// Where the band builds put the gain tables they sample, for a host that
+    /// writes them to a file ([`Self::set_table_recorder`]).
+    table_recorder: RwLock<Option<Arc<crate::gain_tables::TableRecorder>>>,
+    /// The file the band builds take their gain tables from
+    /// ([`Self::set_table_file`]).
+    table_file: RwLock<Option<Arc<crate::gain_tables::TableFile>>>,
     /// Backends the host was built without, as `(id, why)`
     /// ([`RendererControl::declare_absent_backend`]).
     absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
@@ -2517,6 +2523,8 @@ impl RendererControl {
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
+            table_recorder: RwLock::new(None),
+            table_file: RwLock::new(None),
             absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
@@ -2642,6 +2650,24 @@ impl RendererControl {
     /// (`null` until the engine sets it).
     pub fn phantom_json(&self) -> String {
         serde_json::to_string(&*self.phantom_listing.read()).unwrap_or_else(|_| "null".to_string())
+    }
+
+    /// Have every band built from now on put the gain table it samples in
+    /// `recorder` too, for a file (`orender generate-vbap`). `None`: no more.
+    pub fn set_table_recorder(&self, recorder: Option<Arc<crate::gain_tables::TableRecorder>>) {
+        *self.table_recorder.write() = recorder;
+    }
+
+    /// Have every band built from now on take its gain table from `file` when
+    /// the file holds the one it would sample (`render.vbap_table`). `None`:
+    /// sample them all.
+    pub fn set_table_file(&self, file: Option<Arc<crate::gain_tables::TableFile>>) {
+        *self.table_file.write() = file;
+    }
+
+    /// The file the band builds take their gain tables from, if any.
+    pub fn table_file(&self) -> Option<Arc<crate::gain_tables::TableFile>> {
+        self.table_file.read().clone()
     }
 
     /// The declared parameter `key` of plugin `id`, if the plugin is known
@@ -3045,7 +3071,7 @@ impl RendererControl {
         self.publish_crossover(self.crossover_info.lock(), info);
     }
 
-    /// Reserve both publications before taking a finished band set. A
+    /// Reserve both publications before installing a finished band set. A
     /// control reader can be descheduled while it holds either lock.
     /// On contention leave both facts and the active bank unchanged.
     pub(crate) fn try_band_publication(
@@ -3521,6 +3547,8 @@ impl RendererControl {
             plan.geometry_generation = geometry_generation;
             plan.grid = Some(grid);
             plan.grid_generation = grid_generation;
+            plan.table_recorder = self.table_recorder.read().clone();
+            plan.table_file = self.table_file();
             plan
         })
     }

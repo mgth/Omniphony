@@ -23,18 +23,28 @@
 //! bytes there are before anything is allocated for it, and a table is only
 //! inflated into the size the renderer itself computed for it.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{Read, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, Crc, read::ZlibDecoder, write::ZlibEncoder};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::backend_registry::TopologyBuildPlan;
+use crate::render_backend::PreparedRenderEngine;
+
+mod settings;
+
+pub use settings::NoSettings;
+
 const MAGIC: &[u8; 4] = b"OEVL";
-/// Version 1 held a single band and never had a reader.
+/// Version 1 is the single-band artifact of `render_backend::evaluation_artifact`,
+/// which this reader refuses: it does not say which band it is of.
 const VERSION: u32 = 2;
 /// The magic, the version, the checksum and the header's length.
 const PREAMBLE_BYTES: usize = 16;
@@ -49,8 +59,9 @@ const MAX_HEADER_BYTES: usize = 4 << 20;
 const MAX_TABLES: usize = 256;
 
 /// The revision of what the built-in gain models compute. Raise it with any
-/// change that alters a gain for unchanged settings: a file written before
-/// the change is then refused as stale instead of playing the old gains.
+/// change that alters a gain for unchanged settings (`pinned_gains` fails
+/// then): a file written before the change is refused as stale instead of
+/// playing the old gains.
 pub const GAIN_MODEL_REVISION: u32 = 1;
 
 /// How far apart two coordinates, within -1 to 1, that a layout's angles were
@@ -464,6 +475,137 @@ impl GainTables {
     }
 }
 
+/// Keeps the tables a renderer samples, for a file. Set on its control
+/// ([`crate::live_params::RendererControl::set_table_recorder`]), every band
+/// built from then on puts its table there.
+#[derive(Default)]
+pub struct TableRecorder(Mutex<GainTables>);
+
+impl TableRecorder {
+    /// Take the tables `plan` sampled into `engine`. An error when they could
+    /// not be told apart in a file, which fails the band's build with it.
+    pub(crate) fn record(
+        &self,
+        plan: &TopologyBuildPlan,
+        engine: &PreparedRenderEngine,
+    ) -> Result<()> {
+        let settings = settings::of_plan(plan)
+            .map_err(|why| anyhow::anyhow!("no gain table can be kept in a file: {why}"))?;
+        self.0.lock().add(&settings, &engine.sampled_tables())
+    }
+
+    /// The tables recorded so far, which leave the recorder.
+    pub fn finish(&self) -> Result<GainTables> {
+        let tables = std::mem::take(&mut *self.0.lock());
+        ensure!(
+            !tables.is_empty(),
+            "no gain table was sampled: the layout has no speaker to place an object on"
+        );
+        Ok(tables)
+    }
+}
+
+/// A file a renderer takes its tables from, on its control
+/// ([`crate::live_params::RendererControl::set_table_file`]).
+pub struct TableFile {
+    path: PathBuf,
+    tables: GainTables,
+    /// What was last said of each band: why it is not on the file, or nothing
+    /// when it is.
+    said: Mutex<HashMap<String, String>>,
+}
+
+impl TableFile {
+    /// Read the file at `path` ([`GainTables::read`]).
+    pub fn read(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            tables: GainTables::read(path)?,
+            said: Mutex::default(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// The tables `plan` would sample, `steps` of `gains` gains, if the file
+    /// holds them. If not they are to be computed.
+    pub(crate) fn tables_for(
+        &self,
+        plan: &TopologyBuildPlan,
+        steps: usize,
+        gains: usize,
+    ) -> Option<Vec<Vec<f32>>> {
+        // `news`: what tells this reason from another. The values are left
+        // out, which change at every step of a speaker being moved.
+        let (news, why) = match settings::of_plan(plan) {
+            Err(why) => (why.to_string(), why.to_string()),
+            Ok(settings) => match self.tables.lookup(&settings, steps, gains) {
+                Ok(Lookup::Found(tables)) => {
+                    self.say(plan, log::Level::Info, "", "taken from the file");
+                    return Some(tables);
+                }
+                Ok(Lookup::Differs(differences)) => {
+                    let names = differences.iter().map(|d| d.name.as_str());
+                    (names.collect::<Vec<_>>().join(", "), mismatch(&differences))
+                }
+                Err(error) => (format!("{error:#}"), format!("{error:#}")),
+            },
+        };
+        let why = format!("computed, as the file has none for it: {why}");
+        self.say(plan, log::Level::Warn, &news, &why);
+        None
+    }
+
+    /// Say why the band of `plan` is not on the file, which is not asked:
+    /// it has no table, or keeps a gain model built before `plan` was made.
+    pub(crate) fn not_asked(&self, plan: &TopologyBuildPlan, why: &str) {
+        self.say(plan, log::Level::Info, why, why);
+    }
+
+    /// Log what becomes of the table of the band of `plan` when `news` is not
+    /// what it last was: a speaker being moved asks for every band many times
+    /// a second.
+    fn say(&self, plan: &TopologyBuildPlan, level: log::Level, news: &str, what: &str) {
+        let names = plan.layout.speakers.iter().map(|s| s.name.as_str());
+        let band = names.collect::<Vec<_>>().join(" ");
+        let level = match self.is_news(&band, news) {
+            true => level,
+            false => log::Level::Debug,
+        };
+        let path = self.path.display();
+        log::log!(level, "{path}: gain table of the band of {band}: {what}");
+    }
+
+    fn is_news(&self, band: &str, news: &str) -> bool {
+        let before = self.said.lock().insert(band.into(), news.into());
+        before.as_deref() != Some(news)
+    }
+}
+
+/// The first few differences, which tell a changed room from another layout.
+fn mismatch(differences: &[Difference]) -> String {
+    const SHOWN: usize = 3;
+    if differences.is_empty() {
+        return "the file is empty".to_string();
+    }
+    let shown: Vec<String> = differences
+        .iter()
+        .take(SHOWN)
+        .map(Difference::to_string)
+        .collect();
+    let more = differences.len().saturating_sub(SHOWN);
+    match more {
+        0 => shown.join("; "),
+        _ => format!("{}; and {more} more", shown.join("; ")),
+    }
+}
+
 fn read_gains(from: &mut impl Read, count: usize) -> Result<Vec<f32>> {
     let mut gains = Vec::with_capacity(count);
     let mut buffer = [0u8; 4096];
@@ -494,5 +636,10 @@ fn crc(bytes: &[u8]) -> u32 {
     crc.sum()
 }
 
+#[cfg(test)]
+mod file_tests;
+// The gains of the native panner.
+#[cfg(all(test, not(feature = "saf_vbap")))]
+mod pinned_gains;
 #[cfg(test)]
 mod tests;

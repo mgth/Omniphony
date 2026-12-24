@@ -10,11 +10,13 @@ use anyhow::{Result, anyhow};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use renderer::config::RenderConfig;
 use renderer::evaluation_grid::EvaluationGrid;
+use renderer::gain_tables::TableFile;
 use renderer::live_params::{PreferredEvaluationMode, RendererControl};
 use renderer::spatial_renderer::{RendererBuild, SpatialRenderer};
 use renderer::spatial_vbap::DistanceModel;
 use renderer::speaker_layout::SpeakerLayout;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Room proportions (`width,length,height`) when neither the config nor a flag
 /// sets `room_ratio`. Shared by the config resolution below and the CLI's
@@ -53,6 +55,7 @@ pub fn build_spatial_renderer(
         render_cfg,
     )?;
     let control = renderer.renderer_control();
+    seed_table_file(&control, render_cfg);
     if seed_control_from_render_config(&control, render_cfg) {
         if let Some(plan) = control.prepare_topology_rebuild() {
             let topology = plan.build_topology()?;
@@ -134,6 +137,28 @@ fn construct(
         "the Lua script backend, left out: no `script-backend` feature",
     );
     Ok(renderer)
+}
+
+/// Read the gain table file a render config names (`vbap_table`) onto the
+/// control, for the band builds to take their tables from; without the key
+/// they sample them all.
+///
+/// A file that cannot be used does not stop the host, which may be a player
+/// in the middle of a film: the tables are computed, as without it. `orender
+/// render --vbap-table` checks its file before it gets here.
+pub(crate) fn seed_table_file(control: &RendererControl, render_cfg: Option<&RenderConfig>) {
+    let path = render_cfg.and_then(|render| render.vbap_table.as_deref());
+    let file = path.and_then(|path| match TableFile::read(path) {
+        Ok(file) => {
+            log::info!("{}: {} gain table(s)", path.display(), file.len());
+            Some(Arc::new(file))
+        }
+        Err(error) => {
+            log::warn!("{error:#}; the gain tables are computed instead");
+            None
+        }
+    });
+    control.set_table_file(file);
 }
 
 /// Seed a running control's live params and backend param store from a render
@@ -507,7 +532,9 @@ pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
 /// needs a new renderer instance (input plumbing, output device, bridge):
 /// those land in the saved config and take effect at the next start. The
 /// caller stages the new layout and triggers the topology rebuild — a switch
-/// always rebuilds, so the `requires_rebuild` result is not surfaced here.
+/// always rebuilds, so the `requires_rebuild` result is not surfaced here. It
+/// has also read the section's gain table file ([`seed_table_file`]), before it
+/// staged anything.
 pub fn apply_render_config_live(
     control: &RendererControl,
     render_cfg: &RenderConfig,
@@ -621,6 +648,45 @@ mod tests {
                 assert_eq!(sizes(&switched), expected, "{mode} {x} {y} {z}");
             }
         }
+    }
+
+    /// A gain table file that cannot be read does not stop a start.
+    #[test]
+    fn a_start_reads_the_gain_table_file() {
+        let dir = renderer::test_support::TempDir::new("start-table-file");
+        let path = dir.join("room.vbap");
+        let naming = |path: std::path::PathBuf| RenderConfig {
+            render_evaluation_mode: Some("precomputed_cartesian".into()),
+            vbap_table: Some(path),
+            ..RenderConfig::default()
+        };
+        let section = naming(path.clone());
+        let tables = crate::table_file::sample_tables(
+            section.clone(),
+            None,
+            Ok((HINT, RVbapTableMode::Cartesian)),
+        )
+        .expect("tables, though the file is not there");
+        std::fs::write(&path, tables.to_bytes().expect("a file")).expect("written");
+
+        let start = |section: &RenderConfig| {
+            build_spatial_renderer(
+                &HostBuildOptions::default(),
+                SpeakerLayout::preset("7.1.4").expect("preset layout"),
+                48_000,
+                HINT,
+                RVbapTableMode::Cartesian,
+                Some(section),
+            )
+            .expect("a start")
+            .renderer_control()
+        };
+        assert!(
+            start(&naming(dir.join("missing.vbap")))
+                .table_file()
+                .is_none()
+        );
+        assert_eq!(start(&section).table_file().map(|file| file.len()), Some(1));
     }
 
     /// A room or a distance model that names none fails a start as it fails a

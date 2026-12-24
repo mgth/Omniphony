@@ -166,8 +166,9 @@ pub struct RenderConfig {
     /// Embedded current speaker layout (preferred over `speaker_layout` path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_layout: Option<crate::speaker_layout::SpeakerLayout>,
-    /// Retired: a precomputed table file. Kept through a save; `orender render`
-    /// refuses to run with one, the embedded hosts ignore it.
+    /// A gain table file (`orender generate-vbap`) the bands take their tables
+    /// from, `docs/from-file-evaluator-architecture.md`. Read at the start and
+    /// on a profile change; a save keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_table: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
