@@ -627,6 +627,14 @@ impl SpatialRenderer {
         self.binaural.rebuild_pending()
     }
 
+    /// Index, in the resident BRIR set, of the head orientation whose
+    /// responses are being convolved; `None` without a set. For the tests
+    /// that wait for a bank to land.
+    #[doc(hidden)]
+    pub fn brir_bank_orientation(&self) -> Option<usize> {
+        self.brir.bank_orientation()
+    }
+
     /// Build the binaural stages' data (the HRIR grid, the BRIR set and its
     /// orientation banks) on the render thread, so a change takes effect on
     /// the frame that asks for it rather than whenever a worker finishes.

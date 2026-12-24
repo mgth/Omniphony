@@ -90,6 +90,10 @@ open while the active profile changes.
 3. Keep editable strings in `TextDraft` or the panel's explicit draft state.
    Define when Enter, blur, Escape, entity selection and panel closure commit
    or abandon the draft. Never reconstruct the draft from the model each frame.
+   What waits for an Apply, or is held for the current profile in any other
+   way, goes in `ProfileEdits` (`src/ui/profile_edits.rs`): another profile or
+   renderer session drops it. Send either through its `commit`, which refuses
+   a value typed for another profile.
 4. Add a focused regression test that fails for the original bug. Drive
    multiple input frames for typing/focus; drive injected time for deadlines;
    inspect emitted commands for no-op echoes, stale results and rejected input.
