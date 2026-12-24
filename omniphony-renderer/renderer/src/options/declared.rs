@@ -2355,10 +2355,10 @@ declared_options! { @nested
             // embedded KEMAR set plays while the status says why.
             let source = match HrirSource::from_str(raw)? {
                 HrirSource::Sofa(p) if p.is_empty() => {
-                    HrirSource::Sofa(live.binaural.last_sofa_path.clone())
+                    HrirSource::Sofa(live.binaural.last_sofa_path.as_str().into())
                 }
                 HrirSource::Brir(p) if p.is_empty() => {
-                    HrirSource::Brir(live.binaural.last_brir_path.clone())
+                    HrirSource::Brir(live.binaural.last_brir_path.as_str().into())
                 }
                 other => other,
             };
@@ -2376,8 +2376,9 @@ declared_options! { @nested
                 HrirSource::Brir(p) if !p.is_empty() => ("brir".to_string(), None, Some(p)),
                 other => (hrir_selector(other), None, None),
             };
-            let file = |active: Option<&String>, last: &String| {
+            let file = |active: Option<&std::sync::Arc<str>>, last: &str| {
                 active
+                    .map(|p| &**p)
                     .or_else(|| (!last.is_empty()).then_some(last))
                     .map(std::path::PathBuf::from)
             };
@@ -2407,9 +2408,9 @@ declared_options! { @nested
             let source =
                 match source {
                     HrirSource::Sofa(p) if p.is_empty() => file(bin.hrtf_sofa_path.as_ref())
-                        .map_or(HrirSource::SafKemar, HrirSource::Sofa),
+                        .map_or(HrirSource::SafKemar, |p| HrirSource::Sofa(p.into())),
                     HrirSource::Brir(p) if p.is_empty() => file(bin.brir_sofa_path.as_ref())
-                        .map_or(HrirSource::SafKemar, HrirSource::Brir),
+                        .map_or(HrirSource::SafKemar, |p| HrirSource::Brir(p.into())),
                     other => other,
                 };
             remember_hrir_file(&mut live.binaural, &source);
@@ -4417,10 +4418,10 @@ mod nested_tests {
                     // embedded KEMAR set plays while the status says why.
                     let source = match HrirSource::from_str(raw)? {
                         HrirSource::Sofa(p) if p.is_empty() => {
-                            HrirSource::Sofa(live.binaural.last_sofa_path.clone())
+                            HrirSource::Sofa(live.binaural.last_sofa_path.as_str().into())
                         }
                         HrirSource::Brir(p) if p.is_empty() => {
-                            HrirSource::Brir(live.binaural.last_brir_path.clone())
+                            HrirSource::Brir(live.binaural.last_brir_path.as_str().into())
                         }
                         other => other,
                     };
@@ -4440,8 +4441,9 @@ mod nested_tests {
                         HrirSource::Brir(p) if !p.is_empty() => ("brir".to_string(), None, Some(p)),
                         other => (hrir_selector(other), None, None),
                     };
-                    let file = |active: Option<&String>, last: &String| {
+                    let file = |active: Option<&std::sync::Arc<str>>, last: &str| {
                         active
+                            .map(|p| &**p)
                             .or_else(|| (!last.is_empty()).then_some(last))
                             .map(std::path::PathBuf::from)
                     };
@@ -4473,9 +4475,9 @@ mod nested_tests {
                     };
                     let source = match source {
                         HrirSource::Sofa(p) if p.is_empty() => file(bin.hrtf_sofa_path.as_ref())
-                            .map_or(HrirSource::SafKemar, HrirSource::Sofa),
+                            .map_or(HrirSource::SafKemar, |p| HrirSource::Sofa(p.into())),
                         HrirSource::Brir(p) if p.is_empty() => file(bin.brir_sofa_path.as_ref())
-                            .map_or(HrirSource::SafKemar, HrirSource::Brir),
+                            .map_or(HrirSource::SafKemar, |p| HrirSource::Brir(p.into())),
                         other => other,
                     };
                     remember_hrir_file(&mut live.binaural, &source);

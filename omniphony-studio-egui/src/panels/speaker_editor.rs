@@ -194,6 +194,7 @@ impl StudioSpike {
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
                 self.speaker_name_edit.show(
                     ui,
+                    self.profile_edits.context(),
                     ("speaker-name", &layout_key, index),
                     &speaker.id,
                     "",
@@ -202,7 +203,10 @@ impl StudioSpike {
                 )
             });
             if let Some(name) = name {
-                self.edit_speaker(id, "name", serde_json::json!(name));
+                let host = self.host.clone();
+                name.commit(&host, |name| {
+                    self.edit_speaker(id, "name", serde_json::json!(name))
+                });
             }
             let mut spatialize = speaker.spatialize != 0;
             if widgets::switch_row_help(
