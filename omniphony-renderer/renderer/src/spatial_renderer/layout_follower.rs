@@ -264,7 +264,7 @@ mod tests {
                 panic!("a bug")
             };
             if self.in_plan {
-                bug();
+                let _ = bug();
             }
             Some(crate::backend_registry::BackendBuildPlan::Dynamic(
                 crate::backend_registry::DynamicBackendPlan::new("panics_build", bug),
