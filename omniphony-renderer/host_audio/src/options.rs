@@ -227,11 +227,20 @@ pub static HOST_OPTIONS: &[HostOptionSpec<HostIo>] = &[
         },
         get_json: |host| opt_string_json(&host.audio.requested_snapshot().output_file),
         applied_json: None,
-        // `-` (stdout) is the default and leaves the file.
+        // `-` (stdout) is the default and leaves the file. One taken back is
+        // no destination at all, and what plays writes nothing: a `file`
+        // backend (stored by the row above) then says so with an empty name,
+        // where no name would have the next launch write to stdout.
         config_store: |render, host| {
             let requested = host.audio.requested_snapshot();
-            if requested.output_file.is_some() || requested.output_cleared.file {
+            if requested.output_file.is_some() {
                 render.output_file = requested.output_file.filter(|file| file != "-");
+            } else if requested.output_cleared.file {
+                let to_file = render
+                    .output_backend
+                    .as_deref()
+                    .is_some_and(|backend| backend.trim().eq_ignore_ascii_case("file"));
+                render.output_file = to_file.then(String::new);
             }
         },
     },
