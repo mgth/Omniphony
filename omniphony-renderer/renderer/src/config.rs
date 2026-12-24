@@ -167,8 +167,8 @@ pub struct RenderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_layout: Option<crate::speaker_layout::SpeakerLayout>,
     /// A gain table file (`orender generate-vbap`) the bands take their tables
-    /// from, `docs/from-file-evaluator-architecture.md`. Read at the start and
-    /// on a profile change; a save keeps it.
+    /// from, `docs/from-file-evaluator-architecture.md`. Read at the start,
+    /// on a profile change, a reload and leaving standby; a save keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_table: Option<PathBuf>,
     /// Run on the rendering settings `vbap_table` carries instead of this
