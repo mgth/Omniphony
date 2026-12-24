@@ -537,6 +537,7 @@ fn a_request_meant_for_another_instance_changes_nothing() {
 /// the new client has only the role it was paired with now.
 #[test]
 fn pairing_a_name_again_ends_the_connections_it_had() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut bench = Bench::new("repair");
     let (mut admin, token, port, fingerprint) = bench.pair("tablet", "admin");
     assert!(refusals(&mut admin).is_empty());
