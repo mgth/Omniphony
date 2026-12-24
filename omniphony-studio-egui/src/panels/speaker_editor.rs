@@ -444,21 +444,25 @@ impl StudioSpike {
         }
         match action {
             Some(0) => {
-                let rows = self
+                let rows: Vec<String> = self
                     .host
                     .read()
                     .selected_speakers()
                     .iter()
                     .map(|speaker| speaker.id.clone())
                     .collect();
-                self.pick_files(
-                    ui.ctx(),
-                    crate::ui::file_dialogs::Purpose::CorrectionFilter {
-                        speaker: index,
-                        rows,
-                    },
-                    &["wav".to_owned()],
-                )
+                // The rows may have moved since this frame read its speaker:
+                // the next one shows them, to click on.
+                if rows.get(index) == Some(&speaker.id) {
+                    self.pick_files(
+                        ui.ctx(),
+                        crate::ui::file_dialogs::Purpose::CorrectionFilter {
+                            speaker: index,
+                            rows,
+                        },
+                        &["wav".to_owned()],
+                    );
+                }
             }
             Some(1) => crate::host::commands::speakers::clear_speaker_correction_filter(
                 &self.host,
