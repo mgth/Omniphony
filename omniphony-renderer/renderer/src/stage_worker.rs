@@ -27,7 +27,9 @@
 //! - **Requests** ([`REQUEST_CAPACITY`]): [`StageWorker::request`] makes and
 //!   sends nothing and returns `false`; the stage asks again on its next
 //!   frame. The worker only builds the latest request it finds (or what
-//!   [`StageBuilder::coalesce`] makes of them), so nothing is lost.
+//!   [`StageBuilder::coalesce`] makes of them), so nothing is lost. It
+//!   merges at most a queue's worth before it builds: what comes meanwhile
+//!   is for the next build.
 //! - **Retirements** ([`RETIRE_CAPACITY`]): a stage takes a new build only
 //!   while [`StageWorker::has_room`] holds, which keeps [`RETIRE_RESERVE`]
 //!   slots for what adopting it retires. With the reclaimer behind, the stage
@@ -315,7 +317,10 @@ impl<B: StageBuilder> StageWorker<B> {
         ready: &Slot<B::Output>,
     ) {
         while let Some(mut latest) = rx.recv() {
-            while let Some(newer) = rx.try_recv() {
+            // No more than the queue holds: requests that keep coming as fast
+            // as they are merged must not put the build off for ever.
+            for _ in 1..REQUEST_CAPACITY {
+                let Some(newer) = rx.try_recv() else { break };
                 latest = Job {
                     request: B::coalesce(latest.request, newer.request),
                     stores: newer.stores,

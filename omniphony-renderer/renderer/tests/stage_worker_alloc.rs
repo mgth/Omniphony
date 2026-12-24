@@ -235,6 +235,77 @@ fn the_latest_request_wins_and_a_full_queue_refuses_without_side_effects() {
     assert_eq!(take(&worker).id, 99);
 }
 
+/// Requests that never stop coming do not put a build off for ever: the
+/// worker builds after a queue's worth of them, with more still waiting.
+#[test]
+fn requests_that_never_stop_do_not_hold_a_build_back() {
+    #[derive(Default)]
+    struct Feed {
+        building: Gate,
+        /// The last request queued.
+        sent: AtomicUsize,
+        stopped: AtomicBool,
+        built: Mutex<Vec<usize>>,
+    }
+    struct Fed(usize, Arc<Feed>);
+    struct Builds;
+    impl StageBuilder for Builds {
+        const WORKER_NAME: &'static str = "test-fed-worker";
+        const RECLAIMER_NAME: &'static str = "test-fed-reclaim";
+        type Request = Fed;
+        type Status = ();
+        type Output = ();
+        type Retired = ();
+        fn build(&self, Fed(id, feed): Fed, _: &StoreRoot, _: &StatusSink<()>) -> Option<()> {
+            feed.building.pass();
+            feed.built.lock().unwrap().push(id);
+            None
+        }
+        /// Returns once another request is queued: the worker never finds
+        /// the queue empty.
+        fn coalesce(_: Fed, newer: Fed) -> Fed {
+            wait_for("the next request", || {
+                newer.1.sent.load(Ordering::Acquire) > newer.0
+                    || newer.1.stopped.load(Ordering::Acquire)
+            });
+            newer
+        }
+    }
+    let feed = Arc::new(Feed::default());
+    let mut worker = StageWorker::with_status_sink(Builds, Arc::new(|()| {}));
+    let mut send = |id: usize| {
+        let sent = worker.request(|| Fed(id, Arc::clone(&feed)));
+        if sent {
+            feed.sent.store(id, Ordering::Release);
+        }
+        sent
+    };
+    // Held on a first build until the queue is full.
+    feed.building.set_shut(true);
+    assert!(send(0));
+    wait_for("the first build", || feed.building.arrivals() == 1);
+    let mut next = 1;
+    while send(next) {
+        next += 1;
+    }
+    assert_eq!(next, REQUEST_CAPACITY + 1);
+    feed.building.set_shut(false);
+    wait_for("a build", || {
+        while send(next) {
+            next += 1;
+        }
+        let built = feed.built.lock().unwrap().len();
+        // Before any panic, which would leave the worker waiting.
+        let endless = next > 4 * REQUEST_CAPACITY;
+        if built >= 2 || endless {
+            feed.stopped.store(true, Ordering::Release);
+        }
+        assert!(!endless || built >= 2, "the worker only merges");
+        built >= 2
+    });
+    assert_eq!(feed.built.lock().unwrap()[..2], [0, REQUEST_CAPACITY]);
+}
+
 /// The reclaimer stuck freeing one value: retirements queue up, the worker
 /// says when a stage must stop taking builds, and what a stage retires past
 /// the queue all the same is leaked and counted, never freed here.
