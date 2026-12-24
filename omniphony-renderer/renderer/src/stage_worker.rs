@@ -327,7 +327,7 @@ impl<B: StageBuilder> StageWorker<B> {
     }
 }
 
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<&'static str>()
         .copied()
@@ -336,7 +336,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// A thread at background priority, detached: it ends with its queue.
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
+pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -350,7 +350,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
 
 /// The audio thread's end of a queue: a send never allocates, locks or
 /// waits.
-struct Sender<T> {
+pub(crate) struct Sender<T> {
     /// `None` only while dropping.
     tx: Option<rtrb::Producer<T>>,
     /// The thread draining the queue.
@@ -359,7 +359,7 @@ struct Sender<T> {
 
 impl<T> Sender<T> {
     /// A queue of `capacity` slots, drained by the thread `start` returns.
-    fn new(capacity: usize, start: impl FnOnce(Receiver<T>) -> Thread) -> Self {
+    pub(crate) fn new(capacity: usize, start: impl FnOnce(Receiver<T>) -> Thread) -> Self {
         let (tx, rx) = rtrb::RingBuffer::new(capacity);
         Self {
             tx: Some(tx),
@@ -373,7 +373,7 @@ impl<T> Sender<T> {
     }
 
     /// Queue `value`, or give it back when the queue is full.
-    fn send(&mut self, value: T) -> Result<(), T> {
+    pub(crate) fn send(&mut self, value: T) -> Result<(), T> {
         let Some(tx) = &mut self.tx else {
             return Err(value);
         };
@@ -402,7 +402,7 @@ impl<T> Receiver<T> {
 
     /// The next value, waiting for it on the thread the [`Sender`] wakes.
     /// `None` once the sender is gone and the queue empty.
-    fn recv(&mut self) -> Option<T> {
+    pub(crate) fn recv(&mut self) -> Option<T> {
         loop {
             // Read before the queue: a sender seen gone has sent everything.
             let closed = self.0.is_abandoned();
