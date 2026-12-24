@@ -37,9 +37,13 @@ const BUSY_RETRY: Duration = Duration::from_millis(50);
 type Seen = ((u64, u64, bool), u64, bool, bool);
 
 pub(super) struct LayoutFollower {
-    /// One slot: the worker rebuilds on whatever is wanted when it runs, so
-    /// a request waiting there covers those that come after it.
+    /// One slot is enough: the worker rebuilds on whatever is wanted when it
+    /// runs.
     requests: Sender<()>,
+    /// A request found the slot full. It is sent again on the next frames:
+    /// the worker may be taking the one that waits, and have looked at what
+    /// is wanted just before it changed.
+    refused: bool,
     /// What the last frame looked at.
     last_seen: Option<Seen>,
 }
@@ -56,6 +60,7 @@ impl LayoutFollower {
         });
         Self {
             requests,
+            refused: false,
             last_seen: None,
         }
     }
@@ -63,8 +68,11 @@ impl LayoutFollower {
     /// Once per frame, from the render thread: ask the worker for a rebuild
     /// when what the layout depends on moved and the published topology is
     /// no longer for it, or a stream's bridge hinted another grid. Steady
-    /// state is four atomic loads and a compare.
+    /// state is four atomic loads, a flag and a compare.
     pub(super) fn poll(&mut self, control: &RendererControl, binaural: bool, brir_source: bool) {
+        if self.refused {
+            self.request();
+        }
         let seen = (
             control.render_layout_fingerprint(),
             control.bridge_grids_offered(),
@@ -78,9 +86,12 @@ impl LayoutFollower {
         if !control.relayout_by_host()
             && (control.render_layout_outdated() || control.bridge_grid_pending())
         {
-            // Full: a request is already pending, which covers this one.
-            let _ = self.requests.send(());
+            self.request();
         }
+    }
+
+    fn request(&mut self) {
+        self.refused = self.requests.send(()).is_err();
     }
 }
 
@@ -119,35 +130,20 @@ fn follow(control: &RendererControl) {
             grid_only = !rebuild;
             rebuild = true;
         }
-        if rebuild && let Some(plan) = control.prepare_topology_rebuild() {
-            let current = control.active_topology();
-            // A backend that panics is a failed build, as in a host's
-            // recompute: the thread and `recomputing` must outlive it.
-            let built = catch_unwind(AssertUnwindSafe(|| {
-                plan.build_topology_reusing(Some(&current))
-            }))
-            .unwrap_or_else(|panic| {
-                Err(anyhow::anyhow!(
-                    "render backend panicked: {}",
-                    stage_worker::panic_message(&*panic)
-                ))
-            });
-            match built {
-                Ok(topology) => {
-                    if control.publish_topology_if_current(topology, grid_only.then_some(current)) {
-                        log::info!(
-                            "Render topology rebuilt on the {} layout",
-                            if plan.brir_layout {
-                                "BRIR set's"
-                            } else {
-                                "editable"
-                            }
-                        );
-                    } else {
-                        // A grid request overtook it: build again for that.
-                        owed = true;
-                    }
-                }
+        if rebuild {
+            // A backend that panics, in its plan, its build or a destructor,
+            // is a failed rebuild: the thread and the claim on `recomputing`
+            // must outlive it.
+            let published = catch_unwind(AssertUnwindSafe(|| rebuild_once(control, grid_only)))
+                .unwrap_or_else(|panic| {
+                    Err(anyhow::anyhow!(
+                        "render backend panicked: {}",
+                        stage_worker::panic_message(&*panic)
+                    ))
+                });
+            match published {
+                // Overtaken by a grid request: build again for that.
+                Ok(published) => owed = !published,
                 Err(e) => {
                     control.grid_rebuild_failed();
                     log::warn!("Render topology rebuild failed: {e}");
@@ -163,6 +159,28 @@ fn follow(control: &RendererControl) {
     }
 }
 
+/// Plan, build and publish one topology. `false` when a later grid request
+/// overtook it; `true` when it is in force, or when there is none to plan.
+fn rebuild_once(control: &RendererControl, grid_only: bool) -> anyhow::Result<bool> {
+    let Some(plan) = control.prepare_topology_rebuild() else {
+        return Ok(true);
+    };
+    let current = control.active_topology();
+    let topology = plan.build_topology_reusing(Some(&current))?;
+    let published = control.publish_topology_if_current(topology, grid_only.then_some(current));
+    if published {
+        log::info!(
+            "Render topology rebuilt on the {} layout",
+            if plan.brir_layout {
+                "BRIR set's"
+            } else {
+                "editable"
+            }
+        );
+    }
+    Ok(published)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +189,7 @@ mod tests {
     use crate::speaker_layout::SpeakerLayout;
     use crate::test_support;
     use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
+    use std::sync::atomic::AtomicUsize;
 
     fn hint(x: u32) -> EvaluationGrid {
         EvaluationGrid::from_hint(
@@ -218,11 +237,19 @@ mod tests {
         assert_eq!(control.live.read().evaluation.cartesian.x_size, 7);
     }
 
-    struct Panics;
+    /// A backend that panics, in its plan or in its build, and counts.
+    struct Panics {
+        in_plan: bool,
+        panics: Arc<AtomicUsize>,
+    }
 
     impl crate::plugin::PluginFactory for Panics {
         fn id(&self) -> &'static str {
-            "panics"
+            if self.in_plan {
+                "panics_plan"
+            } else {
+                "panics_build"
+            }
         }
     }
 
@@ -231,8 +258,16 @@ mod tests {
             &self,
             _ctx: &crate::backend_registry::BackendBuildCtx<'_>,
         ) -> Option<crate::backend_registry::BackendBuildPlan> {
+            let panics = Arc::clone(&self.panics);
+            let bug = move || {
+                panics.fetch_add(1, Ordering::AcqRel);
+                panic!("a bug")
+            };
+            if self.in_plan {
+                bug();
+            }
             Some(crate::backend_registry::BackendBuildPlan::Dynamic(
-                crate::backend_registry::DynamicBackendPlan::new("panics", || panic!("a bug")),
+                crate::backend_registry::DynamicBackendPlan::new("panics_build", bug),
             ))
         }
     }
@@ -252,7 +287,13 @@ mod tests {
             hint(5).apply(&mut live);
         }
         control.set_relayout_by_host(false);
-        control.register_backend(Box::new(Panics));
+        let panics = Arc::new(AtomicUsize::new(0));
+        for in_plan in [true, false] {
+            control.register_backend(Box::new(Panics {
+                in_plan,
+                panics: Arc::clone(&panics),
+            }));
+        }
         let wait = |what: &str, done: &dyn Fn() -> bool| {
             // The worker is in the idle class: a busy machine can leave it
             // without a core for seconds on end.
@@ -265,23 +306,57 @@ mod tests {
         let at_rest =
             || !control.bridge_grid_pending() && !control.recomputing.load(Ordering::Acquire);
         let mut follower = LayoutFollower::spawn(Arc::clone(&control));
-        follower.poll(&control, false, false);
-        wait("the first look", &at_rest);
+        let ask = |follower: &mut LayoutFollower, backend: &str, x: u32| {
+            control.live.write().backend_id = backend.into();
+            control.bump_geometry_generation();
+            assert!(control.offer_bridge_grid(hint(x)));
+            follower.poll(&control, false, false);
+        };
+        let good = control.live.read().backend_id.clone();
+        let mut grid = 5;
+        for (round, broken) in ["panics_plan", "panics_build"].into_iter().enumerate() {
+            let before = control.active_topology();
+            ask(&mut follower, broken, grid + 2);
+            wait("the panic", &|| panics.load(Ordering::Acquire) == round + 1);
+            wait("released after the panic", &at_rest);
+            assert!(Arc::ptr_eq(&before, &control.active_topology()));
 
-        let before = control.active_topology();
-        let backend = std::mem::replace(&mut control.live.write().backend_id, "panics".into());
-        control.bump_geometry_generation();
-        assert!(control.offer_bridge_grid(hint(7)));
-        follower.poll(&control, false, false);
-        wait("released after the panic", &at_rest);
-        assert!(Arc::ptr_eq(&before, &control.active_topology()));
+            ask(&mut follower, &good, grid + 4);
+            wait("the next request", &|| {
+                !Arc::ptr_eq(&before, &control.active_topology())
+            });
+            wait("at rest", &at_rest);
+            assert_eq!(panics.load(Ordering::Acquire), round + 1, "not tried again");
+            grid += 4;
+        }
+    }
 
-        control.live.write().backend_id = backend;
-        assert!(control.offer_bridge_grid(hint(9)));
+    /// A request that finds the slot full is sent again on a later frame,
+    /// though nothing moved since.
+    #[test]
+    fn a_refused_request_is_sent_again() {
+        let layout = SpeakerLayout::preset("7.1.4").expect("7.1.4 preset");
+        let r = SpatialRenderer::new(test_support::small_grid_spec(layout)).expect("renderer");
+        let control = r.renderer_control();
+        control.set_relayout_by_host(false);
+        let mut queue = None;
+        let mut follower = LayoutFollower {
+            requests: Sender::new(1, |rx| {
+                queue = Some(rx);
+                std::thread::current()
+            }),
+            refused: false,
+            last_seen: None,
+        };
+        let mut queue = queue.expect("a queue");
+        for x in [7, 9] {
+            assert!(control.offer_bridge_grid(hint(x)));
+            follower.poll(&control, false, false);
+        }
+        assert!(queue.try_recv().is_some() && queue.try_recv().is_none());
         follower.poll(&control, false, false);
-        wait("the next request", &|| {
-            !Arc::ptr_eq(&before, &control.active_topology())
-        });
-        wait("at rest", &at_rest);
+        assert!(queue.try_recv().is_some(), "the second one");
+        follower.poll(&control, false, false);
+        assert!(queue.try_recv().is_none(), "once");
     }
 }
