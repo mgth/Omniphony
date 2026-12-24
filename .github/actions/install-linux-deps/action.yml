@@ -1,0 +1,34 @@
+name: Install Linux system dependencies
+description: >
+  Install Ubuntu packages, retrying what the mirrors and Launchpad drop. Linux
+  only. install.sh says what each mode does and why.
+
+inputs:
+  packages:
+    description: Packages to install, separated by whitespace.
+    required: true
+  mode:
+    description: >
+      `archive`: Ubuntu's archive, the index and the install each retried.
+      `archive-joint`: the same, one attempt covering both.
+      `ppa-launchpad`: the PipeWire PPA, added through Launchpad's API.
+      `ppa-vendored-key`: the PipeWire PPA, added with the key in .github/keys.
+    required: false
+    default: archive
+  pipewire:
+    description: >
+      What to do about the libpipewire-0.3-dev installed: `require` fails below
+      Omniphony's minimum (0.3.65), `print` logs its version, `ignore` neither.
+    required: false
+    default: ignore
+
+runs:
+  using: composite
+  steps:
+    - name: Install the packages
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+        MODE: ${{ inputs.mode }}
+        PIPEWIRE: ${{ inputs.pipewire }}
+      run: '"$GITHUB_ACTION_PATH/install.sh"'
