@@ -24,13 +24,12 @@ use super::renderer_perf;
 
 /// Drafts for the few file/path parameters in a generated backend form. Keys
 /// include backend identity; storage is bounded to fields visible this frame
-/// or the preceding frame, and a new renderer session drops every old draft.
+/// or the preceding frame. Each draft drops what was typed in another
+/// renderer session or profile (`ui::text_draft`).
 #[derive(Default)]
 pub struct BackendPathDrafts {
     entries: Vec<PathDraft>,
     frame: Option<u64>,
-    epoch: Option<u64>,
-    context: Option<crate::host::commands::layout_io::SessionToken>,
 }
 struct PathDraft {
     id: egui::Id,
@@ -38,33 +37,7 @@ struct PathDraft {
     draft: crate::ui::text_draft::TextDraft,
 }
 impl BackendPathDrafts {
-    fn discard_context(&mut self) {
-        self.entries.clear();
-    }
-    fn sync_context(&mut self, host: &SharedState) -> bool {
-        if self
-            .context
-            .as_ref()
-            .is_none_or(|context| !context.is_current(host))
-        {
-            self.discard_context();
-            self.context = Some(crate::host::commands::layout_io::SessionToken::new(host));
-        }
-        self.context
-            .as_ref()
-            .is_some_and(|context| context.is_current(host))
-    }
-
-    fn field(
-        &mut self,
-        id: egui::Id,
-        epoch: u64,
-        frame: u64,
-    ) -> &mut crate::ui::text_draft::TextDraft {
-        if self.epoch != Some(epoch) {
-            self.entries.clear();
-            self.epoch = Some(epoch);
-        }
+    fn field(&mut self, id: egui::Id, frame: u64) -> &mut crate::ui::text_draft::TextDraft {
         if self.frame != Some(frame) {
             self.entries
                 .retain(|entry| entry.seen >= frame.saturating_sub(1));
@@ -474,7 +447,7 @@ impl StudioSpike {
         values: Option<&serde_json::Value>,
         gate: impl Fn(&str) -> Option<&'static str>,
     ) {
-        let context_current = self.backend_path_edits.sync_context(&self.host);
+        let context_current = self.profile_edits.context().is_current(&self.host);
         let salt = target.salt();
         for spec in params {
             let Some(key) = spec.get("key").and_then(|v| v.as_str()) else {
@@ -499,13 +472,14 @@ impl StudioSpike {
                 row.response.on_hover_text(t(note));
             }
             if let Some(sent) = row.inner {
-                self.send_plugin_param(&target, key, spec, sent);
+                self.send_plugin_param(&target, key, sent);
             }
         }
     }
 
     /// The control of one declared parameter; `Some(value)` when it was
-    /// edited this frame.
+    /// edited this frame. A typed path is sent from here instead, held to
+    /// the profile it was typed in.
     #[allow(clippy::too_many_arguments)]
     fn param_control(
         &mut self,
@@ -608,10 +582,6 @@ impl StudioSpike {
                 let local = crate::host::commands::app::renderer_is_local(&self.host);
                 let mut browse = false;
                 let mut edit = false;
-                let epoch = self
-                    .osc_stats
-                    .connection_epoch
-                    .load(std::sync::atomic::Ordering::Relaxed);
                 ui.add_enabled_ui(context_current, |ui| {
                     widgets::label_row_help(ui, &label, help, |ui| {
                         if editable {
@@ -621,8 +591,7 @@ impl StudioSpike {
                             browse = ui.button(t("backend.file.browse")).clicked();
                         }
                         let draft = self.backend_path_edits.field(
-                            ui.make_persistent_id(("backend-file", backend, key, epoch)),
-                            epoch,
+                            ui.make_persistent_id(("backend-file", backend, key)),
                             ui.ctx().cumulative_frame_nr(),
                         );
                         if edit || browse {
@@ -635,7 +604,8 @@ impl StudioSpike {
                         };
                         committed = draft.show(
                             ui,
-                            ("backend-file", backend, key, epoch),
+                            self.profile_edits.context(),
+                            ("backend-file", backend, key),
                             source,
                             &hint,
                             120.0,
@@ -656,7 +626,12 @@ impl StudioSpike {
                         &extensions,
                     );
                 }
-                committed.map(serde_json::Value::String)
+                if let Some(path) = committed {
+                    path.commit(&self.host, |path| {
+                        self.send_backend_param(backend, key, serde_json::json!(path))
+                    });
+                }
+                None
             }
             _ => {
                 let is_int = kind_type == "int";
@@ -705,29 +680,9 @@ impl StudioSpike {
     /// `/backend/param` (the renderer echoes it), a generator's or the
     /// phantom stage's kept at once as well, so the slider does not snap
     /// back until the echo arrives.
-    fn send_plugin_param(
-        &self,
-        target: &ParamTarget<'_>,
-        key: &str,
-        spec: &serde_json::Value,
-        value: serde_json::Value,
-    ) {
+    fn send_plugin_param(&self, target: &ParamTarget<'_>, key: &str, value: serde_json::Value) {
         match *target {
-            ParamTarget::Backend(backend) => {
-                let kind_type = spec
-                    .get("kind")
-                    .and_then(|k| k.get("type"))
-                    .and_then(|v| v.as_str());
-                if matches!(kind_type, Some("path" | "file")) {
-                    if let Some(context) = &self.backend_path_edits.context {
-                        context.with_current(&self.host, || {
-                            self.send_backend_param(backend, key, value)
-                        });
-                    }
-                } else {
-                    self.send_backend_param(backend, key, value);
-                }
-            }
+            ParamTarget::Backend(backend) => self.send_backend_param(backend, key, value),
             ParamTarget::Generator(generator) => {
                 engine::set_object_generator_param(&self.host, generator, key, value)
             }
@@ -1710,6 +1665,8 @@ mod tab_tests {
 #[cfg(test)]
 mod path_draft_tests {
     use super::*;
+    use crate::host::commands::layout_io::SessionToken;
+    use crate::ui::profile_edits::test_host;
     fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key {
             key,
@@ -1723,12 +1680,13 @@ mod path_draft_tests {
         ctx: &egui::Context,
         drafts: &mut BackendPathDrafts,
         backend: &str,
-        epoch: u64,
+        host: &SharedState,
         source: &str,
         focus: bool,
         events: Vec<egui::Event>,
     ) -> Vec<(String, String)> {
         let mut sent = Vec::new();
+        let context = &SessionToken::new(host);
         let mut output = ctx.run_ui(
             egui::RawInput {
                 events,
@@ -1736,15 +1694,17 @@ mod path_draft_tests {
             },
             |ui| {
                 for name in ["first", "second"] {
-                    let id = ("backend-file", backend, name, epoch);
+                    let id = ("backend-file", backend, name);
                     if focus && name == "first" {
-                        ui.memory_mut(|memory| memory.request_focus(ui.make_persistent_id(id)));
+                        ui.memory_mut(|memory| {
+                            memory.request_focus(ui.make_persistent_id((context, id)))
+                        });
                     }
                     if let Some(value) = drafts
-                        .field(ui.make_persistent_id(id), epoch, ctx.cumulative_frame_nr())
-                        .show(ui, id, source, "", 160.0, true)
+                        .field(ui.make_persistent_id(id), ctx.cumulative_frame_nr())
+                        .show(ui, context, id, source, "", 160.0, true)
                     {
-                        sent.push((name.to_owned(), value));
+                        value.commit(host, |path| sent.push((name.to_owned(), path)));
                     }
                 }
             },
@@ -1756,25 +1716,37 @@ mod path_draft_tests {
     fn two_file_fields_keep_typing_across_echoes_and_only_commit_the_edited_field() {
         let ctx = egui::Context::default();
         let mut drafts = BackendPathDrafts::default();
-        frame(&ctx, &mut drafts, "backend", 0, "old.lua", true, vec![]);
+        let (host, ..) = test_host::new();
+        frame(&ctx, &mut drafts, "backend", &host, "old.lua", true, vec![]);
         assert!(
             frame(
                 &ctx,
                 &mut drafts,
                 "backend",
-                0,
+                &host,
                 "old.lua",
                 false,
                 vec![egui::Event::Paste("中é".into())]
             )
             .is_empty()
         );
-        assert!(frame(&ctx, &mut drafts, "backend", 0, "server.lua", false, vec![]).is_empty());
+        assert!(
+            frame(
+                &ctx,
+                &mut drafts,
+                "backend",
+                &host,
+                "server.lua",
+                false,
+                vec![]
+            )
+            .is_empty()
+        );
         let sent = frame(
             &ctx,
             &mut drafts,
             "backend",
-            0,
+            &host,
             "server.lua",
             false,
             vec![key(egui::Key::Enter)],
@@ -1782,72 +1754,69 @@ mod path_draft_tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "first");
         assert!(sent[0].1.contains("中é"));
-        assert!(frame(&ctx, &mut drafts, "backend", 0, &sent[0].1, false, vec![]).is_empty());
-    }
-    #[test]
-    fn invalidated_profile_context_discards_typing_even_with_the_same_field_and_epoch() {
-        let ctx = egui::Context::default();
-        let mut drafts = BackendPathDrafts::default();
-        frame(
-            &ctx,
-            &mut drafts,
-            "backend",
-            0,
-            "profile-a.lua",
-            true,
-            vec![],
-        );
-        frame(
-            &ctx,
-            &mut drafts,
-            "backend",
-            0,
-            "profile-a.lua",
-            false,
-            vec![egui::Event::Paste("old draft".into())],
-        );
-        // The adapter invalidates on a changed core SessionToken. The renderer
-        // may keep exactly the same backend/key/transport epoch in profile B.
-        drafts.discard_context();
         assert!(
             frame(
                 &ctx,
                 &mut drafts,
                 "backend",
-                0,
-                "profile-b.lua",
+                &host,
+                &sent[0].1,
                 false,
-                vec![key(egui::Key::Enter)]
+                vec![]
             )
             .is_empty()
         );
+    }
+    /// The renderer keeps the same backend, key and connection in profile B.
+    /// Focused with Tab, as a user would, so the test does not depend on how
+    /// the field is identified; the run that stays in A shows Enter sends.
+    #[test]
+    fn a_path_typed_in_one_profile_is_not_sent_to_another() {
+        for (then, sent) in [("A", 1), ("B", 0)] {
+            let ctx = egui::Context::default();
+            let mut drafts = BackendPathDrafts::default();
+            let (host, live, _rx) = test_host::new();
+            let mut draw = |event: Option<egui::Event>| {
+                let events = event.into_iter().collect();
+                frame(&ctx, &mut drafts, "backend", &host, "a.lua", false, events)
+            };
+            test_host::announce(&live, "A");
+            draw(None);
+            draw(Some(key(egui::Key::Tab)));
+            draw(None);
+            draw(Some(egui::Event::Paste("typed in A".into())));
+            test_host::announce(&live, then);
+            assert_eq!(draw(Some(key(egui::Key::Enter))).len(), sent, "then {then}");
+        }
     }
     #[test]
     fn changed_backend_or_session_never_commits_an_old_path_and_storage_is_bounded() {
         let ctx = egui::Context::default();
         let mut drafts = BackendPathDrafts::default();
+        let (host, ..) = test_host::new();
         for change_session in [false, true] {
-            frame(&ctx, &mut drafts, "before", 0, "old.lua", true, vec![]);
+            frame(&ctx, &mut drafts, "before", &host, "old.lua", true, vec![]);
             frame(
                 &ctx,
                 &mut drafts,
                 "before",
-                0,
+                &host,
                 "old.lua",
                 false,
                 vec![egui::Event::Text("X".into())],
             );
-            let (backend, epoch) = if change_session {
-                ("before", 1)
+            let backend = if change_session {
+                crate::host::commands::app::begin_connection(&host);
+                "before"
             } else {
-                ("after", 0)
+                "after"
             };
             assert!(
                 frame(
                     &ctx,
                     &mut drafts,
                     backend,
-                    epoch,
+                    &host,
                     "new.lua",
                     false,
                     vec![key(egui::Key::Enter)]
@@ -1860,7 +1829,7 @@ mod path_draft_tests {
                 &ctx,
                 &mut drafts,
                 &format!("backend-{index}"),
-                1,
+                &host,
                 "",
                 false,
                 vec![],

@@ -98,8 +98,8 @@ impl StudioSpike {
         let current = RoomDimensions::from_ratio(&ratio);
         // The renderer's value wins whenever it differs from what this panel
         // last sent, so an edit elsewhere is not silently overwritten.
-        if self.room_edit != Some(current) && !self.room_editing {
-            self.room_edit = Some(current);
+        if self.profile_edits.room != Some(current) && !self.profile_edits.room_editing {
+            self.profile_edits.room = Some(current);
         }
         // A measured room shows its own dimensions, read-only, as a backend
         // that freezes the room does; the user's room keeps its edit and
@@ -108,7 +108,7 @@ impl StudioSpike {
         let frozen = frozen || measured.is_some();
         let mut edit = match &measured {
             Some(room) => RoomDimensions::from_box(room.box_m, room.ratio.center_blend),
-            None => self.room_edit.unwrap_or(current),
+            None => self.profile_edits.room.unwrap_or(current),
         };
         let meters_per_unit = match &measured {
             Some(room) => room.ratio.scale_m.max(0.01),
@@ -213,7 +213,7 @@ impl StudioSpike {
                         // and show the set's room, not the user's.
                         return;
                     }
-                    self.room_edit = Some(edit);
+                    self.profile_edits.room = Some(edit);
                     if step.commit {
                         self.apply_room_geometry(edit);
                     } else if step.preview {
@@ -221,7 +221,7 @@ impl StudioSpike {
                         // the release, as the web previews while typing and
                         // commits on Enter or blur. Sent every frame, a drag
                         // re-planned the layout at the frame rate.
-                        self.room_editing = true;
+                        self.profile_edits.room_editing = true;
                         speakers::preview_room_geometry(&self.host, edit.to_ratio());
                     }
                 });
@@ -233,8 +233,10 @@ impl StudioSpike {
     /// Commit the form: the core sends the five messages of
     /// `applyRoomGeometryNow`, in its order, and applies the ratio.
     fn apply_room_geometry(&mut self, edit: RoomDimensions) {
-        speakers::control_room_geometry(&self.host, edit.to_ratio());
-        self.room_editing = false;
+        self.profile_edits.commit(&self.host, || {
+            speakers::control_room_geometry(&self.host, edit.to_ratio())
+        });
+        self.profile_edits.room_editing = false;
     }
 }
 
