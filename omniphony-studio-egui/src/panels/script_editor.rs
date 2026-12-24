@@ -32,8 +32,8 @@ pub struct ScriptEditor {
     /// The renderer session and profile the buffer was opened from: a save
     /// anywhere else is asked about first.
     owner: Option<SessionToken>,
-    /// A read whose content was not adopted (it failed, or the buffer was
-    /// edited meanwhile): the name shown then, and the file asked for.
+    /// A read whose content came and was not adopted, the buffer having been
+    /// edited meanwhile: the name shown then, and the file asked for.
     unread: Option<(String, Option<String>)>,
     pub language: Option<String>,
     pub extensions: Vec<String>,
@@ -55,6 +55,8 @@ enum Pending {
         text: String,
         /// Whom the content was asked of.
         owner: Option<SessionToken>,
+        /// The file asked for; none is the one the param uses.
+        asked: Option<String>,
     },
     Save {
         text: String,
@@ -95,17 +97,19 @@ impl ScriptEditor {
     /// not leave one file's text under another's name.
     fn request(&mut self, host: &SharedState, name: Option<String>, owner: SessionToken) {
         self.status = Some((t("backend.file.editor.loading").to_owned(), false));
-        self.unread = Some((self.name.clone(), name.clone()));
+        self.unread = None;
         self.pending = Some(Pending::Load {
             text: self.text.clone(),
             owner: Some(owner),
+            asked: name.clone(),
         });
         let (backend, key) = (self.backend.clone(), self.key.clone());
         crate::host::commands::render::backend_file_get(host, backend, key, name);
     }
 
-    /// What Reload asks for: the file named, or the one whose read did not
-    /// make it into the buffer, until another name is typed.
+    /// What Reload asks for: the file named, or the one that came and was not
+    /// taken (its message says to reload), until another name is typed. A
+    /// read refused or given up leaves Reload to the name shown.
     fn reload_name(&self) -> Option<String> {
         match &self.unread {
             Some((shown, asked)) if *shown == self.name => asked.clone(),
@@ -157,7 +161,7 @@ impl ScriptEditor {
 
     fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) {
         match self.pending.take() {
-            Some(Pending::Load { text, owner }) if text == self.text => {
+            Some(Pending::Load { text, owner, .. }) if text == self.text => {
                 self.owner = owner;
                 self.unread = None;
                 self.text = file.content;
@@ -166,7 +170,8 @@ impl ScriptEditor {
                 self.saved_name.clone_from(&self.name);
                 self.status = Some((t("backend.file.editor.loaded").to_owned(), false));
             }
-            Some(Pending::Load { .. }) => {
+            Some(Pending::Load { asked, .. }) => {
+                self.unread = Some((self.name.clone(), asked));
                 self.status = Some((t("backend.file.editor.editedDuringLoad").to_owned(), true));
             }
             Some(Pending::Save { text, name }) => {
@@ -860,6 +865,7 @@ mod tests {
             pending: Some(Pending::Load {
                 text: String::new(),
                 owner: None,
+                asked: None,
             }),
             ..Default::default()
         };
@@ -874,6 +880,7 @@ mod tests {
             pending: Some(Pending::Load {
                 text: String::new(),
                 owner: None,
+                asked: None,
             }),
             ..Default::default()
         };
@@ -1036,6 +1043,28 @@ mod tests {
         assert_eq!(editor.reload_name().as_deref(), Some("other.lua"));
         editor.name = "typed.lua".into();
         assert_eq!(editor.reload_name().as_deref(), Some("typed.lua"));
+    }
+
+    /// A read refused, timed out or given up only stops being waited for: no
+    /// message sends the user to Reload, which stays with the name shown.
+    #[test]
+    fn reload_stays_with_the_file_shown_after_a_read_that_did_not_come() {
+        let (host, live, _rx) = test_host();
+        let mut editor = opened_in_a(&host, &live);
+        let ask = |editor: &mut ScriptEditor| {
+            editor.request(&host, Some("other.lua".into()), SessionToken::new(&host));
+        };
+        ask(&mut editor);
+        editor.cancel_wait();
+        assert_eq!(editor.reload_name().as_deref(), Some("saved.lua"));
+
+        // Also when the same file had come and was not taken before that.
+        ask(&mut editor);
+        editor.text.push('!');
+        editor.accept_content(reply());
+        ask(&mut editor);
+        editor.cancel_wait();
+        assert_eq!(editor.reload_name().as_deref(), Some("saved.lua"));
     }
 
     #[test]
