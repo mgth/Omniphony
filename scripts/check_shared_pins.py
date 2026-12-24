@@ -135,14 +135,17 @@ def main() -> int:
     pins = locked(root)
     found = problems(pins, EXCEPTIONS)
     if found:
-        print("The lockfiles disagree on dependencies the workspaces share:", file=sys.stderr)
+        print("The shared dependencies are not locked as expected:", file=sys.stderr)
         for problem in found:
             print(f"  - {problem}", file=sys.stderr)
-        print(
-            "Lock the same version in each: `cargo update -p NAME --precise VERSION` in the "
-            "workspace that is behind, or the same `rev` in the manifests for a git dependency.",
-            file=sys.stderr,
-        )
+        # The other problems are fixed in this script, as their lines say.
+        if any(len(set(by.values())) > 1 and by != EXCEPTIONS.get(n) for n, by in pins.items()):
+            print(
+                "Where they differ, lock the same version in each: `cargo update -p NAME "
+                "--precise VERSION` in the workspace that is behind (NAME@OLDVERSION if it has "
+                "several), or the same `rev` in the manifests for a git dependency.",
+                file=sys.stderr,
+            )
         return 1
     for name, by in pins.items():
         note = "  [recorded exception]" if name in EXCEPTIONS else ""
