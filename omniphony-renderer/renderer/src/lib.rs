@@ -13,6 +13,7 @@ pub mod crossover;
 pub mod delay_line;
 pub mod dsp;
 pub mod evaluation_grid;
+pub mod gain_tables;
 pub mod live_cell;
 pub mod live_params;
 pub mod managed_files;
