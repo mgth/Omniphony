@@ -652,11 +652,10 @@ Contributor cost for a new option: **one `OptionSpec` entry + i18n keys.**
 1. **Renderer conformance test**: iterate the registry; assert every key
    appears in the snapshot JSON, round-trips through config store/get, and is
    accepted by the OSC dispatcher. One test that grows automatically.
-2. **Studio contract check** (CI, node): the renderer build dumps
-   `options-schema.json`; a script asserts every key has i18n coverage and
-   either a bound control or an explicit "headless" annotation. (Landed for
-   the i18n half, first as that script, now as the test
-   `omniphony-renderer/host_audio/tests/options_schema_contract.rs`.)
+2. **Studio contract check** (CI, Rust test
+   `omniphony-renderer/host_audio/tests/options_schema_contract.rs`): every
+   declared option must resolve its i18n keys. Still to do: that each also has
+   a bound control or an explicit "headless" annotation.
 3. **Dead-export lint**: add `knip` (or eslint `no-unused-modules`) to the
    Studio CI. The April orphaning of `runtime-audio-state.js` — the root
    enabler of the incident — would have failed CI the day it happened.
