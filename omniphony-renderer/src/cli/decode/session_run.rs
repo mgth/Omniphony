@@ -104,8 +104,7 @@ fn maybe_save_effective_config(
 /// The engine is built on the config as this run resolved it, so the flags
 /// reach it as they reach the legacy host: the registered options, the
 /// renderer flags, the presentation, the speaker layout file and the channel
-/// render mode. Not yet: the two CLI-only renderer knobs (`--vbap-table`,
-/// `--log-object-positions`).
+/// render mode.
 ///
 /// The input is the PipeWire sink, or INPUT: a regular file or `-` (standard
 /// input), read to its end with no clock, or a pipe. The output is the
@@ -191,7 +190,6 @@ fn host_config_from(
         input_path: args.input.clone(),
         drain_pipe,
         output_file: render_cfg.output_file.clone(),
-        vbap_table: args.vbap_table.clone(),
         log_object_positions: args.log_object_positions,
         target_latency_ms: resolve_target_latency_ms(None, args.latency_target_ms),
         loop_bandwidth_hz: render_cfg.loop_bandwidth_hz.map(f64::from),
@@ -262,6 +260,18 @@ fn warn_of_retired_keys(render_cfg: &renderer::config::RenderConfig) {
     );
 }
 
+/// Refuse a precomputed table file, given by `--vbap-table` or the config's
+/// `vbap_table`: nothing loads one any more.
+fn refuse_precomputed_table(args: &RenderArgs) -> Result<()> {
+    if let Some(path) = &args.vbap_table {
+        anyhow::bail!(
+            "loading precomputed renderer state from file is no longer supported ({})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// One `render` run. Returns the bridges it ended on, for a restart from the
 /// config.
 ///
@@ -275,6 +285,7 @@ fn run_once(
 ) -> Result<Vec<std::path::PathBuf>> {
     let config = host_config(run)?;
     warn_of_retired_keys(&run.render_cfg);
+    refuse_precomputed_table(&run.args)?;
     let _shutdown = sys::shutdown::ShutdownHandle::install()?;
     let bridges =
         resolve_bridges(&run.args.bridge_paths, &[]).and_then(|request| load_bridges(&request));
@@ -583,6 +594,84 @@ live_input:
 
         let piped: RenderConfig = serde_yaml_ng::from_str("{output_backend: file}").unwrap();
         assert_eq!(launch(&piped).output, file("-", RawF32));
+    }
+
+    /// A run refuses a precomputed table, named by the flag or by the
+    /// config, before it loads anything (the bridge named here is not there);
+    /// the same run without one gets as far as the bridge.
+    #[test]
+    fn a_precomputed_table_file_is_refused() {
+        let dir = renderer::test_support::TempDir::new("precomputed-table");
+        let path = dir.join("config.yaml");
+        let refusal = |file: &str, flags: &[&str]| {
+            std::fs::write(&path, file).expect("write config");
+            let mut argv = vec![
+                "orender",
+                "--config",
+                path.to_str().expect("utf-8 path"),
+                "render",
+                "--output-backend",
+                "file",
+                "--bridge-path",
+                "/nonexistent/libnone_bridge.so",
+            ];
+            argv.extend_from_slice(flags);
+            argv.push("in.pipe");
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+                .expect("resolved");
+            let error = run_once(&run, &mut Default::default()).expect_err("refused");
+            format!("{error:#}")
+        };
+        let message = "loading precomputed renderer state from file is no longer supported";
+        let off = "render:\n  osc: false\n";
+        assert_eq!(
+            refusal(off, &["--vbap-table", "flag.vbap"]),
+            format!("{message} (flag.vbap)")
+        );
+        assert_eq!(
+            refusal("render:\n  osc: false\n  vbap_table: key.vbap\n", &[]),
+            format!("{message} (key.vbap)")
+        );
+        let without = refusal(off, &[]);
+        assert!(without.contains("libnone_bridge.so"), "{without}");
+    }
+
+    /// `--save-config` runs nothing, so it refuses no table: it writes the
+    /// flag's, and keeps the file's.
+    #[test]
+    fn save_config_keeps_a_precomputed_table_key() {
+        let dir = renderer::test_support::TempDir::new("precomputed-table-save");
+        let path = dir.join("config.yaml");
+        let saved = |flags: &[&str]| {
+            std::fs::write(&path, "render:\n  osc: false\n  vbap_table: key.vbap\n")
+                .expect("write config");
+            let mut argv = vec![
+                "orender",
+                "--config",
+                path.to_str().expect("utf-8 path"),
+                "--save-config",
+                "render",
+            ];
+            argv.extend_from_slice(flags);
+            argv.push("in.pipe");
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            cmd_render(args, &parsed.cli, &parsed.render_sources()).expect("saved");
+            renderer::config::Config::load_or_default(&path)
+                .render
+                .and_then(|render| render.vbap_table)
+        };
+        assert_eq!(saved(&[]), Some("key.vbap".into()));
+        assert_eq!(
+            saved(&["--vbap-table", "flag.vbap"]),
+            Some("flag.vbap".into())
+        );
     }
 
     fn published_state(
