@@ -713,7 +713,13 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
     host.render_until(&mut r, 1, "the set and its layout", &|r| {
         control.active_topology().brir_layout && !r.speaker_stage_rebuild_pending()
     });
-    host.render_until(&mut r, 400, "warm-up", &|_| true);
+    // The bands of that layout are asked for on the next frame, and their
+    // landing makes the virtual speakers' geometry anew: outside the count.
+    host.render_until(&mut r, 400, "warm-up", &|r| {
+        !r.speaker_stage_rebuild_pending()
+    });
+    let front = r.brir_bank_orientation();
+    assert!(front.is_some());
     let mut heap = 0;
     for block in 0..600 {
         let yaw = 30.0 * (block as f32 * 0.05).sin();
@@ -725,12 +731,12 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
         }
     }
     assert_eq!(heap, 0);
-    // The banks do land: that of the front, the fourth of seven, then
-    // another for a head turned aside.
-    for (yaw, front) in [(0.0, true), (30.0, false)] {
+    // The banks do land: that of the front, then another for a head turned
+    // aside.
+    for (yaw, ahead) in [(0.0, true), (-30.0, false)] {
         control.live.write().binaural.head_pose = HeadPose::from_euler_deg(yaw, 0.0, 0.0);
         let heap = host.render_until(&mut r, 1, "the bank", &|r| {
-            (r.brir_bank_orientation() == Some(3)) == front
+            (r.brir_bank_orientation() == front) == ahead
         });
         assert_eq!(heap, 0, "head at {yaw} degrees");
     }

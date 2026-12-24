@@ -47,7 +47,7 @@
 //! their own. The set loaded for a head-tracked listener holds every orientation; without tracking only the one nearest straight ahead
 //! is resident (see [`crate::live_params::BrirLiveParams`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::brir::{BrirLoadOptions, BrirSet};
 use super::head_pose::HeadPose;
@@ -154,8 +154,8 @@ struct LoadKey {
 
 /// The partitioned pairs of every emitter at one head orientation.
 pub(crate) struct KernelBank {
-    /// Identity of the set the bank was built from (`Arc` pointer).
-    set_id: usize,
+    /// The set the bank was built from: see [`Self::is_of`].
+    set: Weak<BrirSet>,
     orientation: usize,
     /// `[emitter] → [left, right]`, every kernel cut into the levels the
     /// set's longest response calls for; then, for a room that measures its
@@ -163,8 +163,12 @@ pub(crate) struct KernelBank {
     kernels: Vec<[NonUniformKernel; 2]>,
 }
 
-fn set_id(set: &Arc<BrirSet>) -> usize {
-    Arc::as_ptr(set) as usize
+impl KernelBank {
+    /// Whether the bank was built from `set`. That set may be gone by now:
+    /// the bank's reference keeps its address from going to another.
+    fn is_of(&self, set: &Arc<BrirSet>) -> bool {
+        std::ptr::eq(self.set.as_ptr(), Arc::as_ptr(set))
+    }
 }
 
 fn build_bank(plan: &NonUniformPlan, set: &Arc<BrirSet>, orientation: usize) -> KernelBank {
@@ -180,7 +184,7 @@ fn build_bank(plan: &NonUniformPlan, set: &Arc<BrirSet>, orientation: usize) -> 
         .chain(set.lfe_pair(orientation).as_ref().map(partition))
         .collect();
     KernelBank {
-        set_id: set_id(set),
+        set: Arc::downgrade(set),
         orientation,
         kernels,
     }
@@ -391,8 +395,8 @@ pub struct BrirStage {
     lfe_gain: LfeGain,
     /// Identity of the bus geometry `bus_emitter` was built for.
     geometry_id: usize,
-    /// Identity of the set `bus_emitter` was built against.
-    mapped_set_id: usize,
+    /// The [`Self::set_generation`] `bus_emitter` was built against.
+    mapped_generation: u64,
     streams: Streams,
     scratch: [OutputScratch; 2],
     ear_block: [Vec<f32>; 2],
@@ -453,7 +457,7 @@ impl BrirStage {
             lfe_lp: Vec::with_capacity(PREALLOC_BUSES),
             lfe_gain: LfeGain::default(),
             geometry_id: usize::MAX,
-            mapped_set_id: 0,
+            mapped_generation: 0,
             streams: Streams::empty(),
             ear_block: [vec![0.0; BRIR_BLOCK], vec![0.0; BRIR_BLOCK]],
             fifo: vec![0.0; 2 * BRIR_BLOCK],
@@ -753,10 +757,9 @@ impl BrirStage {
         let Some(set) = self.set.as_ref() else {
             return;
         };
-        let sid = set_id(set);
         let total = positions.len();
         if self.geometry_id != geometry_id
-            || self.mapped_set_id != sid
+            || self.mapped_generation != self.set_generation
             || self.bus_emitter.len() != total
         {
             self.bus_emitter.clear();
@@ -849,7 +852,7 @@ impl BrirStage {
                 }
             );
             self.geometry_id = geometry_id;
-            self.mapped_set_id = sid;
+            self.mapped_generation = self.set_generation;
         }
         // Streams: pre-built by the load for the bus count then; a relayout
         // since is the rare case that allocates here.
@@ -956,10 +959,9 @@ impl BrirStage {
         }
     }
 
-    /// Blend `bank` in over this block, if it belongs to the resident set
-    /// (`set_id`).
-    fn take_bank(&mut self, bank: Arc<KernelBank>, set_id: usize) {
-        if bank.set_id != set_id {
+    /// Blend `bank` in over this block, if it belongs to the resident set.
+    fn take_bank(&mut self, bank: Arc<KernelBank>) {
+        if !self.set.as_ref().is_some_and(|set| bank.is_of(set)) {
             self.worker.retire(Retired::Bank(bank));
             return;
         }
@@ -985,7 +987,6 @@ impl BrirStage {
             .tails
             .feed(self.streams.inputs.iter().map(InputHistory::last_block));
         let set = self.set.as_ref().expect("ready");
-        let sid = set_id(set);
 
         // Follow the head: ask for the nearest measured orientation when it
         // differs from the bank's and is not already on its way.
@@ -1011,7 +1012,7 @@ impl BrirStage {
         if self.may_take() {
             self.collect();
             if let Some(bank) = self.landed.bank.take() {
-                self.take_bank(bank, sid);
+                self.take_bank(bank);
             }
         }
 
@@ -2213,6 +2214,20 @@ mod tests {
         stage.ensure_loaded(&path, &opts, 1, 3);
         assert_eq!(stage.set_generation(), generation + 1);
         assert!(Arc::ptr_eq(stage.set().unwrap(), &b));
+    }
+
+    /// A bank whose set is gone is never taken for one of a set made since,
+    /// which would otherwise often stand at the very same address.
+    #[test]
+    fn a_bank_outliving_its_set_belongs_to_no_other() {
+        let set = || synth_set(&[30.0, -30.0], &[0.0], 300);
+        let first = set();
+        let bank = build_bank(&NonUniformPlan::new(&BRIR_LADDER), &first, 0);
+        assert!(bank.is_of(&first));
+        drop(first);
+        for _ in 0..64 {
+            assert!(!bank.is_of(&set()));
+        }
     }
 
     /// Requests the full queue refuses, with the worker held up: the load

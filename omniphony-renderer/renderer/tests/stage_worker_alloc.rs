@@ -21,7 +21,7 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 /// and a busy machine can leave them without a core for seconds on end.
 const HANG_GUARD: Duration = Duration::from_secs(600);
 
-fn wait_for(what: &str, done: impl Fn() -> bool) {
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let since = Instant::now();
     while !done() {
         assert!(since.elapsed() < HANG_GUARD, "still waiting: {what}");
@@ -454,7 +454,13 @@ fn a_stage_may_join_queued_requests_and_waiting_outcomes() {
     // A third one starts once the second has been handed over.
     assert!(worker.request(|| vec![4]));
     wait_for("the third build", || seen.building.arrivals() == 3);
-    let taken = worker.take().expect("two outcomes, joined");
+    // Not on the first look if the third is being joined to them just now.
+    let mut taken = None;
+    wait_for("two outcomes, joined", || {
+        taken = worker.take();
+        taken.is_some()
+    });
+    let taken = taken.expect("waited for");
     assert!(
         taken.starts_with(&[0, 100, 1, 2, 3, 100]),
         "older first: {taken:?}"
