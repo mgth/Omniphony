@@ -7,11 +7,12 @@ impl VbapPanner {
 
     /// Create a VBAP panner from speaker directions (azimuth, elevation degrees).
     ///
-    /// `az_res_deg` / `el_res_deg` are validated for range and otherwise
-    /// unused, and so is `_spread`: the panner precomputes no grid, gains are
-    /// computed directly from the triangulation, and all precomputation lives
-    /// in the evaluation layer. They stay for the backends outside this crate
-    /// that build a panner; [`Self::new_with_listener_layer`] does without.
+    /// `az_res_deg` / `el_res_deg` are only range-checked and `_spread` is
+    /// ignored: the panner precomputes no grid, gains are computed directly
+    /// from the triangulation, and all precomputation lives in the evaluation
+    /// layer. They stay for the callers that still pass them (`script_backend`,
+    /// the renderer's initial construction);
+    /// [`Self::new_with_listener_layer`] does without.
     ///
     /// `mode` selects the out-of-hull rendering strategy; it is baked at
     /// construction because `VirtualPoles` shapes the triangulation itself.
