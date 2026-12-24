@@ -551,7 +551,7 @@ impl SpatialRenderer {
             output_correction,
             layout_follower,
             synchronous_stage_builds: false,
-            cascade: None,
+            virtual_bus: Vec::new(),
             last_mix_num_speakers: 0,
             last_output_latency: 0,
             crossover_duty_ema: Default::default(),
@@ -641,8 +641,7 @@ impl SpatialRenderer {
         self.brir = Self::build_brir_stage(&self.control, sample_rate);
         self.output_correction = Self::build_output_correction_stage(&self.control, sample_rate);
         self.set_synchronous_stage_builds(self.synchronous_stage_builds);
-        // Re-derived on the next cascaded frame against the new stages.
-        self.cascade = None;
+        self.virtual_bus.clear();
         self.last_mix_num_speakers = 0;
         self.mode_fade = None;
         self.mode_fade_samples = mode_fade_samples(sample_rate);
