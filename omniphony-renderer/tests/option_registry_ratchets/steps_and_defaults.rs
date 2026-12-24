@@ -947,6 +947,9 @@ enum Step {
     Speed(Option<String>),
 }
 
+/// The parser of a number the Studio takes as text, `typed_rate(text, a..=b)`.
+const TYPED: &str = "typed_rate(";
+
 /// The step of the widget whose range's `..=` is at `op`, its function's body
 /// starting at `body`: the argument a row helper takes after its range, the one
 /// `stepped` takes after its slider, a slider's `.step_by(…)`, or a drag
@@ -954,6 +957,15 @@ enum Step {
 /// win, which this does not work out.
 fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
     let before = &code[body..op];
+    // A number typed as text, bounded by the range handed to its parser: it
+    // moves by no step.
+    if before
+        .rfind(TYPED)
+        .and_then(|at| call_end(code, body + at + TYPED.len() - 1))
+        .is_some_and(|close| close > op)
+    {
+        return Ok(Step::Speed(None));
+    }
     let drag = before.rfind("DragValue::new(");
     let own = before.rfind("Slider::new(");
     let helper = FORWARDS
@@ -1586,6 +1598,12 @@ fn steps_are_read_beside_their_range() {
     assert_eq!(
         step("ui.add(egui::DragValue::new(&mut v).range(0..=2)).x(D.speed(0.1));"),
         speed(None)
+    );
+    // A typed number has none; the range of a widget after it is not its own.
+    assert_eq!(step("apply = typed_rate(text, 0..=2);"), speed(None));
+    assert_eq!(
+        step("typed_rate(text, r); value_slider(ui, t, &mut w, 0.0..=2.0, 0.5, f);"),
+        grid("0.5")
     );
     // The nearest widget owns the range.
     assert_eq!(

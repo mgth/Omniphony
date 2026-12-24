@@ -329,7 +329,7 @@ impl StudioSpike {
                     .font(egui::FontId::proportional(theme::FONT_SIZE)),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                apply = typed_rate(text);
+                apply = typed_rate(text, 1..=768_000);
             }
             if !response.has_focus() && apply.is_none() {
                 // Back to the renderer's answer as soon as the field is
@@ -345,10 +345,15 @@ impl StudioSpike {
     }
 }
 
-/// The rate typed in the field: 0 is the native one, and what is no whole
-/// number (`48k`, nothing at all) is no rate, not the native one.
-fn typed_rate(text: &str) -> Option<u32> {
-    text.trim().parse().ok()
+/// The rate typed in the field, within `range`: 0 is the native one, and what
+/// is no whole number (`48k`, nothing at all) is no rate, not the native one.
+fn typed_rate(text: &str, range: std::ops::RangeInclusive<u32>) -> Option<u32> {
+    let rate: u32 = text.trim().parse().ok()?;
+    Some(if rate == 0 {
+        0
+    } else {
+        rate.clamp(*range.start(), *range.end())
+    })
 }
 
 /// `Native (0)` for the zero preset, `48000 Hz` otherwise.
@@ -416,8 +421,10 @@ mod tests {
     /// none, and the one in force stays.
     #[test]
     fn text_that_is_no_rate_is_not_the_native_one() {
+        let typed_rate = |text| typed_rate(text, 1..=768_000);
         assert_eq!(typed_rate("0"), Some(0));
         assert_eq!(typed_rate(" 48000 "), Some(48000));
+        assert_eq!(typed_rate("1000000"), Some(768_000));
         for text in ["48k", "", " ", "-1", "44100.5", "4294967296"] {
             assert_eq!(typed_rate(text), None, "{text:?}");
         }

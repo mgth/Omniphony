@@ -484,13 +484,11 @@ pub fn apply_audio_domain_state(s: &mut AppState, value: &str) -> bool {
         s.set_audio_error(&error.unwrap_or_default());
     }
     if let Some(latency_target_ms) = parsed.latency_target_ms {
+        // Unset, the one in effect is the renderer's default, which its
+        // `/state/latency_target` tells while it publishes meters.
         let requested = latency_target_ms.map(i64::from);
         s.latency.latency_requested_ms = requested;
-        // Unset, the target in effect is the renderer's own default, which
-        // its `/state/latency_target` tells.
-        if requested.is_some() {
-            s.latency.latency_target_ms = requested;
-        }
+        s.latency.latency_target_ms = requested;
     }
     // Every document says it: one without the field means the target holds.
     s.latency.latency_held_ms = parsed.latency_target_held_ms.map(|ms| ms.round() as i64);
@@ -1594,8 +1592,8 @@ mod audio_domain_tests {
             assert!(apply_audio_domain_state(&mut state, &patch));
             assert_eq!(held(&state), expected, "{field}");
         }
-        // The target in effect is the renderer's to tell, by its own address.
-        assert_eq!(state.latency.latency_target_ms, Some(80));
+        // Nor does the old target stay on show as the one in effect.
+        assert_eq!(state.latency.latency_target_ms, None);
     }
 
     /// The named pipe switched on with no path typed yet is not ended by a

@@ -12,8 +12,9 @@ pub struct RequestedAudioOutputConfig {
     pub output_sample_rate_hz: Option<u32>,
     pub latency_target_ms: Option<u32>,
     /// Live-requested output backend id ("pipewire" / "asio" / "file"), or
-    /// `None` to keep the active one. Parsed by the CLI's runtime sync layer
-    /// (this crate stays decoupled from the CLI's `OutputBackend` enum).
+    /// `None` for the one launched on (the default once taken back). Parsed by
+    /// the CLI's runtime sync layer (this crate stays decoupled from the CLI's
+    /// `OutputBackend` enum).
     pub output_backend: Option<String>,
     /// Live-requested destination for the `file` backend (`-` = stdout, or a
     /// file/FIFO path).
@@ -34,7 +35,8 @@ pub struct RequestedAudioOutputConfig {
 
 /// The live output requests a client made and then took back. `None` in
 /// [`RequestedAudioOutputConfig`] alone does not tell one from a setting
-/// nobody edited, which a Save leaves as the config file has it.
+/// nobody edited: a Save leaves that one as the config file has it, and the
+/// run on its launch value, where one taken back is the default in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClearedOutput {
     pub backend: bool,

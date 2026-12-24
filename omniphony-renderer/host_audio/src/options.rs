@@ -192,7 +192,8 @@ pub static HOST_OPTIONS: &[HostOptionSpec<HostIo>] = &[
         i18n_key: "audio.outputBackend",
         help_i18n_key: Some("help.audio.outputBackend"),
         legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_AUDIO_OUTPUT_BACKEND),
-        // Blank or null: keep the active backend.
+        // Blank or null: the platform's default, once another was asked for;
+        // the one launched on until then.
         set: |host, raw| {
             let value = raw_opt_string(raw)?;
             host.audio.set_requested_output_backend(value.clone());
