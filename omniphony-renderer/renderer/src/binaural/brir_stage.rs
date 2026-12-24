@@ -2286,16 +2286,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!stage.load_due);
-        // The load under way, the last one queued, the last one wanted.
+        // The load under way, the last one queued, the last one wanted: the
+        // last two in one if the worker was still emptying the queue when the
+        // refused one was asked again.
         let queued = crate::stage_worker::REQUEST_CAPACITY - 1;
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                "/nonexistent/first.sofa".to_string(),
-                format!("/nonexistent/{queued}.sofa"),
-                path.to_string(),
-            ]
-        );
+        let mut expected = vec![
+            "/nonexistent/first.sofa".to_string(),
+            format!("/nonexistent/{queued}.sofa"),
+            path.to_string(),
+        ];
+        let seen = seen.lock().unwrap();
+        if seen.len() == 2 {
+            expected.remove(1);
+        }
+        assert_eq!(*seen, expected);
     }
 
     /// The reclaimer stalled under a turning head: the stage keeps the bank

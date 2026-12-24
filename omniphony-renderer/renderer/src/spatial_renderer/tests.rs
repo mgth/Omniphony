@@ -403,12 +403,16 @@ fn the_published_topology_samples_no_gain_table() {
 }
 
 /// What [`FlakyFactory`] does with the next gain model it is asked for.
-const FLAKY_BUILDS: u8 = 0;
+pub(super) const FLAKY_BUILDS: u8 = 0;
 const FLAKY_FAILS: u8 = 1;
 const FLAKY_PANICS: u8 = 2;
+/// On a background thread, wait for another of these; [`FLAKY_WAITING`] tells
+/// that one does.
+pub(super) const FLAKY_WAITS: u8 = 3;
+pub(super) const FLAKY_WAITING: u8 = 4;
 
-/// A backend whose model build can be made to fail or to panic.
-struct FlakyFactory(Arc<std::sync::atomic::AtomicU8>);
+/// A backend whose model build can be made to fail, to panic or to wait.
+pub(super) struct FlakyFactory(pub(super) Arc<std::sync::atomic::AtomicU8>);
 
 impl crate::plugin::PluginFactory for FlakyFactory {
     fn id(&self) -> &'static str {
@@ -425,7 +429,14 @@ impl crate::backend_registry::BackendFactory for FlakyFactory {
         let mode = Arc::clone(&self.0);
         Some(crate::backend_registry::BackendBuildPlan::Dynamic(
             crate::backend_registry::DynamicBackendPlan::new("flaky", move || {
-                match mode.load(std::sync::atomic::Ordering::Relaxed) {
+                use std::sync::atomic::Ordering::Relaxed;
+                if crate::background_pool::is_background() {
+                    let _ = mode.compare_exchange(FLAKY_WAITS, FLAKY_WAITING, Relaxed, Relaxed);
+                    while mode.load(Relaxed) == FLAKY_WAITING {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                match mode.load(Relaxed) {
                     FLAKY_FAILS => Err(anyhow::anyhow!("no hull")),
                     FLAKY_PANICS => panic!("backend bug"),
                     _ => Ok(Box::new(CountingModel {
@@ -553,6 +564,82 @@ fn a_band_build_that_fails_on_the_worker_is_reported_and_not_awaited() {
         Some(""),
         "the error is taken back"
     );
+}
+
+/// A build starts from the last bands made, by the worker or by the calling
+/// thread: a crossover change on their topology samples no table. Bands the
+/// calling thread builds while the worker is on another set are the last ones,
+/// though the worker's build ends after them. Started from older bands it
+/// would render the same, after sampling every band again.
+#[test]
+fn a_build_starts_from_the_last_bands_made() {
+    use crate::live_params::CrossoverType;
+    use std::sync::atomic::Ordering;
+    let mut r = build_table_renderer(true, true);
+    let control = r.renderer_control();
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(FLAKY_BUILDS));
+    control.register_backend(Box::new(FlakyFactory(Arc::clone(&mode))));
+    control.live.write().backend_id = "flaky".to_string();
+    let republish = || {
+        control.bump_geometry_generation();
+        let topology = control
+            .prepare_topology_rebuild()
+            .expect("plan")
+            .build_topology_reusing(Some(&control.active_topology()))
+            .expect("topology");
+        control.publish_topology(topology);
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let pcm = vec![0.25f32; 40];
+    let engines = |r: &SpatialRenderer| -> Vec<_> {
+        let bands = &r.speaker_stage.render_bands;
+        bands.iter().map(|b| b.engine().cloned().unwrap()).collect()
+    };
+    // The other crossover, by the worker: it takes `last` over.
+    let assert_takes_over =
+        |r: &mut SpatialRenderer, last: &[Arc<crate::render_backend::PreparedRenderEngine>]| {
+            let builds = r.speaker_stage_builds();
+            let mut live = control.live.write();
+            live.options.crossover_type = match live.options.crossover_type {
+                CrossoverType::Lr4 => CrossoverType::Fir,
+                CrossoverType::Fir => CrossoverType::Lr4,
+            };
+            drop(live);
+            settle(r, &pcm);
+            assert_eq!(r.speaker_stage_builds(), builds + 1);
+            let shared = engines(r);
+            assert_eq!(shared.len(), last.len());
+            assert!(shared.iter().zip(last).all(|(a, b)| Arc::ptr_eq(a, b)));
+        };
+    republish();
+    settle(&mut r, &pcm);
+    let built = engines(&r);
+    assert!(built.len() > 1, "a crossover");
+    assert_takes_over(&mut r, &built);
+
+    // The worker held on one topology, the next built here and seeded.
+    let answered = r.speaker_stage.worker_answered();
+    mode.store(FLAKY_WAITS, Ordering::Relaxed);
+    republish();
+    r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+    wait("the worker never started", &|| {
+        mode.load(Ordering::Relaxed) == FLAKY_WAITING
+    });
+    republish();
+    r.prepare_speaker_stage().expect("built here");
+    let seeded = engines(&r);
+    mode.store(FLAKY_BUILDS, Ordering::Relaxed);
+    wait("the worker never answered", &|| {
+        r.speaker_stage.worker_answered() > answered
+    });
+
+    assert_takes_over(&mut r, &seeded);
 }
 
 /// A grid size past the evaluation table budget — typed into config.yaml or
