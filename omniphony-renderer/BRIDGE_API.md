@@ -283,6 +283,21 @@ Supported transports:
 
 The bridge validates whether it supports the provided payload.
 
+### End of raw input
+
+An empty raw packet says that the input ends there. A bridge that holds back
+audio until it knows what follows gives it now, as the result of that packet,
+within its usual bounds: the host pushes empty packets until one gives no
+frame. A bridge that holds nothing back returns an empty result, with no error
+and no `did_reset`. It must not give frames for empty packets for ever.
+
+It is not a reset: the bridge keeps its state, and more input may follow.
+
+The engine sends it for `orender` (`Engine::finish`). `orender_drain` does not:
+a host of the C library may drain between two packets, and pushes the empty
+packets itself with `orender_process`. Bursts have no such packet: the end of
+an IEC 61937 input is not told.
+
 ### Bursts no bridge claims
 
 `data_type` is not always a type the bridge decodes. A host with one bridge
