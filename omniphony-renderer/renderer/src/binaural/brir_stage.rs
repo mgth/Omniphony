@@ -2286,19 +2286,16 @@ mod tests {
         }
         assert!(!stage.load_due);
         // The load under way, the last one queued, the last one wanted: the
-        // last two in one if the worker was still emptying the queue when the
-        // refused one was asked again.
+        // full queue is all one build merges.
         let queued = crate::stage_worker::REQUEST_CAPACITY - 1;
-        let mut expected = vec![
-            "/nonexistent/first.sofa".to_string(),
-            format!("/nonexistent/{queued}.sofa"),
-            path.to_string(),
-        ];
-        let seen = seen.lock().unwrap();
-        if seen.len() == 2 {
-            expected.remove(1);
-        }
-        assert_eq!(*seen, expected);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/nonexistent/first.sofa".to_string(),
+                format!("/nonexistent/{queued}.sofa"),
+                path.to_string(),
+            ]
+        );
     }
 
     /// The reclaimer stalled under a turning head: the stage keeps the bank
