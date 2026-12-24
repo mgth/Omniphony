@@ -1,0 +1,27 @@
+name: Install Rust stable
+description: >
+  Install the current stable Rust toolchain, with the components and targets
+  the job needs.
+
+# The one place the toolchain action is pinned. The native Studio's own
+# toolchain (omniphony-studio-egui/rust-toolchain.toml), the clippy one and the
+# MSRV are installed by the steps that use them.
+
+inputs:
+  components:
+    description: Comma-separated components to add (e.g. rustfmt).
+    required: false
+    default: ''
+  targets:
+    description: Comma-separated target triples to add.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust stable
+      uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+      with:
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
