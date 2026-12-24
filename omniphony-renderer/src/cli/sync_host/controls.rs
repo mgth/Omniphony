@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use audio_input::{InputBackend, InputControl, InputMode};
 use audio_output::control::{
-    AudioControl, OutputDeviceOption, RequestedAudioOutputConfig, SourceClock,
+    AudioControl, ClearedOutput, OutputDeviceOption, RequestedAudioOutputConfig, SourceClock,
 };
 use host_audio::HostAudio;
 use renderer::live_params::RendererControl;
@@ -80,6 +80,37 @@ fn resolve_output(
             _ => launch_format,
         },
     }
+}
+
+/// What the run was launched on, less what a client asked for and then took
+/// back: unset means the default, as in the config a Save then writes, and
+/// not the launch value again. (With no file left, nothing is written until
+/// one is named.)
+fn launch_left(
+    launch: &OutputKind,
+    named_file: Option<&str>,
+    cleared: ClearedOutput,
+) -> (OutputKind, Option<String>) {
+    let output = match launch {
+        OutputKind::File {
+            destination,
+            format,
+        } if !cleared.backend => OutputKind::File {
+            destination: if cleared.file {
+                String::new()
+            } else {
+                destination.clone()
+            },
+            format: if cleared.file_format {
+                FileSinkFormat::RawF32
+            } else {
+                *format
+            },
+        },
+        _ => OutputKind::Device,
+    };
+    let named_file = named_file.filter(|_| !cleared.file).map(str::to_string);
+    (output, named_file)
 }
 
 /// See the [module docs](self).
@@ -218,6 +249,11 @@ impl Controls {
     /// What is asked for now.
     pub fn settings(&self) -> OutputSettings {
         let requested = self.audio.requested_snapshot();
+        let (launch_output, named_file) = launch_left(
+            &self.launch_output,
+            self.named_file.as_deref(),
+            requested.output_cleared,
+        );
         OutputSettings {
             target_ms: requested
                 .latency_target_ms
@@ -229,8 +265,8 @@ impl Controls {
             source_clock: requested.source_clock,
             output_rate_hz: requested.output_sample_rate_hz,
             output: resolve_output(
-                &self.launch_output,
-                self.named_file.as_deref(),
+                &launch_output,
+                named_file.as_deref(),
                 requested.output_backend.as_deref(),
                 requested.output_file,
                 requested.output_file_format.as_deref(),
@@ -358,6 +394,60 @@ mod tests {
         // Unset: the host's own default, not zero.
         handler.apply_options(&[("latency_target", RawOptionValue::Null)]);
         assert_eq!(controls.settings().target_ms, DEFAULT_TARGET_LATENCY_MS);
+    }
+
+    /// A request taken back leaves the default, which is what the config then
+    /// saved holds, and not what the run was launched on; one never made
+    /// leaves the launch value.
+    #[test]
+    fn a_request_taken_back_does_not_bring_the_launch_output_back() {
+        let file = |destination: &str, format| OutputKind::File {
+            destination: destination.into(),
+            format,
+        };
+        let launched = file("launch.caf", FileSinkFormat::Caf);
+        let device = OutputKind::Device;
+        for (option, value, asked, cleared) in [
+            ("output_backend", "device", &device, &device),
+            (
+                "output_file",
+                "b.caf",
+                &file("b.caf", FileSinkFormat::Caf),
+                &file("", FileSinkFormat::Caf),
+            ),
+            (
+                "output_file_format",
+                "raw_f32",
+                &file("launch.caf", FileSinkFormat::RawF32),
+                &file("launch.caf", FileSinkFormat::RawF32),
+            ),
+        ] {
+            let mut config = config();
+            config.output = launched.clone();
+            config.output_file = Some("launch.caf".into());
+            let controls = Controls::new(&config, fixture_control());
+            let handler = controls.handler();
+            handler.apply_options(&[(option, RawOptionValue::Null)]);
+            assert_eq!(controls.settings().output, launched, "{option}: never set");
+            handler.apply_options(&[(option, RawOptionValue::Str(value))]);
+            assert_eq!(&controls.settings().output, asked, "{option}: asked for");
+            handler.apply_options(&[(option, RawOptionValue::Null)]);
+            assert_eq!(&controls.settings().output, cleared, "{option}: taken back");
+        }
+
+        // Launched on the device, with a file named for later.
+        let mut config = config();
+        config.output_file = Some("named.f32".into());
+        let controls = Controls::new(&config, fixture_control());
+        let handler = controls.handler();
+        handler.apply_options(&[("output_backend", RawOptionValue::Str("file"))]);
+        assert_eq!(
+            controls.settings().output,
+            file("named.f32", FileSinkFormat::RawF32)
+        );
+        handler.apply_options(&[("output_file", RawOptionValue::Str("b.f32"))]);
+        handler.apply_options(&[("output_file", RawOptionValue::Null)]);
+        assert_eq!(controls.settings().output, file("", FileSinkFormat::RawF32));
     }
 
     /// The host declares its own rows and none of the adaptive resampler's

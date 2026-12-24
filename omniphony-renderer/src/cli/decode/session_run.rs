@@ -520,6 +520,71 @@ live_input:
         assert!(!live.offline && live.continuous);
     }
 
+    /// What plays once a client has taken back an output setting is what the
+    /// next launch on the config then saved plays, "no file" included: neither
+    /// writes to standard output unasked. A `file` backend launched with no
+    /// file named still does, as a command line piping it expects.
+    #[test]
+    fn a_cleared_output_plays_what_the_saved_config_relaunches() {
+        use crate::cli::sync_host::{Controls, OutputKind};
+        use renderer::config::{Config, RenderConfig};
+        use renderer::options::RawOptionValue::{Null, Str};
+        let launch = |render: &RenderConfig| {
+            let parsed =
+                ParsedCli::parse_from(["orender", "render", "in.pipe"]).expect("parse render args");
+            let Commands::Render(mut args) = parsed.cli.command.clone() else {
+                unreachable!("render subcommand")
+            };
+            merge_render_config(render, &mut args, &parsed.render_sources());
+            host_config_from(&args, &Config::default(), false, render, None).expect("a host config")
+        };
+        let file = |destination: &str, format| OutputKind::File {
+            destination: destination.into(),
+            format,
+        };
+        use audio_output::FileSinkFormat::{Caf, RawF32};
+        let named = "{output_backend: file, output_file: a.caf, output_file_format: caf}";
+        let cases = [
+            (
+                named,
+                vec![("output_backend", Str("device"))],
+                OutputKind::Device,
+            ),
+            (named, vec![("output_file", Str("b.caf"))], file("", Caf)),
+            (
+                named,
+                vec![("output_file_format", Str("raw_f32"))],
+                file("a.caf", RawF32),
+            ),
+            (
+                "{output_backend: file}",
+                vec![("output_file", Str("b.f32"))],
+                file("", RawF32),
+            ),
+        ];
+        for (yaml, set, expected) in cases {
+            let mut render: RenderConfig = serde_yaml_ng::from_str(yaml).expect("render config");
+            let controls =
+                Controls::new(&launch(&render), renderer::test_support::fixture_control());
+            let handler = controls.handler();
+            handler.apply_options(&set);
+            handler.apply_options(&[(set[0].0, Null)]);
+            assert_eq!(
+                controls.settings().output,
+                expected,
+                "{yaml}, {set:?}: live"
+            );
+
+            handler.amend_saved_config(&mut render);
+            let saved = serde_yaml_ng::to_string(&render).expect("serialised");
+            let read: RenderConfig = serde_yaml_ng::from_str(&saved).expect("read back");
+            assert_eq!(launch(&read).output, expected, "{yaml}, {set:?}: {saved}");
+        }
+
+        let piped: RenderConfig = serde_yaml_ng::from_str("{output_backend: file}").unwrap();
+        assert_eq!(launch(&piped).output, file("-", RawF32));
+    }
+
     fn published_state(
         control: &std::sync::Arc<renderer::live_params::RendererControl>,
         has_host_audio: bool,

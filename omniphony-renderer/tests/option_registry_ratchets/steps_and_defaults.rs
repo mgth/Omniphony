@@ -11,9 +11,8 @@
 //! - **Defaults**: the value a widget shows before the renderer has published
 //!   one, and the one a double click puts back. They are spelled in too many
 //!   ways to be derived from the widget, so [`DEFAULTS`] quotes them. The test
-//!   asks that every option the Studio UI writes, those of the [`DOCUMENTS`]
-//!   it sends whole included, be quoted there or excused in [`NOT_HELD`], and
-//!   finds by itself the fallbacks read through the panels'
+//!   asks that every option the Studio UI writes be quoted there or excused in
+//!   [`NOT_HELD`], and finds by itself the fallbacks read through the panels'
 //!   generic readers (`number`, `flag`, `text`, `option_f64`, `option_bool`,
 //!   `option_str`). It does not see a second fallback on a typed mirror
 //!   (`live.app.x.unwrap_or(…)`) of an option already quoted, nor one applied
@@ -352,16 +351,10 @@ const DEFAULTS: &[Spelled] = &[
         &["output_device"],
         ".or_else(|| audio.audio_output_device.clone()).{};",
     ),
-    // The rate shown, then the one that text which is no number asks for.
     at(
         "src/panels/audio_output.rs",
         &["output_sample_rate"],
         "self.sample_rate_row(ui, audio.audio_sample_rate.unwrap_or({}));",
-    ),
-    at(
-        "src/panels/audio_output.rs",
-        &["output_sample_rate"],
-        "apply = Some(text.trim().parse::<u32>().unwrap_or({}));",
     ),
     at(
         "src/panels/audio_output.rs",
@@ -711,57 +704,9 @@ const UNSET: &[(&str, f64, &str, &str)] = &[(
     "audio_sample_rate = (rate > 0).then_some(rate);",
 )];
 
-/// A document the Studio sends whole, whose fields the host turns into option
-/// writes. The scan of the commands follows addresses and keys, and a document
-/// names neither: its fields are listed here.
-struct Document {
-    /// The function that sends the document's address.
-    sender: &'static str,
-    /// `(file, text)`: the document from its fields to its sender, nothing
-    /// between the two adding one.
-    built: &'static [(&'static str, &'static str)],
-    /// The options those fields write.
-    keys: &'static [&'static str],
-}
-
-const DOCUMENTS: &[Document] = &[
-    Document {
-        sender: "control_audio_config",
-        built: &[
-            (
-                "core/src/host/commands/audio.rs",
-                "let payload = { let live = state.inner.lock().unwrap(); let a = &live.app; \
-                 serde_json::json!({ \"outputDevice\": a.audio.audio_output_device, \
-                 \"sampleRate\": a.audio.audio_sample_rate, \"latencyTargetMs\": \
-                 a.latency.latency_requested_ms.or(a.latency.latency_target_ms), }) }; \
-                 if control_audio_config(state, payload)",
-            ),
-            // What the sender makes of it.
-            (
-                "core/src/host/audio_config.rs",
-                "let whole = |value: Option<f64>| { value.filter(|v| v.is_finite() && *v > 0.0) \
-                 .map(|v| v.round() as u32) }; EffectiveAudioConfig { output_device: \
-                 self.output_device.as_ref().map(|d| d.trim().to_string()) \
-                 .filter(|d| !d.is_empty()), sample_rate: whole(self.sample_rate), \
-                 latency_target_ms: whole(self.latency_target_ms), } }",
-            ),
-        ],
-        keys: &["output_device", "output_sample_rate", "latency_target"],
-    },
-    Document {
-        sender: "control_input_config",
-        built: &[(
-            "core/src/host/commands/input.rs",
-            "let payload = { let live = state.inner.lock().unwrap(); \
-             let input = &live.app.live_input; serde_json::json!({ \"mode\": \
-             live.app.input_mode, \"liveInput\": { \"node\": input.node, \
-             \"description\": input.description, } }) }; control_input_config(state, payload);",
-        )],
-        keys: &["input_mode", "live_input_node", "live_input_description"],
-    },
-];
-
-/// The addresses of [`DOCUMENTS`], each named by its sender alone.
+/// Addresses whose JSON the host turns into option writes. The scan of the
+/// commands follows addresses and keys, and such a document names no key, so
+/// the Studio sends none: a setting is written by its own address or key.
 const DOCUMENT_ADDRESSES: &[&str] = &["CONTROL_CONFIG_AUDIO", "CONTROL_CONFIG_INPUT"];
 
 /// Generic reads that spell no option's default.
@@ -1002,6 +947,9 @@ enum Step {
     Speed(Option<String>),
 }
 
+/// The parser of a number the Studio takes as text, `typed_rate(text, a..=b)`.
+const TYPED: &str = "typed_rate(";
+
 /// The step of the widget whose range's `..=` is at `op`, its function's body
 /// starting at `body`: the argument a row helper takes after its range, the one
 /// `stepped` takes after its slider, a slider's `.step_by(…)`, or a drag
@@ -1009,6 +957,15 @@ enum Step {
 /// win, which this does not work out.
 fn step_beside(code: &str, body: usize, op: usize) -> Result<Step, String> {
     let before = &code[body..op];
+    // A number typed as text, bounded by the range handed to its parser: it
+    // moves by no step.
+    if before
+        .rfind(TYPED)
+        .and_then(|at| call_end(code, body + at + TYPED.len() - 1))
+        .is_some_and(|close| close > op)
+    {
+        return Ok(Step::Speed(None));
+    }
     let drag = before.rfind("DragValue::new(");
     let own = before.rfind("Slider::new(");
     let helper = FORWARDS
@@ -1324,46 +1281,17 @@ fn studio_widget_steps_follow_the_schema() {
     assert!(compared >= 20, "only {compared} steps read: the scan broke");
 }
 
-/// What no longer holds of [`DOCUMENTS`] in the Studio's compacted `sources`:
-/// a document built otherwise, or somewhere else too.
+/// Where the Studio's compacted `sources` name one of [`DOCUMENT_ADDRESSES`].
 fn document_problems(sources: &BTreeMap<&str, String>) -> Vec<String> {
-    let uses = |word: &str| -> usize {
-        sources
-            .values()
-            .map(|source| word_positions(source, word).count())
-            .sum()
-    };
     let mut problems = Vec::new();
-    for Document {
-        sender,
-        built,
-        keys,
-    } in DOCUMENTS
-    {
-        for (file, text) in *built {
-            let source = sources.get(format!("omniphony-studio-egui/{file}").as_str());
-            if !source.is_some_and(|source| source.contains(&compact(text))) {
+    for address in DOCUMENT_ADDRESSES {
+        for (file, source) in sources {
+            if word_positions(source, address).next().is_some() {
                 problems.push(format!(
-                    "{file}: the document that writes {keys:?} is built otherwise: quote it in \
-                     DOCUMENTS, with the option each of its fields writes"
+                    "{file}: sends `{address}`, whose fields this test cannot see: write each \
+                     setting by its own address or key"
                 ));
             }
-        }
-        // Its definition and its call.
-        let named = uses(sender);
-        if named != 2 {
-            problems.push(format!(
-                "`{sender}` is named {named} times, not twice: list in DOCUMENTS what else it sends"
-            ));
-        }
-    }
-    for address in DOCUMENT_ADDRESSES {
-        let named = uses(address);
-        if named != 1 {
-            problems.push(format!(
-                "`{address}` is named {named} times, not by its sender alone: list in DOCUMENTS \
-                 what else is sent there"
-            ));
         }
     }
     problems
@@ -1473,12 +1401,6 @@ fn studio_defaults_follow_the_schema() {
     let written: BTreeSet<String> = ui_writes(&core, &keys)
         .into_keys()
         .map(|(_, key)| key)
-        .chain(
-            DOCUMENTS
-                .iter()
-                .flat_map(|document| document.keys)
-                .map(|key| (*key).to_owned()),
-        )
         .collect();
     problems.extend(document_problems(&sources));
     assert!(
@@ -1605,38 +1527,20 @@ fn studio_defaults_follow_the_schema() {
 }
 
 #[test]
-fn a_field_added_to_a_document_is_found() {
+fn a_document_the_studio_sends_is_found() {
     let files = studio_files();
-    let sources: BTreeMap<&str, String> = files
+    let mut sources: BTreeMap<&str, String> = files
         .iter()
         .map(|(path, scanned)| (path.as_str(), compact(&scanned.text)))
         .collect();
     assert_eq!(document_problems(&sources), Vec::<String>::new());
-    for Document { sender, built, .. } in DOCUMENTS {
-        let (file, text) = built[0];
-        let path = format!("omniphony-studio-egui/{file}");
-        let edited = |from: &str, to: &str| {
-            let mut sources = sources.clone();
-            let source = sources.get_mut(path.as_str()).expect("a command file");
-            assert!(source.contains(from), "{from}");
-            *source = source.replacen(from, to, 1);
-            document_problems(&sources)
-        };
-        let text = compact(text);
-        // In the literal, or put in afterwards.
-        for (from, to) in [
-            ("json!({", "json!({\"more\":a.more,"),
-            ("})};", "})};payload[\"more\"]=more;"),
-        ] {
-            let more = text.replacen(from, to, 1);
-            assert_eq!(edited(&text, &more).len(), 1, "{file}: {to}");
-        }
-        let again = format!("fn other(){{{sender}(state,json!({{}}));}}fn {sender}(");
-        assert_eq!(
-            edited(&format!("fn {sender}("), &again).len(),
-            1,
-            "{file}: a second document"
-        );
+    let path = "omniphony-studio-egui/core/src/host/commands/audio.rs";
+    for address in DOCUMENT_ADDRESSES {
+        let source = sources.get_mut(path).expect("a command file");
+        let before = source.clone();
+        source.push_str(&format!("fn other(){{send(osc_contract::{address});}}"));
+        assert_eq!(document_problems(&sources).len(), 1, "{address}");
+        sources.insert(path, before);
     }
     // Zero is "unset" for the rate alone, the schema giving none.
     let schema = published_schema();
@@ -1694,6 +1598,12 @@ fn steps_are_read_beside_their_range() {
     assert_eq!(
         step("ui.add(egui::DragValue::new(&mut v).range(0..=2)).x(D.speed(0.1));"),
         speed(None)
+    );
+    // A typed number has none; the range of a widget after it is not its own.
+    assert_eq!(step("apply = typed_rate(text, 0..=2);"), speed(None));
+    assert_eq!(
+        step("typed_rate(text, r); value_slider(ui, t, &mut w, 0.0..=2.0, 0.5, f);"),
+        grid("0.5")
     );
     // The nearest widget owns the range.
     assert_eq!(
