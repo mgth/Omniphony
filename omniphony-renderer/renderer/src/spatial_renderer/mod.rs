@@ -1064,6 +1064,14 @@ impl SpatialRenderer {
         self.speaker_stage.hold_band_switch = requested_output_mode != self.active_output_mode;
         let topology_guard = self.control.active_topology();
         let topology = &*topology_guard;
+        self.speaker_stage.note_input(
+            &self.channel_routing.load(),
+            input_channel_count,
+            input_pcm
+                .len()
+                .checked_div(input_channel_count)
+                .unwrap_or(0),
+        );
         if self
             .speaker_stage
             .refresh_for_topology(&self.control, &topology_guard)?

@@ -161,10 +161,11 @@ pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
 }
 
 /// Run the virtual pipeline for one frame: the MAIN speaker stage mixes onto
-/// the virtual `bus` (interleaved, kept by the caller), the output stage applies the per-speaker live params
-/// (the same rows that drive physical speakers), then the binaural stage —
-/// or the BRIR stage when `brir` is given — renders the fixed virtual
-/// sources into `output` (interleaved stereo).
+/// the virtual `bus` (interleaved, kept by the caller), the output stage
+/// applies the per-speaker live params (the same rows that drive physical
+/// speakers), then the binaural stage — or the BRIR stage when `brir` is
+/// given — renders the fixed virtual sources into `output` (interleaved
+/// stereo).
 /// Returns the mix diagnostics — valid for the app layout, so object meters
 /// keep working in cascade mode.
 ///

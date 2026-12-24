@@ -39,7 +39,7 @@ pub(super) fn spawn(
 pub(super) struct BandRequest {
     pub(super) topology: Arc<RenderTopology>,
     pub(super) key: BandSetKey,
-    pub(super) mixed: MixShape,
+    pub(super) input: MixShape,
 }
 
 /// What the worker hands back for the request it built: the set, to install
@@ -161,7 +161,7 @@ impl StageBuilder for BandBuilder {
         let BandRequest {
             topology,
             key,
-            mixed,
+            input,
         } = request;
         let from = self.last.lock().clone();
         // A backend that panics is an error here, not a panic: the stage must
@@ -176,7 +176,7 @@ impl StageBuilder for BandBuilder {
                 topology: from.topology.as_ref(),
                 bands: &from.bands,
             },
-            mixed,
+            input,
         );
         Some(match built {
             Ok(set) => {
