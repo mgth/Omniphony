@@ -7,9 +7,12 @@
 
 use crate::backend_registry::BackendRegistry;
 use crate::config::RenderConfig;
-use crate::live_params::LiveEvaluationMode;
-use crate::options::DeclaredOptionsConfig;
+use crate::evaluation_grid::EvaluationGrid;
+use crate::live_params::{LiveEvaluationMode, RoomRatios, evaluation_build_config_from_live};
+use crate::options::{DeclaredOptionsConfig, construction_live_params};
+use crate::render_backend::{EvaluationBuildConfig, MAX_EVALUATION_TABLE_BYTES};
 use anyhow::{Context, Result, bail, ensure};
+use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use serde_json::Value;
 
 /// Keys that only mean something together: they come from the file, or are the
@@ -240,62 +243,78 @@ const MAX_SPEAKERS: usize = 256;
 /// Refuse a config whose tables, those of all its crossover bands together, are
 /// over the budget of one build, before a renderer is built on it: a player then
 /// still has its own to go on with.
+///
+/// The grid is read by what a renderer is built with
+/// ([`construction_live_params`]), so a key the section leaves out counts as
+/// what the build puts there.
 fn check_size(render: &RenderConfig) -> Result<()> {
-    let speakers = render
-        .current_layout
-        .as_ref()
-        .map_or(0, |l| l.speakers.len());
+    let layout = render.current_layout.as_ref();
+    let layout = layout.context("its config has no speaker layout")?;
+    let speakers = layout.speakers.len();
     ensure!(
         speakers <= MAX_SPEAKERS,
         "its config has {speakers} speakers, over the {MAX_SPEAKERS} a file may have"
     );
-    let count = |value: Option<i32>| usize::try_from(value.unwrap_or(0)).unwrap_or(0);
-    let cartesian = [
-        render.evaluation_cartesian_x_size.unwrap_or(1),
-        render.evaluation_cartesian_y_size.unwrap_or(1),
-        render
-            .evaluation_cartesian_z_size
-            .unwrap_or(1)
-            .saturating_add(render.evaluation_cartesian_z_neg_size.unwrap_or(0)),
-    ];
-    let polar = [
-        count(render.vbap_azimuth_resolution),
-        count(render.vbap_elevation_resolution),
-        count(render.vbap_distance_res).saturating_add(1),
-    ];
-    // Only the VBAP model has a table per object size.
-    let sized = render
-        .render_backend
-        .as_deref()
-        .is_none_or(|id| id == "vbap");
-    let tables = match render.evaluation_object_size_intervals {
-        Some(intervals) if sized => intervals.saturating_add(1),
-        _ => 1,
-    };
-    let bands = render.current_layout.as_ref().map_or(0, |layout| {
-        crate::crossover::bands::compute_bands(layout).len()
-    });
-    let tables = tables.saturating_mul(bands.max(1));
-    let mode = render.render_evaluation_mode.as_deref();
-    let mode = mode
-        .and_then(LiveEvaluationMode::from_str)
-        .unwrap_or(LiveEvaluationMode::Auto);
-    use LiveEvaluationMode::{Auto, PrecomputedCartesian, PrecomputedPolar};
-    for (grid, cells, used) in [
-        (
-            "cartesian",
-            cartesian,
-            matches!(mode, Auto | PrecomputedCartesian),
-        ),
-        ("polar", polar, matches!(mode, Auto | PrecomputedPolar)),
-    ] {
-        if used {
-            let cells = cells.map(|n| n.max(2));
-            crate::render_backend::check_table_budget(grid, &cells, speakers, tables)
-                .context("its config")?;
-        }
+    let bands: Vec<usize> = crate::crossover::compute_bands(layout)
+        .iter()
+        .map(|band| band.speaker_indices.len())
+        .collect();
+    // The bridge says which grid where the section does not.
+    for preferred in [RVbapTableMode::Cartesian, RVbapTableMode::Polar] {
+        let hint = EvaluationGrid::from_hint(RVbapCartesianDefaults::BALANCED, preferred);
+        let live = construction_live_params(layout, render, hint);
+        let config = evaluation_build_config_from_live(
+            &live,
+            RoomRatios::of_live(&live),
+            live.evaluation.allow_negative_z,
+        );
+        let (grid, cells) = match live.evaluation.mode {
+            LiveEvaluationMode::Realtime => continue,
+            LiveEvaluationMode::PrecomputedPolar => ("polar", config.polar.cells()),
+            LiveEvaluationMode::PrecomputedCartesian | LiveEvaluationMode::Auto => {
+                ("cartesian", config.cartesian.cells())
+            }
+        };
+        let gains = gains_per_cell(&bands, speakers, size_steps(render, &config));
+        let bytes = cells
+            .into_iter()
+            .chain([gains, size_of::<f32>()])
+            .try_fold(1usize, usize::checked_mul);
+        ensure!(
+            bytes.is_some_and(|bytes| bytes <= MAX_EVALUATION_TABLE_BYTES),
+            "its config is over the {} MiB budget of gain tables: the {grid} grid {cells:?} with \
+             {gains} gains in each cell, for {speakers} speakers in {} band(s)",
+            MAX_EVALUATION_TABLE_BYTES >> 20,
+            bands.len()
+        );
     }
     Ok(())
+}
+
+/// Tables per band that has a panner: one per object size for the models that
+/// honour it, which are VBAP and the one that wraps it.
+fn size_steps(render: &RenderConfig, config: &EvaluationBuildConfig) -> usize {
+    match render.render_backend.as_deref() {
+        None | Some("vbap" | "volumetric") => config.object_size_intervals.saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// The gains a cell of the grid holds over all the tables of a build, each of
+/// `bands` given by its number of speakers: those of the bands, each on its own
+/// speakers, or those of the table the bands are merged into, which has every
+/// speaker in every band and is only made where no band has size steps or is
+/// empty.
+///
+/// A band of one or two speakers is panned without triangulation, by a model
+/// that has no object size.
+fn gains_per_cell(bands: &[usize], speakers: usize, size_steps: usize) -> usize {
+    let steps = |&band: &usize| if band < 3 { 1 } else { size_steps };
+    let own = bands.iter().fold(0usize, |sum, band| {
+        sum.saturating_add(band.saturating_mul(steps(band)))
+    });
+    let merged = bands.iter().all(|band| *band > 0 && steps(band) == 1);
+    own.max(if merged { bands.len() * speakers } else { 0 })
 }
 
 #[cfg(test)]

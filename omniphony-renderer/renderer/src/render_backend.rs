@@ -129,6 +129,17 @@ pub struct CartesianEvaluationConfig {
     pub z_neg_size: usize,
 }
 
+impl CartesianEvaluationConfig {
+    /// The positions its table is sampled at, along each axis.
+    pub(crate) fn cells(&self) -> [usize; 3] {
+        [
+            self.x_size.max(2),
+            self.y_size.max(2),
+            self.z_size.max(2).saturating_add(self.z_neg_size),
+        ]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct PolarEvaluationConfig {
     pub azimuth_values: usize,
@@ -136,6 +147,17 @@ pub struct PolarEvaluationConfig {
     pub distance_values: usize,
     pub distance_max: f32,
     pub allow_negative_z: bool,
+}
+
+impl PolarEvaluationConfig {
+    /// The positions its table is sampled at, along each axis.
+    pub(crate) fn cells(&self) -> [usize; 3] {
+        [
+            self.azimuth_values.max(2),
+            self.elevation_values.max(2),
+            self.distance_values.max(2),
+        ]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -980,12 +1002,7 @@ impl EvaluationStrategy for PrecomputedCartesianStrategy {
         config: &EvaluationBuildConfig,
         stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
-        let c = &config.cartesian;
-        let cells = [
-            c.x_size.max(2),
-            c.y_size.max(2),
-            c.z_size.max(2).saturating_add(c.z_neg_size),
-        ];
+        let cells = config.cartesian.cells();
         let tables = table_count(model.as_ref(), config);
         check_table_budget("cartesian", &cells, model.speaker_count(), tables)?;
         let gains = cells.iter().product::<usize>() * model.speaker_count();
@@ -1026,12 +1043,7 @@ impl EvaluationStrategy for PrecomputedPolarStrategy {
         config: &EvaluationBuildConfig,
         stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
-        let p = &config.polar;
-        let cells = [
-            p.azimuth_values.max(2),
-            p.elevation_values.max(2),
-            p.distance_values.max(2),
-        ];
+        let cells = config.polar.cells();
         let tables = table_count(model.as_ref(), config);
         check_table_budget("polar", &cells, model.speaker_count(), tables)?;
         let gains = cells.iter().product::<usize>() * model.speaker_count();
