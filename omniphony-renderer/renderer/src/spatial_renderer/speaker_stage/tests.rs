@@ -6,6 +6,8 @@
 //! the mix departs from it: the stride between the gain lookups of a moving
 //! object in `RampMode::Sample`, measured against that same reference.
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
 use super::*;
 use crate::crossover::SmallBands;
 use crate::ramp_strategy::{ChannelRampState, PositionRampStrategy, RampRenderParams};
@@ -1652,6 +1654,142 @@ fn unreclaimed(r: &mut SpatialRenderer) -> crate::stage_worker::Receiver<Retired
     queue.expect("the worker starts its reclaimer")
 }
 
+/// A model that panics when it is dropped, if it is set to.
+struct SpitefulModel {
+    speakers: usize,
+    panics: bool,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for SpitefulModel {
+    fn drop(&mut self) {
+        if self.panics {
+            self.dropped.store(true, Ordering::Relaxed);
+            panic!("a destructor that panics, on purpose");
+        }
+    }
+}
+
+impl crate::render_backend::GainModel for SpitefulModel {
+    fn backend_id(&self) -> &'static str {
+        "spiteful"
+    }
+    fn backend_label(&self) -> &'static str {
+        "spiteful"
+    }
+    fn capabilities(&self) -> crate::render_backend::BackendCapabilities {
+        crate::render_backend::BackendCapabilities {
+            supports_realtime: true,
+            supports_precomputed_polar: true,
+            supports_precomputed_cartesian: true,
+            ..Default::default()
+        }
+    }
+    fn speaker_count(&self) -> usize {
+        self.speakers
+    }
+    fn compute_gains(
+        &self,
+        _req: &crate::render_backend::RenderRequest,
+        _scratch: &mut crate::render_backend::GainScratch,
+        gains: &mut [f32],
+    ) {
+        gains.fill(1.0 / (self.speakers as f32).sqrt());
+    }
+    fn save_to_file(
+        &self,
+        _path: &std::path::Path,
+        _layout: &crate::speaker_layout::SpeakerLayout,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What the next model of [`SpitefulFactory`] is.
+enum Spite {
+    Harmless,
+    PanicsWhenDropped,
+    /// None: the calling thread seeds these bands meanwhile, and it fails.
+    FailsAfterASeed(Arc<band_worker::BandBuilder>, Arc<RenderTopology>),
+}
+
+struct SpitefulFactory {
+    next: Arc<parking_lot::Mutex<Spite>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl crate::plugin::PluginFactory for SpitefulFactory {
+    fn id(&self) -> &'static str {
+        "spiteful"
+    }
+}
+
+impl crate::backend_registry::BackendFactory for SpitefulFactory {
+    fn build_plan(
+        &self,
+        ctx: &crate::backend_registry::BackendBuildCtx<'_>,
+    ) -> Option<crate::backend_registry::BackendBuildPlan> {
+        let speakers = ctx.layout.spatializable_positions().1.len();
+        let (next, dropped) = (Arc::clone(&self.next), Arc::clone(&self.dropped));
+        Some(crate::backend_registry::BackendBuildPlan::Dynamic(
+            crate::backend_registry::DynamicBackendPlan::new("spiteful", move || {
+                let next = next.lock();
+                if let Spite::FailsAfterASeed(builder, topology) = &*next {
+                    builder.seed(Arc::clone(topology), Vec::new());
+                    anyhow::bail!("no hull");
+                }
+                Ok(Box::new(SpitefulModel {
+                    speakers,
+                    panics: matches!(*next, Spite::PanicsWhenDropped),
+                    dropped: Arc::clone(&dropped),
+                }))
+            }),
+        ))
+    }
+}
+
+/// A build that fails may hold the last of the bands it started from, others
+/// having been seeded meanwhile: a backend whose destructor panics then does
+/// not cost the stage its answer.
+#[test]
+fn a_failed_build_answers_though_the_bands_it_started_from_panic() {
+    use crate::stage_worker::StageBuilder;
+    let r = build_table_renderer(true, true);
+    let next = Arc::new(parking_lot::Mutex::new(Spite::PanicsWhenDropped));
+    let dropped = Arc::new(AtomicBool::new(false));
+    r.control.register_backend(Box::new(SpitefulFactory {
+        next: Arc::clone(&next),
+        dropped: Arc::clone(&dropped),
+    }));
+    r.control.live.write().backend_id = "spiteful".to_string();
+    let topology = || {
+        r.control.bump_geometry_generation();
+        let plan = r.control.prepare_topology_rebuild().expect("plan");
+        Arc::new(plan.build_topology_reusing(None).expect("topology"))
+    };
+    let builder = Arc::new(band_worker::BandBuilder::new(
+        Arc::clone(&r.control),
+        r.speaker_stage.num_speakers,
+        r.speaker_stage.sample_rate,
+    ));
+    builder.seed(topology(), Vec::new());
+    *next.lock() = Spite::Harmless;
+    let wanted = topology();
+    *next.lock() = Spite::FailsAfterASeed(Arc::clone(&builder), Arc::clone(&wanted));
+
+    let request = BandRequest {
+        topology: wanted,
+        key: r.speaker_stage.built.expect("bands"),
+        filtered_channels: 0..0,
+    };
+    let stores = crate::managed_files::StoreRoot::default();
+    let outcome = builder.build(request, &stores, &(Arc::new(|()| {}) as _));
+    assert!(outcome.expect("an answer").is_err());
+    assert!(dropped.load(Ordering::Relaxed), "the build held the last");
+    // The factory holds the builder, and the builder's control the factory.
+    *next.lock() = Spite::Harmless;
+}
+
 /// A set that waits for the control to be free gives way to a newer one of
 /// the worker's, and is retired.
 #[test]
@@ -1700,7 +1838,6 @@ fn a_newer_outcome_replaces_the_one_waiting() {
 /// bands in between. It is asked for once there is a place.
 #[test]
 fn a_change_the_full_queue_refuses_is_pending() {
-    use std::sync::atomic::{AtomicU8, Ordering};
     let mut r = build_table_renderer(true, true);
     let mode = Arc::new(AtomicU8::new(FLAKY_BUILDS));
     r.control
