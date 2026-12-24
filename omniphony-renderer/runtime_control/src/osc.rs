@@ -186,7 +186,7 @@ pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f
 /// cutoff could be changed but never blanked. Pair with
 /// `#[serde(default, deserialize_with = "double_option")]`: `default` covers the
 /// absent case (the helper is only called when the field is present).
-fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
