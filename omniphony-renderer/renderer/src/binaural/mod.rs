@@ -2817,6 +2817,13 @@ mod tests {
                 "replayed after {direct:?}: {third:?}"
             );
         }
+
+        // And the LFE's low-pass: what it held when the channel was placed is
+        // not played when the channel is the LFE's again.
+        block(&impulse, ChannelFeed::Lfe);
+        block(&silence, ChannelFeed::Spatialized);
+        let third = block(&silence, ChannelFeed::Lfe);
+        assert!(third.iter().all(|&v| v == 0.0), "low-pass: {third:?}");
     }
 
     /// A muted channel that switches back to the dry direct feed before its

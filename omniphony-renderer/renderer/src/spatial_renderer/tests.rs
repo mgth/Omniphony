@@ -2331,6 +2331,125 @@ fn left_ear(render: &str, pcm: &[f32]) -> (Vec<f32>, usize) {
     (left.split_off(50 * BLOCK), r.output_latency_samples())
 }
 
+/// A headphone renderer (see [`headphone_renderer`]) after half a second of
+/// silence, its two channels (the LFE's bed, an object straight ahead) placed
+/// and faded in.
+fn settled_headphones(render: &str) -> SpatialRenderer {
+    let mut r = headphone_renderer(render);
+    let event = |channel_idx: usize, is_bed: bool| SpatialChannelEvent {
+        channel_idx,
+        is_bed,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: (!is_bed).then_some([0.0, 0.0, 0.0]),
+        position: (!is_bed).then_some([0.0, 1.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    };
+    for i in 0..50 {
+        let events = [event(0, true), event(1, false)];
+        let events = if i == 0 { &events[..] } else { &[] };
+        r.render_frame(&[0.0; 960], 2, events, Vec::new(), false)
+            .unwrap();
+    }
+    r
+}
+
+/// Choosing a room and going back to the HRTFs, or the reverse, plays nothing
+/// of what was heard before the first choice. A stage is not called while the
+/// other one renders, so it holds the last milliseconds it was fed; they came
+/// out at full level when it was taken up again.
+#[test]
+fn a_headphone_stage_taken_up_again_replays_nothing() {
+    use crate::binaural::HrirSource;
+    let peak = |r: &mut SpatialRenderer, pcm: &[f32]| {
+        let out = r.render_frame(pcm, 2, &[], Vec::new(), false).unwrap();
+        assert_eq!(out.samples.len(), pcm.len(), "stereo, one frame per frame");
+        out.samples.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    };
+    let silence = [0.0f32; 960];
+    let mut impulse = silence;
+    // On the object, at the very end of the block: all of it is still due.
+    impulse[959] = 1.0;
+    for hrtf_first in [true, false] {
+        let mut r = settled_headphones("brir");
+        let room = r.control.live.read().binaural.hrir_source.clone();
+        let (first, second) = if hrtf_first {
+            (HrirSource::default(), room)
+        } else {
+            (room, HrirSource::default())
+        };
+        let choose = |r: &SpatialRenderer, source: &HrirSource| {
+            r.control.live.write().binaural.hrir_source = source.clone();
+        };
+        choose(&r, &first);
+        for _ in 0..4 {
+            peak(&mut r, &silence);
+        }
+        // It is due in the next block, if nothing else is chosen...
+        peak(&mut r, &impulse);
+        let due = peak(&mut r, &silence);
+        assert!(due > 0.05, "hrtf first: {hrtf_first}: the impulse at {due}");
+        for _ in 0..4 {
+            peak(&mut r, &silence);
+        }
+        // ...and gone for good if something is.
+        peak(&mut r, &impulse);
+        choose(&r, &second);
+        for _ in 0..4 {
+            peak(&mut r, &silence);
+        }
+        choose(&r, &first);
+        for block in 0..4 {
+            let replayed = peak(&mut r, &silence);
+            assert!(
+                replayed < 1e-6,
+                "hrtf first: {hrtf_first}: {replayed} replayed in block {block}"
+            );
+        }
+    }
+}
+
+/// Headphones to speakers and back before the fade-out is over: the headphone
+/// stage never stopped, so its sound comes back at the bottom of the ramp and
+/// not a latency later.
+#[test]
+fn flipping_back_during_the_fade_out_adds_no_silence() {
+    use crate::live_params::OutputMode;
+    for render in ["direct", "cascaded", "brir"] {
+        let mut r = settled_headphones(render);
+        let mut t = 0usize;
+        let mut play = |r: &mut SpatialRenderer, frames: usize| -> Vec<f32> {
+            let mut pcm = vec![0.0f32; 2 * frames];
+            for frame in pcm.as_chunks_mut::<2>().0 {
+                frame[1] = 0.5 * (std::f32::consts::TAU * t as f32 / 48.0).sin();
+                t += 1;
+            }
+            let out = r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
+            assert_eq!(out.samples.len(), pcm.len(), "still headphones");
+            out.samples.iter().step_by(2).copied().collect()
+        };
+        for _ in 0..4 {
+            play(&mut r, 480);
+        }
+        let set = |r: &SpatialRenderer, mode| r.control.live.write().binaural.output_mode = mode;
+        set(&r, OutputMode::SpeakerArray);
+        let mut left = play(&mut r, 48);
+        set(&r, OutputMode::Binaural);
+        for _ in 0..40 {
+            left.extend(play(&mut r, 48));
+        }
+        let peak = left[960..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.05, "{render}: no sound after the flip: {peak}");
+        let (mut run, mut longest) = (0usize, 0usize);
+        for v in &left {
+            run = if v.abs() < 1e-6 { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        assert!(longest < 48, "{render}: silent for {longest} samples");
+    }
+}
+
 /// In headphones the LFE keeps its place in the mix: a bass tone in the LFE
 /// comes out in step with the same tone in another channel, in every render,
 /// so bass that a film puts in both adds up. Before, the LFE's low-pass

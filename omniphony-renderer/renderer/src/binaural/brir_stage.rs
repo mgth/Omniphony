@@ -203,8 +203,8 @@ struct Streams {
     /// One head history per bus.
     inputs: Vec<InputHistory>,
     /// Per bus, holds it back until the LFE is through its low-pass (see
-    /// [`lfe::delay_samples`]). The LFE's own line runs unread, so a bus
-    /// whose feed changes finds nothing stale in it.
+    /// [`lfe::delay_samples`]). The LFE's own line runs on silence, unread,
+    /// so a bus whose feed changes finds nothing stale in it.
     lfe_waits: Vec<IntegerDelay>,
     tails: TailStreams,
     /// One entry per tail segment.
@@ -903,13 +903,15 @@ impl BrirStage {
             } = &mut self.streams;
             for (b, ((input, wait), &x)) in inputs.iter_mut().zip(lfe_waits).zip(frame).enumerate()
             {
-                let held = wait.push(x);
                 // The LFE's bus enters low-passed and at its level, the
                 // same for the room's LFE loudspeakers and both ears; the
                 // others as late as that low-pass plays it.
                 let x = match (self.bus_feed.get(b), self.lfe_lp.get_mut(b)) {
-                    (Some(ChannelFeed::Lfe), Some(lp)) => lp.process(x) * lfe_gain,
-                    _ => held,
+                    (Some(ChannelFeed::Lfe), Some(lp)) => {
+                        wait.push(0.0);
+                        lp.process(x) * lfe_gain
+                    }
+                    _ => wait.push(x),
                 };
                 complete = input.push(x);
             }
@@ -1471,8 +1473,9 @@ mod tests {
     }
 
     /// A bus that is the LFE's for a while comes back to its loudspeaker with
-    /// nothing from before: an impulse still waiting for the LFE when the bus
-    /// became the LFE's is not played when it stops being that.
+    /// nothing from before: neither an impulse still waiting for the LFE when
+    /// the bus became the LFE's, nor one it had as the LFE's, which has been
+    /// heard low-passed and must not come again full band.
     #[test]
     fn a_bus_back_from_the_lfe_replays_nothing() {
         let set = synth_set(&[30.0, -30.0], &[0.0], 100);
@@ -1492,6 +1495,9 @@ mod tests {
         heard(&mut stage, &lfe, &silence, 2);
         let replayed = heard(&mut stage, &placed, &silence, 3);
         assert!(replayed < 1e-6, "an impulse from before at {replayed}");
+        heard(&mut stage, &lfe, &impulse, 2);
+        let replayed = heard(&mut stage, &placed, &silence, 3);
+        assert!(replayed < 1e-3, "the LFE's own impulse at {replayed}");
         // The same without the LFE in between: there it is due, and comes.
         heard(&mut stage, &placed, &impulse, 3);
         let due = heard(&mut stage, &placed, &silence, 3);

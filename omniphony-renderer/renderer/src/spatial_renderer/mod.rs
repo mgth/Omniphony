@@ -172,6 +172,13 @@ pub enum ChannelRoute {
     Virtual,
 }
 
+/// The two stages that render headphones, each with histories of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadphoneStage {
+    Hrtf,
+    Brir,
+}
+
 /// Cross-fade covering a live output-mode change.
 ///
 /// Switching between the binaural and speaker paths swaps two independent DSP
@@ -339,6 +346,11 @@ pub struct SpatialRenderer {
     /// never disagree with the path that produced the samples (the live
     /// output-mode flag can flip between a render and a host query).
     last_output_latency: usize,
+
+    /// The headphone stage the last frame went through, `None` on the speaker
+    /// path. A stage that is not in use is not called, so it keeps what it
+    /// held then: it is silenced on the frame that takes it up again.
+    headphone_stage: Option<HeadphoneStage>,
 
     /// EMA of the crossover stage's duty cycle (see
     /// [`crate::metering::DutyEma`]): integrates across the FIR bank's
@@ -1154,6 +1166,24 @@ impl SpatialRenderer {
                 enabled,
                 self.speaker_stage.num_speakers,
             );
+        }
+
+        // A headphone stage taken up again starts from silence: the ends of
+        // what it played when it was last in use are not this programme's.
+        let headphone_stage = if !binaural_active {
+            None
+        } else if brir_in_use && cascade_active && self.cascade.is_some() {
+            Some(HeadphoneStage::Brir)
+        } else {
+            Some(HeadphoneStage::Hrtf)
+        };
+        if headphone_stage != self.headphone_stage {
+            match headphone_stage {
+                Some(HeadphoneStage::Hrtf) => self.binaural.clear_history(),
+                Some(HeadphoneStage::Brir) => self.brir.clear_history(),
+                None => {}
+            }
+            self.headphone_stage = headphone_stage;
         }
 
         // Latency of the path this frame takes: the speaker path and the
@@ -2115,10 +2145,13 @@ impl SpatialRenderer {
             // it — the user may have flipped again mid-fade, and the newest
             // intent is the right one to land on.
             let live = self.control.live.read();
+            let faded_out = self.active_output_mode;
             self.active_output_mode = live.binaural.output_mode;
-            // A headphone stage first plays its latency: silence, or what it
-            // held when it was last in use. The ramp up starts at its sound.
+            // A headphone stage taken up first plays its latency, silent: the
+            // ramp up starts at its sound. Flipped back to the mode that was
+            // fading out, the stage never stopped and has sound at once.
             let silent = match (self.active_output_mode, &live.binaural.hrir_source) {
+                (mode, _) if mode == faded_out => 0,
                 (crate::live_params::OutputMode::SpeakerArray, _) => 0,
                 (_, crate::binaural::HrirSource::Brir(_)) => self.brir.latency_samples(),
                 _ => self.binaural.latency_samples(),
