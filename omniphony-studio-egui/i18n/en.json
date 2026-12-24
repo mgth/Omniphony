@@ -10,6 +10,8 @@
   "backend.file.editor.discardPrompt": "Discard these edits? A pending renderer request may still finish.",
   "backend.file.editor.keepEditing": "Keep editing",
   "backend.file.editor.discard": "Discard and continue",
+  "backend.file.editor.saveHerePrompt": "{name} was opened from another renderer session or profile. Save it here anyway? It replaces any file of that name here, and the current profile will use it.",
+  "backend.file.editor.saveHere": "Save here",
   "common.valueRequired": "A value is required.",
   "backend.file.editor.waitCancelled": "Waiting cancelled; your edits were kept. The renderer may still finish the request.",
   "backend.file.editor.cancelWait": "Cancel wait",
