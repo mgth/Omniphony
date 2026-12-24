@@ -1129,6 +1129,12 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             // values were loaded again. A repeated announcement is neither.
             if live.app.active_profile != before {
                 live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+                // The settings of a parametric HRTF source are the outgoing
+                // profile's until the state that follows brings its own: a
+                // panel must not take them for the new one's.
+                if let Some(binaural) = live.app.binaural.as_mut().and_then(|b| b.as_object_mut()) {
+                    binaural.remove("hrirParams");
+                }
             }
             snapshot_if(applied)
         }
