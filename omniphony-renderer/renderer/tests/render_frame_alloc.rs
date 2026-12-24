@@ -573,15 +573,20 @@ fn sofa_fixture(name: &str) -> std::sync::Arc<str> {
 
 /// The BRIR stage under a turning head and changing files, its worker
 /// building as a live host has it: every orientation bank and every set that
-/// lands, a file that cannot be read, the same file read again and a cleared
-/// history. The render thread asks, takes and hands back without a heap
-/// event.
+/// lands, the tail segments following, a file that cannot be read, the same
+/// file read again and a cleared history. The render thread asks, takes and
+/// hands back without a heap event.
 #[cfg(feature = "sofa")]
 #[test]
 fn brir_bank_and_set_swaps_do_not_touch_the_heap_of_the_render_thread() {
     use renderer::binaural::brir::BrirLoadOptions;
     use renderer::binaural::{BrirStage, ChannelFeed, HeadPose};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     const FRAME: usize = 40;
+    // Sixteen times the files' own rate: resampled to it, their responses
+    // are long enough for two tail segments, of 512 and 2048 samples.
+    const RATE: u32 = 768_000;
+    const TAIL_PERIOD_FRAMES: usize = 2048usize.div_ceil(FRAME);
     let positions = [[-0.5, 1.0, 0.0], [0.5, 1.0, 0.0], [0.0, 1.0, 0.0]];
     let feed = [
         ChannelFeed::Spatialized,
@@ -624,16 +629,30 @@ fn brir_bank_and_set_swaps_do_not_touch_the_heap_of_the_render_thread() {
     let turning = sofa_fixture("rows_multispeaker_brir.sofa");
     let still = sofa_fixture("chunked_multispeaker_brir.sofa");
     let missing: std::sync::Arc<str> = "/nonexistent/room.sofa".into();
-    let mut stage = BrirStage::new(48_000);
+    let failed = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut stage = BrirStage::with_status_sink(RATE, {
+        let failed = std::sync::Arc::clone(&failed);
+        std::sync::Arc::new(move |status| {
+            if status.error.is_some() {
+                failed.fetch_add(1, Ordering::Release);
+            }
+        })
+    });
     let heap = render_until(&mut stage, (&turning, 0), 0.0, 1, "first set", &|s| {
         s.is_ready()
     });
     assert_eq!(heap, 0, "the first set landing");
 
-    let orientations = stage.set().expect("resident").orientations().to_vec();
+    let set = std::sync::Arc::clone(stage.set().expect("resident"));
+    assert!(
+        set.max_taps() > 2 * 2048 - 128 + 6 * 512,
+        "two tail segments"
+    );
+    let orientations = set.orientations().to_vec();
+    drop(set);
     assert_eq!(orientations.len(), 7);
-    // Enough swaps to cross a queue segment of the old path, one more period
-    // of the tail segments between some of them.
+    // Some of the banks play until every tail segment has moved on to them,
+    // the others are replaced, or the history cleared, before that.
     for turn in 0..45 {
         let wanted = (turn * 3 + 1) % orientations.len();
         let (yaw, _) = orientations[wanted];
@@ -641,14 +660,18 @@ fn brir_bank_and_set_swaps_do_not_touch_the_heap_of_the_render_thread() {
         if turn > 0 {
             assert_ne!(before, Some(wanted), "turn {turn} moves the head");
         }
-        let frames = if turn % 5 == 0 { 40 } else { 1 };
+        let frames = if turn % 5 == 3 {
+            3 * TAIL_PERIOD_FRAMES
+        } else {
+            1
+        };
         let heap = render_until(&mut stage, (&turning, 0), yaw, frames, "a bank", &|s| {
             s.bank_orientation() == Some(wanted)
         });
         assert_eq!(heap, 0, "turn {turn}");
         if turn % 10 == 0 {
             let ((), allocs, frees) = count_heap_events(|| stage.clear_history());
-            assert_eq!((allocs, frees), (0, 0), "clearing during a swap");
+            assert_eq!((allocs, frees), (0, 0), "clearing after a swap");
         }
     }
 
@@ -656,7 +679,10 @@ fn brir_bank_and_set_swaps_do_not_touch_the_heap_of_the_render_thread() {
         for file in [(&still, round), (&turning, round)] {
             let generation = stage.set_generation();
             // A file that cannot be read in between leaves the set playing.
-            let heap = render_until(&mut stage, (&missing, round), 20.0, 5, "frames", &|_| true);
+            let failures = failed.load(Ordering::Acquire);
+            let heap = render_until(&mut stage, (&missing, round), 20.0, 5, "no set", &|_| {
+                failed.load(Ordering::Acquire) > failures
+            });
             assert_eq!(heap, 0, "round {round}: a missing file");
             assert_eq!(stage.set_generation(), generation);
             let heap = render_until(&mut stage, file, 20.0, 1, "a set", &|s| {
@@ -699,6 +725,15 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
         }
     }
     assert_eq!(heap, 0);
+    // The banks do land: that of the front, the fourth of seven, then
+    // another for a head turned aside.
+    for (yaw, front) in [(0.0, true), (30.0, false)] {
+        control.live.write().binaural.head_pose = HeadPose::from_euler_deg(yaw, 0.0, 0.0);
+        let heap = host.render_until(&mut r, 1, "the bank", &|r| {
+            (r.brir_bank_orientation() == Some(3)) == front
+        });
+        assert_eq!(heap, 0, "head at {yaw} degrees");
+    }
 }
 
 #[test]

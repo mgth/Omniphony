@@ -294,7 +294,8 @@ impl Built {
 /// - a block: the box, a bank for a set no longer resident or the one a
 ///   swap fades out, and two banks per tail level (three levels) until the
 ///   last swap has reached them all. New streams start with none of these;
-/// - a relayout: the streams.
+/// - a relayout: the streams. It does not look at the room first, as the
+///   stage is silent until its streams fit the buses.
 #[allow(dead_code)]
 enum Retired {
     Built(Box<Built>),
@@ -2181,10 +2182,13 @@ mod tests {
     #[test]
     fn refused_requests_are_asked_again() {
         let gate = Arc::new(std::sync::Mutex::new(()));
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink: BrirStatusSink = {
             let (gate, seen) = (Arc::clone(&gate), Arc::clone(&seen));
+            let reached = Arc::clone(&reached);
             Arc::new(move |s| {
+                reached.store(true, std::sync::atomic::Ordering::Release);
                 drop(gate.lock().unwrap());
                 seen.lock().unwrap().push(s.path);
             })
@@ -2197,15 +2201,20 @@ mod tests {
         let opts = BrirLoadOptions::default();
 
         let held = gate.lock().unwrap();
-        let mut path: Arc<str> = "".into();
-        for change in 0.. {
-            assert!(change < 20, "the queue never filled");
+        let mut path: Arc<str> = "/nonexistent/first.sofa".into();
+        stage.ensure_loaded(&path, &opts, 0, 3);
+        // From here on the worker empties the queue no more.
+        wait_for("the worker to be held up", || {
+            reached.load(std::sync::atomic::Ordering::Acquire)
+        });
+        for change in 0..=crate::stage_worker::REQUEST_CAPACITY {
+            assert!(!stage.load_due, "refused after {change}");
+            // Each change retires the key before it.
+            wait_for("the reclaimer", || stage.worker.has_room());
             path = format!("/nonexistent/{change}.sofa").into();
             stage.ensure_loaded(&path, &opts, 0, 3);
-            if stage.load_due {
-                break;
-            }
         }
+        assert!(stage.load_due, "the queue is full");
         let head = HeadPose::from_euler_deg(18.0, 0.0, 0.0);
         let silence = vec![0.0f32; 3 * BRIR_BLOCK];
         let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
@@ -2223,6 +2232,16 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!stage.load_due);
+        // The load under way, the last one queued, the last one wanted.
+        let queued = crate::stage_worker::REQUEST_CAPACITY - 1;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/nonexistent/first.sofa".to_string(),
+                format!("/nonexistent/{queued}.sofa"),
+                path.to_string(),
+            ]
+        );
     }
 
     /// The reclaimer stalled under a turning head: the stage keeps the bank

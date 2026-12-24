@@ -54,8 +54,11 @@ use std::thread::Thread;
 
 use crate::managed_files::StoreRoot;
 
-/// Requests queued for the worker.
-pub const REQUEST_CAPACITY: usize = 4;
+/// Requests queued for the worker. All those queued during a build make one
+/// build, so this is how many changes may come during a build (a slider
+/// dragged, a head turning, while a file loads) before one is refused and
+/// the last one queued gets built, and reported, on the way to it.
+pub const REQUEST_CAPACITY: usize = 256;
 
 /// Retirements queued for the reclaimer.
 pub const RETIRE_CAPACITY: usize = 128;

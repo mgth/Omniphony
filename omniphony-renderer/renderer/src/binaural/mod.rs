@@ -2440,6 +2440,7 @@ mod tests {
     /// is the one that ends up live.
     #[test]
     fn a_change_the_full_request_queue_refuses_is_asked_again() {
+        use crate::stage_worker::REQUEST_CAPACITY as QUEUED;
         let gate = Arc::new(std::sync::Mutex::new(()));
         let sink: HrirStatusSink = {
             let gate = Arc::clone(&gate);
@@ -2452,12 +2453,13 @@ mod tests {
         let mut radius = 0.07;
         let mut changes = 0;
         while !r.request_due {
-            assert!(changes < 20, "the queue never filled");
+            assert!(changes < 3 * QUEUED, "the queue never filled");
             changes += 1;
-            radius += 0.001;
+            // Never the radius of the change before.
+            radius = 0.07 + 0.001 * (changes % 50) as f32;
             r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         }
-        assert!(changes > crate::stage_worker::REQUEST_CAPACITY);
+        assert!(changes > QUEUED);
         assert!(r.rebuild_pending());
         drop(held);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
