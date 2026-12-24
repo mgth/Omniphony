@@ -17,7 +17,7 @@ name: CI
 # omniphony-renderer/scripts/clippy-ratchet.sh), runs cargo-deny on the
 # renderer, native Studio and head-tracker lockfiles, and checks
 # that every action is pinned by commit; `msrv` builds the renderer on its
-# declared minimum Rust.
+# declared minimum Rust; `miri` runs the audio ring's tests under Miri.
 #
 # A draft pull request is not tested: every job skips it, and CI runs when it
 # is marked ready for review. A draft is still under local review, which runs
@@ -1110,3 +1110,41 @@ jobs:
           echo "Declared MSRV: $msrv"
           rustup toolchain install --profile minimal "$msrv"
           cargo "+$msrv" check --workspace --all-targets --locked
+
+  miri:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'miri (draft, not run)' || 'miri' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # The ring between the render thread and the output callback
+    # (omniphony-renderer/audio_rt/src/ring.rs) is `unsafe` code held together
+    # by two atomic counters. A wrong memory ordering there does not show in
+    # the ordinary tests: x86 hides most of them, and arm64 only fails now and
+    # then. Miri interprets the tests, models the weak memory orderings, and
+    # reports the data race itself, or an access out of bounds.
+    #
+    # Only this crate's ring: Miri runs no foreign code (PipeWire, the bridges)
+    # and is far slower than compiled code, so the resampler's numeric tests
+    # are skipped. It needs no system package. The crate has no dependency, but
+    # cargo still fetches the workspace's git ones to resolve the lockfile;
+    # they are not cached, to leave the room to the jobs that build them.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Miri only exists on nightly, and not on every one: a dated nightly, so
+      # a new one cannot break main. Moving it is a change of its own.
+      MIRI_TOOLCHAIN: nightly-2026-12-23
+      # Each seed is another interleaving of the two threads, and another
+      # choice of what a weak load may see.
+      MIRIFLAGS: -Zmiri-many-seeds=0..16
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install Miri
+        run: rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src --no-self-update
+
+      # `--skip` rather than naming the ring: a filter that stops matching
+      # would pass without running a test.
+      - name: Test the audio ring under Miri
+        working-directory: omniphony-renderer
+        run: |
+          cargo "+$MIRI_TOOLCHAIN" miri test --locked -p audio_rt --lib -- --skip resampler::

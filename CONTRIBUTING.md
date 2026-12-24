@@ -74,6 +74,12 @@ bundling is separate. It also gates:
   workspace's `deny.toml`.
 - **the MSRV**: the renderer workspace must still build on its declared
   `rust-version`.
+- **Miri**, on the audio ring only (`omniphony-renderer/audio_rt/src/ring.rs`):
+  its tests run under Miri, which reports the data races and the invalid
+  memory accesses that ordinary tests miss. To run it, with a nightly that has
+  the `miri` and `rust-src` components:
+  `MIRIFLAGS=-Zmiri-many-seeds=0..16 cargo +nightly miri test -p audio_rt --lib -- --skip resampler::`
+  in `omniphony-renderer/`.
 - **pinned actions**: every third-party action is referenced by commit SHA.
 
 ## Adding a render backend
