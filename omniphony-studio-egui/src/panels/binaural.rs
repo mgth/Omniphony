@@ -12,7 +12,6 @@ use egui::{RichText, Ui};
 use crate::app::StudioSpike;
 use crate::host::commands::SharedState;
 use crate::host::commands::binaural as cmd;
-use crate::host::commands::layout_io::SessionToken;
 use crate::i18n::{t, tf};
 use crate::model::binaural::{
     DEFAULT_SONY_PORT, HRIR_SOURCES, HelperState, HelperStatus, OutputMode, TrackingSource,
@@ -997,13 +996,8 @@ impl StudioSpike {
             Ok(source) => source.helper_help_key(),
             Err(_) => Some("help.binaural.trackSource"),
         };
-        // The renderer session and profile these fields edit. It is part of
-        // each field's identity, so a profile switch or a new session starts
-        // a fresh draft and undo history, and the core refuses a commit whose
-        // context is no longer current.
-        let context = SessionToken::new(&self.host);
         match helper_help {
-            None => self.tracking_osc_rows(ui, doc, &context),
+            None => self.tracking_osc_rows(ui, doc),
             Some(help) => {
                 tracker_status(ui, &HelperStatus::from_state(doc), help);
                 if source == Ok(TrackingSource::Sony) {
@@ -1015,7 +1009,8 @@ impl StudioSpike {
                         |ui| {
                             self.tracker_port_edit.show(
                                 ui,
-                                ("tracker-sony-port", &context),
+                                self.profile_edits.context(),
+                                "tracker-sony-port",
                                 &port,
                                 &DEFAULT_SONY_PORT.to_string(),
                                 64.0,
@@ -1026,7 +1021,9 @@ impl StudioSpike {
                     if let Some(typed) = typed {
                         // A value that is not a port is not sent; the field
                         // then shows the engine's port again.
-                        cmd::control_head_tracking_sony_port(&self.host, &context, &typed);
+                        typed.commit(&self.host, |typed| {
+                            cmd::control_head_tracking_sony_port(&self.host, &typed)
+                        });
                     }
                 }
             }
@@ -1073,12 +1070,7 @@ impl StudioSpike {
 
     /// The OSC source's rows: the address the orientation arrives on and how
     /// it is encoded.
-    fn tracking_osc_rows(
-        &mut self,
-        ui: &mut Ui,
-        doc: Option<&serde_json::Value>,
-        context: &SessionToken,
-    ) {
+    fn tracking_osc_rows(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>) {
         let address = text(doc, &["tracking", "address"]).unwrap_or_default();
         let edited = widgets::label_row_help(
             ui,
@@ -1087,7 +1079,8 @@ impl StudioSpike {
             |ui| {
                 self.head_address_edit.show(
                     ui,
-                    ("tracking-address", context),
+                    self.profile_edits.context(),
+                    "tracking-address",
                     &address,
                     "/android/rotationvector",
                     170.0,
@@ -1096,7 +1089,9 @@ impl StudioSpike {
             },
         );
         if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, context, address);
+            address.commit(&self.host, |address| {
+                cmd::control_head_tracking_address(&self.host, address)
+            });
         }
 
         let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
