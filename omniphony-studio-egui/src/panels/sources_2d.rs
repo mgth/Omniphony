@@ -19,6 +19,7 @@ use crate::host::channels::{
 use crate::host::commands::engine;
 use crate::i18n::t;
 use crate::panels::renderer::ParamTarget;
+use crate::ui::asked::Asked;
 use crate::ui::group::Group;
 use crate::ui::section::Section;
 use crate::ui::widgets;
@@ -222,7 +223,7 @@ impl StudioSpike {
                             t("placement.useGeneric")
                         };
                         if ui.button(label).clicked() {
-                            self.placement_reset_confirm = Some(family);
+                            self.placement_reset_confirm = Some(Asked::new(&self.host, family));
                         }
                     });
                 }
@@ -382,7 +383,7 @@ impl StudioSpike {
     /// family's entries sends every channel back to the generic ones — or, for
     /// the generic family, to the defaults.
     pub(crate) fn placement_reset_modal(&mut self, ctx: &egui::Context) {
-        let Some(family) = self.placement_reset_confirm else {
+        let Some(family) = Asked::current(&mut self.placement_reset_confirm, &self.host) else {
             return;
         };
         let mut run = false;
@@ -414,9 +415,11 @@ impl StudioSpike {
                 });
             });
         if run {
-            engine::clear_placement_layout(&self.host, family);
+            Asked::accept(&mut self.placement_reset_confirm, &self.host, |family| {
+                engine::clear_placement_layout(&self.host, family)
+            });
         }
-        if run || cancel || modal.should_close() {
+        if cancel || modal.should_close() {
             self.placement_reset_confirm = None;
         }
     }

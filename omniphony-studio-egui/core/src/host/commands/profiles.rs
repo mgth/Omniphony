@@ -102,6 +102,9 @@ pub struct Snapshot {
     pub names: Vec<String>,
     /// The renderer holds unsaved edits, which a switch would discard.
     pub unsaved: bool,
+    /// The renderer session and profile this was read in, for a question to
+    /// be about.
+    pub session: Option<super::layout_io::SessionToken>,
 }
 
 impl Snapshot {
@@ -110,6 +113,7 @@ impl Snapshot {
             active: app.active_profile.clone(),
             names: app.profile_names.clone(),
             unsaved: false,
+            session: None,
         }
     }
 
@@ -118,6 +122,7 @@ impl Snapshot {
     pub fn read(state: &SharedState) -> Self {
         Self {
             unsaved: super::engine::has_unsaved_edits(state),
+            session: Some(super::layout_io::SessionToken::new(state)),
             ..Self::of(&state.read().app)
         }
     }
@@ -171,7 +176,9 @@ fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
             }
         }
         Action::Delete(delete) => {
-            if !exists(&delete) {
+            // It is the running one that was asked about: once another runs,
+            // switching away would drop edits nobody was asked about.
+            if !exists(&delete) || snapshot.active.as_deref() != Some(delete.as_str()) {
                 return None;
             }
             let keep = snapshot.names.iter().find(|n| *n != &delete)?.clone();
@@ -261,6 +268,10 @@ mod tests {
                 delete: "A".into()
             })
         );
+        // B runs by now: switching to delete A would drop B's edits.
+        current.active = Some("B".into());
+        assert_eq!(resolve(Action::Delete("A".into()), &current), None);
+        current.active = Some("A".into());
         current.names = vec!["A".into()];
         assert_eq!(resolve(Action::Delete("A".into()), &current), None);
         assert_eq!(resolve(Action::Delete("B".into()), &current), None);

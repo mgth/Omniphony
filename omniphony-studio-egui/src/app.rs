@@ -142,10 +142,12 @@ pub struct StudioSpike {
     pub(crate) pairing: crate::panels::pairing::PairingPanel,
     /// A bulk delay tool waiting for its confirmation: both rewrite every
     /// speaker, so neither runs on a single click.
-    pub(crate) delay_tool_confirm: Option<crate::panels::speaker_editor::DelayTool>,
+    pub(crate) delay_tool_confirm:
+        Option<crate::ui::asked::Asked<crate::panels::speaker_editor::DelayTool>>,
     /// "Reset channel layout" / "Use Generic entries" waiting for its
     /// confirmation, for the family it would clear.
-    pub(crate) placement_reset_confirm: Option<crate::host::channels::Family>,
+    pub(crate) placement_reset_confirm:
+        Option<crate::ui::asked::Asked<crate::host::channels::Family>>,
     /// Object injection: whether the test signal is playing, whether the list's
     /// M button silenced it, and what a sheet gesture is locked to.
     pub(crate) object_test_playing: bool,
@@ -239,7 +241,7 @@ pub struct StudioSpike {
     /// Why the last "save and quit" did not save, shown in the prompt.
     pub(crate) unsaved_quit_error: Option<String>,
     /// Reload was pressed with unsaved edits: the confirmation is open.
-    pub(crate) reload_confirm_open: bool,
+    pub(crate) reload_confirm: Option<crate::ui::asked::Asked<()>>,
     /// The host's own `SharedState`, kept for the whole session because the
     /// watchdog and the tracked child live in it: a fresh one per call would
     /// forget the renderer it just started.
@@ -550,7 +552,7 @@ impl StudioSpike {
             script_editor: None,
             unsaved_quit: Default::default(),
             unsaved_quit_error: None,
-            reload_confirm_open: false,
+            reload_confirm: None,
         };
         app.restore_view(&cc.egui_ctx);
         Ok(app)

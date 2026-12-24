@@ -10,6 +10,7 @@
 use egui::Ui;
 
 use crate::app::StudioSpike;
+use crate::host::commands::layout_io::SessionToken;
 use crate::host::commands::profiles as cmd;
 use crate::i18n::{t, tf};
 use crate::ui::{theme, widgets};
@@ -20,9 +21,11 @@ pub struct ProfilePanel {
     editor: Option<cmd::NameEditor>,
     name: String,
     focus_name: bool,
-    delete_confirm: Option<String>,
-    /// A switch held back because the renderer has unsaved edits.
-    switch_confirm: Option<String>,
+    /// The running profile asked about, and the session it runs in.
+    delete_confirm: Option<(String, Option<SessionToken>)>,
+    /// A switch held back because the renderer has unsaved edits: the profile
+    /// they are in with its session, and the one to switch to.
+    switch_confirm: Option<(String, Option<SessionToken>, String)>,
 }
 
 impl StudioSpike {
@@ -42,6 +45,7 @@ impl ProfilePanel {
             active,
             names,
             unsaved,
+            session,
         } = snapshot;
         let mut action = None;
         let has_active = active.as_deref().is_some_and(|a| !a.is_empty());
@@ -59,7 +63,7 @@ impl ProfilePanel {
                     .on_hover_text(t("profiles.delete"))
                     .clicked()
                 {
-                    self.delete_confirm = active.clone();
+                    self.delete_confirm = active.clone().map(|name| (name, session.clone()));
                 }
                 if ui
                     .add_enabled(has_active, egui::Button::new("✎"))
@@ -100,7 +104,8 @@ impl ProfilePanel {
                 // some (docs/persistence-policy.md).
                 if let Some(name) = picked {
                     if *unsaved {
-                        self.switch_confirm = Some(name);
+                        self.switch_confirm =
+                            Some((active.clone().unwrap_or_default(), session.clone(), name));
                     } else {
                         action = Some(cmd::Action::Switch(name));
                     }
@@ -108,8 +113,8 @@ impl ProfilePanel {
             });
         });
         self.name_editor(ui, &mut action);
-        self.delete_modal(ui, names, &mut action);
-        self.switch_modal(ui, active.as_deref(), names, &mut action);
+        self.delete_modal(ui, snapshot, &mut action);
+        self.switch_modal(ui, snapshot, &mut action);
         action
     }
 
@@ -118,18 +123,27 @@ impl ProfilePanel {
     fn switch_modal(
         &mut self,
         ui: &mut Ui,
-        active: Option<&str>,
-        names: &[String],
+        snapshot: &cmd::Snapshot,
         intent: &mut Option<cmd::Action>,
     ) {
-        let Some(name) = self.switch_confirm.clone() else {
+        let cmd::Snapshot {
+            active,
+            names,
+            session,
+            ..
+        } = snapshot;
+        let Some((from, asked_in, name)) = self.switch_confirm.clone() else {
             return;
         };
-        if !names.contains(&name) {
+        // The edits asked about went with their profile, if another client
+        // switched meanwhile: "save" would write another one.
+        if active.as_deref().unwrap_or_default() != from
+            || asked_in != *session
+            || !names.contains(&name)
+        {
             self.switch_confirm = None;
             return;
         }
-        let from = active.unwrap_or_default();
         let modal = egui::Modal::new(egui::Id::unique("profile-switch-confirm"))
             .frame(widgets::modal_frame())
             .show(ui.ctx(), |ui| {
@@ -141,7 +155,7 @@ impl ProfilePanel {
                 );
                 ui.label(tf(
                     "profiles.switchUnsavedBody",
-                    &[("from", from), ("to", &name)],
+                    &[("from", &from), ("to", &name)],
                 ));
                 ui.add_space(theme::PANEL_GAP);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -213,11 +227,27 @@ impl ProfilePanel {
 
     /// The web asks with `window.confirm`; a native window gets a modal that
     /// spells out the two messages the confirmation actually sends.
-    fn delete_modal(&mut self, ui: &mut Ui, names: &[String], intent: &mut Option<cmd::Action>) {
-        let Some(name) = self.delete_confirm.clone() else {
+    fn delete_modal(
+        &mut self,
+        ui: &mut Ui,
+        snapshot: &cmd::Snapshot,
+        intent: &mut Option<cmd::Action>,
+    ) {
+        let cmd::Snapshot {
+            active,
+            names,
+            session,
+            ..
+        } = snapshot;
+        let Some((name, asked_in)) = self.delete_confirm.clone() else {
             return;
         };
-        if !names.contains(&name) {
+        // Deleting switches away first: once another profile runs, that
+        // would drop its unsaved edits, which were not asked about.
+        if active.as_deref() != Some(name.as_str())
+            || asked_in != *session
+            || !names.contains(&name)
+        {
             self.delete_confirm = None;
             return;
         }
@@ -344,7 +374,7 @@ mod tests {
             editor: Some(cmd::NameEditor::Create),
             name: "Draft".into(),
             focus_name: true,
-            delete_confirm: Some("Removed".into()),
+            delete_confirm: Some(("Removed".into(), None)),
             switch_confirm: None,
         };
         let snapshot = cmd::Snapshot {
@@ -356,5 +386,54 @@ mod tests {
         assert!(panel.delete_confirm.is_none());
         assert!(frame(&ctx, &mut panel, &snapshot, vec![key(egui::Key::Escape)]).is_none());
         assert!(panel.editor.is_none());
+    }
+
+    /// Both questions are about the profile running when they were asked.
+    #[test]
+    fn a_question_about_a_profile_closes_when_another_one_runs() {
+        use crate::osc::{dispatch, parser::OscEvent};
+        use std::sync::{Arc, Mutex};
+        let live = Arc::new(Mutex::new(dispatch::Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let stats = crate::osc::OscStats::new();
+        let host = crate::host::commands::SharedState::new(
+            live.clone(),
+            tx,
+            "/nonexistent/omniphony-studio-test".into(),
+            0,
+            crate::host::commands::HostPaths::default(),
+            stats.clone(),
+            Arc::new(|| {}),
+        );
+        let announce = |active: &str| {
+            let value = format!(r#"{{"active":"{active}","names":["A","B","C"]}}"#);
+            dispatch::apply_event(&mut live.lock().unwrap(), OscEvent::StateProfiles { value });
+        };
+        let ctx = egui::Context::default();
+        for (change, open) in [("none", true), ("profile", false), ("renderer", false)] {
+            announce("A");
+            let session = cmd::Snapshot::read(&host).session;
+            let mut panel = ProfilePanel {
+                delete_confirm: Some(("A".into(), session.clone())),
+                switch_confirm: Some(("A".into(), session, "C".into())),
+                ..Default::default()
+            };
+            match change {
+                "profile" => announce("B"),
+                // Another one, which runs a profile of the same name.
+                "renderer" => {
+                    stats
+                        .connection_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            let snapshot = cmd::Snapshot::read(&host);
+            assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
+            assert_eq!(panel.delete_confirm.is_some(), open, "changed: {change}");
+            assert_eq!(panel.switch_confirm.is_some(), open, "changed: {change}");
+        }
     }
 }
