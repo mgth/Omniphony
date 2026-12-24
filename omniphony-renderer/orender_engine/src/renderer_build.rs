@@ -6,7 +6,7 @@
 //! flags into the section first; what is not a setting of the section (the
 //! CLI's debug switches) is a [`HostBuildOptions`].
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use renderer::config::RenderConfig;
 use renderer::evaluation_grid::EvaluationGrid;
@@ -14,7 +14,6 @@ use renderer::live_params::{PreferredEvaluationMode, RendererControl};
 use renderer::spatial_renderer::{RendererBuild, SpatialRenderer};
 use renderer::spatial_vbap::DistanceModel;
 use renderer::speaker_layout::SpeakerLayout;
-use std::path::PathBuf;
 use std::str::FromStr;
 
 /// Room proportions (`width,length,height`) when neither the config nor a flag
@@ -25,12 +24,9 @@ pub const DEFAULT_ROOM_RATIO: &str = renderer::config_fields::room::DEFAULT_RATI
 
 /// What a host asks of a build beside its render section: the CLI's
 /// switches that the build reads apart from the section. The embedded
-/// engine and liborender take the default (so they ignore a `vbap_table`
-/// key in the file, which only the CLI reads into its flag).
+/// engine and liborender take the default.
 #[derive(Debug, Clone, Default)]
 pub struct HostBuildOptions {
-    /// A precomputed renderer state file: refused (no longer supported).
-    pub vbap_table: Option<PathBuf>,
     /// Log every object's position.
     pub log_object_positions: bool,
 }
@@ -86,12 +82,6 @@ fn construct(
     preferred_evaluation_mode: RVbapTableMode,
     render_cfg: Option<&RenderConfig>,
 ) -> Result<SpatialRenderer> {
-    if let Some(ref vbap_table_path) = host.vbap_table {
-        bail!(
-            "loading precomputed renderer state from file is no longer supported ({})",
-            vbap_table_path.display()
-        );
-    }
     let defaults = RenderConfig::default();
     let render = render_cfg.unwrap_or(&defaults);
     check_render_config(render)?;
@@ -853,27 +843,6 @@ mod tests {
             unconfigured.renderer_control().geometry_generation(),
             "the seed found the configured model already built"
         );
-    }
-
-    /// The CLI's precomputed-table flag still refuses the build, whatever
-    /// the section says: it is a host option, not a setting.
-    #[test]
-    fn a_precomputed_table_file_is_refused() {
-        let host = HostBuildOptions {
-            vbap_table: Some(PathBuf::from("table.bin")),
-            log_object_positions: false,
-        };
-        let error = build_spatial_renderer(
-            &host,
-            SpeakerLayout::preset("7.1.4").expect("preset layout"),
-            48_000,
-            bridge_api::RVbapCartesianDefaults::BALANCED,
-            bridge_api::RVbapTableMode::Cartesian,
-            None,
-        )
-        .err()
-        .expect("refused");
-        assert!(error.to_string().contains("no longer supported"), "{error}");
     }
 
     /// A live profile switch leaves nothing of the outgoing profile in the

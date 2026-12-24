@@ -627,6 +627,14 @@ impl SpatialRenderer {
         self.binaural.rebuild_pending()
     }
 
+    /// Index, in the resident BRIR set, of the head orientation whose
+    /// responses are being convolved; `None` without a set. For the tests
+    /// that wait for a bank to land.
+    #[doc(hidden)]
+    pub fn brir_bank_orientation(&self) -> Option<usize> {
+        self.brir.bank_orientation()
+    }
+
     /// Build the binaural stages' data (the HRIR grid, the BRIR set and its
     /// orientation banks) on the render thread, so a change takes effect on
     /// the frame that asks for it rather than whenever a worker finishes.
@@ -1359,8 +1367,7 @@ impl SpatialRenderer {
         if binaural_active {
             let (binaural_params, ears, reads_on_sphere) = {
                 let g = self.control.live.read();
-                // Compare against the live source in place: no per-frame clone
-                // (the `Sofa` variant carries a heap path), and any rebuild is
+                // Compare against the live source in place; any rebuild is
                 // pushed to the worker inside `ensure_source`.
                 self.binaural.ensure_source(
                     &g.binaural.hrir_source,

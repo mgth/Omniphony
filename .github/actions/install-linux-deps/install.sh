@@ -87,12 +87,6 @@ case "$MODE" in
   archive-joint)
     retry 3 10 "apt-get" update_and_install
     ;;
-  ppa-launchpad)
-    retry 3 10 "adding the PipeWire PPA" \
-      sudo add-apt-repository ppa:pipewire-debian/pipewire-upstream -y
-    retry 3 10 "apt-get update" sudo apt-get update
-    install_packages
-    ;;
   ppa-vendored-key)
     add_ppa_with_vendored_key
     retry 8 20 "fetching the PipeWire PPA's index" update_from_ppa
