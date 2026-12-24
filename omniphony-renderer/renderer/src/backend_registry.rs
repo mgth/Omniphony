@@ -9,7 +9,7 @@ use crate::live_params::{
 use crate::plugin::{PluginFactory, PluginListing, PluginRegistry};
 use crate::render_backend::{
     BlendCurve, DegenerateVbapBackend, EffectiveEvaluationMode, EvaluationBuildConfig, GainModel,
-    HybridBackend, PreparedRenderEngine, build_decorated_model, wrap_prepared_engine,
+    HybridBackend, PreparedRenderEngine, build_decorated_model, wrap_prepared_engine_with,
     wrap_unsampled_engine,
 };
 use crate::speaker_layout::SpeakerLayout;
@@ -379,6 +379,9 @@ pub struct TopologyBuildPlan {
     /// Where a band built from this plan puts the table it samples, when the
     /// control has one ([`crate::live_params::RendererControl::set_table_recorder`]).
     pub table_recorder: Option<Arc<crate::gain_tables::TableRecorder>>,
+    /// The file a band built from this plan takes its table from when it
+    /// holds it ([`crate::live_params::RendererControl::set_table_file`]).
+    pub table_file: Option<Arc<crate::gain_tables::TableFile>>,
 }
 
 #[cfg(test)]
@@ -460,6 +463,13 @@ impl TopologyBuildPlan {
                 .then(|| cur.backend.decorated_model())
                 .flatten()
         });
+        // A reused model was built before this plan was made: the file's table
+        // for the plan's settings may be another backend tuning's.
+        let not_asked = match (&reused, effective_mode) {
+            (_, EffectiveEvaluationMode::Realtime) => Some("none, the evaluation is realtime"),
+            (Some(_), _) => Some("computed, on the gain model the band already had"),
+            (None, _) => None,
+        };
         let model = match reused {
             Some(model) => model,
             // The panner is geometry-only and ignores the evaluation mode, so
@@ -473,8 +483,19 @@ impl TopologyBuildPlan {
         let engine = if sample {
             #[cfg(test)]
             TABLES_SAMPLED_HERE.with(|n| n.set(n.get() + 1));
-            let engine =
-                wrap_prepared_engine(model, effective_mode, &self.evaluation_build_config)?;
+            if let (Some(file), Some(why)) = (&self.table_file, not_asked) {
+                file.not_asked(self, why);
+            }
+            let stored = |steps, gains| match (&self.table_file, not_asked) {
+                (Some(file), None) => file.tables_for(self, steps, gains),
+                _ => None,
+            };
+            let engine = wrap_prepared_engine_with(
+                model,
+                effective_mode,
+                &self.evaluation_build_config,
+                &stored,
+            )?;
             if let Some(recorder) = &self.table_recorder {
                 recorder.record(self, &engine)?;
             }
@@ -1097,6 +1118,7 @@ pub fn prepare_topology_build_plan(
         grid: None,
         grid_generation: 0,
         table_recorder: None,
+        table_file: None,
     })
 }
 
@@ -1440,6 +1462,7 @@ mod tests {
                 grid: None,
                 grid_generation: 0,
                 table_recorder: None,
+                table_file: None,
             };
             let published = plan
                 .build_topology()

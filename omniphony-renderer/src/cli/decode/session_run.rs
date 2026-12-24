@@ -260,14 +260,12 @@ fn warn_of_retired_keys(render_cfg: &renderer::config::RenderConfig) {
     );
 }
 
-/// Refuse a precomputed table file, given by `--vbap-table` or the config's
-/// `vbap_table`: nothing loads one any more.
-fn refuse_precomputed_table(args: &RenderArgs) -> Result<()> {
+/// Refuse a gain table file given by `--vbap-table` that cannot be used: it was
+/// asked for by name. The config's `vbap_table` never stops a run, in this
+/// host or in liborender (`renderer_build::seed_table_file`).
+fn check_table_flag(args: &RenderArgs) -> Result<()> {
     if let Some(path) = &args.vbap_table {
-        anyhow::bail!(
-            "loading precomputed renderer state from file is no longer supported ({})",
-            path.display()
-        );
+        renderer::gain_tables::GainTables::read(path)?;
     }
     Ok(())
 }
@@ -285,7 +283,6 @@ fn run_once(
 ) -> Result<Vec<std::path::PathBuf>> {
     let config = host_config(run)?;
     warn_of_retired_keys(&run.render_cfg);
-    refuse_precomputed_table(&run.args)?;
     let _shutdown = sys::shutdown::ShutdownHandle::install()?;
     let bridges =
         resolve_bridges(&run.args.bridge_paths, &[]).and_then(|request| load_bridges(&request));
@@ -327,6 +324,11 @@ pub fn cmd_render(args: &RenderArgs, cli: &Cli, arg_sources: &RenderArgSources<'
     sys::shutdown::set_restartable(true);
     let mut restart_bridge_path_override: Option<Vec<std::path::PathBuf>> = None;
     let mut session = crate::cli::sync_host::HostSession::default();
+    // Once, before another instance is asked for its port and its unsaved
+    // state. A restart computes the tables if the file has gone since.
+    if !cli.save_config {
+        check_table_flag(args)?;
+    }
     loop {
         negotiate_osc_port_if_enabled(args, cli, arg_sources);
         let mut run = resolve_effective_decode_args(args, cli, arg_sources)?;
@@ -596,54 +598,10 @@ live_input:
         assert_eq!(launch(&piped).output, file("-", RawF32));
     }
 
-    /// A run refuses a precomputed table, named by the flag or by the
-    /// config, before it loads anything (the bridge named here is not there);
-    /// the same run without one gets as far as the bridge.
+    /// `--save-config` runs nothing, so it reads no table: it writes the flag's
+    /// path, and keeps the file's.
     #[test]
-    fn a_precomputed_table_file_is_refused() {
-        let dir = renderer::test_support::TempDir::new("precomputed-table");
-        let path = dir.join("config.yaml");
-        let refusal = |file: &str, flags: &[&str]| {
-            std::fs::write(&path, file).expect("write config");
-            let mut argv = vec![
-                "orender",
-                "--config",
-                path.to_str().expect("utf-8 path"),
-                "render",
-                "--output-backend",
-                "file",
-                "--bridge-path",
-                "/nonexistent/libnone_bridge.so",
-            ];
-            argv.extend_from_slice(flags);
-            argv.push("in.pipe");
-            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
-            let Commands::Render(args) = &parsed.cli.command else {
-                unreachable!("render subcommand")
-            };
-            let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
-                .expect("resolved");
-            let error = run_once(&run, &mut Default::default()).expect_err("refused");
-            format!("{error:#}")
-        };
-        let message = "loading precomputed renderer state from file is no longer supported";
-        let off = "render:\n  osc: false\n";
-        assert_eq!(
-            refusal(off, &["--vbap-table", "flag.vbap"]),
-            format!("{message} (flag.vbap)")
-        );
-        assert_eq!(
-            refusal("render:\n  osc: false\n  vbap_table: key.vbap\n", &[]),
-            format!("{message} (key.vbap)")
-        );
-        let without = refusal(off, &[]);
-        assert!(without.contains("libnone_bridge.so"), "{without}");
-    }
-
-    /// `--save-config` runs nothing, so it refuses no table: it writes the
-    /// flag's, and keeps the file's.
-    #[test]
-    fn save_config_keeps_a_precomputed_table_key() {
+    fn save_config_keeps_the_gain_table_file() {
         let dir = renderer::test_support::TempDir::new("precomputed-table-save");
         let path = dir.join("config.yaml");
         let saved = |flags: &[&str]| {

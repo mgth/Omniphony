@@ -288,12 +288,19 @@ fn sample_rows(
     gains
 }
 
+/// Asked for the gains of an evaluation before they are sampled, with its
+/// number of tables (one per object-size step) and of gains in each: `None`
+/// has them sampled. Called once the evaluation is known to be within
+/// [`MAX_EVALUATION_TABLE_BYTES`].
+pub type StoredTables<'a> = &'a dyn Fn(usize, usize) -> Option<Vec<Vec<f32>>>;
+
 pub trait EvaluationStrategy {
     fn effective_mode(&self) -> EffectiveEvaluationMode;
     fn prepare(
         self,
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
+        stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>>;
 }
 
@@ -417,6 +424,12 @@ impl PreparedEvaluator for RealtimeEvaluator {
     }
 }
 
+/// The gains given in place of sampling, when they are as many as the
+/// evaluator reads: it indexes them without a check of its own.
+fn of_size(gains: Option<Vec<f32>>, size: usize) -> Option<Vec<f32>> {
+    gains.filter(|gains| gains.len() == size)
+}
+
 pub struct SampledCartesianEvaluator {
     model: Arc<dyn GainModel>,
     x_positions: Vec<f32>,
@@ -439,6 +452,15 @@ pub struct SampledCartesianEvaluator {
 impl SampledCartesianEvaluator {
     /// Sample `model` over the cartesian grid.
     pub fn new(model: Arc<dyn GainModel>, config: &EvaluationBuildConfig) -> Self {
+        Self::with_gains(model, config, None)
+    }
+
+    /// [`Self::new`], on the table it would sample when there is one.
+    fn with_gains(
+        model: Arc<dyn GainModel>,
+        config: &EvaluationBuildConfig,
+        gains: Option<Vec<f32>>,
+    ) -> Self {
         // Intentionally sample and query the precomputed cartesian evaluator in native
         // ADM coordinates. The backend remains responsible for any room/depth transforms,
         // so the runtime can read gains directly from object positions without converting
@@ -452,12 +474,14 @@ impl SampledCartesianEvaluator {
         let template = config.request_template;
         // Rows run along x, so the flat table keeps its z→y→x cell order, which
         // the runtime table lookup relies on.
-        let gains = sample_rows(model.as_ref(), template, ny * nz, nx, |row, xi| {
-            [
-                x_positions[xi] as f64,
-                y_positions[row % ny] as f64,
-                z_positions[row / ny] as f64,
-            ]
+        let gains = of_size(gains, nx * ny * nz * speaker_count).unwrap_or_else(|| {
+            sample_rows(model.as_ref(), template, ny * nz, nx, |row, xi| {
+                [
+                    x_positions[xi] as f64,
+                    y_positions[row % ny] as f64,
+                    z_positions[row / ny] as f64,
+                ]
+            })
         });
         let backend_restore_snapshot = build_backend_restore_snapshot(
             model.backend_id(),
@@ -610,6 +634,15 @@ fn polar_grid_positions<'a>(
 impl SampledPolarEvaluator {
     /// Sample `model` over the polar grid.
     pub fn new(model: Arc<dyn GainModel>, config: &EvaluationBuildConfig) -> Self {
+        Self::with_gains(model, config, None)
+    }
+
+    /// [`Self::new`], on the table it would sample when there is one.
+    fn with_gains(
+        model: Arc<dyn GainModel>,
+        config: &EvaluationBuildConfig,
+        gains: Option<Vec<f32>>,
+    ) -> Self {
         let azimuth_positions = polar_azimuth_axis(config.polar.azimuth_values.max(2));
         let elevation_positions = polar_elevation_axis(
             config.polar.elevation_values.max(2),
@@ -624,17 +657,21 @@ impl SampledPolarEvaluator {
         // Rows run along the azimuth: the flat table keeps its
         // distance→elevation→azimuth cell order.
         let elevation_count = elevation_positions.len();
-        let gains = sample_rows(
-            model.as_ref(),
-            config.request_template,
-            distance_positions.len() * elevation_count,
-            azimuth_positions.len(),
-            polar_grid_positions(
-                &azimuth_positions,
-                &elevation_positions,
-                &distance_positions,
-            ),
-        );
+        let rows = distance_positions.len() * elevation_count;
+        let gains =
+            of_size(gains, rows * azimuth_positions.len() * speaker_count).unwrap_or_else(|| {
+                sample_rows(
+                    model.as_ref(),
+                    config.request_template,
+                    rows,
+                    azimuth_positions.len(),
+                    polar_grid_positions(
+                        &azimuth_positions,
+                        &elevation_positions,
+                        &distance_positions,
+                    ),
+                )
+            });
         let backend_restore_snapshot = build_backend_restore_snapshot(
             model.backend_id(),
             model.backend_label(),
@@ -760,7 +797,10 @@ impl SizeInterpolatingEvaluator {
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
         intervals: usize,
-        build_inner: impl Fn(Arc<dyn GainModel>, &EvaluationBuildConfig) -> Box<dyn PreparedEvaluator>,
+        mut build_inner: impl FnMut(
+            Arc<dyn GainModel>,
+            &EvaluationBuildConfig,
+        ) -> Box<dyn PreparedEvaluator>,
     ) -> Self {
         let n = intervals.max(1);
         let speaker_count = model.speaker_count();
@@ -871,6 +911,7 @@ impl EvaluationStrategy for RealtimeStrategy {
         self,
         model: Arc<dyn GainModel>,
         _config: &EvaluationBuildConfig,
+        _stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
         Ok(Box::new(RealtimeEvaluator::new(model)))
     }
@@ -937,29 +978,37 @@ impl EvaluationStrategy for PrecomputedCartesianStrategy {
         self,
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
+        stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
         let c = &config.cartesian;
-        check_table_budget(
-            "cartesian",
-            &[
-                c.x_size.max(2),
-                c.y_size.max(2),
-                c.z_size.max(2).saturating_add(c.z_neg_size),
-            ],
-            model.speaker_count(),
-            table_count(model.as_ref(), config),
-        )?;
+        let cells = [
+            c.x_size.max(2),
+            c.y_size.max(2),
+            c.z_size.max(2).saturating_add(c.z_neg_size),
+        ];
+        let tables = table_count(model.as_ref(), config);
+        check_table_budget("cartesian", &cells, model.speaker_count(), tables)?;
+        let gains = cells.iter().product::<usize>() * model.speaker_count();
+        let mut stored = stored(tables, gains).unwrap_or_default().into_iter();
         if config.object_size_intervals > 0 && model.capabilities().supports_event_size {
             Ok(Box::new(SizeInterpolatingEvaluator::new(
                 model,
                 config,
                 config.object_size_intervals,
                 |inner_model, inner_config| {
-                    Box::new(SampledCartesianEvaluator::new(inner_model, inner_config))
+                    let gains = stored.next();
+                    Box::new(SampledCartesianEvaluator::with_gains(
+                        inner_model,
+                        inner_config,
+                        gains,
+                    ))
                 },
             )))
         } else {
-            Ok(Box::new(SampledCartesianEvaluator::new(model, config)))
+            let gains = stored.next();
+            Ok(Box::new(SampledCartesianEvaluator::with_gains(
+                model, config, gains,
+            )))
         }
     }
 }
@@ -975,29 +1024,37 @@ impl EvaluationStrategy for PrecomputedPolarStrategy {
         self,
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
+        stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
         let p = &config.polar;
-        check_table_budget(
-            "polar",
-            &[
-                p.azimuth_values.max(2),
-                p.elevation_values.max(2),
-                p.distance_values.max(2),
-            ],
-            model.speaker_count(),
-            table_count(model.as_ref(), config),
-        )?;
+        let cells = [
+            p.azimuth_values.max(2),
+            p.elevation_values.max(2),
+            p.distance_values.max(2),
+        ];
+        let tables = table_count(model.as_ref(), config);
+        check_table_budget("polar", &cells, model.speaker_count(), tables)?;
+        let gains = cells.iter().product::<usize>() * model.speaker_count();
+        let mut stored = stored(tables, gains).unwrap_or_default().into_iter();
         if config.object_size_intervals > 0 && model.capabilities().supports_event_size {
             Ok(Box::new(SizeInterpolatingEvaluator::new(
                 model,
                 config,
                 config.object_size_intervals,
                 |inner_model, inner_config| {
-                    Box::new(SampledPolarEvaluator::new(inner_model, inner_config))
+                    let gains = stored.next();
+                    Box::new(SampledPolarEvaluator::with_gains(
+                        inner_model,
+                        inner_config,
+                        gains,
+                    ))
                 },
             )))
         } else {
-            Ok(Box::new(SampledPolarEvaluator::new(model, config)))
+            let gains = stored.next();
+            Ok(Box::new(SampledPolarEvaluator::with_gains(
+                model, config, gains,
+            )))
         }
     }
 }
@@ -1164,16 +1221,27 @@ pub fn wrap_prepared_engine(
     evaluation_mode: EffectiveEvaluationMode,
     config: &EvaluationBuildConfig,
 ) -> Result<PreparedRenderEngine> {
+    wrap_prepared_engine_with(model, evaluation_mode, config, &|_, _| None)
+}
+
+/// [`wrap_prepared_engine`], asking `stored` for the tables before it samples
+/// them.
+pub(crate) fn wrap_prepared_engine_with(
+    model: Arc<dyn GainModel>,
+    evaluation_mode: EffectiveEvaluationMode,
+    config: &EvaluationBuildConfig,
+    stored: StoredTables<'_>,
+) -> Result<PreparedRenderEngine> {
     let backend_id = model.backend_id();
     let backend_label = model.backend_label();
     let capabilities = model.capabilities();
     let evaluator = match evaluation_mode {
-        EffectiveEvaluationMode::Realtime => RealtimeStrategy.prepare(model, config)?,
+        EffectiveEvaluationMode::Realtime => RealtimeStrategy.prepare(model, config, stored)?,
         EffectiveEvaluationMode::PrecomputedCartesian => {
-            PrecomputedCartesianStrategy.prepare(model, config)?
+            PrecomputedCartesianStrategy.prepare(model, config, stored)?
         }
         EffectiveEvaluationMode::PrecomputedPolar => {
-            PrecomputedPolarStrategy.prepare(model, config)?
+            PrecomputedPolarStrategy.prepare(model, config, stored)?
         }
     };
     Ok(PreparedRenderEngine::new(
@@ -3285,7 +3353,7 @@ mod size_interval_tests {
         let mut huge = config(0, [0.0; 3]);
         huge.cartesian.x_size = 1_000_000_000;
         let err = PrecomputedCartesianStrategy
-            .prepare(Arc::clone(&model), &huge)
+            .prepare(Arc::clone(&model), &huge, &|_, _| None)
             .err()
             .expect("refused")
             .to_string();
@@ -3294,7 +3362,7 @@ mod size_interval_tests {
         let mut huge = config(0, [0.0; 3]);
         huge.polar.distance_values = usize::MAX;
         let err = PrecomputedPolarStrategy
-            .prepare(Arc::clone(&model), &huge)
+            .prepare(Arc::clone(&model), &huge, &|_, _| None)
             .err()
             .expect("refused")
             .to_string();
@@ -3307,12 +3375,12 @@ mod size_interval_tests {
         let steps = config(1_000_000, [0.0; 3]);
         assert!(
             PrecomputedCartesianStrategy
-                .prepare(Arc::clone(&model), &steps)
+                .prepare(Arc::clone(&model), &steps, &|_, _| None)
                 .is_err()
         );
         // And the grids of this module's tests still build.
         PrecomputedCartesianStrategy
-            .prepare(Arc::clone(&model), &config(4, [0.0; 3]))
+            .prepare(Arc::clone(&model), &config(4, [0.0; 3]), &|_, _| None)
             .expect("a small grid");
     }
 }

@@ -23,11 +23,12 @@
 //! bytes there are before anything is allocated for it, and a table is only
 //! inflated into the size the renderer itself computed for it.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{Read, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, Crc, read::ZlibDecoder, write::ZlibEncoder};
@@ -42,7 +43,8 @@ mod settings;
 pub use settings::NoSettings;
 
 const MAGIC: &[u8; 4] = b"OEVL";
-/// Version 1 held a single band and never had a reader.
+/// Version 1 is the single-band artifact of `render_backend::evaluation_artifact`,
+/// which this reader refuses: it does not say which band it is of.
 const VERSION: u32 = 2;
 /// The magic, the version, the checksum and the header's length.
 const PREAMBLE_BYTES: usize = 16;
@@ -503,6 +505,107 @@ impl TableRecorder {
     }
 }
 
+/// A file a renderer takes its tables from, on its control
+/// ([`crate::live_params::RendererControl::set_table_file`]).
+pub struct TableFile {
+    path: PathBuf,
+    tables: GainTables,
+    /// What was last said of each band: why it is not on the file, or nothing
+    /// when it is.
+    said: Mutex<HashMap<String, String>>,
+}
+
+impl TableFile {
+    /// Read the file at `path` ([`GainTables::read`]).
+    pub fn read(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            tables: GainTables::read(path)?,
+            said: Mutex::default(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// The tables `plan` would sample, `steps` of `gains` gains, if the file
+    /// holds them. If not they are to be computed.
+    pub(crate) fn tables_for(
+        &self,
+        plan: &TopologyBuildPlan,
+        steps: usize,
+        gains: usize,
+    ) -> Option<Vec<Vec<f32>>> {
+        // `news`: what tells this reason from another. The values are left
+        // out, which change at every step of a speaker being moved.
+        let (news, why) = match settings::of_plan(plan) {
+            Err(why) => (why.to_string(), why.to_string()),
+            Ok(settings) => match self.tables.lookup(&settings, steps, gains) {
+                Ok(Lookup::Found(tables)) => {
+                    self.say(plan, log::Level::Info, "", "taken from the file");
+                    return Some(tables);
+                }
+                Ok(Lookup::Differs(differences)) => {
+                    let names = differences.iter().map(|d| d.name.as_str());
+                    (names.collect::<Vec<_>>().join(", "), mismatch(&differences))
+                }
+                Err(error) => (format!("{error:#}"), format!("{error:#}")),
+            },
+        };
+        let why = format!("computed, as the file has none for it: {why}");
+        self.say(plan, log::Level::Warn, &news, &why);
+        None
+    }
+
+    /// Say why the band of `plan` is not on the file, which is not asked:
+    /// it has no table, or keeps a gain model built before `plan` was made.
+    pub(crate) fn not_asked(&self, plan: &TopologyBuildPlan, why: &str) {
+        self.say(plan, log::Level::Info, why, why);
+    }
+
+    /// Log what becomes of the table of the band of `plan` when `news` is not
+    /// what it last was: a speaker being moved asks for every band many times
+    /// a second.
+    fn say(&self, plan: &TopologyBuildPlan, level: log::Level, news: &str, what: &str) {
+        let names = plan.layout.speakers.iter().map(|s| s.name.as_str());
+        let band = names.collect::<Vec<_>>().join(" ");
+        let level = match self.is_news(&band, news) {
+            true => level,
+            false => log::Level::Debug,
+        };
+        let path = self.path.display();
+        log::log!(level, "{path}: gain table of the band of {band}: {what}");
+    }
+
+    fn is_news(&self, band: &str, news: &str) -> bool {
+        let before = self.said.lock().insert(band.into(), news.into());
+        before.as_deref() != Some(news)
+    }
+}
+
+/// The first few differences, which tell a changed room from another layout.
+fn mismatch(differences: &[Difference]) -> String {
+    const SHOWN: usize = 3;
+    if differences.is_empty() {
+        return "the file is empty".to_string();
+    }
+    let shown: Vec<String> = differences
+        .iter()
+        .take(SHOWN)
+        .map(Difference::to_string)
+        .collect();
+    let more = differences.len().saturating_sub(SHOWN);
+    match more {
+        0 => shown.join("; "),
+        _ => format!("{}; and {more} more", shown.join("; ")),
+    }
+}
+
 fn read_gains(from: &mut impl Read, count: usize) -> Result<Vec<f32>> {
     let mut gains = Vec::with_capacity(count);
     let mut buffer = [0u8; 4096];
@@ -533,6 +636,8 @@ fn crc(bytes: &[u8]) -> u32 {
     crc.sum()
 }
 
+#[cfg(test)]
+mod file_tests;
 // The gains of the native panner.
 #[cfg(all(test, not(feature = "saf_vbap")))]
 mod pinned_gains;
