@@ -3150,6 +3150,13 @@ mod tests {
         let mut moved = room.clone();
         moved[0] = [0.0, -2.0, 0.0];
         assert!(!lfe_emitters(&moved).contains(&true));
+        // An LFE loudspeaker that could as well be the bottom front left one
+        // is not told from it: none is taken for an LFE.
+        let mut ambiguous = room.clone();
+        let (az, el) = (50f32.to_radians(), (-20f32).to_radians());
+        ambiguous[3] = [-az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+        assert!(!lfe_emitters(&ambiguous).contains(&true));
+        assert_eq!(measured_room_buses(&ambiguous), 25);
         // Every other room keeps its emitters' count and a layout bus each.
         assert_eq!(measured_room_buses(&room[..5]), 6);
     }
