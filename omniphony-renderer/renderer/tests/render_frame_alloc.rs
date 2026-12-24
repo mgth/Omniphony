@@ -263,6 +263,149 @@ impl Host {
     }
 }
 
+/// A backend whose models the band worker waits for, or fails to get.
+struct Door(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+const OPEN: u8 = 0;
+const SHUT: u8 = 1;
+/// Shut, with the band worker at it.
+const WAITED_AT: u8 = 2;
+const FAILS: u8 = 3;
+
+impl renderer::plugin::PluginFactory for Door {
+    fn id(&self) -> &'static str {
+        "door"
+    }
+}
+
+impl renderer::backend_registry::BackendFactory for Door {
+    fn build_plan(
+        &self,
+        ctx: &renderer::backend_registry::BackendBuildCtx<'_>,
+    ) -> Option<renderer::backend_registry::BackendBuildPlan> {
+        use renderer::backend_registry::{BackendBuildPlan, DynamicBackendPlan};
+        use std::sync::atomic::Ordering::Relaxed;
+        let speakers = ctx.layout.spatializable_positions().1.len();
+        let door = std::sync::Arc::clone(&self.0);
+        let build = move || -> anyhow::Result<Box<dyn renderer::render_backend::GainModel>> {
+            if std::thread::current().name() == Some("speaker-band-worker") {
+                let _ = door.compare_exchange(SHUT, WAITED_AT, Relaxed, Relaxed);
+                let guard = HangGuard::new("the door");
+                while door.load(Relaxed) == WAITED_AT {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    guard.check();
+                }
+                anyhow::ensure!(door.load(Relaxed) != FAILS, "no model");
+            }
+            Ok(Box::new(EqualGains(speakers)))
+        };
+        Some(BackendBuildPlan::Dynamic(DynamicBackendPlan::new(
+            "door", build,
+        )))
+    }
+}
+
+/// The same gain on every speaker.
+struct EqualGains(usize);
+
+impl renderer::render_backend::GainModel for EqualGains {
+    fn backend_id(&self) -> &'static str {
+        "door"
+    }
+    fn backend_label(&self) -> &'static str {
+        "door"
+    }
+    fn capabilities(&self) -> renderer::render_backend::BackendCapabilities {
+        renderer::render_backend::BackendCapabilities {
+            supports_realtime: true,
+            supports_precomputed_cartesian: true,
+            ..Default::default()
+        }
+    }
+    fn speaker_count(&self) -> usize {
+        self.0
+    }
+    fn compute_gains(
+        &self,
+        _req: &renderer::render_backend::RenderRequest,
+        _scratch: &mut renderer::render_backend::GainScratch,
+        gains: &mut [f32],
+    ) {
+        gains.fill(1.0 / (self.0 as f32).sqrt());
+    }
+    fn save_to_file(&self, _: &std::path::Path, _: &SpeakerLayout) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// More changes than the band worker's queue holds while it is held up on a
+/// build, then builds that fail and are forgotten: the render thread asks,
+/// is refused, takes and hands back without a heap event, and ends on the
+/// bands last wanted.
+#[test]
+fn a_held_up_or_failing_band_worker_keeps_the_render_thread_off_the_heap() {
+    use renderer::stage_worker::REQUEST_CAPACITY;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut r = renderer();
+    let control = r.renderer_control();
+    let door = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(OPEN));
+    control.register_backend(Box::new(Door(std::sync::Arc::clone(&door))));
+    {
+        let mut live = control.live.write();
+        live.backend_id = "door".to_string();
+        live.options.crossover_type = CrossoverType::Fir;
+    }
+    let republish = || {
+        control.bump_geometry_generation();
+        let topology = control
+            .prepare_topology_rebuild()
+            .unwrap()
+            .build_topology_reusing(Some(&control.active_topology()))
+            .unwrap();
+        control.publish_topology(topology);
+    };
+    let ratio = |ratio: f32| {
+        control.live.write().options.crossover_fir_transition_ratio = ratio;
+    };
+    let mut host = Host::new();
+    let settled = |r: &SpatialRenderer| !r.speaker_stage_rebuild_pending();
+    republish();
+    host.render_until(&mut r, 400, "warm-up", &settled);
+    let builds = r.speaker_stage_builds();
+
+    door.store(SHUT, Relaxed);
+    republish();
+    let mut heap = host.render_until(&mut r, 1, "the worker at the door", &|_| {
+        door.load(Relaxed) == WAITED_AT
+    });
+    for change in 0..REQUEST_CAPACITY + 50 {
+        ratio(0.5 + 0.001 * change as f32);
+        heap += host.render_until(&mut r, 1, "a change", &|_| true);
+    }
+    assert_eq!(heap, 0, "asking a worker held up");
+    assert!(r.speaker_stage_rebuild_pending());
+    assert_eq!(r.speaker_stage_builds(), builds);
+    door.store(OPEN, Relaxed);
+    let heap = host.render_until(&mut r, 1, "the last bands wanted", &settled);
+    assert_eq!(heap, 0, "the held up builds landing");
+    assert_eq!(r.speaker_stage_builds(), builds + 1);
+    assert!(!r.speaker_stage_rebuild_failed());
+
+    for round in 0..20 {
+        door.store(FAILS, Relaxed);
+        republish();
+        let heap = host.render_until(&mut r, 1, "a failure", &|r| {
+            r.speaker_stage_rebuild_failed()
+        });
+        assert_eq!(heap, 0, "round {round}: a failure landing");
+        door.store(OPEN, Relaxed);
+        republish();
+        let heap = host.render_until(&mut r, 1, "a success", &settled);
+        assert_eq!(heap, 0, "round {round}: a failure forgotten");
+        assert!(!r.speaker_stage_rebuild_failed());
+    }
+}
+
 /// Change the topology repeatedly with a running FIR bank. Count requests,
 /// the blocks waiting for the worker and the handoffs, including retirement.
 #[test]
