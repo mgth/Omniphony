@@ -3927,8 +3927,8 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
 /// A layout edited while the speakers play is the one the headphones come
 /// back on, in the HRTF's virtual room and in a BRIR's. Neither follows the
 /// layout while they are off, and the edits free the topology they last
-/// followed: its address may go to the one they come back on, as it does
-/// here every few rounds with glibc's allocator.
+/// followed: its address may go to the one they come back on, which must
+/// count as another layout all the same.
 #[test]
 fn headphones_come_back_on_the_layout_edited_without_them() {
     use crate::binaural::brir_stage::test_support::synth_set;
@@ -3953,7 +3953,8 @@ fn headphones_come_back_on_the_layout_edited_without_them() {
             }
             settle(r, &pcm);
         };
-        for round in 0..60 {
+        let mut serials = vec![r.speaker_stage.layout_serial()];
+        for round in 0..8 {
             listen_on(&mut r, OutputMode::Binaural);
             let front: Vec<f64> = r.speaker_stage.virtual_speakers.bin_pos[..2]
                 .iter()
@@ -3970,8 +3971,9 @@ fn headphones_come_back_on_the_layout_edited_without_them() {
             }
             let followed = Arc::as_ptr(&control.active_topology()) as usize;
 
-            // The front pair trades places, and the layout is published until
-            // its topology has the address of the one followed last.
+            // The front pair trades places, and the layout is published a few
+            // times, until its topology has the address of the one followed
+            // last if the allocator gives it back.
             listen_on(&mut r, OutputMode::SpeakerArray);
             control.with_editable_layout(|layout| {
                 for speaker in &mut layout.speakers[..2] {
@@ -3979,7 +3981,7 @@ fn headphones_come_back_on_the_layout_edited_without_them() {
                 }
             });
             control.bump_geometry_generation();
-            for _ in 0..8 {
+            for _ in 0..4 {
                 let topology = control
                     .prepare_topology_rebuild()
                     .expect("plan")
@@ -3987,6 +3989,9 @@ fn headphones_come_back_on_the_layout_edited_without_them() {
                     .expect("topology");
                 control.publish_topology(topology);
                 settle(&mut r, &pcm);
+                let serial = r.speaker_stage.layout_serial();
+                assert!(!serials.contains(&serial), "room {room}, round {round}");
+                serials.push(serial);
                 if Arc::as_ptr(&control.active_topology()) as usize == followed {
                     break;
                 }

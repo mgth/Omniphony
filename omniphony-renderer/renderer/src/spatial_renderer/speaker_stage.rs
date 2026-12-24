@@ -1955,8 +1955,9 @@ impl SpeakerRenderStage {
 
     /// Which [`installed_topology`](Self::installed_topology) this is, for
     /// what derives from it to tell whether it is up to date: never the same
-    /// for two of them. The address of a topology is, once the first is freed,
-    /// and what is not in use follows none and keeps none alive.
+    /// for two of them. Their addresses can be: the headphones' virtual
+    /// speakers neither follow the layout while the headphones are off nor
+    /// keep its topology alive, and a later one may be given its address.
     pub(super) fn layout_serial(&self) -> usize {
         self.layout_serial
     }
@@ -2028,7 +2029,7 @@ impl SpeakerRenderStage {
                 key.crossover_type == set.key.crossover_type && key.fir_ratio == set.key.fir_ratio
             })
             && self.bank_cutoffs == set.bank_cutoffs;
-        // Both are held here, so two addresses are two topologies.
+        // Both are alive here, so the same address is the same topology.
         if !self
             .built_topology
             .as_ref()
