@@ -304,7 +304,11 @@ pub struct SpatialRenderer {
     /// Independent binaural (headphone) output stage. Used only when
     /// `LiveParams::binaural.output_mode == OutputMode::Binaural`; otherwise the
     /// classic VBAP path runs and this holds no live state.
-    binaural: crate::binaural::BinauralRenderer,
+    ///
+    /// Boxed: at some 22 KB it was most of the renderer, which is moved by
+    /// value on its way out of construction, once per frame of a debug
+    /// build: that alone filled the 1 MiB main-thread stack of Windows.
+    binaural: Box<crate::binaural::BinauralRenderer>,
     /// The BRIR stage of the cascaded path, used while the HRIR source is a
     /// room response ([`crate::binaural::HrirSource::Brir`]).
     brir: crate::binaural::BrirStage,
