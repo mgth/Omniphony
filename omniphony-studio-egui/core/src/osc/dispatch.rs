@@ -1122,7 +1122,15 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(apply_monitoring_domain_state(&mut live.app, &value))
         }
         OscEvent::StateProfiles { value } => {
-            snapshot_if(apply_profiles_domain_state(&mut live.app, &value))
+            let before = live.app.active_profile.clone();
+            let applied = apply_profiles_domain_state(&mut live.app, &value);
+            // Another profile is another editing context, and stays one when
+            // the first comes back before a frame was drawn in between: its
+            // values were loaded again. A repeated announcement is neither.
+            if live.app.active_profile != before {
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+            }
+            snapshot_if(applied)
         }
         OscEvent::StateDebugSpeakerGaintableMeta { value } => {
             gaintable_on_meta(&value);

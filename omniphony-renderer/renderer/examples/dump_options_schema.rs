@@ -1,8 +1,8 @@
 //! Dump the declared live-options schema as JSON on stdout.
 //!
-//! CI pipes this into `omniphony-studio-egui/scripts/check-options-schema.mjs`,
-//! which asserts every declared option has Studio i18n coverage — the
-//! options-schema contract check from `docs/live-options-registry.md`.
+//! To read by hand: `host_audio/tests/options_schema_contract.rs` checks the
+//! same schema against the Studio's texts — the contract check from
+//! `docs/live-options-registry.md`.
 
 fn main() {
     println!("{}", renderer::options::schema_json());

@@ -3396,7 +3396,7 @@ impl RendererControl {
         let in_use = live.binaural.output_mode == OutputMode::Binaural
             && matches!(
                 &live.binaural.hrir_source,
-                crate::binaural::HrirSource::Brir(path) if *path == status.path
+                crate::binaural::HrirSource::Brir(path) if **path == *status.path
             );
         in_use.then(|| f(loaded, &live))
     }

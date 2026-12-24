@@ -240,4 +240,5 @@ the state echo, never trusted locally. `core/src/model/app_state.rs` mirrors
 `{activeProfile, profileNames}` (camelCase renames), fed from
 `/omniphony/state/profiles`. Create prompts for a name, then sends
 `create` + `switch`. All labels through i18n, 8-locale parity gated by
-`node omniphony-studio-egui/scripts/check-i18n.mjs --strict`.
+the Studio core's i18n tests
+(`cargo test -p omniphony-studio-core i18n`, from `omniphony-studio-egui/`).

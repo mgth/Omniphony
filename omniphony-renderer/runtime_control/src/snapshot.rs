@@ -344,7 +344,7 @@ pub fn build_renderer_state_json(
             // saved) rather than its own defaults.
             "hrirParams": hrir_params_json(&live.binaural.hrir_source),
             "hrtfSofaPath": match &live.binaural.hrir_source {
-                renderer::binaural::HrirSource::Sofa(p) => p.as_str(),
+                renderer::binaural::HrirSource::Sofa(p) => &**p,
                 _ => "",
             },
             // What is actually convolved: differs from `hrirSource` when the
@@ -353,7 +353,7 @@ pub fn build_renderer_state_json(
             "hrirEffective": hrir_status.effective.as_str(),
             "hrirError": hrir_status.error,
             "brirSofaPath": match &live.binaural.hrir_source {
-                renderer::binaural::HrirSource::Brir(p) => p.as_str(),
+                renderer::binaural::HrirSource::Brir(p) => &**p,
                 _ => "",
             },
             // The files last named for the two file sources, kept while

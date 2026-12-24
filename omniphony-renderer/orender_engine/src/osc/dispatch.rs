@@ -277,7 +277,7 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
                         &file,
                     );
                     let path = file.to_string_lossy().into_owned();
-                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
+                    let source = renderer::binaural::HrirSource::Sofa(path.as_str().into());
                     let mut live = d.control.live.write();
                     renderer::options::remember_hrir_file(&mut live.binaural, &source);
                     live.binaural.hrir_source = source;
@@ -598,8 +598,8 @@ fn reload_replaced_file(
                 ];
                 for source in [&b.hrir_source, &built.requested] {
                     match source {
-                        HrirSource::Sofa(path) => sofa.push(path.clone()),
-                        HrirSource::Brir(path) => brir.push(path.clone()),
+                        HrirSource::Sofa(path) => sofa.push(path.to_string()),
+                        HrirSource::Brir(path) => brir.push(path.to_string()),
                         _ => {}
                     }
                 }

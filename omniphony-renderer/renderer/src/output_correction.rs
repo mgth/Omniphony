@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::dsp::gcd;
 use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
 use crate::partitioned_conv::{InputHistory, OutputScratch, PartitionedKernel};
 use crate::stage_worker::{StageBuilder, StageWorker, StatusSink};
@@ -341,7 +342,7 @@ pub fn max_source_taps(source_rate: u32) -> usize {
 
 /// [`load_filter`] on a WAV file's bytes.
 fn filter_from_wav(bytes: &[u8], sample_rate: u32) -> Result<LoadedFilter, String> {
-    let wav = crate::object_test::clip::parse_wav(bytes)?;
+    let wav = crate::wav::parse_wav(bytes)?;
     if wav.channels != 1 {
         return Err(format!(
             "the file has {} channels; a correction filter is one mono impulse response",
@@ -493,6 +494,7 @@ fn resample_filter(taps: &[f32], from: u32, to: u32) -> (Vec<f32>, usize) {
 }
 
 /// Modified Bessel function of the first kind, order 0 (the Kaiser window's).
+/// Differs from `crossover::fir`'s in its last bits: see the note there.
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
@@ -506,10 +508,6 @@ fn bessel_i0(x: f64) -> f64 {
         }
     }
     sum
-}
-
-fn gcd(a: u32, b: u32) -> u32 {
-    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// What the stage is asked for: the filter set, whether the correction is

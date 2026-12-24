@@ -92,8 +92,8 @@ pub struct StudioSpike {
     pub(crate) mpv_orender: crate::host::services::mpv_config::MpvConfig,
     /// Which half of the renderer panel is showing.
     pub(crate) renderer_tab: crate::panels::renderer::RendererTab,
-    /// Named-pipe path remembered while the file output is switched off.
-    pub(crate) audio_pipe_path: String,
+    /// What the panels hold for the current profile and have not sent yet.
+    pub(crate) profile_edits: crate::ui::profile_edits::ProfileEdits,
     pub(crate) input_edits: crate::panels::audio_input::InputEdits,
     pub(crate) backend_path_edits: crate::panels::renderer::BackendPathDrafts,
     pub(crate) output_path_edit: crate::ui::text_draft::TextDraft,
@@ -116,10 +116,6 @@ pub struct StudioSpike {
     /// making sure its row is in view (see `reveal_selected_row`).
     pub(crate) revealed_selection: Selection,
     pub(crate) reveal_until: Option<Instant>,
-    /// Room dimensions as the form holds them, and whether this panel is the
-    /// one that last changed them.
-    pub(crate) room_edit: Option<crate::panels::room::RoomDimensions>,
-    pub(crate) room_editing: bool,
     /// The parametric HRTF settings. They travel inside the source string, so
     /// the renderer never echoes them: this side owns them, as the web does.
     pub(crate) pinna_preset: String,
@@ -130,11 +126,6 @@ pub struct StudioSpike {
     /// The renderer's last echo of the parametric settings above, so a new
     /// one (connect, profile switch, reload) is adopted once.
     pub(crate) hrir_params_seen: Option<serde_json::Value>,
-    /// Target latency being typed, until Apply.
-    pub(crate) latency_target_edit: Option<f64>,
-    /// The sync engine's loop settings being typed, until Apply: bandwidth,
-    /// then realign threshold.
-    pub(crate) sync_edits: [Option<f64>; 2],
     pub(crate) file_picker: Option<crate::ui::file_dialogs::PendingPicker>,
     pub(crate) layout_transfer: crate::ui::layout_transfer::LayoutTransfer,
     pub(crate) profiles: crate::panels::profiles::ProfilePanel,
@@ -164,8 +155,6 @@ pub struct StudioSpike {
     /// The renderer's fixed-channel catalogue, digested once per publication.
     /// Which coordinate table the channel editor is showing.
     pub(crate) channel_coord_mode: crate::host::channels::CoordMode,
-    /// The sample rate being typed, until it is applied or abandoned.
-    pub(crate) sample_rate_edit: Option<String>,
     /// Which gradient stop each custom-colormap editor has selected.
     pub(crate) object_stop_selected: Option<usize>,
     pub(crate) speaker_stop_selected: Option<usize>,
@@ -471,7 +460,7 @@ impl StudioSpike {
             osc_keep_alive: osc_config.keep_renderer_alive_on_quit,
             mpv_orender: Default::default(),
             renderer_tab: Default::default(),
-            audio_pipe_path: String::new(),
+            profile_edits: crate::ui::profile_edits::ProfileEdits::new(&host),
             input_edits: Default::default(),
             backend_path_edits: Default::default(),
             output_path_edit: Default::default(),
@@ -486,16 +475,12 @@ impl StudioSpike {
             last_speaker_selection: None,
             revealed_selection: Selection::default(),
             reveal_until: None,
-            room_edit: None,
-            room_editing: false,
             pinna_preset: "pbnh".to_owned(),
             pinna_d_scale: 100.0,
             pinna_depth: 100.0,
             prtf_depth: 100.0,
             prtf_freq_scale: 100.0,
             hrir_params_seen: None,
-            latency_target_edit: None,
-            sync_edits: [None; 2],
             file_picker: None,
             layout_transfer: Default::default(),
             profiles: Default::default(),
@@ -513,7 +498,6 @@ impl StudioSpike {
             // No bundle here, so the resolver falls through to the paths a
             // native build actually has: the repo's own build, then the
             // executable's own directory.
-            sample_rate_edit: None,
             object_stop_selected: None,
             speaker_stop_selected: None,
             info_modal_open: None,
@@ -1053,6 +1037,16 @@ impl eframe::App for StudioSpike {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.profile_edits.follow(&self.host, ctx) {
+            // What a panel holds of a drag goes with it, and the place the
+            // scene draws what was dragged at: only a release ends that.
+            self.gizmo_drag = None;
+            self.speaker_edit_pin = None;
+            self.channel_edit_pin = None;
+            self.speaker_drag = None;
+            self.object_test_drag = None;
+            self.source_bounds_grab = None;
+        }
         self.guard_unsaved_quit(ctx);
         self.poll_file_picker(ctx);
         self.poll_sofa_job();
@@ -1063,6 +1057,9 @@ impl eframe::App for StudioSpike {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.profile_edits.skip_pass(ui.ctx()) {
+            return;
+        }
         self.frame_stats.tick();
         ui.input(|i| {
             self.input_events += i.events.len() as u32;
