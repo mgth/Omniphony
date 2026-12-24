@@ -45,6 +45,7 @@ use super::room_transform::room_scaled_position;
 use super::{
     BackendCapabilities, GainModel, GainScratch, RenderRequest, VbapBackend, foreign_scratch,
 };
+use crate::backend_tuning::{Choices, FloatRange, backend_tuning, tuning_choice};
 use crate::spatial_vbap::vbap_native::{
     FACE_HIT_TOLERANCE, ListenerLayer, compute_dummy_rings, invert_ls_mtx_3d,
     prepare_triangulation, unit_direction_deg,
@@ -91,30 +92,38 @@ impl CentralDistribution {
     }
 }
 
-/// The volumetric tuning, baked at construction from the param bag. Changing
-/// it rebuilds the topology, so the hot path reads it from the model.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VolumetricParams {
-    pub central: CentralDistribution,
-    /// Exponent applied to the depth before it weights the central
-    /// distribution: `1` is linear in the distance along the ray, below `1`
-    /// the centre takes over sooner, above `1` the wall holds on longer.
-    pub depth_curve: f32,
+tuning_choice!(CentralDistribution, CentralDistribution::parse);
+
+backend_tuning! {
+    /// The volumetric tuning, baked at construction from the param bag. Changing
+    /// it rebuilds the topology, so the hot path reads it from the model.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct VolumetricParams {
+        pub central: CentralDistribution = CentralDistribution::default(),
+            "Central distribution", Choices(&[
+                (CentralDistribution::Antipode, "Opposite wall"),
+                (CentralDistribution::Uniform, "All speakers"),
+            ]),
+            help: "What plays the share an object loses from its VBAP face as it moves \
+                 inside the room. Opposite wall: the speakers facing it across the \
+                 listener, so a near and a far image meet at equal level at the \
+                 listener. All speakers: equal power over the whole array, so the image \
+                 dissolves into it. A change rebuilds the topology.";
+        /// Exponent applied to the depth before it weights the central
+        /// distribution: `1` is linear in the distance along the ray, below `1`
+        /// the centre takes over sooner, above `1` the wall holds on longer.
+        pub depth_curve: f32 = Self::DEPTH_CURVE_DEFAULT,
+            "Depth curve", FloatRange::clamped(Self::DEPTH_CURVE_MIN, Self::DEPTH_CURVE_MAX, 0.05),
+            help: "Exponent on the depth, measured along the ray from the listener: 0 on the \
+                 speaker surface, 1 at the listener. 1 is linear; below 1 the centre takes \
+                 over sooner, above 1 the wall holds on longer.";
+    }
 }
 
 impl VolumetricParams {
     pub const DEPTH_CURVE_MIN: f32 = 0.25;
     pub const DEPTH_CURVE_MAX: f32 = 4.0;
     pub const DEPTH_CURVE_DEFAULT: f32 = 1.0;
-}
-
-impl Default for VolumetricParams {
-    fn default() -> Self {
-        Self {
-            central: CentralDistribution::default(),
-            depth_curve: Self::DEPTH_CURVE_DEFAULT,
-        }
-    }
 }
 
 /// Below this distance from the listener an object has no direction: it is

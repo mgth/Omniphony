@@ -193,7 +193,7 @@ impl VolumetricBuildPlan {
             // triangulated has no surface to measure depth against either.
             Err(error) => return Ok(self.vbap.degenerate_fallback(&error)),
         };
-        let vbap = crate::render_backend::VbapBackend::new(panner, self.vbap.spread_params());
+        let vbap = crate::render_backend::VbapBackend::new(panner, self.vbap.spread);
         Ok(Box::new(crate::render_backend::VolumetricBackend::new(
             vbap,
             &self.vbap.positions,
@@ -236,9 +236,9 @@ pub struct ExperimentalDistanceBuildPlan {
 #[derive(Clone)]
 pub struct BarycenterBuildPlan {
     pub speaker_positions: Vec<[f32; 3]>,
-    /// Localisation bias, baked into the model at build (no longer a per-request
-    /// field). Sourced from the param bag (key = backend id); rebuild on change.
-    pub localize: f32,
+    /// Tuning, baked at build from the param bag (key = backend id); a change
+    /// rebuilds the topology.
+    pub params: crate::render_backend::BarycenterLiveParams,
 }
 
 #[derive(Clone)]
@@ -250,15 +250,11 @@ pub struct VbapTopologyBuildPlan {
     pub distance_res: f32,
     pub distance_max: f32,
     pub allow_negative_z: bool,
-    pub spread_min: f32,
-    pub spread_max: f32,
-    pub spread_from_distance: bool,
-    pub spread_distance_range: f32,
-    pub spread_distance_curve: f32,
-    pub size_to_spread_mode: crate::render_backend::SizeToSpreadMode,
+    /// The spread tuning, baked into the backend.
+    pub spread: crate::render_backend::VbapSpreadParams,
     /// Out-of-hull rendering mode, baked into the panner at build (it shapes
-    /// the triangulation in `VirtualPoles`). Sourced from the live options;
-    /// a change rebuilds the topology (`OptionFlags::REBUILD`).
+    /// the triangulation in `VirtualPoles`), from the `out_of_hull_mode` and
+    /// `fold_blend_power` backend params; a change rebuilds the topology.
     pub out_of_hull_mode: crate::spatial_vbap::OutOfHullMode,
     /// How the panner triangulates the listener layer, and which of
     /// `positions` are on it; baked into the panner at build, from the
@@ -280,18 +276,6 @@ impl VbapTopologyBuildPlan {
             &self.listener_layer,
         )
         .map(|panner| panner.with_negative_z(self.allow_negative_z))
-    }
-
-    /// The spread tuning this plan bakes into its backend.
-    pub fn spread_params(&self) -> crate::render_backend::VbapSpreadParams {
-        crate::render_backend::VbapSpreadParams {
-            spread_min: self.spread_min,
-            spread_max: self.spread_max,
-            spread_from_distance: self.spread_from_distance,
-            spread_distance_range: self.spread_distance_range,
-            spread_distance_curve: self.spread_distance_curve,
-            size_to_spread_mode: self.size_to_spread_mode,
-        }
     }
 
     /// The model to fall back on when the triangulation failed with `error`.
@@ -338,7 +322,7 @@ impl VbapTopologyBuildPlan {
         };
         Ok(Box::new(crate::render_backend::VbapBackend::new(
             vbap,
-            self.spread_params(),
+            self.spread,
         )))
     }
 }
@@ -358,7 +342,7 @@ impl BarycenterBuildPlan {
     pub fn build_gain_model(&self) -> Result<Box<dyn GainModel>> {
         Ok(Box::new(crate::render_backend::BarycenterBackend::new(
             self.speaker_positions.clone(),
-            self.localize,
+            self.params.localize,
         )))
     }
 }
@@ -632,16 +616,15 @@ fn build_vbap_build_plan(
     room: RoomRatios,
     rebuild_params: BackendRebuildParams,
     spread: crate::render_backend::VbapSpreadParams,
-    out_of_hull_mode: crate::spatial_vbap::OutOfHullMode,
-    listener_layer_mode: crate::spatial_vbap::ListenerLayerMode,
+    hull: crate::render_backend::VbapHullParams,
 ) -> Option<BackendBuildPlan> {
     let rebuild = rebuild_params.vbap?;
     let positions = layout
         .spatializable_positions_for_room(room.ratio, room.rear, room.lower, room.center_blend)
         .0;
     let listener_layer = crate::spatial_vbap::ListenerLayer {
-        mode: listener_layer_mode,
-        members: match listener_layer_mode {
+        mode: hull.listener_layer_mode,
+        members: match hull.listener_layer_mode {
             crate::spatial_vbap::ListenerLayerMode::AsPlaced => Vec::new(),
             _ => layout.spatializable_listener_layer(&positions),
         },
@@ -693,81 +676,10 @@ fn build_vbap_build_plan(
         distance_res,
         distance_max,
         allow_negative_z: rebuild.allow_negative_z,
-        spread_min: spread.spread_min,
-        spread_max: spread.spread_max,
-        spread_from_distance: spread.spread_from_distance,
-        spread_distance_range: spread.spread_distance_range,
-        spread_distance_curve: spread.spread_distance_curve,
-        size_to_spread_mode: spread.size_to_spread_mode,
-        out_of_hull_mode,
+        spread,
+        out_of_hull_mode: hull.out_of_hull(),
         listener_layer,
     }))
-}
-
-/// Out-of-hull rendering mode, read from the param bag under `backend_id`
-/// (same generic path as every other backend param — persisted in
-/// `render.backend_params`, set over `/omniphony/control/backend/param`, read
-/// at build time only). Missing/invalid keys fall back to the schema defaults.
-fn vbap_out_of_hull_mode(
-    ctx: &BackendBuildCtx<'_>,
-    backend_id: &str,
-) -> crate::spatial_vbap::OutOfHullMode {
-    use crate::backend_params::ParamValue;
-    parse_out_of_hull_mode(
-        ctx.backend_param(backend_id, "out_of_hull_mode")
-            .and_then(ParamValue::as_str),
-        ctx.backend_param(backend_id, "fold_blend_power")
-            .and_then(ParamValue::as_f32),
-    )
-}
-
-/// Resolve the raw bag values into the DSP-facing mode. Unknown mode spellings
-/// and non-finite powers fall back to the schema defaults; the power is
-/// clamped to the schema bounds like every numeric bag param.
-fn parse_out_of_hull_mode(
-    mode: Option<&str>,
-    power: Option<f32>,
-) -> crate::spatial_vbap::OutOfHullMode {
-    use crate::spatial_vbap::OutOfHullMode;
-    match mode
-        .unwrap_or("virtual_poles")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "blend" | "fold" => OutOfHullMode::Blend {
-            power: power
-                .filter(|p| p.is_finite())
-                .unwrap_or(OutOfHullMode::DEFAULT_BLEND_POWER)
-                .clamp(1.0, 64.0),
-        },
-        "fade" | "original" | "legacy" => OutOfHullMode::Fade,
-        _ => OutOfHullMode::VirtualPoles,
-    }
-}
-
-/// Listener-layer mode, read from the param bag under `backend_id` like the
-/// out-of-hull mode. A missing or unknown value is the schema default: the
-/// layout as placed.
-fn vbap_listener_layer_mode(
-    ctx: &BackendBuildCtx<'_>,
-    backend_id: &str,
-) -> crate::spatial_vbap::ListenerLayerMode {
-    use crate::backend_params::ParamValue;
-    ctx.backend_param(backend_id, "listener_layer_mode")
-        .and_then(ParamValue::as_str)
-        .and_then(crate::spatial_vbap::ListenerLayerMode::parse)
-        .unwrap_or_default()
-}
-
-/// VBAP spread tuning, read from the param bag under `backend_id`, with each
-/// missing key falling back to the corresponding live value (the config / OSC
-/// path still seeds `LiveParams` during the transition to the generic bag).
-fn vbap_spread_params(
-    ctx: &BackendBuildCtx<'_>,
-    backend_id: &str,
-) -> crate::render_backend::VbapSpreadParams {
-    resolve_vbap_spread_params(ctx.live, ctx.backend_params.get(backend_id))
 }
 
 /// The VBAP spread tuning a backend built from `params` (one backend's bag
@@ -780,101 +692,33 @@ pub fn resolve_vbap_spread_params(
     live: &LiveParams,
     params: Option<&std::collections::HashMap<String, crate::backend_params::ParamValue>>,
 ) -> crate::render_backend::VbapSpreadParams {
-    use crate::backend_params::ParamValue;
-    let param = |key: &str| params.and_then(|m| m.get(key));
-    let float =
-        |key: &str, fallback: f32| param(key).and_then(ParamValue::as_f32).unwrap_or(fallback);
-    let from_distance = param("spread_from_distance")
-        .and_then(ParamValue::as_bool)
-        .unwrap_or(live.spread_from_distance);
-    let size_to_spread_mode = param("size_to_spread_mode")
-        .and_then(ParamValue::as_str)
-        .and_then(crate::render_backend::SizeToSpreadMode::from_str)
-        .unwrap_or(live.size_to_spread_mode);
-    crate::render_backend::VbapSpreadParams {
-        spread_min: float("spread_min", live.spread_min),
-        spread_max: float("spread_max", live.spread_max),
-        spread_from_distance: from_distance,
-        spread_distance_range: float("spread_distance_range", live.spread_distance_range),
-        spread_distance_curve: float("spread_distance_curve", live.spread_distance_curve),
-        size_to_spread_mode,
-    }
+    use crate::render_backend::VbapSpreadParams;
+    VbapSpreadParams::from_bag(
+        params,
+        VbapSpreadParams {
+            spread_min: live.spread_min,
+            spread_max: live.spread_max,
+            spread_from_distance: live.spread_from_distance,
+            spread_distance_range: live.spread_distance_range,
+            spread_distance_curve: live.spread_distance_curve,
+            size_to_spread_mode: live.size_to_spread_mode,
+        },
+    )
 }
 
-/// Barycenter `localize`, read from the param bag under `backend_id` (so it
-/// works for the standalone backend and for a barycenter nested in hybrid),
-/// falling back to the model default.
-fn barycenter_localize(ctx: &BackendBuildCtx<'_>, backend_id: &str) -> f32 {
-    ctx.backend_param(backend_id, "localize")
-        .and_then(crate::backend_params::ParamValue::as_f32)
-        .unwrap_or_else(|| crate::live_params::BarycenterLiveParams::default().localize)
-}
-
-/// The volumetric tuning, read from the param bag under `backend_id`, each
-/// missing or invalid key falling back to the model default.
-fn volumetric_params(
-    ctx: &BackendBuildCtx<'_>,
-    backend_id: &str,
-) -> crate::render_backend::VolumetricParams {
-    use crate::backend_params::ParamValue;
-    use crate::render_backend::{CentralDistribution, VolumetricParams};
-    let defaults = VolumetricParams::default();
-    VolumetricParams {
-        central: ctx
-            .backend_param(backend_id, "central")
-            .and_then(ParamValue::as_str)
-            .and_then(CentralDistribution::parse)
-            .unwrap_or(defaults.central),
-        depth_curve: ctx
-            .backend_param(backend_id, "depth_curve")
-            .and_then(ParamValue::as_f32)
-            .filter(|curve| curve.is_finite())
-            .map(|curve| {
-                curve.clamp(
-                    VolumetricParams::DEPTH_CURVE_MIN,
-                    VolumetricParams::DEPTH_CURVE_MAX,
-                )
-            })
-            .unwrap_or(defaults.depth_curve),
-    }
-}
-
-/// The experimental_distance tuning params, read from the param bag under
-/// `backend_id` with each missing key falling back to the model default.
-fn experimental_params(
-    ctx: &BackendBuildCtx<'_>,
-    backend_id: &str,
-) -> crate::live_params::ExperimentalDistanceLiveParams {
-    use crate::backend_params::ParamValue;
-    let defaults = crate::live_params::ExperimentalDistanceLiveParams::default();
-    let float = |key: &str, default: f32| {
-        ctx.backend_param(backend_id, key)
-            .and_then(ParamValue::as_f32)
-            .unwrap_or(default)
-    };
-    let count = |key: &str, default: usize| {
-        ctx.backend_param(backend_id, key)
-            .and_then(ParamValue::as_i64)
-            .map(|v| v.max(1) as usize)
-            .unwrap_or(default)
-    };
-    let min_active_speakers = count("min_active_speakers", defaults.min_active_speakers);
-    crate::live_params::ExperimentalDistanceLiveParams {
-        distance_floor: float("distance_floor", defaults.distance_floor),
-        min_active_speakers,
-        // max is re-asserted >= min here (the OSC alias no longer clamps on write).
-        max_active_speakers: count("max_active_speakers", defaults.max_active_speakers)
-            .max(min_active_speakers),
-        position_error_floor: float("position_error_floor", defaults.position_error_floor),
-        position_error_nearest_scale: float(
-            "position_error_nearest_scale",
-            defaults.position_error_nearest_scale,
-        ),
-        position_error_span_scale: float(
-            "position_error_span_scale",
-            defaults.position_error_span_scale,
-        ),
-    }
+/// The VBAP plan for `ctx`, tuned by the bag entry of `backend_id`: VBAP's
+/// own, or that of a backend that pans with it.
+fn vbap_plan(ctx: &BackendBuildCtx<'_>, backend_id: &str) -> Option<BackendBuildPlan> {
+    use crate::render_backend::VbapHullParams;
+    let bag = ctx.backend_params.get(backend_id);
+    build_vbap_build_plan(
+        ctx.layout,
+        ctx.live,
+        ctx.room,
+        ctx.backend_rebuild_params?,
+        resolve_vbap_spread_params(ctx.live, bag),
+        VbapHullParams::from_bag(bag, VbapHullParams::default()),
+    )
 }
 
 /// Build a `BackendBuildPlan` for one of the concrete (non-hybrid) backends.
@@ -889,39 +733,27 @@ fn build_inner_backend_plan(
     ctx: &BackendBuildCtx<'_>,
     backend_id: &str,
 ) -> Option<BackendBuildPlan> {
+    use crate::render_backend::{
+        BarycenterLiveParams, ExperimentalDistanceLiveParams, VolumetricParams,
+    };
+    let bag = ctx.backend_params.get(backend_id);
     match backend_id {
         "barycenter" => Some(BackendBuildPlan::Barycenter(BarycenterBuildPlan {
             speaker_positions: collect_spatializable_positions(ctx.layout),
-            localize: barycenter_localize(ctx, backend_id),
+            params: BarycenterLiveParams::from_bag(bag, BarycenterLiveParams::default()),
         })),
         "experimental_distance" => Some(BackendBuildPlan::ExperimentalDistance(
             ExperimentalDistanceBuildPlan {
                 speaker_positions: collect_spatializable_positions(ctx.layout),
-                params: experimental_params(ctx, backend_id),
+                params: ExperimentalDistanceLiveParams::resolve(bag),
             },
         )),
-        "vbap" => build_vbap_build_plan(
-            ctx.layout,
-            ctx.live,
-            ctx.room,
-            ctx.backend_rebuild_params?,
-            vbap_spread_params(ctx, backend_id),
-            vbap_out_of_hull_mode(ctx, backend_id),
-            vbap_listener_layer_mode(ctx, backend_id),
-        ),
+        "vbap" => vbap_plan(ctx, backend_id),
         // The VBAP it pans with is tuned under its own id (spread, out of
         // hull), so a volumetric render is set up independently of a plain
         // VBAP one.
         "volumetric" => {
-            let vbap = build_vbap_build_plan(
-                ctx.layout,
-                ctx.live,
-                ctx.room,
-                ctx.backend_rebuild_params?,
-                vbap_spread_params(ctx, backend_id),
-                vbap_out_of_hull_mode(ctx, backend_id),
-                vbap_listener_layer_mode(ctx, backend_id),
-            )?;
+            let vbap = vbap_plan(ctx, backend_id)?;
             Some(match vbap {
                 BackendBuildPlan::Vbap(vbap) => BackendBuildPlan::Volumetric(VolumetricBuildPlan {
                     speaker_radii: ctx.layout.spatializable_radii_for_room(
@@ -931,7 +763,7 @@ fn build_inner_backend_plan(
                         ctx.room.center_blend,
                     ),
                     vbap,
-                    params: volumetric_params(ctx, backend_id),
+                    params: VolumetricParams::from_bag(bag, VolumetricParams::default()),
                 }),
                 // Too few speakers to triangulate: no surface to measure depth
                 // against, so the directional fallback as for plain VBAP.
@@ -1086,132 +918,9 @@ impl Default for PluginRegistry<dyn BackendFactory> {
 /// The VBAP tunables: the spread policy and the out-of-hull rendering.
 /// Declared by the VBAP backend and by the backends built on it.
 fn vbap_param_specs() -> Vec<crate::backend_params::ParamSpec> {
-    use crate::backend_params::{ParamKind, ParamOption, ParamSpec, ParamValue};
-    let enum_option = |value: &str, label: &str| ParamOption {
-        value: value.to_string(),
-        label: label.to_string(),
-    };
-    vec![
-        ParamSpec::float("spread_min", "Spread min", 0.0, 1.0, 0.01, 0.0).help(
-            "Lower bound of the spread range. A point source (no size, no distance \
-                 spread) pans at this value.",
-        ),
-        ParamSpec::float("spread_max", "Spread max", 0.0, 1.0, 0.01, 1.0).help(
-            "Upper bound of the spread range, reached by a full-size object or, with \
-                 distance spread, at the listener.",
-        ),
-        ParamSpec::bool("spread_from_distance", "Spread from distance", false)
-            .requires("supports_spread_from_distance")
-            .help(
-                "Derive spread from the object's distance instead of its size: closer \
-                     objects spread wider. This is a pure function of position, so it is \
-                     baked into the precomputed table.",
-            ),
-        ParamSpec::float(
-            "spread_distance_range",
-            "Distance range",
-            0.01,
-            4.0,
-            0.01,
-            1.0,
-        )
-        .requires("supports_spread_from_distance")
-        .help("Normalised distance at which distance-based spread falls back to zero."),
-        ParamSpec::float(
-            "spread_distance_curve",
-            "Distance curve",
-            0.1,
-            8.0,
-            0.1,
-            1.0,
-        )
-        .requires("supports_spread_from_distance")
-        .help("Curve exponent applied to the distance-based spread ramp."),
-        ParamSpec {
-            key: "size_to_spread_mode",
-            label: "Object-size policy",
-            i18n_key: None,
-            unit: None,
-            kind: ParamKind::Enum {
-                options: vec![
-                    enum_option("max", "Max axis"),
-                    enum_option("mean", "Mean of axes"),
-                    enum_option("projection_perpendicular", "Perpendicular projection"),
-                ],
-            },
-            default: ParamValue::Text("max".to_string()),
-            requires: Some("supports_event_size"),
-            help: Some(
-                "How a 3-D object-size triplet (w, d, h) is reduced to a scalar spread. \
-                     Object-size spread is applied live and is honoured only in realtime \
-                     evaluation.",
-            ),
-        },
-        ParamSpec {
-            key: "out_of_hull_mode",
-            label: "Out-of-hull mode",
-            i18n_key: None,
-            unit: None,
-            kind: ParamKind::Enum {
-                options: vec![
-                    enum_option("virtual_poles", "Virtual poles (BS.2127)"),
-                    enum_option("blend", "Face blend"),
-                    enum_option("fade", "Original (fade out)"),
-                ],
-            },
-            default: ParamValue::Text("virtual_poles".to_string()),
-            requires: None,
-            help: Some(
-                "How directions outside the speaker hull (overhead on layouts without \
-                     heights, or below the listener) are rendered. Virtual poles (the \
-                     default) follows ITU-R BS.2127: pole energy spreads evenly over the \
-                     nearest speaker ring, at full level. Face blend also plays at full \
-                     level but keeps the image as localised as the layout allows. Original \
-                     is the historical behaviour: level fades with the fold angle, down to \
-                     silence at an uncovered pole. A change rebuilds the topology.",
-            ),
-        },
-        ParamSpec::float("fold_blend_power", "Blend sharpness", 1.0, 64.0, 1.0, 12.0).help(
-            "Sharpness of the face blend (score exponent). Higher values snap to the \
-                 closest boundary face for a tighter image; lower values blend more speakers \
-                 near the poles. Only used in Face blend mode.",
-        ),
-        {
-            use crate::spatial_vbap::ListenerLayerMode;
-            ParamSpec {
-                key: "listener_layer_mode",
-                label: "Listener layer",
-                i18n_key: None,
-                unit: None,
-                kind: ParamKind::Enum {
-                    options: vec![
-                        enum_option(ListenerLayerMode::AsPlaced.as_str(), "As placed"),
-                        enum_option(
-                            ListenerLayerMode::Flatten.as_str(),
-                            "Flattened to ear level",
-                        ),
-                        enum_option(ListenerLayerMode::Shadow.as_str(), "Shadows below"),
-                    ],
-                },
-                default: ParamValue::Text(ListenerLayerMode::default().as_str().to_string()),
-                requires: None,
-                help: Some(
-                    "How the ear-height speakers (L, C, R, surrounds, backs, wides) are \
-                     panned when the room puts them off the horizon, L and R beside or \
-                     above the screen for instance. As placed pans every speaker where it \
-                     stands; with L higher than C, a film's L channel then plays largely \
-                     from C and the surround. Flattened pans the ear-height speakers as if \
-                     at 0° elevation: each channel plays on its speaker, but content a \
-                     little above L already reaches the tops. Shadows below keeps the real \
-                     elevations, hangs a virtual speaker under each raised ear-height one \
-                     and closes the ear-height ring where the room leaves it open, all \
-                     folded back onto the real speakers: each channel plays on its speaker \
-                     and the heights blend from where the speakers really are. A change \
-                     rebuilds the topology.",
-                ),
-            }
-        },
-    ]
+    let mut specs = crate::render_backend::VbapSpreadParams::specs();
+    specs.extend(crate::render_backend::VbapHullParams::specs());
+    specs
 }
 
 struct VbapFactory;
@@ -1242,48 +951,7 @@ impl PluginFactory for VolumetricFactory {
         "Volumetric"
     }
     fn param_schema(&self) -> Vec<crate::backend_params::ParamSpec> {
-        use crate::backend_params::{ParamKind, ParamOption, ParamSpec, ParamValue};
-        use crate::render_backend::{CentralDistribution, VolumetricParams};
-        let enum_option = |value: &str, label: &str| ParamOption {
-            value: value.to_string(),
-            label: label.to_string(),
-        };
-        let mut specs = vec![
-            ParamSpec {
-                key: "central",
-                label: "Central distribution",
-                i18n_key: None,
-                unit: None,
-                kind: ParamKind::Enum {
-                    options: vec![
-                        enum_option(CentralDistribution::ANTIPODE, "Opposite wall"),
-                        enum_option(CentralDistribution::UNIFORM, "All speakers"),
-                    ],
-                },
-                default: ParamValue::Text(CentralDistribution::default().as_str().to_string()),
-                requires: None,
-                help: Some(
-                    "What plays the share an object loses from its VBAP face as it moves \
-                     inside the room. Opposite wall: the speakers facing it across the \
-                     listener, so a near and a far image meet at equal level at the \
-                     listener. All speakers: equal power over the whole array, so the image \
-                     dissolves into it. A change rebuilds the topology.",
-                ),
-            },
-            ParamSpec::float(
-                "depth_curve",
-                "Depth curve",
-                VolumetricParams::DEPTH_CURVE_MIN,
-                VolumetricParams::DEPTH_CURVE_MAX,
-                0.05,
-                VolumetricParams::DEPTH_CURVE_DEFAULT,
-            )
-            .help(
-                "Exponent on the depth, measured along the ray from the listener: 0 on the \
-                 speaker surface, 1 at the listener. 1 is linear; below 1 the centre takes \
-                 over sooner, above 1 the wall holds on longer.",
-            ),
-        ];
+        let mut specs = crate::render_backend::VolumetricParams::specs();
         specs.extend(vbap_param_specs());
         specs
     }
@@ -1304,14 +972,7 @@ impl PluginFactory for BarycenterFactory {
         "Barycenter"
     }
     fn param_schema(&self) -> Vec<crate::backend_params::ParamSpec> {
-        vec![
-            crate::backend_params::ParamSpec::float("localize", "Localize", 0.0, 4.0, 0.05, 0.0)
-                .help(
-                    "Higher values collapse energy more tightly toward the target point; lower \
-                     values stay broader and softer. Barycenter blends nearby speakers around a \
-                     weighted center instead of VBAP triplet selection.",
-                ),
-        ]
+        crate::render_backend::BarycenterLiveParams::specs()
     }
 }
 
@@ -1330,65 +991,7 @@ impl PluginFactory for ExperimentalDistanceFactory {
         "Distance"
     }
     fn param_schema(&self) -> Vec<crate::backend_params::ParamSpec> {
-        use crate::backend_params::ParamSpec;
-        let d = crate::live_params::ExperimentalDistanceLiveParams::default();
-        vec![
-            ParamSpec::float(
-                "distance_floor",
-                "Distance floor",
-                0.0,
-                1.0,
-                0.01,
-                d.distance_floor,
-            )
-            .help(
-                "Minimum distance used when scoring speakers, so a speaker right on the target \
-                 point cannot dominate without bound.",
-            ),
-            ParamSpec::int(
-                "min_active_speakers",
-                "Min active speakers",
-                1,
-                32,
-                d.min_active_speakers as i64,
-            )
-            .help("Fewest speakers allowed to share energy for one object."),
-            ParamSpec::int(
-                "max_active_speakers",
-                "Max active speakers",
-                1,
-                32,
-                d.max_active_speakers as i64,
-            )
-            .help("Most speakers allowed to share energy for one object."),
-            ParamSpec::float(
-                "position_error_floor",
-                "Position error floor",
-                0.0,
-                1.0,
-                0.01,
-                d.position_error_floor,
-            )
-            .help("Position error tolerated before gains start to be clamped or spread wider."),
-            ParamSpec::float(
-                "position_error_nearest_scale",
-                "Position error nearest scale",
-                0.0,
-                4.0,
-                0.05,
-                d.position_error_nearest_scale,
-            )
-            .help("How aggressively the nearest speakers dominate as position error grows."),
-            ParamSpec::float(
-                "position_error_span_scale",
-                "Position error span scale",
-                0.0,
-                4.0,
-                0.05,
-                d.position_error_span_scale,
-            )
-            .help("How much energy spreads to more speakers as position error grows."),
-        ]
+        crate::render_backend::ExperimentalDistanceLiveParams::specs()
     }
 }
 
@@ -1493,6 +1096,20 @@ mod tests {
         RenderRequest, build_prepared_render_engine,
     };
     use crate::spatial_vbap::{DistanceMetric, DistanceModel, OutOfHullMode};
+
+    /// The out-of-hull rendering a bag holding these values gives.
+    fn parse_out_of_hull_mode(mode: Option<&str>, power: Option<f32>) -> OutOfHullMode {
+        use crate::backend_params::ParamValue;
+        use crate::render_backend::VbapHullParams;
+        let mut bag = crate::plugin::ParamMap::new();
+        if let Some(mode) = mode {
+            bag.insert("out_of_hull_mode".into(), ParamValue::Text(mode.into()));
+        }
+        if let Some(power) = power {
+            bag.insert("fold_blend_power".into(), ParamValue::Float(power));
+        }
+        VbapHullParams::from_bag(Some(&bag), VbapHullParams::default()).out_of_hull()
+    }
 
     #[test]
     fn out_of_hull_bag_values_resolve_with_schema_defaults() {
@@ -1775,7 +1392,7 @@ mod tests {
         assert_eq!(positions.len(), speakers);
         let barycenter = || BarycenterBuildPlan {
             speaker_positions: positions.clone(),
-            localize: 0.5,
+            params: crate::render_backend::BarycenterLiveParams { localize: 0.5 },
         };
         let distance = || ExperimentalDistanceBuildPlan {
             speaker_positions: positions.clone(),
