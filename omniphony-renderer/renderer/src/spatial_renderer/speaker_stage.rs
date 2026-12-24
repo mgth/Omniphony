@@ -34,6 +34,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::ChannelRoute;
+use super::cascade::VirtualSpeakers;
 use super::components::{BandRenderer, BandScratch, ChannelState};
 use super::schedule::{self, EventSchedule};
 use super::{GAIN_SLEW_SECS, SpatialRenderer};
@@ -98,14 +99,31 @@ pub(super) struct BandSet {
     /// Fresh alignment delays for the direct channels preceding the
     /// filtered range. New routes still get their delay on first use.
     bed_delays: Vec<Option<IntegerDelay>>,
-    /// Fresh filter memory for that bank, for the channels that were being
-    /// filtered when the set was asked for: allocated with the set, so the
+    /// Fresh filter memory for that bank, for the object channels of the last
+    /// block mixed when the set was asked for: allocated with the set, so the
     /// first block mixed on it does not (the FIR engine's is large).
     crossover_filter_states: Vec<Option<CrossoverStates>>,
+    /// Block buffers for that bank, or for one full band without it.
+    crossover_band_scratch: [Vec<f32>; 8],
+    lanes: LaneScratch,
+    /// The topology's speakers as the headphones' virtual ones.
+    virtual_speakers: VirtualSpeakers,
     unified_table: Option<MultiBandTable>,
     speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
     /// The cutoffs of `crossover_filter_bank` (empty without one).
     bank_cutoffs: Vec<f32>,
+}
+
+/// What the stage mixes, for a build to size what the first block mixed on
+/// the new set would otherwise allocate.
+#[derive(Clone, Default)]
+pub(super) struct MixShape {
+    /// The channels rendered as objects, all of which the crossover filters
+    /// whether they carry signal or not: from the first one (the directly
+    /// routed come before) to the last channel of the last block mixed.
+    objects: Range<usize>,
+    /// The longest block so far, in samples.
+    block: usize,
 }
 
 /// Bands a build can start from. For the topology they were built for, they
@@ -186,6 +204,11 @@ pub(super) struct SpeakerRenderStage {
     /// bypasses the filter bank, so without this delay beds would land
     /// `latency_samples()` early relative to every filtered object.
     pub(super) bed_delays: Vec<Option<IntegerDelay>>,
+    /// The virtual speakers of the topology the installed bands were built
+    /// for: where the cascaded binaural mode puts what they mix.
+    pub(super) virtual_speakers: VirtualSpeakers,
+    /// What the stage last mixed.
+    mixed: MixShape,
     /// Generator for the speaker test signal. Kept on the stage (not created per
     /// test) so starting one allocates nothing and the render path stays clean.
     pub(super) test_noise: crate::speaker_test::PinkNoise,
@@ -624,6 +647,11 @@ pub(super) struct GainCarry {
     pass: u64,
 }
 
+/// Empty block buffers with room for `block` samples in the first `n_bands`.
+fn band_blocks(n_bands: usize, block: usize) -> [Vec<f32>; 8] {
+    std::array::from_fn(|band| Vec::with_capacity(if band < n_bands { block } else { 0 }))
+}
+
 /// The LR4 crossover runs [`LANES`] object channels at once (#750): channels
 /// `[k·LANES, (k+1)·LANES)` form group `k`, lane = channel index mod `LANES`.
 /// The group's lane-major filter memory, its interleaved input block, and
@@ -647,6 +675,21 @@ impl Default for LaneScratch {
 }
 
 impl LaneScratch {
+    /// Room for blocks of `block` samples through `bank`; none unless it is
+    /// LR4.
+    fn for_bank(bank: Option<&CrossoverBank>, block: usize) -> Self {
+        let Some(CrossoverBank::Lr4(lr4)) = bank else {
+            return Self::default();
+        };
+        Self {
+            states: LaneStates::new(lr4.state_count()),
+            inputs: Vec::with_capacity(block),
+            bands: (0..LANES)
+                .map(|_| band_blocks(lr4.num_bands, block))
+                .collect(),
+        }
+    }
+
     /// Split the object channels of lane group `first..first + LANES` for
     /// this block: each one's own filter states (`filter_states`, created
     /// on first use as before) are loaded into its lane, the bank runs all
@@ -1075,6 +1118,10 @@ impl SpeakerRenderStage {
         let mut band_sq_filled = 0;
         let mut crossover_elapsed = std::time::Duration::ZERO;
         let profile_crossover = measure_breakdown && self.crossover_filter_bank.is_some();
+        if !profile_crossover {
+            // No list to hand out: it stays here for the next crossover.
+            self.meter_buffers.object_band_sq = std::mem::take(&mut meters.object_band_sq);
+        }
 
         // Directly-routed channels always come FIRST in PCM data, then objects.
         let num_routed = channel_routing.len();
@@ -1090,6 +1137,7 @@ impl SpeakerRenderStage {
         }
 
         self.mix_pass = self.mix_pass.wrapping_add(1);
+        let mut first_object = input_channel_count;
 
         // The bus every channel is summed on. Its speaker-major buffer is sized
         // on the first block of a length and zeroed for each.
@@ -1245,6 +1293,7 @@ impl SpeakerRenderStage {
                     );
                 }
             } else {
+                first_object = first_object.min(input_channel_idx);
                 // Deliberately NOT filtered on `initialized`, to match the
                 // HashMap version exactly: `state_mut` above already created
                 // this channel's entry earlier in the same iteration, so the
@@ -1604,6 +1653,10 @@ impl SpeakerRenderStage {
         }
 
         bus.finish();
+        if input_channel_count > 0 {
+            self.mixed.objects = first_object..input_channel_count;
+            self.mixed.block = self.mixed.block.max(sample_length);
+        }
 
         meters.object_gains.truncate(gains_filled);
         meters.object_band_gains.truncate(band_gains_filled);
@@ -1649,6 +1702,8 @@ impl SpeakerRenderStage {
             crossover_filter_bank: None,
             crossover_filter_states: Vec::new(),
             bed_delays: Vec::new(),
+            virtual_speakers: VirtualSpeakers::default(),
+            mixed: MixShape::default(),
             test_noise: crate::speaker_test::PinkNoise::default(),
             test_filter_states: None,
             speaker_freq_ranges: layout
@@ -1850,7 +1905,7 @@ impl SpeakerRenderStage {
                     topology: self.built_topology.as_ref(),
                     bands: &self.render_bands,
                 },
-                self.filtered_channels(),
+                self.mixed.clone(),
             )?;
             self.worker
                 .builder()
@@ -1864,11 +1919,11 @@ impl SpeakerRenderStage {
             return Ok(installed);
         }
         if self.requested != Some(wanted) && self.failed.is_none() {
-            let filtered_channels = self.filtered_channels();
+            let mixed = self.mixed.clone();
             if self.worker.request(|| BandRequest {
                 topology: Arc::clone(topology),
                 key: wanted,
-                filtered_channels,
+                mixed,
             }) {
                 self.requested = Some(wanted);
             } else {
@@ -1916,24 +1971,6 @@ impl SpeakerRenderStage {
     /// ([`RendererControl::take_band_build_error`]) and in the log.
     pub(super) fn rebuild_failed(&self) -> bool {
         self.failed.is_some()
-    }
-
-    /// The channels holding crossover filter memory right now: from the first
-    /// that does to the last slot. A set built now allocates theirs for its
-    /// own bank. Directly-routed channels come first and hold none, so this
-    /// is the objects; a channel that starts being filtered later gets its
-    /// memory on its first block, as before.
-    fn filtered_channels(&self) -> Range<usize> {
-        match self
-            .crossover_filter_states
-            .iter()
-            .position(Option::is_some)
-        {
-            Some(first) => first..self.crossover_filter_states.len(),
-            // With only direct routes there may still be alignment
-            // delays to prepare, even though no channel is filtered.
-            None => self.bed_delays.len()..self.bed_delays.len(),
-        }
     }
 
     /// Drop the remembered failure, its topology freed by the reclaimer.
@@ -1992,6 +2029,12 @@ impl SpeakerRenderStage {
         }
         swap(&mut self.unified_table, &mut set.unified_table);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
+        swap(&mut self.virtual_speakers, &mut set.virtual_speakers);
+        swap(
+            &mut self.crossover_band_scratch,
+            &mut set.crossover_band_scratch,
+        );
+        swap(&mut self.lanes, &mut set.lanes);
         self.built = Some(set.key);
         // Gains kept for the next block are those of the bands being replaced.
         self.drop_gain_carries();
@@ -2004,18 +2047,12 @@ impl SpeakerRenderStage {
         self.test_direct_bank = None;
         self.object_test_filter_states = None;
         self.measurement_filter_states = None;
-        self.crossover_band_scratch.iter_mut().for_each(Vec::clear);
-        self.lanes
-            .bands
-            .iter_mut()
-            .flat_map(|lane| lane.iter_mut())
-            .for_each(Vec::clear);
     }
 
     /// Build the band set `key` describes, on whichever thread calls it.
     /// `previous` are the bands it can start from (see [`PreviousBands`]);
-    /// `filtered_channels` the channels to allocate crossover filter memory
-    /// for (see [`Self::filtered_channels`]).
+    /// `mixed` what to allocate memory for. A channel that starts being
+    /// filtered later gets its own on its first block.
     ///
     /// A backend that panics while its table is sampled is an error like any
     /// failed build, on every thread that builds: the worker must outlive it
@@ -2029,7 +2066,7 @@ impl SpeakerRenderStage {
         num_speakers: usize,
         sample_rate: u32,
         previous: PreviousBands<'_>,
-        filtered_channels: Range<usize>,
+        mixed: MixShape,
     ) -> Result<BandSet> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::build_band_set_unguarded(
@@ -2039,7 +2076,7 @@ impl SpeakerRenderStage {
                 num_speakers,
                 sample_rate,
                 previous,
-                filtered_channels,
+                mixed,
             )
         }))
         .unwrap_or_else(|payload| {
@@ -2063,7 +2100,7 @@ impl SpeakerRenderStage {
         num_speakers: usize,
         sample_rate: u32,
         previous: PreviousBands<'_>,
-        filtered_channels: Range<usize>,
+        mixed: MixShape,
     ) -> Result<BandSet> {
         let layout = &topology.speaker_layout;
         // The output was opened with `num_speakers` channels and keeps that
@@ -2094,15 +2131,16 @@ impl SpeakerRenderStage {
         // The previous bank's delay lines must not leak samples into
         // this one. Prepare silent rings alongside the new filter states.
         let bed_delays = match &crossover_filter_bank {
-            Some(bank) if bank.latency_samples() > 0 => (0..filtered_channels.start)
+            Some(bank) if bank.latency_samples() > 0 => (0..mixed.objects.start)
                 .map(|_| Some(IntegerDelay::new(bank.latency_samples())))
                 .collect(),
             _ => Vec::new(),
         };
         let mut crossover_filter_states = match &crossover_filter_bank {
-            Some(bank) => (0..filtered_channels.end)
+            Some(bank) => (0..mixed.objects.end)
                 .map(|channel| {
-                    filtered_channels
+                    mixed
+                        .objects
                         .contains(&channel)
                         .then(|| bank.make_channel_states(channel))
                 })
@@ -2113,6 +2151,9 @@ impl SpeakerRenderStage {
             Some(_) => crossover_info.cutoffs_hz.clone(),
             None => Vec::new(),
         };
+        let crossover_band_scratch = band_blocks(render_bands.len(), mixed.block);
+        let lanes = LaneScratch::for_bank(crossover_filter_bank.as_ref(), mixed.block);
+        let virtual_speakers = VirtualSpeakers::of_topology(&topology, num_speakers);
         let unified_table = Self::build_unified_table(&render_bands, num_speakers);
         let band_scratches = render_bands.iter().map(BandRenderer::new_scratch).collect();
         let speaker_freq_ranges = layout
@@ -2140,6 +2181,9 @@ impl SpeakerRenderStage {
             crossover_info: Some(crossover_info),
             bed_delays,
             crossover_filter_states,
+            crossover_band_scratch,
+            lanes,
+            virtual_speakers,
             unified_table,
             speaker_freq_ranges,
             bank_cutoffs,

@@ -742,7 +742,7 @@ fn the_cascade_geometry_follows_the_installed_bands() {
         mode.store(then, Ordering::Relaxed);
         control.publish_topology(topology);
     };
-    let positions = |r: &SpatialRenderer| r.cascade.as_ref().expect("cascade").bin_pos.clone();
+    let positions = |r: &SpatialRenderer| r.speaker_stage.virtual_speakers.bin_pos.clone();
     let engine =
         |r: &SpatialRenderer| Arc::clone(r.speaker_stage.render_bands[0].engine().expect("engine"));
 
@@ -2031,23 +2031,24 @@ fn cascaded_binaural_builds_stage_and_lateralizes() {
         40 * 2,
         "cascaded binaural output must be stereo"
     );
-    assert!(
-        r.cascade.is_some(),
-        "cascaded stage must be built on the first active frame"
-    );
-    let stage = r.cascade.as_ref().unwrap();
+    let (_, buses) = r.virtual_bus().expect("cascaded from the first frame");
     assert_eq!(
-        stage.num_buses(),
-        12,
+        buses, 12,
         "the virtual room must mirror the app layout (7.1.4 = 12 speakers)"
     );
     assert_eq!(
-        stage.bin_direct.iter().filter(|d| d.is_direct()).count(),
+        r.speaker_stage
+            .virtual_speakers
+            .bin_direct
+            .iter()
+            .filter(|d| d.is_direct())
+            .count(),
         1,
         "exactly the LFE entry must bypass the HRTF as a direct bus"
     );
     assert!(
-        stage
+        r.speaker_stage
+            .virtual_speakers
             .bin_direct
             .contains(&crate::binaural::ChannelFeed::Lfe),
         "and it is fed as the LFE"
@@ -3891,7 +3892,7 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
     let first = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     assert_eq!(first.samples.len(), 40 * 2, "stereo out");
     assert!(
-        r.cascade.is_some(),
+        r.virtual_bus().is_some(),
         "a BRIR source runs the virtual-speaker path"
     );
     assert_eq!(
@@ -4244,9 +4245,9 @@ fn a_measured_rooms_buses_ignore_the_users_room_per_frame() {
     // elongated room read 15° too high), so the BRIR stage maps each bus
     // to its own emitter and the HRTF stage, on another set, would convolve
     // the right direction.
-    let cascade = r.cascade.as_ref().expect("the cascade");
+    let speakers = &r.speaker_stage.virtual_speakers;
     for (i, e) in ELONGATED_ROOM_EMITTERS.iter().enumerate() {
-        let p = cascade.bin_pos[i];
+        let p = speakers.bin_pos[i];
         let az = |x: f64, y: f64| x.atan2(y).to_degrees();
         let el = |x: f64, y: f64, z: f64| z.atan2((x * x + y * y).sqrt()).to_degrees();
         let (want_az, want_el) = (

@@ -1677,7 +1677,7 @@ fn a_newer_outcome_replaces_the_one_waiting() {
     assert!(stage.worker.request(|| BandRequest {
         topology: Arc::clone(&topology),
         key,
-        filtered_channels: 0..0,
+        mixed: MixShape::default(),
     }));
     wait_for_answer(stage, 2);
     assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());

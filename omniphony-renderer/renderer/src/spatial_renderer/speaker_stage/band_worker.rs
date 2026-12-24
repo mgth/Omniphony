@@ -11,13 +11,12 @@
 //! goes to the log and to the control (for the clients), and the worker
 //! carries on with the next request.
 
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
-use super::{BandSet, BandSetKey, PreviousBands, SpeakerRenderStage};
+use super::{BandSet, BandSetKey, MixShape, PreviousBands, SpeakerRenderStage};
 use crate::live_params::{RenderTopology, RendererControl};
 use crate::managed_files::StoreRoot;
 use crate::spatial_renderer::components::BandRenderer;
@@ -40,8 +39,7 @@ pub(super) fn spawn(
 pub(super) struct BandRequest {
     pub(super) topology: Arc<RenderTopology>,
     pub(super) key: BandSetKey,
-    /// The channels to allocate crossover filter memory for.
-    pub(super) filtered_channels: Range<usize>,
+    pub(super) mixed: MixShape,
 }
 
 /// What the worker hands back for the request it built: the set, to install
@@ -163,7 +161,7 @@ impl StageBuilder for BandBuilder {
         let BandRequest {
             topology,
             key,
-            filtered_channels,
+            mixed,
         } = request;
         let from = self.last.lock().clone();
         // A backend that panics is an error here, not a panic: the stage must
@@ -178,7 +176,7 @@ impl StageBuilder for BandBuilder {
                 topology: from.topology.as_ref(),
                 bands: &from.bands,
             },
-            filtered_channels,
+            mixed,
         );
         Some(match built {
             Ok(set) => {

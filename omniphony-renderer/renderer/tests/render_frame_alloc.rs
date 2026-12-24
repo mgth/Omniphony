@@ -35,6 +35,11 @@ fn renderer_for(mut layout: SpeakerLayout) -> SpatialRenderer {
     for (speaker, cutoff) in layout.speakers.iter_mut().zip([80.0, 200.0, 500.0]) {
         speaker.freq_low = Some(cutoff);
     }
+    renderer_of(layout)
+}
+
+/// [`renderer`] on `layout` as it is.
+fn renderer_of(layout: SpeakerLayout) -> SpatialRenderer {
     let r = SpatialRenderer::new(RendererSpec {
         speaker_layout: layout,
         sample_rate: 48_000,
@@ -856,8 +861,7 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
     host.render_until(&mut r, 1, "the set and its layout", &|r| {
         control.active_topology().brir_layout && !r.speaker_stage_rebuild_pending()
     });
-    // The bands of that layout are asked for on the next frame, and their
-    // landing makes the virtual speakers' geometry anew: outside the count.
+    // The bands of that layout are asked for on the next frame.
     host.render_until(&mut r, 400, "warm-up", &|r| {
         !r.speaker_stage_rebuild_pending()
     });
@@ -882,6 +886,62 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
             (r.brir_bank_orientation() == front) == ahead
         });
         assert_eq!(heap, 0, "head at {yaw} degrees");
+    }
+}
+
+/// A room response selected on a running headphone render and left again, or
+/// left first by a render that started in it: the layout panned onto changes
+/// each time, with its bands, its virtual speakers and the crossover (the
+/// room has none). From the selection on, none of it touches the heap.
+#[cfg(feature = "sofa")]
+#[test]
+fn a_room_taken_and_left_keeps_the_render_thread_off_the_heap() {
+    use renderer::binaural::HrirSource;
+    for crossover in [Some(CrossoverType::Lr4), Some(CrossoverType::Fir), None] {
+        for starts_in_room in [false, true] {
+            let mut r = match crossover {
+                Some(_) => renderer(),
+                None => renderer_of(SpeakerLayout::preset("7.1.4").unwrap()),
+            };
+            let control = r.renderer_control();
+            let select = |in_room: bool| {
+                control.live.write().binaural.hrir_source = if in_room {
+                    HrirSource::Brir(sofa_fixture("rows_multispeaker_brir.sofa"))
+                } else {
+                    HrirSource::SafKemar
+                };
+            };
+            {
+                let mut live = control.live.write();
+                live.binaural.output_mode = OutputMode::Binaural;
+                live.binaural.mode = BinauralMode::Cascaded;
+                live.options.crossover_type = crossover.unwrap_or(CrossoverType::Lr4);
+            }
+            select(starts_in_room);
+            let mut host = Host::new();
+            let settled = |r: &SpatialRenderer| {
+                !r.speaker_stage_rebuild_pending() && !r.binaural_rebuild_pending()
+            };
+            host.render_until(&mut r, 1, "the first layout", &|_| {
+                control.active_topology().brir_layout == starts_in_room
+            });
+            host.render_until(&mut r, 400, "warm-up", &settled);
+            let mut in_room = starts_in_room;
+            for change in 0..4 {
+                in_room = !in_room;
+                let builds = r.speaker_stage_builds();
+                select(in_room);
+                let mut heap = host.render_until(&mut r, 1, "the layout and its bands", &|r| {
+                    control.active_topology().brir_layout == in_room
+                        && r.speaker_stage_builds() != builds
+                });
+                heap += host.render_until(&mut r, 100, "its first blocks", &settled);
+                assert_eq!(
+                    heap, 0,
+                    "{crossover:?}, started in the room {starts_in_room}, change {change}"
+                );
+            }
+        }
     }
 }
 
