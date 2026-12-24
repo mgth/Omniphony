@@ -11,6 +11,7 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 
 use renderer::config::ConfigLoadStatus;
+use renderer::gain_tables::file_config::TableKeys;
 use renderer::live_params::RendererControl;
 use rosc::{OscMessage, OscType};
 use runtime_control::HostControlHandler;
@@ -167,6 +168,8 @@ pub(crate) fn handle_profile_message(
         let mut incoming = config.profile_render(&name).cloned();
         if let Some(section) = incoming.as_mut() {
             section.normalize_room_meters();
+            // The switch itself says why, if the file cannot be used.
+            let _ = crate::table_file::try_file_config(section, &TableKeys::default());
         }
         if let Err(e) = check_incoming(incoming.as_ref()) {
             let message = format!("profile switch '{name}' refused: {e}");
@@ -250,12 +253,11 @@ pub(crate) fn handle_profile_message(
         // Without the host amend, as a switch-in re-seeds: host-owned fields
         // (output device, live input, resampling, latency) only take effect
         // at engine start, so the new profile keeps its base's.
-        runtime_control::persist::store_live_into_render(control, None, &mut render);
         // What the user hears includes the measured filters no Save has
         // written yet: the new profile gets files of its own, and the
         // active profile keeps them unsaved.
         if let Err(e) =
-            runtime_control::persist::store_inline_filters_into(control, &path, &name, &mut render)
+            runtime_control::persist::store_heard_into_render(control, &path, &name, &mut render)
         {
             refuse(e);
             return true;
@@ -342,9 +344,15 @@ pub(crate) fn handle_profile_message(
     }
 
     if is_switch {
-        if let Err(e) =
-            apply_switched_profile(&config, true, control, socket, clients, gaintable_cache)
-        {
+        if let Err(e) = apply_switched_profile(
+            &config,
+            true,
+            Told::NOTHING,
+            control,
+            socket,
+            clients,
+            gaintable_cache,
+        ) {
             // Preflighted above, so not expected: the live state is still the
             // one it was, not the file's, and is not marked as saved.
             let message = format!("profile switch '{name}' not applied: {e}");
@@ -460,12 +468,21 @@ pub(crate) fn adopt_handoff_live_state(
     // the file this instance once failed to parse may since load: the status
     // the Save refusal keys on follows the state, as at boot.
     let status = renderer::config::live_load_status(&path, &config, restored);
+    // Told to run on the config of a gain table file, this instance still is.
+    let flags = control
+        .file_config()
+        .map(|config| config.flags().clone())
+        .unwrap_or_default();
     // A section that would not run changes nothing ([`apply_switched_profile`]
     // checks it first): it is not adopted under its name, and this instance
     // keeps what it ran, its save flag included.
     if let Err(e) = apply_switched_profile(
         &config,
         status.read_a_file(),
+        Told {
+            flags: &flags,
+            handed_over: restored,
+        },
         control,
         socket,
         clients,
@@ -539,6 +556,7 @@ pub(crate) fn reload_config_in_place(
     if let Err(e) = apply_switched_profile(
         &config,
         status.read_a_file(),
+        Told::NOTHING,
         control,
         socket,
         clients,
@@ -572,6 +590,26 @@ pub(crate) fn reload_config_in_place(
     );
 }
 
+/// What a section comes with that is not in it.
+#[derive(Clone, Copy)]
+struct Told<'a> {
+    /// What the command line says of the gain table file, where the section
+    /// takes the place of the one it was given over.
+    flags: &'a TableKeys,
+    /// It carries the unsaved state of another instance.
+    handed_over: bool,
+}
+
+impl Told<'_> {
+    const NOTHING: Told<'static> = Told {
+        flags: &TableKeys {
+            table: None,
+            config: None,
+        },
+        handed_over: false,
+    };
+}
+
 /// Apply the freshly switched-in `render:` section to the running engine:
 /// stage the profile's layout, re-seed the live params through the shared
 /// construction seeds, and kick the background topology rebuild. Audio keeps
@@ -582,9 +620,11 @@ pub(crate) fn reload_config_in_place(
 /// section for its active profile then runs that profile on the defaults;
 /// the defaults a missing or broken file falls back to leave the running
 /// settings (a command line's included) as they are.
+///
 fn apply_switched_profile(
     config: &renderer::config::Config,
     from_file: bool,
+    told: Told<'_>,
     control: &Arc<RendererControl>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
@@ -599,6 +639,7 @@ fn apply_switched_profile(
     // The defaults a missing or broken file falls back to change nothing
     // running, the stand-in mark on the layout included.
     let defaults;
+    let handed_over = told.handed_over;
     let render = match config.render.as_ref() {
         Some(render) => render,
         None if from_file => {
@@ -607,6 +648,10 @@ fn apply_switched_profile(
         }
         None => return Ok(()),
     };
+    // On the config of its gain table file, where it asks for it.
+    let mut taken = Box::new(render.clone());
+    crate::table_file::take_file_config_or_own(&mut taken, told.flags);
+    let render = &*taken;
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile, its live state and its save flag.
     crate::renderer_build::check_render_config(render)?;
@@ -624,6 +669,15 @@ fn apply_switched_profile(
     // not load; a layout that loads is the section's again.
     let (new_layout, substitute) = match resolve_profile_layout(Some(render)) {
         Ok(Some(layout)) => (Some(layout), None),
+        // The one playing is not the device's to keep: as at a start.
+        Ok(None)
+            if control
+                .file_config()
+                .is_some_and(|config| config.plays_its_layout()) =>
+        {
+            let (layout, _) = crate::degraded::section_start_layout(None)?;
+            (Some(layout), None)
+        }
         Ok(None) => (
             None,
             control
@@ -677,6 +731,7 @@ fn apply_switched_profile(
     }
     // The section's room is in place, the layout fitted to it.
     control.record_stand_in_room(render.room_scale().is_some());
+    runtime_control::persist::record_file_config(control, Some(render), handed_over, false);
 
     // Synthesized-object plans key on the options epoch; the wholesale
     // re-seed above may have changed any of them without going through
@@ -773,8 +828,16 @@ mod tests {
         let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
         let cache = Arc::new(GaintableCache::new());
         let switch = |config: &Config| {
-            apply_switched_profile(config, true, &control, &socket, &clients, &cache)
-                .expect("a switch");
+            apply_switched_profile(
+                config,
+                true,
+                Told::NOTHING,
+                &control,
+                &socket,
+                &clients,
+                &cache,
+            )
+            .expect("a switch");
         };
         let held = || control.table_file().map(|file| file.len());
         // Nothing live can change while this guard is held (a `read` is a

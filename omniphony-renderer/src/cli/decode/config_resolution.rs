@@ -32,10 +32,6 @@ pub(super) fn apply_render_cfg_overrides(
     render: &mut renderer::config::RenderConfig,
     args: &RenderArgs,
 ) {
-    // The args hold the config's own path when the flag is not given.
-    if args.vbap_table.is_some() {
-        render.vbap_table = args.vbap_table.clone();
-    }
     if let Some(localize) = args.barycenter_localize {
         render.barycenter_localize = Some(localize);
     }
@@ -59,6 +55,15 @@ pub(super) fn apply_render_cfg_overrides(
     }
     if let Some(mode) = args.size_to_spread_mode {
         render.size_to_spread_mode = Some(mode.into());
+    }
+}
+
+/// The gain table file flags. They go into a render section before the settings
+/// of the file do: the other flags win over those.
+pub(super) fn table_flags(args: &RenderArgs) -> renderer::gain_tables::file_config::TableKeys {
+    renderer::gain_tables::file_config::TableKeys {
+        table: args.vbap_table.clone(),
+        config: args.vbap_table_config.then_some(true),
     }
 }
 
@@ -159,9 +164,6 @@ pub(super) fn merge_render_config(
     // --- Option fields: fill only when None ---
     if args.speaker_layout.is_none() {
         args.speaker_layout = cfg.speaker_layout.clone();
-    }
-    if args.vbap_table.is_none() {
-        args.vbap_table = cfg.vbap_table.clone();
     }
     // The registered options' flags are already folded into `cfg`, so the
     // fields below that mirror them are read from it unconditionally.
@@ -282,7 +284,7 @@ pub(super) fn effective_to_config(
         render.current_layout = Some(SpeakerLayout::from_file(layout_path)?);
         render.speaker_layout = None;
     }
-    render.vbap_table = args.vbap_table.clone();
+    table_flags(args).put_over(&mut render);
     renderer::config_fields::vbap_spread::store(&mut render, args.vbap_spread);
     // The layout written plays at the scale the file's room stores (half
     // its width in metres, or its `room_scale_m`), as the run played it: a

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
+use crate::gain_tables::file_config::FileConfig;
 pub use crate::live_cell::LiveCell;
 use crate::render_backend::{EvaluationBuildConfig, PreparedRenderEngine, RenderRequest};
 use crate::spatial_vbap::VbapTableMode;
@@ -2336,6 +2337,10 @@ pub struct RendererControl {
     /// The file the band builds take their gain tables from
     /// ([`Self::set_table_file`]).
     table_file: RwLock<Option<Arc<crate::gain_tables::TableFile>>>,
+    /// See [`Self::set_file_config`].
+    file_config: RwLock<Option<Arc<FileConfig>>>,
+    /// See [`Self::set_handed_over`].
+    handed_over: Mutex<Option<Box<crate::config::RenderConfig>>>,
     /// Backends the host was built without, as `(id, why)`
     /// ([`RendererControl::declare_absent_backend`]).
     absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
@@ -2525,6 +2530,8 @@ impl RendererControl {
             backend_registry: RwLock::new(BackendRegistry::builtin()),
             table_recorder: RwLock::new(None),
             table_file: RwLock::new(None),
+            file_config: RwLock::new(None),
+            handed_over: Mutex::new(None),
             absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
@@ -2668,6 +2675,28 @@ impl RendererControl {
     /// The file the band builds take their gain tables from, if any.
     pub fn table_file(&self) -> Option<Arc<crate::gain_tables::TableFile>> {
         self.table_file.read().clone()
+    }
+
+    /// The config of a gain table file this renderer runs on, if any: what a
+    /// Save then leaves as the device has it
+    /// ([`crate::gain_tables::file_config::FileConfig::keep_own`]).
+    pub fn set_file_config(&self, config: Option<Arc<FileConfig>>) {
+        *self.file_config.write() = config;
+    }
+
+    /// The section another instance handed over to this one, until it is saved:
+    /// the config file does not have all of it, and what this renderer does not
+    /// play of it is nowhere else.
+    pub fn set_handed_over(&self, section: Option<Box<crate::config::RenderConfig>>) {
+        *self.handed_over.lock() = section;
+    }
+
+    pub fn handed_over(&self) -> Option<Box<crate::config::RenderConfig>> {
+        self.handed_over.lock().clone()
+    }
+
+    pub fn file_config(&self) -> Option<Arc<FileConfig>> {
+        self.file_config.read().clone()
     }
 
     /// The declared parameter `key` of plugin `id`, if the plugin is known

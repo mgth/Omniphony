@@ -313,6 +313,13 @@ pub struct RenderArgs {
     #[arg(long, value_name = "FILE")]
     pub vbap_table: Option<PathBuf>,
 
+    /// Use the rendering settings stored in the gain table file (layout, room,
+    /// crossover, distance model, backend, evaluation grid) instead of those of
+    /// the config, which is not modified. Flags given here still win. The
+    /// output, the network and every path stay those of this machine
+    #[arg(long)]
+    pub vbap_table_config: bool,
+
     /// VBAP spreading coefficient (0.0 = point source, 1.0 = maximum spread)
     /// Deprecated: Use --vbap-distance-res instead for dynamic per-object spread
     #[arg(long, value_name = "SPREAD", default_value_t = renderer::config_fields::vbap_spread::DEFAULT)]

@@ -5,7 +5,7 @@
 
 use super::config_resolution::{
     apply_explicit_renderer_args, apply_osc_settings, apply_render_cfg_overrides,
-    effective_to_config, merge_render_config, resolve_osc_settings,
+    effective_to_config, merge_render_config, resolve_osc_settings, table_flags,
 };
 use crate::cli::command::{Cli, OutputBackend, RenderArgSources, RenderArgs};
 use anyhow::Result;
@@ -44,9 +44,15 @@ fn resolve_effective_decode_args(
         .map(renderer::config::Config::load_or_default_with_live)
         .unwrap_or_default();
 
+    let mut render_cfg = config.render.clone().unwrap_or_default();
+    // The settings of the file are not this machine's to save.
+    if cli.save_config {
+        table_flags(args).put_over(&mut render_cfg);
+    } else {
+        orender_engine::table_file::take_file_config_or_own(&mut render_cfg, &table_flags(args));
+    }
     // The registered options given as flags go into the render section
     // first, through their rows; the args below are resolved from it.
-    let mut render_cfg = config.render.clone().unwrap_or_default();
     crate::cli::options::store_given_values(&mut render_cfg, &arg_sources.option_values())?;
 
     let mut effective = args.clone();
@@ -93,6 +99,19 @@ fn maybe_save_effective_config(
     let config = effective_to_config(&run.args, arg_sources, cli, Some(&run.config))?;
     config.save(&path)?;
     log::info!("Config written to: {}", path.display());
+    if let Some(saved) = &config.render
+        && saved.vbap_table_config == Some(true)
+    {
+        let before = run.config.render.clone().unwrap_or_default();
+        let given = renderer::gain_tables::file_config::differing_groups(saved, &before);
+        if !given.is_empty() {
+            log::warn!(
+                "the next run takes these settings from the gain table file, not those just \
+                 saved, unless their flags are given again: {}",
+                given.join(", ")
+            );
+        }
+    }
     Ok(true)
 }
 
@@ -260,11 +279,26 @@ fn warn_of_retired_keys(render_cfg: &renderer::config::RenderConfig) {
     );
 }
 
-/// Refuse a gain table file given by `--vbap-table` that cannot be used: it was
-/// asked for by name. The config's `vbap_table` never stops a run, in this
-/// host or in liborender (`renderer_build::seed_table_file`).
-fn check_table_flag(args: &RenderArgs) -> Result<()> {
-    if let Some(path) = &args.vbap_table {
+/// Refuse a gain table file that cannot be used when `--vbap-table` names it,
+/// or when the run is to take its config from it, by the flag or by the key:
+/// it would render something else than asked. A file the config names for its
+/// tables alone never stops a run, in this host or in liborender
+/// (`renderer_build::seed_table_file`), which computes the same.
+///
+/// The section is the one the config file has: what a running instance hands
+/// over when it gives up its port is not known yet, and a run that has taken it
+/// goes on with a warning rather than lose it.
+fn check_table_file(args: &RenderArgs, cli: &Cli) -> Result<()> {
+    let mut render = cli
+        .config
+        .clone()
+        .or_else(renderer::config::default_config_path)
+        .and_then(|path| renderer::config::Config::load_or_default(&path).render)
+        .unwrap_or_default();
+    orender_engine::table_file::try_file_config(&mut render, &table_flags(args))?;
+    if let Some(path) = &args.vbap_table
+        && render.file_config.is_none()
+    {
         renderer::gain_tables::GainTables::read(path)?;
     }
     Ok(())
@@ -325,9 +359,9 @@ pub fn cmd_render(args: &RenderArgs, cli: &Cli, arg_sources: &RenderArgSources<'
     let mut restart_bridge_path_override: Option<Vec<std::path::PathBuf>> = None;
     let mut session = crate::cli::sync_host::HostSession::default();
     // Once, before another instance is asked for its port and its unsaved
-    // state. A restart computes the tables if the file has gone since.
+    // state. A restart goes on without the file if it has gone since.
     if !cli.save_config {
-        check_table_flag(args)?;
+        check_table_file(args, cli)?;
     }
     loop {
         negotiate_osc_port_if_enabled(args, cli, arg_sources);

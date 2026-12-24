@@ -23,6 +23,7 @@
 //! bytes there are before anything is allocated for it, and a table is only
 //! inflated into the size the renderer itself computed for it.
 
+use file_config::{FileConfig, TableKeys};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Display;
@@ -396,6 +397,22 @@ impl GainTables {
     pub fn set_config(&mut self, render: &RenderConfig) -> Result<()> {
         self.config = Some(file_config::to_value(render)?);
         Ok(())
+    }
+
+    /// Put the rendering settings the file carries over those of `render`,
+    /// but for what was changed on the device since. `path` is the file's,
+    /// `flags` what the command line asked for.
+    pub fn config_over(
+        &self,
+        path: &Path,
+        render: &mut RenderConfig,
+        flags: &TableKeys,
+    ) -> Result<FileConfig> {
+        self.config
+            .as_ref()
+            .context("it carries no config; make it again with `orender generate-vbap`")
+            .and_then(|section| FileConfig::over(section, path, render, flags))
+            .with_context(|| format!("gain table file '{}'", path.display()))
     }
 
     /// The file these tables make.
