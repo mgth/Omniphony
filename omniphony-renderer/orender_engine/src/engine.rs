@@ -169,6 +169,9 @@ pub struct Engine {
     /// the retry with a larger buffer gets it back, since decoding again
     /// cannot recreate it.
     held: Option<(HeldFor, Vec<RenderedAudio>)>,
+    /// Raw input has come since the bridge was last told that it ended
+    /// (see [`Engine::finish`]).
+    raw_input_open: bool,
     /// The packet [`HeldFor::Packet`] output was rendered from.
     held_packet: Vec<u8>,
     /// Whether the host or the live option decides on the decode thread.
@@ -378,6 +381,7 @@ impl Engine {
             held: None,
             held_packet: Vec::new(),
             decode_thread_mode: DecodeThreadMode::Off,
+            raw_input_open: false,
             input_pts_us: None,
             last_output_input_pts: None,
             osc: None,
@@ -1073,6 +1077,7 @@ impl Engine {
         }
         // So is whatever the decode thread is still working on.
         self.discard_in_flight();
+        self.raw_input_open = false;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
         // Nothing is in flight now: a switch the live option asked for while
@@ -1176,6 +1181,7 @@ impl Engine {
         if matches!(self.held, Some((HeldFor::Drain, _))) {
             bail!("drain output is pending; retry drain with a larger buffer before new input");
         }
+        self.raw_input_open = transport == RInputTransport::Raw;
         // Push any DRC-mode, log-level or decode-thread change (config-seeded
         // or OSC-driven) to the decoder before it decodes this packet.
         self.sync_live_options();
@@ -1185,20 +1191,28 @@ impl Engine {
             return self.process_pipelined(data, transport, data_type, pts);
         }
 
-        let packet = {
-            let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-            let packet = decode_packet(
-                &mut bridge.bridge,
-                data,
-                transport,
-                data_type,
-                &mut self.declarations,
-            );
-            self.bridge_has_objects
-                .store(bridge.bridge.has_objects(), Ordering::Relaxed);
-            packet
-        };
+        let packet = self.decode_inline(data, transport, data_type);
         self.render_decoded(packet, pts)
+    }
+
+    /// Decode one packet on the calling thread.
+    fn decode_inline(
+        &mut self,
+        data: &[u8],
+        transport: RInputTransport,
+        data_type: u8,
+    ) -> DecodedPacket {
+        let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = decode_packet(
+            &mut bridge.bridge,
+            data,
+            transport,
+            data_type,
+            &mut self.declarations,
+        );
+        self.bridge_has_objects
+            .store(bridge.bridge.has_objects(), Ordering::Relaxed);
+        packet
     }
 
     /// The host's timestamp for the next packet it pushes, carried with that
@@ -1379,6 +1393,9 @@ impl Engine {
     /// the host calls this at end of stream until it returns nothing, and plays
     /// what comes back.
     ///
+    /// The bridge is told nothing, so a host may also drain between two
+    /// packets; [`finish`](Self::finish) is for the end of the input.
+    ///
     /// Not a [`reset`](Self::reset): the renderer keeps its per-object and ramp
     /// state, because these frames are the continuation of the ones before them.
     /// Safe to call on an idle engine, and safe to call again once it has
@@ -1391,6 +1408,20 @@ impl Engine {
             None => {}
         }
         self.next_in_flight()
+    }
+
+    /// [`drain`](Self::drain) at the end of the input: then also what the
+    /// bridge was holding back until it knew what follows. Called like it,
+    /// until it returns nothing.
+    ///
+    /// A bridge fed raw bytes learns of the end from an empty packet, pushed
+    /// again until it gives no frame (`BRIDGE_API.md`, "End of raw input").
+    pub fn finish(&mut self) -> Result<Vec<RenderedAudio>> {
+        let out = self.drain()?;
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        self.end_raw_input()
     }
 
     /// Drain for a host with bounded output capacity. None means retry this
@@ -1571,6 +1602,31 @@ impl Engine {
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
             let done = self.decode_worker.as_mut().unwrap().wait()?;
             let out = self.render_decoded(done.packet, done.pts)?;
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Tell the bridge that its raw input is over, and render the next audio it
+    /// was holding back; nothing once it has given it all. Only while nothing
+    /// is in flight.
+    fn end_raw_input(&mut self) -> Result<Vec<RenderedAudio>> {
+        while std::mem::take(&mut self.raw_input_open) {
+            let packet = match self.decode_worker.as_mut() {
+                // Through the thread: it is the one that tracks the bridge's
+                // declarations.
+                Some(worker) => {
+                    worker.submit(&[], RInputTransport::Raw, 0, None)?;
+                    worker.wait()?.packet
+                }
+                None => self.decode_inline(&[], RInputTransport::Raw, 0),
+            };
+            let result = &packet.result;
+            // A bridge that fails here has nothing more to give.
+            self.raw_input_open = !result.frames.is_empty() && result.error_message.is_empty();
+            let out = self.render_decoded(packet, None)?;
             if !out.is_empty() {
                 return Ok(out);
             }

@@ -312,3 +312,9 @@ builds inner backends by id. Contributor backends do **not** need a typed
 variant: `Dynamic` carries an arbitrary builder closure and is a first-class
 plan, prepared and reused exactly like the typed ones. Reach for a typed variant
 only if you are extending a built-in inside the `renderer` crate itself.
+
+The built-ins declare their parameters with the `backend_tuning!` macro
+(`renderer/src/backend_tuning.rs`): one entry per parameter gives the typed field
+the model is built from, its default, its `ParamSpec` and the reading of its
+stored value. The macro is private to the crate; what it publishes is an ordinary
+`param_schema`.

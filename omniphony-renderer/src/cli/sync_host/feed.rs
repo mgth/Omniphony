@@ -72,13 +72,13 @@ fn content_per_carrier_frame(
     }
 }
 
-/// The stream is over: render what the decoder still holds, then, for a
-/// device, a cycle of silence, so that the last frames are not left in the
-/// ring for want of a whole cycle to play them with. The epoch closes once
+/// The stream is over: tell the decoder and render what it still holds, then,
+/// for a device, a cycle of silence, so that the last frames are not left in
+/// the ring for want of a whole cycle to play them with. The epoch closes once
 /// that has played ([`Epoch::finish_when_played`]).
 pub(super) fn finish_stream(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>) {
     loop {
-        match engine.drain() {
+        match engine.finish() {
             Ok(blocks) if blocks.is_empty() => break,
             Ok(blocks) => push_blocks(engine, ep, ctx, blocks),
             Err(e) => {

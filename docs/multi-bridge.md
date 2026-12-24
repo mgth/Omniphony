@@ -293,6 +293,12 @@ field.)
   fallback is cleared only when the host loads a new set or the input is
   closed; with no fallback (first stream), the undecided-buffer rule above
   applies.
+- **End of raw input**: an empty raw packet says that the input ends
+  (`BRIDGE_API.md`, "End of raw input"). It goes to the active bridge if the
+  last packet that bridge took since it was opened or reset was raw, otherwise
+  to no bridge. It is never probed, and neither moves nor locks a route. Bytes
+  still held at that point, undecided or on probation, are not delivered: no
+  bridge has claimed them.
 - **IEC 61937**: the bridge for a burst type is found by probing once and
   cached in `iec_route`. When the type moves to a different bridge mid-stream
   (a live input switching from E-AC-3 to DTS), the old bridge is reset, the

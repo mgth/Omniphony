@@ -1395,39 +1395,7 @@ pub struct EvaluationLiveParams {
     pub bridge_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ExperimentalDistanceLiveParams {
-    pub distance_floor: f32,
-    pub min_active_speakers: usize,
-    pub max_active_speakers: usize,
-    pub position_error_floor: f32,
-    pub position_error_nearest_scale: f32,
-    pub position_error_span_scale: f32,
-}
-
-impl Default for ExperimentalDistanceLiveParams {
-    fn default() -> Self {
-        Self {
-            distance_floor: 0.05,
-            min_active_speakers: 2,
-            max_active_speakers: 8,
-            position_error_floor: 0.08,
-            position_error_nearest_scale: 0.75,
-            position_error_span_scale: 0.3,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BarycenterLiveParams {
-    pub localize: f32,
-}
-
-impl Default for BarycenterLiveParams {
-    fn default() -> Self {
-        Self { localize: 0.0 }
-    }
-}
+pub use crate::render_backend::{BarycenterLiveParams, ExperimentalDistanceLiveParams};
 
 /// Runtime tuning parameters for the hybrid backend, which blends two concrete
 /// backends ("external"/"internal") as a function of normalised distance.

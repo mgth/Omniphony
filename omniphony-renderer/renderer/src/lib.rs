@@ -2,6 +2,7 @@ pub mod backend_conformance;
 pub mod backend_files;
 pub mod backend_params;
 pub mod backend_registry;
+mod backend_tuning;
 pub mod background_pool;
 pub mod band_gaintable;
 pub mod binaural;
@@ -30,5 +31,6 @@ pub mod spatial_renderer;
 pub mod spatial_vbap;
 pub mod speaker_layout;
 pub mod speaker_test;
+pub mod stage_worker;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
