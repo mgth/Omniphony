@@ -138,8 +138,17 @@ pub enum NameEditor {
 pub enum Action {
     /// Switch, discarding any unsaved edit of the outgoing profile.
     Switch(String),
-    /// Save the unsaved edits into the outgoing profile, then switch.
-    SaveAndSwitch(String),
+    /// The answers to "A has unsaved edits": save them into A, or let them
+    /// go, then switch. They are about A alone: once another profile runs,
+    /// they would save or drop edits nobody was asked about.
+    SaveAndSwitch {
+        from: String,
+        to: String,
+    },
+    DiscardAndSwitch {
+        from: String,
+        to: String,
+    },
     Submit {
         editor: NameEditor,
         name: String,
@@ -158,9 +167,15 @@ enum Resolved {
 
 fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
     let exists = |name: &str| snapshot.names.iter().any(|n| n == name);
+    let runs = |name: &str| snapshot.active.as_deref().unwrap_or_default() == name;
     match action {
         Action::Switch(name) => exists(&name).then_some(Resolved::Switch(name)),
-        Action::SaveAndSwitch(name) => exists(&name).then_some(Resolved::SaveAndSwitch(name)),
+        Action::SaveAndSwitch { from, to } => {
+            (runs(&from) && exists(&to)).then_some(Resolved::SaveAndSwitch(to))
+        }
+        Action::DiscardAndSwitch { from, to } => {
+            (runs(&from) && exists(&to)).then_some(Resolved::Switch(to))
+        }
         Action::Submit { editor, name } => {
             let name = name.trim().to_owned();
             if name.is_empty() {
@@ -178,7 +193,7 @@ fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
         Action::Delete(delete) => {
             // It is the running one that was asked about: once another runs,
             // switching away would drop edits nobody was asked about.
-            if !exists(&delete) || snapshot.active.as_deref() != Some(delete.as_str()) {
+            if !exists(&delete) || !runs(&delete) {
                 return None;
             }
             let keep = snapshot.names.iter().find(|n| *n != &delete)?.clone();
@@ -190,6 +205,10 @@ fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
 /// Revalidate against the latest renderer echo, then send in the required
 /// order. Do not hold the model lock while sending, or optimistically mutate it.
 pub fn apply(state: &SharedState, action: Action) {
+    let answer = matches!(
+        action,
+        Action::SaveAndSwitch { .. } | Action::DiscardAndSwitch { .. } | Action::Delete(_)
+    );
     let resolved = resolve(action, &Snapshot::of(&state.read().app));
     match resolved {
         Some(Resolved::Switch(name)) => control_profile_switch(state, name, false),
@@ -207,6 +226,7 @@ pub fn apply(state: &SharedState, action: Action) {
             control_profile_switch(state, keep, false);
             control_profile_delete(state, delete);
         }
+        None if answer => super::app::log_question_withdrawn(state),
         None => {}
     }
 }
@@ -278,6 +298,35 @@ mod tests {
         assert_eq!(resolve(Action::Switch("B".into()), &current), None);
     }
 
+    /// The question was about A's edits; B runs by the time it is answered.
+    #[test]
+    fn an_answer_about_unsaved_edits_is_for_the_profile_that_had_them() {
+        let answers = || {
+            let (from, to) = (String::from("A"), String::from("B"));
+            [
+                Action::SaveAndSwitch {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                Action::DiscardAndSwitch { from, to },
+            ]
+        };
+        let mut current = snapshot();
+        current.names = vec!["A".into(), "B".into(), "C".into()];
+        assert_eq!(
+            answers().map(|answer| resolve(answer, &current)),
+            [
+                Some(Resolved::SaveAndSwitch("B".into())),
+                Some(Resolved::Switch("B".into()))
+            ]
+        );
+        current.active = Some("C".into());
+        assert_eq!(
+            answers().map(|answer| resolve(answer, &current)),
+            [None, None]
+        );
+    }
+
     /// "Save and switch" asks the renderer to save before it switches, in one
     /// message, so a failed save cannot be followed by the switch anyway.
     #[test]
@@ -289,7 +338,11 @@ mod tests {
             live.app.active_profile = Some("A".into());
             live.app.profile_names = vec!["A".into(), "B".into()];
         }
-        apply(&state, Action::SaveAndSwitch("B".into()));
+        let answer = || Action::SaveAndSwitch {
+            from: "A".into(),
+            to: "B".into(),
+        };
+        apply(&state, answer());
         let sent: Vec<_> = rx.try_iter().collect();
         assert_eq!(sent.len(), 1);
         let crate::osc::Control::Send { address, args } = &sent[0] else {
@@ -310,5 +363,11 @@ mod tests {
             panic!();
         };
         assert_eq!(args, vec![rosc::OscType::String("B".into())]);
+
+        // Another client switched before the answer came.
+        state.inner.lock().unwrap().app.active_profile = Some("B".into());
+        apply(&state, answer());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.read().log.len(), 1, "and the log says so");
     }
 }

@@ -6,6 +6,7 @@
 //! question goes away rather than be answered for a profile nobody asked about.
 
 use crate::host::commands::SharedState;
+use crate::host::commands::app::log_question_withdrawn;
 use crate::host::commands::layout_io::SessionToken;
 
 #[derive(Clone, Debug)]
@@ -29,7 +30,7 @@ impl<T: Clone> Asked<T> {
             return question.as_ref().map(|asked| asked.about.clone());
         }
         *question = None;
-        withdrawn(host);
+        log_question_withdrawn(host);
         None
     }
 
@@ -39,22 +40,10 @@ impl<T: Clone> Asked<T> {
         if let Some(asked) = question.take() {
             let done = asked.context.with_current(host, || act(asked.about));
             if done.is_none() {
-                withdrawn(host);
+                log_question_withdrawn(host);
             }
         }
     }
-}
-
-/// Said in the log: a question that goes away by itself, or a yes that does
-/// nothing, would look like a fault.
-fn withdrawn(host: &SharedState) {
-    crate::host::commands::app::push_log(
-        host,
-        "warn",
-        "studio",
-        "Question withdrawn: the renderer session or profile changed, or a connection is under way"
-            .to_owned(),
-    );
 }
 
 #[cfg(test)]

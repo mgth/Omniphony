@@ -26,6 +26,8 @@ pub struct ProfilePanel {
     /// A switch held back because the renderer has unsaved edits: the profile
     /// they are in with its session, and the one to switch to.
     switch_confirm: Option<(String, Option<SessionToken>, String)>,
+    /// One of the two went away unanswered, for the log to say.
+    withdrawn: bool,
 }
 
 impl StudioSpike {
@@ -33,6 +35,9 @@ impl StudioSpike {
         let snapshot = cmd::Snapshot::read(&self.host);
         if let Some(action) = self.profiles.show(ui, &snapshot) {
             cmd::apply(&self.host, action);
+        }
+        if std::mem::take(&mut self.profiles.withdrawn) {
+            crate::host::commands::app::log_question_withdrawn(&self.host);
         }
     }
 }
@@ -142,6 +147,7 @@ impl ProfilePanel {
             || !names.contains(&name)
         {
             self.switch_confirm = None;
+            self.withdrawn = true;
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("profile-switch-confirm"))
@@ -160,11 +166,17 @@ impl ProfilePanel {
                 ui.add_space(theme::PANEL_GAP);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("profiles.saveAndSwitch")).clicked() {
-                        *intent = Some(cmd::Action::SaveAndSwitch(name.clone()));
+                        *intent = Some(cmd::Action::SaveAndSwitch {
+                            from: from.clone(),
+                            to: name.clone(),
+                        });
                         self.switch_confirm = None;
                     }
                     if ui.button(t("profiles.switchWithoutSaving")).clicked() {
-                        *intent = Some(cmd::Action::Switch(name.clone()));
+                        *intent = Some(cmd::Action::DiscardAndSwitch {
+                            from: from.clone(),
+                            to: name.clone(),
+                        });
                         self.switch_confirm = None;
                     }
                     if ui.button(t("common.cancel")).clicked() {
@@ -249,10 +261,12 @@ impl ProfilePanel {
             || !names.contains(&name)
         {
             self.delete_confirm = None;
+            self.withdrawn = true;
             return;
         }
         let Some(keep) = names.iter().find(|n| *n != &name).cloned() else {
             self.delete_confirm = None;
+            self.withdrawn = true;
             return;
         };
         let modal = egui::Modal::new(egui::Id::unique("profile-delete-confirm"))
@@ -376,6 +390,7 @@ mod tests {
             focus_name: true,
             delete_confirm: Some(("Removed".into(), None)),
             switch_confirm: None,
+            withdrawn: false,
         };
         let snapshot = cmd::Snapshot {
             active: Some("A".into()),
@@ -434,6 +449,7 @@ mod tests {
             assert!(frame(&ctx, &mut panel, &snapshot, vec![]).is_none());
             assert_eq!(panel.delete_confirm.is_some(), open, "changed: {change}");
             assert_eq!(panel.switch_confirm.is_some(), open, "changed: {change}");
+            assert_eq!(panel.withdrawn, !open, "changed: {change}");
         }
     }
 }
