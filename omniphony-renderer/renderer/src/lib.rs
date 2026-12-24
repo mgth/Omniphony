@@ -13,6 +13,7 @@ pub mod crossover;
 pub mod delay_line;
 pub mod dsp;
 pub mod evaluation_grid;
+pub mod gain_tables;
 pub mod live_cell;
 pub mod live_params;
 pub mod managed_files;
@@ -34,3 +35,4 @@ pub mod speaker_test;
 pub mod stage_worker;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod wav;

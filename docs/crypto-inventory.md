@@ -4,7 +4,7 @@ Every place Omniphony uses cryptography, what it uses, how long the keys
 live, and what it depends on. Update it with any change that touches one of
 these, and add a row for anything new.
 
-Two things use cryptography today:
+Three things use cryptography today:
 
 - the engine's **authenticated control listener** and Studio's connection
   to it ([remote-control.md](remote-control.md), part B);
@@ -12,7 +12,9 @@ Two things use cryptography today:
   (`api.github.com` and GitHub's release-asset hosts) and the SOFA
   catalogue (`sofacoustics.org`), both built by
   `omniphony-studio-egui/core/src/host/https.rs` under a policy of their own
-  (below).
+  (below);
+- the release and integration **builds on Ubuntu 22.04**, which check the
+  signature of the package archive PipeWire comes from (below).
 
 Everything else on the control surface is loopback-only or unauthenticated
 UDP by design.
@@ -139,6 +141,18 @@ downloaded (a release notice, a SOFA file) and the privacy of what is asked.
 On 2026-12-19 the GitHub API negotiated X25519 and `sofacoustics.org`
 P-384 (neither offers the hybrid group yet), GitHub's release-asset hosts
 `X25519MLKEM768`.
+
+### Build time: the PipeWire package archive
+
+The release and integration builds on Ubuntu 22.04 install PipeWire's
+development package from the `pipewire-debian/pipewire-upstream` PPA. Its key
+(RSA-4096, fingerprint `FC43B7352BCC0EC8AF2EEB8B25088A0359807596`) is kept in
+the repository, `.github/keys/pipewire-upstream-ppa.asc`, and apt accepts that
+archive's index under that key alone (`signed-by`,
+`.github/actions/install-linux-deps/install.sh`). The key is the archive
+owner's, so its algorithm is not ours to choose. It has no expiry date and
+lives until they rotate it; the builds then fail until the new one is reviewed
+and committed. No download of a key at build time replaces it.
 
 ### Not cryptography: store names
 

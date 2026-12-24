@@ -11,7 +11,6 @@ inputs:
     description: >
       `archive`: Ubuntu's archive, the index and the install each retried.
       `archive-joint`: the same, one attempt covering both.
-      `ppa-launchpad`: the PipeWire PPA, added through Launchpad's API.
       `ppa-vendored-key`: the PipeWire PPA, added with the key in .github/keys.
     required: false
     default: archive
