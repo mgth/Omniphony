@@ -333,8 +333,8 @@ impl Drop for Engine {
 }
 
 /// What a host that loaded the config itself hands the engine
-/// ([`Engine::from_host`]): [`Engine::from_config`]'s inputs, and the two
-/// renderer settings that are a command line's alone.
+/// ([`Engine::from_host`]): [`Engine::from_config`]'s inputs, and the renderer
+/// setting that is a command line's alone.
 pub struct HostSetup<'a> {
     pub config_yaml_path: Option<&'a Path>,
     pub config: Option<Config>,
@@ -343,8 +343,6 @@ pub struct HostSetup<'a> {
     pub bridge_paths: &'a [PathBuf],
     pub input_codec: Option<&'a str>,
     pub sample_rate: u32,
-    /// A precomputed VBAP table to load (`--vbap-table`).
-    pub vbap_table: Option<PathBuf>,
     /// Log the objects' positions as they are rendered.
     pub log_object_positions: bool,
 }
@@ -680,7 +678,6 @@ impl Engine {
             bridge_paths,
             input_codec,
             sample_rate,
-            vbap_table: None,
             log_object_positions: false,
         })
     }
@@ -696,7 +693,6 @@ impl Engine {
             bridge_paths,
             input_codec,
             sample_rate,
-            vbap_table,
             log_object_positions,
         } = setup;
         let t_total = std::time::Instant::now();
@@ -781,7 +777,6 @@ impl Engine {
         });
 
         let host_build = HostBuildOptions {
-            vbap_table,
             log_object_positions,
         };
         let mut renderer = build_spatial_renderer(
@@ -798,9 +793,8 @@ impl Engine {
         let control = renderer.renderer_control();
         control.set_layout_substitute(layout_substitute);
         // Propagate config_path + bridge_path so that the OSC SaveConfig
-        // command can persist the live state (CLI bootstrap does this in
-        // cli/decode/bootstrap.rs; any embedder of this engine — FFI,
-        // mpv-omniphony, future hosts — needs it too). Without these,
+        // command can persist the live state, for every host of this engine
+        // (the CLI, the FFI, mpv-omniphony). Without these,
         // `persist::save_live_config` either aborts with "no config path
         // available", or — worse — succeeds while erasing
         // `render.bridge_path` from the YAML because `control.bridge_path()`
