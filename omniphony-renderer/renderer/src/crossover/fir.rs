@@ -90,6 +90,11 @@ impl Default for FirCrossoverSpec {
 
 /// Zeroth-order modified Bessel function of the first kind (series expansion,
 /// converges quickly for the β range Kaiser designs use).
+///
+/// Not shared with the two other copies, in `output_correction` and in
+/// `audio_rt::resampler`: each computes the terms of the series with other
+/// operations, and this one stops earlier (`1e-16` instead of `1e-17`), so the
+/// results differ in their last bits.
 fn bessel_i0(x: f64) -> f64 {
     let half = x / 2.0;
     let mut sum = 1.0;

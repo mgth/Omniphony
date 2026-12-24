@@ -21,7 +21,7 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 /// and a busy machine can leave them without a core for seconds on end.
 const HANG_GUARD: Duration = Duration::from_secs(600);
 
-fn wait_for(what: &str, done: impl Fn() -> bool) {
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let since = Instant::now();
     while !done() {
         assert!(since.elapsed() < HANG_GUARD, "still waiting: {what}");
@@ -381,6 +381,96 @@ fn synchronous_builds_land_at_once_and_stores_reach_both_paths() {
         assert_eq!(dir.as_ref(), Some(&root), "report {i}");
         assert_eq!(*thread == here, i < 4, "report {i}");
     }
+}
+
+/// A build of the worker's that lands between a synchronous one and its
+/// taking does not replace it: the stage takes the one made here first, then
+/// the late one, which it can tell is not the one it wants.
+#[test]
+fn a_late_worker_build_does_not_replace_a_synchronous_one() {
+    let (mut worker, seen) = worker();
+    seen.building.set_shut(true);
+    assert!(worker.request(|| Request::Build(1)));
+    wait_for("the worker's build", || seen.building.arrivals() == 1);
+    seen.building.set_shut(false);
+    worker.set_synchronous_builds(true);
+    assert!(worker.request(|| Request::Build(2)));
+    worker.set_synchronous_builds(false);
+    // Built after the first one: that one is in the slot by then.
+    assert!(worker.request(|| Request::Fail));
+    wait_for("the worker", || {
+        seen.built.lock().unwrap().contains(&Request::Fail)
+    });
+    assert_eq!(worker.take().expect("built here").id, 2);
+    assert_eq!(worker.take().expect("the worker's").id, 1);
+    assert!(worker.take().is_none());
+}
+
+/// A stage may join requests queued together, and an outcome nobody has
+/// taken with the next one: each is handed the older first, on the worker as
+/// for synchronous builds.
+#[test]
+fn a_stage_may_join_queued_requests_and_waiting_outcomes() {
+    struct Joins(Arc<Seen>);
+    fn join(mut older: Vec<usize>, newer: Vec<usize>) -> Vec<usize> {
+        older.extend(newer);
+        older
+    }
+    impl StageBuilder for Joins {
+        const WORKER_NAME: &'static str = "test-join-worker";
+        const RECLAIMER_NAME: &'static str = "test-join-reclaim";
+        type Request = Vec<usize>;
+        type Status = ();
+        type Output = Vec<usize>;
+        type Retired = ();
+        fn build(
+            &self,
+            mut request: Vec<usize>,
+            _: &StoreRoot,
+            _: &StatusSink<()>,
+        ) -> Option<Vec<usize>> {
+            self.0.building.pass();
+            // Marks what was built in one go.
+            request.push(100);
+            Some(request)
+        }
+        fn coalesce(older: Vec<usize>, newer: Vec<usize>) -> Vec<usize> {
+            join(older, newer)
+        }
+        fn merge(waiting: Vec<usize>, newer: Vec<usize>) -> Vec<usize> {
+            join(waiting, newer)
+        }
+    }
+    let seen = Arc::new(Seen::default());
+    let mut worker = StageWorker::with_status_sink(Joins(Arc::clone(&seen)), Arc::new(|_| {}));
+    seen.building.set_shut(true);
+    assert!(worker.request(|| vec![0]));
+    wait_for("the first build", || seen.building.arrivals() == 1);
+    for id in 1..4 {
+        assert!(worker.request(|| vec![id]));
+    }
+    seen.building.set_shut(false);
+    wait_for("the second build", || seen.building.arrivals() == 2);
+    // A third one starts once the second has been handed over.
+    assert!(worker.request(|| vec![4]));
+    wait_for("the third build", || seen.building.arrivals() == 3);
+    // Not on the first look if the third is being joined to them just now.
+    let mut taken = None;
+    wait_for("two outcomes, joined", || {
+        taken = worker.take();
+        taken.is_some()
+    });
+    let taken = taken.expect("waited for");
+    assert!(
+        taken.starts_with(&[0, 100, 1, 2, 3, 100]),
+        "older first: {taken:?}"
+    );
+
+    let mut worker = StageWorker::with_status_sink(Joins(seen), Arc::new(|_| {}));
+    worker.set_synchronous_builds(true);
+    assert!(worker.request(|| vec![5]));
+    assert!(worker.request(|| vec![6]));
+    assert_eq!(*worker.take().expect("built here"), [5, 100, 6, 100]);
 }
 
 /// Both threads stay in the idle scheduling class.
