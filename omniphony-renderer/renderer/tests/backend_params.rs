@@ -99,7 +99,7 @@ fn build_plan(backend: &str, live: &LiveParams, bag: &Bag) -> BackendBuildPlan {
 
 /// What `key` resolved to in a VBAP plan.
 fn vbap_value(plan: &VbapTopologyBuildPlan, key: &str) -> Option<String> {
-    let spread = plan.spread_params();
+    let spread = plan.spread;
     Some(match key {
         "spread_min" => format!("{:?}", spread.spread_min),
         "spread_max" => format!("{:?}", spread.spread_max),
@@ -125,7 +125,7 @@ fn resolved(backend: &str, live: &LiveParams, bag: &Bag, key: &str) -> String {
             _ => vbap_value(&plan.vbap, key),
         },
         BackendBuildPlan::Barycenter(plan) => {
-            (key == "localize").then(|| format!("{:?}", plan.localize))
+            (key == "localize").then(|| format!("{:?}", plan.params.localize))
         }
         BackendBuildPlan::ExperimentalDistance(plan) => match key {
             "distance_floor" => Some(format!("{:?}", plan.params.distance_floor)),

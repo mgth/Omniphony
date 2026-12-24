@@ -40,6 +40,8 @@ impl SizeToSpreadMode {
     }
 }
 
+crate::backend_tuning::tuning_choice!(SizeToSpreadMode, SizeToSpreadMode::from_str);
+
 /// Reduce a `(width, depth, height)` triplet ∈ [0, 1]³ to a scalar spread in
 /// [0, 1], according to the selected policy.
 ///

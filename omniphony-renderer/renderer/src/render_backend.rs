@@ -22,19 +22,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use band_gains::BandGains;
-pub use barycenter_backend::BarycenterBackend;
+pub use barycenter_backend::{BarycenterBackend, BarycenterLiveParams};
 pub use degenerate_vbap_backend::DegenerateVbapBackend;
 use distance_attenuation::DistanceAttenuatedModel;
 use distance_diffuse::DistanceDiffuseModel;
 pub use evaluation_artifact::{
     BackendRestoreSnapshot, SerializedEvaluationMode, build_backend_restore_snapshot,
 };
-pub use experimental_distance_backend::ExperimentalDistanceBackend;
+pub use experimental_distance_backend::{
+    ExperimentalDistanceBackend, ExperimentalDistanceLiveParams,
+};
 pub use gain_scratch::{GainScratch, foreign_scratch};
 pub use hybrid_backend::{BlendCurve, HybridBackend};
 pub use neighbour_hint::{HintSlot, NeighbourHint};
 pub use room_transform::room_scaled_position;
 pub use size_to_spread::{SizeToSpreadMode, reduce_size_to_spread};
+pub(crate) use vbap_backend::VbapHullParams;
 pub use vbap_backend::{VbapBackend, VbapSpreadParams};
 pub use volumetric_backend::{
     CentralDistribution, LoudspeakerSurface, VolumetricBackend, VolumetricParams,
