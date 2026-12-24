@@ -38,7 +38,15 @@ fn failing_packet_in(frames: u16, layout: u8) -> [u8; 5] {
     [lo, hi, ms, layout, 2]
 }
 
+/// A packet whose frame the bridge holds back until the input ends.
+fn held_packet(frames: u16) -> [u8; 5] {
+    let [lo, hi, ms] = packet(frames, 0);
+    [lo, hi, ms, 0, 3]
+}
+
 struct ScriptedBridge {
+    /// Packets of [`held_packet`], one given back per empty packet.
+    held: std::collections::VecDeque<Vec<u8>>,
     /// The name of the thread each read of the declaration came from.
     declaration_reads: Arc<Mutex<Vec<String>>>,
     /// Channel labels of the last frame decoded.
@@ -48,6 +56,21 @@ struct ScriptedBridge {
 impl FormatBridge for ScriptedBridge {
     fn push_packet(&mut self, data: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RPushResult {
         use RChannelLabel::{C, L, Object, R};
+        let released = match data.get(4) {
+            _ if data.is_empty() => self.held.pop_front(),
+            Some(3) => {
+                self.held.push_back(data[..4].to_vec());
+                None
+            }
+            _ => Some(data.to_vec()),
+        };
+        let Some(data) = released else {
+            return RPushResult {
+                frames: RVec::new(),
+                error_message: RString::new(),
+                did_reset: false,
+            };
+        };
         std::thread::sleep(Duration::from_millis(u64::from(data[2])));
         let frames = u16::from_le_bytes([data[0], data[1]]) as u32;
         self.labels = match data.get(3) {
@@ -172,6 +195,7 @@ impl FormatBridge for ScriptedBridge {
 extern "C" fn new_bridge(_: bool) -> FormatBridgeBox {
     FormatBridge_TO::from_value(
         ScriptedBridge {
+            held: Default::default(),
             declaration_reads: Arc::default(),
             labels: Vec::new(),
         },
@@ -198,6 +222,7 @@ fn engine_with_control() -> (Engine, Arc<Mutex<Vec<String>>>, Arc<RendererContro
     let declaration_reads = Arc::<Mutex<Vec<String>>>::default();
     let bridge = FormatBridge_TO::from_value(
         ScriptedBridge {
+            held: Default::default(),
             declaration_reads: Arc::clone(&declaration_reads),
             labels: Vec::new(),
         },
@@ -247,6 +272,18 @@ fn feed<const N: usize>(engine: &mut Engine, packets: impl IntoIterator<Item = [
             frames(engine, chunks)
         })
         .sum()
+}
+
+/// What each finish call returned, until one returned nothing.
+fn finish(engine: &mut Engine) -> Vec<usize> {
+    let mut calls = Vec::new();
+    loop {
+        let chunks = engine.finish().unwrap();
+        match frames(engine, chunks) {
+            0 => return calls,
+            n => calls.push(n),
+        }
+    }
 }
 
 /// What each drain call returned, until one returned nothing.
@@ -316,6 +353,40 @@ fn a_drain_returns_nothing_only_when_nothing_is_left() {
         drain(&mut engine).is_empty(),
         "a second drain returns nothing"
     );
+}
+
+/// The bridge is told that its raw input ended, after the last packet, and what
+/// it held back is played: one packet of it per call. A drain tells it nothing.
+#[test]
+fn a_finish_gives_what_the_bridge_held_back() {
+    for threaded in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        // More input may follow, and end in turn.
+        for _ in 0..2 {
+            let fed = feed(
+                &mut engine,
+                [packet_in(512, 0, false), held_packet(100), held_packet(200)],
+            );
+            let drained: usize = drain(&mut engine).iter().sum();
+            assert_eq!(fed + drained, 512, "{threaded}");
+            assert_eq!(finish(&mut engine), [100, 200], "{threaded}");
+            assert!(finish(&mut engine).is_empty());
+        }
+        // Without a drain first, what is in flight comes before.
+        let fed = feed(&mut engine, [packet_in(512, 0, false), held_packet(100)]);
+        let finished = finish(&mut engine);
+        assert_eq!(fed + finished.iter().sum::<usize>(), 612, "{threaded}");
+        assert_eq!(finished.last(), Some(&100), "{threaded}");
+        // A seek is no end, and a burst has none.
+        feed(&mut engine, [held_packet(100)]);
+        engine.reset();
+        assert!(finish(&mut engine).is_empty());
+        engine
+            .process(&packet(0, 0), RInputTransport::Iec61937, 1)
+            .unwrap();
+        assert!(finish(&mut engine).is_empty());
+    }
 }
 
 /// A drain call with too small a buffer keeps that audio for its retry, and
@@ -1061,4 +1132,35 @@ fn measurement_sweep_reaches_one_output_with_existing_gain_and_delay() {
         "250 ms settling + 10 ms output delay: {first}"
     );
     control.measurement.end();
+}
+
+/// The end of the input for a host that has no `finish` (`ABI.md`, "End of
+/// stream"): a drain after each empty packet, because the decode thread may
+/// not have decoded it when the call that passes it returns.
+#[test]
+fn a_drain_after_each_empty_packet_gives_what_the_bridge_held_back() {
+    for thread in [true, false] {
+        for decode_ms in [0, 5] {
+            let (mut engine, _) = engine();
+            engine.set_decode_thread(thread).unwrap();
+            let held = |frames| {
+                let mut packet = held_packet(frames);
+                packet[2] = decode_ms;
+                packet
+            };
+            let mut played = feed(&mut engine, [packet(512, decode_ms)]);
+            played += feed(&mut engine, [held(100), held(200)]);
+            played += drain(&mut engine).iter().sum::<usize>();
+            assert_eq!(played, 512, "a drain does not end the input");
+            loop {
+                let mut round = feed(&mut engine, [[0u8; 0]]);
+                round += drain(&mut engine).iter().sum::<usize>();
+                if round == 0 {
+                    break;
+                }
+                played += round;
+            }
+            assert_eq!(played, 812, "thread {thread}, {decode_ms} ms");
+        }
+    }
 }
