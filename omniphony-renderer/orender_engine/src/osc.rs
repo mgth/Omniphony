@@ -1337,12 +1337,7 @@ impl OscSender {
                                 // the same checks for each (`guard`).
                                 Ok((_, packet)) if guard::carries_controls(&packet, &bytes) => {
                                     if let Some(ref ctrl) = control {
-                                        let current = guard::Current {
-                                            instance_epoch,
-                                            profile_generation: ctrl.profile_generation(),
-                                            discarding: sys::ShutdownHandle::is_restart_from_config_requested()
-                                                && !sys::ShutdownHandle::is_restart_keeping_live(),
-                                        };
+                                        let current = guard::Current::of(ctrl, instance_epoch);
                                         let controls = guard::controls(packet, &bytes, current)
                                             .unwrap_or_else(|refused| {
                                                 report_control_outcome(

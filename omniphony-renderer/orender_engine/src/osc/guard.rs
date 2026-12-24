@@ -18,11 +18,15 @@
 //! What the dispatch thread applied is handed over when the listener gives
 //! the port up (`LocalRelease`), so a bundle accepted just before a standby,
 //! a quit or a track change is not lost with the instance. The exception is
-//! a reload from the config, which discards the live state: while one is
+//! a restart from the config, which discards the live state: while one is
 //! pending no guard is current ([`Current::discarding`]).
+//!
+//! A bundle holds the dispatch thread until its last control, a listener
+//! being stopped included: hence `osc_contract::GUARDED_CONTROLS_MAX`.
 //!
 //! Runs on the control path, never on the audio thread.
 
+use renderer::live_params::RendererControl;
 use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::osc_contract;
 
@@ -46,6 +50,18 @@ pub(crate) struct Current {
     /// A restart that discards the live state is pending: what is applied
     /// from here on is lost with this instance.
     pub discarding: bool,
+}
+
+impl Current {
+    pub(crate) fn of(control: &RendererControl, instance_epoch: i32) -> Self {
+        use sys::ShutdownHandle as Pending;
+        Self {
+            instance_epoch,
+            profile_generation: control.profile_generation(),
+            discarding: Pending::is_restart_from_config_requested()
+                && !Pending::is_restart_keeping_live(),
+        }
+    }
 }
 
 /// Whether `packet`, decoded from `datagram`, is the dispatcher's: a control,
@@ -154,6 +170,13 @@ fn well_formed(messages: &[OscMessage]) -> Result<(i32, i32), String> {
         return Err("the guard takes [instance_epoch (int), profile_generation (int)]".into());
     };
     let controls = &messages[1..];
+    if controls.len() > osc_contract::GUARDED_CONTROLS_MAX {
+        return Err(format!(
+            "a guarded bundle holds at most {} controls, this one {}",
+            osc_contract::GUARDED_CONTROLS_MAX,
+            controls.len()
+        ));
+    }
     if let Some(msg) = controls.iter().find(|msg| !guardable(&msg.addr)) {
         return Err(format!(
             "{} cannot be guarded: a guarded bundle holds controls only",
@@ -173,7 +196,7 @@ fn well_formed(messages: &[OscMessage]) -> Result<(i32, i32), String> {
 
 fn still_current(epoch: i32, generation: i32, current: Current) -> Result<(), String> {
     if current.discarding {
-        return Err("not applied: the engine is reloading its config".into());
+        return Err("not applied: the engine is restarting from its config".into());
     }
     // A u32 count carried in an OSC int: compared as the same 32 bits.
     let generation_now = current.profile_generation as i32;

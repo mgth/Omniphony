@@ -670,6 +670,64 @@ fn a_guarded_bundle_gives_no_more_than_its_controls_alone() {
     drop(bench);
 }
 
+/// While a measurement session owns the renderer, a guarded bundle's controls
+/// are each refused, as they are alone.
+#[test]
+fn a_measurement_holds_off_a_guarded_bundle() {
+    use osc_contract::measurement as protocol;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("guarded-measurement");
+    let mut ask = |request_id: u64, command: protocol::Command| {
+        let request = protocol::Request {
+            version: protocol::VERSION,
+            request_id,
+            command,
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        bench.local.send(protocol::REQUEST_ADDRESS, vec![s(&json)]);
+        let seen = bench.local.until(protocol::REPLY_ADDRESS).expect("a reply");
+        let reply: protocol::Response =
+            serde_json::from_str(&text(seen.last().unwrap(), 0)).unwrap();
+        reply.reply
+    };
+    let protocol::Reply::Snapshot { snapshot } = ask(1, protocol::Command::Discover {}) else {
+        panic!("a snapshot");
+    };
+    let begun = ask(
+        2,
+        protocol::Command::Begin {
+            expected_revision: snapshot.revision,
+            bypass_output_filters: false,
+        },
+    );
+    assert!(
+        matches!(begun, protocol::Reply::Session { .. }),
+        "{begun:?}"
+    );
+
+    let before = bench.control.live.read().master_gain;
+    let (mut operator, ..) = bench.pair("phone", "operator");
+    let gain = (osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+    let metering = (
+        osc_contract::CONTROL_METERING_RATE_HZ,
+        vec![OscType::Float(5.0)],
+    );
+    operator.send_guarded(&bench, vec![gain, metering]);
+    let not_allowed = |addr: &str| {
+        let code = osc_contract::CONTROL_ERROR_NOT_ALLOWED;
+        (addr.to_string(), code.to_string())
+    };
+    assert_eq!(
+        refusals(&mut operator),
+        [
+            not_allowed(osc_contract::CONTROL_GAIN),
+            not_allowed(osc_contract::CONTROL_METERING_RATE_HZ)
+        ]
+    );
+    assert_eq!(bench.control.live.read().master_gain, before);
+    drop(bench);
+}
+
 /// A credential revoked while its client's bundle is being applied ends the
 /// bundle there, as it would the same controls sent one by one.
 #[test]

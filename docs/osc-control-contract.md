@@ -182,15 +182,19 @@ of the contract (`CONTRACT_REVISION` in `osc-contract`) that introduced it.
     address and does not stop the others.
   - **Either has moved**: nothing is applied, and the sender gets one
     `control_error [/omniphony/control/guard, stale_destination, message]`.
-    The same while a `reload_config` that restarts the engine is pending: an
-    edit would go with the live state it discards.
+    The same while a restart from the config is pending (a `reload_config`, or
+    a `save_config` that changed the bridge, on an engine that restarts for
+    it): an edit would go with the live state it discards.
   - **Malformed**: nothing is applied, and the sender gets the same with
-    `invalid_arguments`, whether the guard is current or not.
+    `invalid_arguments`, whether the guard is current or not. A datagram that
+    is not OSC at all, or nests too deep, is `undecodable` like any other.
 
   A guarded bundle is well formed when its timetag is the immediate one, it
   is framed whole, its guard comes first with two ints, and the rest are
-  `/omniphony/control/…` messages: no nested bundle, other guard,
-  `state/refresh` or `measurement`. One that ends what the guard validated, a
+  `/omniphony/control/…` messages, 64 at most: no nested bundle, other guard,
+  `state/refresh` or `measurement`. Each message's type tags start with `,`
+  and close every array they open, which a control sent alone is not held to.
+  One that ends what the guard validated, a
   profile operation, `save_config`, `reload_config`, `restart`, `quit`,
   `yield_port` or `resume`, may only be last. A guard sent alone, or anywhere
   but first in a bundle, is malformed too.

@@ -465,16 +465,21 @@ pub const CONTROL_STATE_REFRESH: &str = "/omniphony/control/state/refresh";
 /// had come alone (the sender's rights and the errors included), only while
 /// both are current. Otherwise it applies none of them and answers the
 /// sender [`CONTROL_ERROR_STALE_DESTINATION`]; it does the same while a
-/// [`CONTROL_RELOAD_CONFIG`] that restarts it is pending.
+/// restart that discards the live state is pending (a
+/// [`CONTROL_RELOAD_CONFIG`] or a [`CONTROL_SAVE_CONFIG`] that restarts it).
 ///
 /// The bundle carries the immediate timetag, is framed whole, and holds after
-/// its guard only `/omniphony/control/…` messages: no nested bundle, no other
-/// guard, no [`CONTROL_STATE_REFRESH`], no [`CONTROL_MEASUREMENT`]. A profile
+/// its guard only `/omniphony/control/…` messages, [`GUARDED_CONTROLS_MAX`] at
+/// most: no nested bundle, no other guard, no [`CONTROL_STATE_REFRESH`], no
+/// [`CONTROL_MEASUREMENT`]. The type tags of each start with `,` and close
+/// every array they open, more than is asked of a control sent alone. A profile
 /// operation, [`CONTROL_SAVE_CONFIG`], [`CONTROL_RELOAD_CONFIG`],
 /// [`CONTROL_RESTART`], [`CONTROL_QUIT`], [`CONTROL_YIELD_PORT`] and
 /// [`CONTROL_RESUME`] may only be its last message. A bundle that breaks one
 /// of these, or that names a guard anywhere else, is refused whole with
-/// [`CONTROL_ERROR_INVALID_ARGUMENTS`], and so is a guard sent alone.
+/// [`CONTROL_ERROR_INVALID_ARGUMENTS`], and so is a guard sent alone. A
+/// datagram the engine cannot decode as OSC at all, or nested past
+/// [`nesting::MAX_NESTING`], is [`CONTROL_ERROR_UNDECODABLE`] like any other.
 ///
 /// Known from [`GUARD_SINCE_REVISION`]. An older engine applies no control
 /// from a bundle and says nothing of it, so a client sends one only to an
@@ -521,6 +526,10 @@ pub const PAIR_WITHDRAW_SINCE_REVISION: u32 = 16;
 /// The first [`CONTRACT_REVISION`] that knows [`CONTROL_GUARD`], and that
 /// publishes `generation` and `instance_epoch` in [`STATE_PROFILES`].
 pub const GUARD_SINCE_REVISION: u32 = 17;
+
+/// How many controls a guarded bundle ([`CONTROL_GUARD`]) may hold, its guard
+/// not counted: the engine serves no other client until the last is applied.
+pub const GUARDED_CONTROLS_MAX: usize = 64;
 
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips

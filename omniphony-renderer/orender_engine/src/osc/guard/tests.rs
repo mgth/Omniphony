@@ -225,6 +225,10 @@ fn a_malformed_guarded_bundle_is_refused_whole() {
             guarded(vec![bare(osc_contract::CONTROL_MEASUREMENT)]),
         ),
         ("a guard alone", encoded(&guard(7, 3))),
+        (
+            "a control too many",
+            guarded(vec![rear(2.0); osc_contract::GUARDED_CONTROLS_MAX + 1]),
+        ),
     ];
     for (what, datagram) in &cases {
         for current in [
@@ -237,6 +241,8 @@ fn a_malformed_guarded_bundle_is_refused_whole() {
             assert_eq!(outcome(datagram, current), Some(Err("invalid")), "{what}");
         }
     }
+    let full = guarded(vec![rear(2.0); osc_contract::GUARDED_CONTROLS_MAX]);
+    assert!(matches!(outcome(&full, CURRENT), Some(Ok(_))));
 }
 
 /// `rosc` decodes a bundle cut short as its first elements, overlooks what
@@ -532,5 +538,42 @@ fn a_bundle_applied_as_the_engine_stands_by_is_in_its_handoff() {
         handed_over.render.and_then(|render| render.room_ratio_rear),
         Some(3.0)
     );
+    drop(sender);
+}
+
+/// While a restart that discards the live state is pending, a bundle is
+/// refused though its guard is the published pair; one before a restart that
+/// hands the live state over is applied.
+#[test]
+fn a_bundle_a_restart_would_discard_is_refused() {
+    struct Cleared;
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            sys::ShutdownHandle::clear_restart_from_config();
+        }
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let control = fixture_control();
+    let (sender, port) = listening_sender(&control);
+    let client = client(port);
+    let (epoch, generation) = client.shown();
+    let edit = |value: f32| bundle(vec![guard(epoch, generation), rear(value)]);
+    let applied = || control.live.read().room_ratio_rear;
+    let before = applied();
+
+    let cleared = Cleared;
+    sys::shutdown::request_restart_from_config();
+    assert_eq!(client.shown(), (epoch, generation), "still published");
+    client.send(&edit(before + 1.0));
+    assert_eq!(
+        client.refusals(),
+        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION)
+    );
+    assert_eq!(applied(), before);
+    sys::shutdown::request_restart_keeping_live();
+    client.send(&edit(before + 2.0));
+    assert_eq!(client.refusals(), []);
+    assert_eq!(applied(), before + 2.0);
+    drop(cleared);
     drop(sender);
 }
