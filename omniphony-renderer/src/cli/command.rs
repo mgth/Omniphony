@@ -8,11 +8,8 @@ use clap::{
 
 use renderer::live_params::ChannelRenderMode;
 
-pub const VERSION_INFO: &str = concat!(
-    env!("VERGEN_GIT_DESCRIBE"),
-    " Built: ",
-    env!("BUILD_TIMESTAMP")
-);
+/// The build, as the engine stamps it for both hosts.
+pub use runtime_control::CLI_VERSION as VERSION_INFO;
 
 /// What `--version` prints: the build, then what it pairs with, so a
 /// mismatch can be read off before anything plays (`docs/installer.md`,
@@ -132,6 +129,10 @@ pub enum Commands {
     /// exits with an error, and the reason, when none loads
     CheckBridges(CheckBridgesArgs),
 
+    /// Pair a client on another machine with the running engine, or list
+    /// and revoke the paired clients (needs `render.remote_control_port`)
+    Pair(PairArgs),
+
     /// Write an IAMF file as a private IEC 61937 burst stream (test tool).
     #[command(name = "wrap-iec61937", hide = true)]
     WrapIec61937(WrapIec61937Args),
@@ -144,6 +145,43 @@ pub enum Commands {
     /// List available CoreAudio output devices (macOS only)
     #[cfg(target_os = "macos")]
     ListCoreaudioDevices,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PairArgs {
+    /// Name of the new client, as it will be listed (e.g. "living room tablet")
+    #[arg(long, value_name = "NAME", required_unless_present_any = ["list", "revoke"])]
+    pub name: Option<String>,
+
+    /// What the client may do: `viewer` watches, `operator` drives the live
+    /// controls, `admin` also saves, switches profiles, uploads and restarts
+    #[arg(long, value_name = "ROLE", default_value = "operator",
+          value_parser = ["viewer", "operator", "admin"])]
+    pub role: String,
+
+    /// List the paired clients
+    #[arg(long, conflicts_with_all = ["name", "revoke"])]
+    pub list: bool,
+
+    /// Forget a paired client and end its connections
+    #[arg(long, value_name = "NAME", conflicts_with = "name")]
+    pub revoke: Option<String>,
+
+    /// Name or address the client reaches this machine at, to print the
+    /// pairing link
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Control port of the running engine, when not the configured
+    /// `render.osc_rx_port`
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+
+    /// Loopback address the running engine takes its control at, when not
+    /// the configured `render.osc_bind` (an engine started with
+    /// `--osc-bind 127.0.0.2`)
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -218,6 +256,13 @@ pub struct RenderArgs {
     /// to this port and receive the speaker config + all subsequent broadcasts.
     #[arg(long, value_name = "PORT", default_value_t = renderer::runtime_env::default_osc_rx_port())]
     pub osc_rx_port: u16,
+
+    /// Address the OSC control port listens on: 127.0.0.1 (the default) keeps
+    /// it on this machine; 0.0.0.0 opens it to the network (a remote Studio,
+    /// head tracking from a phone). A remote client never gets the controls
+    /// that touch files or the process (bridges, paths, uploads, save, restart).
+    #[arg(long, value_name = "ADDR", default_value = renderer::config_fields::osc_bind::DEFAULT)]
+    pub osc_bind: String,
 
     /// Run as a yieldable (standby) instance: shut down cleanly when another
     /// local instance requests the OSC port via /omniphony/control/yield_port.
@@ -310,7 +355,9 @@ pub struct RenderArgs {
     #[arg(
         long,
         value_name = "DB",
-        default_value_t = renderer::config_fields::master_gain::DEFAULT,
+        default_value_t = renderer::dsp::db::linear_to_db(
+            renderer::options::nested_defaults::master_gain
+        ),
         allow_hyphen_values = true
     )]
     pub master_gain: f32,

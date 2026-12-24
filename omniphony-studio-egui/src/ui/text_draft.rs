@@ -345,4 +345,88 @@ mod tests {
         frame(&ctx, &mut draft, 1, "external", false, vec![]);
         assert_eq!(draft.text, "external");
     }
+
+    /// A field keyed on its editing context (the Binaural panel passes the
+    /// core's renderer session and profile token): typing in profile A then
+    /// applying profile B neither commits A's text to B on Enter nor lets
+    /// Undo in B bring back what was typed or undone in A.
+    #[test]
+    fn a_context_switch_neither_commits_nor_undoes_into_the_new_context() {
+        fn run(
+            ctx: &egui::Context,
+            draft: &mut TextDraft,
+            profile: &str,
+            source: &str,
+            focus: bool,
+            events: Vec<egui::Event>,
+        ) -> Option<String> {
+            let mut commit = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let key = ("tracker-sony-port", profile);
+                    if focus {
+                        let id = ui.make_persistent_id(key);
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    commit = draft.show(ui, key, source, "4243", 64.0, false);
+                },
+            );
+            output.textures_delta.clear();
+            commit
+        }
+        let undo = || egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+
+        // Undo works in this harness: in A it takes the typing back.
+        run(&ctx, &mut draft, "A", "4243", true, vec![]);
+        run(
+            &ctx,
+            &mut draft,
+            "A",
+            "4243",
+            false,
+            vec![egui::Event::Text("6".into())],
+        );
+        assert_eq!(draft.text, "42436");
+        run(&ctx, &mut draft, "A", "4243", false, vec![undo()]);
+        assert_eq!(draft.text, "4243");
+        run(
+            &ctx,
+            &mut draft,
+            "A",
+            "4243",
+            false,
+            vec![egui::Event::Text("0".into())],
+        );
+        assert_eq!(draft.text, "42430");
+
+        // Profile B is applied with the text still pending: Enter sends nothing.
+        assert_eq!(
+            run(&ctx, &mut draft, "B", "5000", false, vec![key(Key::Enter)]),
+            None
+        );
+        assert_eq!(draft.text, "5000");
+
+        // Editing in B, Undo has only B's history: never A's value.
+        run(&ctx, &mut draft, "B", "5000", true, vec![]);
+        for _ in 0..3 {
+            run(&ctx, &mut draft, "B", "5000", false, vec![undo()]);
+            assert_eq!(draft.text, "5000");
+        }
+        assert_eq!(
+            run(&ctx, &mut draft, "B", "5000", false, vec![key(Key::Enter)]),
+            None
+        );
+    }
 }

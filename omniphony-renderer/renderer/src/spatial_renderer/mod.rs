@@ -55,9 +55,9 @@ mod components;
 mod construction;
 mod layout_follower;
 mod schedule;
-pub use construction::RendererSpec;
+pub use construction::{RendererBuild, RendererSpec};
 mod speaker_stage;
-use components::{ChannelState, evaluation_build_config};
+use components::ChannelState;
 pub use components::{GAIN_DB_NEG_INF, RenderedFrame, SpatialChannelEvent, gain_db_to_linear};
 use speaker_stage::SpeakerRenderStage;
 
@@ -71,6 +71,8 @@ struct LiveSnapshot<'a> {
     object_params: &'a [crate::live_params::ObjectLiveParams],
     /// The source box, `None` while it mutes nothing.
     source_bounds: Option<crate::live_params::SourceBounds>,
+    /// "Mute static objects" in this block; `None` while it is off.
+    static_mute: Option<StaticMute>,
     ramp_mode: RampMode,
     sample_ramp_stride: usize,
     use_loudness: bool,
@@ -92,10 +94,41 @@ struct LiveSnapshot<'a> {
     room_ratio_rear: f32,
     room_ratio_lower: f32,
     room_ratio_center_blend: f32,
+    /// The distance diffuse and the distance model: those of the topology
+    /// the installed bands were built for, which built them with these and
+    /// with the metrics that go with them ([`RenderTopology::distance`]).
+    /// Not the live params', nor the published topology's: a model changed
+    /// with its metric would be applied with the old one until the new bands
+    /// land, or for good if they could not be built.
     use_distance_diffuse: bool,
     distance_diffuse_threshold: f32,
     distance_diffuse_curve: f32,
     diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
+    distance_model: DistanceModel,
+}
+
+/// "Mute static objects" in a block: every input channel that is not moving
+/// on its first sample is muted, and every fixed channel, which never moves.
+#[derive(Clone, Copy, Debug)]
+struct StaticMute {
+    /// The block's first sample, on the renderer's clock.
+    now: u64,
+    /// How long, in samples, a channel still moves after its last move ends.
+    hold: u64,
+    /// The fixed channels, routed direct or virtualized, are the first
+    /// `fixed` (the routing names one per fixed channel, and no other):
+    /// a new placement of one is no motion.
+    fixed: usize,
+}
+
+impl StaticMute {
+    /// Whether it mutes input channel `channel`, whose state is `state`
+    /// (`None`: no event has reached it yet).
+    #[inline]
+    fn mutes(self, channel: usize, state: Option<&ChannelState>) -> bool {
+        channel < self.fixed
+            || !state.is_some_and(|state| state.motion.is_moving(self.now, self.hold))
+    }
 }
 
 /// What [`SpatialRenderer::update_metadata`] found in a block's events.
@@ -175,6 +208,10 @@ pub struct SpatialRenderer {
     /// discontinuity to hide, so a mode change is adopted outright instead of
     /// fading in from silence and clipping the opening block.
     has_rendered_frame: bool,
+    /// Whether the speaker path was held silent last frame because the
+    /// installed bands are headphone-only: when they make way for the
+    /// speaker layout's, the speakers fade in rather than start at full level.
+    speaker_path_held: bool,
 
     /// Spread resolution for multi-table VBAP (0.0 = single table)
     spread_resolution: f32,
@@ -211,15 +248,16 @@ pub struct SpatialRenderer {
     /// block's first sample (DTS, PCM, the virtual bed) never pays for it.
     schedule_active: bool,
 
+    /// "Mute static objects" as the last block took it; `None` while it is
+    /// off. Read by [`Self::channel_muted_as_static`].
+    static_mute: Option<StaticMute>,
+
     /// An event dated a second or more past its block was taken for a broken
     /// clock and applied at once: said once.
     far_event_warned: bool,
 
     /// Sample rate for ramp time calculations
     sample_rate: u32,
-
-    /// Distance attenuation model
-    distance_model: DistanceModel,
 
     /// Enable detailed logging of object positions (ramping and movement)
     log_object_positions: bool,
@@ -266,7 +304,11 @@ pub struct SpatialRenderer {
     /// Independent binaural (headphone) output stage. Used only when
     /// `LiveParams::binaural.output_mode == OutputMode::Binaural`; otherwise the
     /// classic VBAP path runs and this holds no live state.
-    binaural: crate::binaural::BinauralRenderer,
+    ///
+    /// Boxed: at some 22 KB it was most of the renderer, which is moved by
+    /// value on its way out of construction, once per frame of a debug
+    /// build: that alone filled the 1 MiB main-thread stack of Windows.
+    binaural: Box<crate::binaural::BinauralRenderer>,
     /// The BRIR stage of the cascaded path, used while the HRIR source is a
     /// room response ([`crate::binaural::HrirSource::Brir`]).
     brir: crate::binaural::BrirStage,
@@ -314,10 +356,11 @@ pub struct SpatialRenderer {
     /// Scratch per-channel gain ramps for the binaural path (reused).
     binaural_gain_buf: Vec<crate::binaural::ChannelGain>,
 
-    /// Scratch per-channel "direct" flags for the binaural path (reused):
-    /// beds mapped to a `spatialize: false` speaker (the LFE) feed both ears
-    /// equally instead of being HRTF-spatialized.
-    binaural_direct_buf: Vec<bool>,
+    /// Scratch per-channel feeds for the binaural path (reused): beds mapped
+    /// to a `spatialize: false` speaker feed both ears equally instead of
+    /// being HRTF-spatialized, the LFE low-passed and at its level, any
+    /// other dry.
+    binaural_direct_buf: Vec<crate::binaural::ChannelFeed>,
 
     /// Signal source for the object test. Owned here rather than by the speaker
     /// stage because both output paths draw from it: the speaker stage pans the
@@ -452,11 +495,21 @@ impl SpatialRenderer {
     /// table on the defaults and the first frame would sample them again. A
     /// host that wants the cost off its first frame calls this once its seed
     /// is done; tests call it to inspect the stage.
+    ///
+    /// With headphone output it also builds the HRIR set the seed asks for
+    /// (source, head radius, diffuse-field EQ) here, when it is not the one
+    /// construction built on the defaults: otherwise the first frames would
+    /// play the default set while the worker builds the configured one.
     pub fn prepare_speaker_stage(&mut self) -> Result<()> {
         if self.synchronous_stage_builds {
             self.settle_brir_layout()?;
         }
+        self.settle_binaural_grid();
         let topology = self.control.active_topology();
+        // Before the first frame the requested mode is adopted outright, with
+        // no fade to keep: nothing to hold a band switch for.
+        self.speaker_stage.hold_band_switch = self.has_rendered_frame
+            && self.active_output_mode != self.control.live.read().binaural.output_mode;
         // Here, unlike a frame, the build may hold the caller.
         let synchronous = std::mem::replace(&mut self.speaker_stage.synchronous_builds, true);
         let refreshed = self
@@ -467,6 +520,35 @@ impl SpatialRenderer {
             self.speaker_stage_builds += 1;
         }
         Ok(())
+    }
+
+    /// Build the HRIR set the live parameters ask for on the calling thread,
+    /// when the output is headphones and it is not the current one: a no-op
+    /// otherwise, and on a set that is already up to date.
+    fn settle_binaural_grid(&mut self) {
+        let g = self.control.live.read();
+        if g.binaural.output_mode != crate::live_params::OutputMode::Binaural {
+            return;
+        }
+        let synchronous = self.synchronous_stage_builds;
+        let started = std::time::Instant::now();
+        self.binaural.set_synchronous_builds(true);
+        let generation = self.binaural.grid_generation();
+        self.binaural.ensure_source(
+            &g.binaural.hrir_source,
+            g.binaural.head_radius_m,
+            g.binaural.diffuse_field_eq,
+            self.control
+                .hrir_file_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        self.binaural.set_synchronous_builds(synchronous);
+        if self.binaural.grid_generation() != generation {
+            log::info!(
+                "binaural: configured HRIR set built before the first frame in {:.0} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
 
     /// With synchronous builds (offline renders): load the BRIR set a
@@ -482,7 +564,14 @@ impl SpatialRenderer {
             {
                 let opts = cascade::brir_load_options(&g.binaural);
                 let buses = self.control.active_topology().speaker_layout.num_speakers();
-                self.brir.ensure_loaded(path, &opts, buses);
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    buses,
+                );
             }
         }
         // A new stream's grid, settled here too (`crate::evaluation_grid`).
@@ -575,7 +664,7 @@ impl SpatialRenderer {
             distance_diffuse_threshold: live.distance_diffuse_threshold,
             distance_diffuse_curve: live.distance_diffuse_curve,
             diffuse_mirror_axes: live.diffuse_mirror_axes,
-            distance_model: self.distance_model,
+            distance_model: live.distance_model,
         })
     }
 
@@ -590,6 +679,21 @@ impl SpatialRenderer {
             states.resize_with(channel_idx + 1, ChannelState::default);
         }
         &mut states[channel_idx]
+    }
+
+    /// Whether "mute static objects" muted input channel `channel_idx` in
+    /// the last rendered block: it is on, and the channel was not moving on
+    /// the block's first sample — a fixed channel never does. The decision
+    /// the block's audio took, which is what a client greys out.
+    pub fn channel_muted_as_static(&self, channel_idx: usize) -> bool {
+        self.static_mute
+            .is_some_and(|mute| mute.mutes(channel_idx, self.channel_states.get(channel_idx)))
+    }
+
+    /// Whether "mute static objects" was on in the last block: it then mutes
+    /// every fixed channel.
+    pub fn static_mute_active(&self) -> bool {
+        self.static_mute.is_some()
     }
 
     /// Where input channel `channel_idx` sits, for the source box: a directly
@@ -637,11 +741,13 @@ impl SpatialRenderer {
     /// the channel already holds an earlier one, so each channel's events
     /// still take effect in order. A bed event is applied now: it only
     /// carries a gain, and a bridge dates it on its frame's first sample.
+    #[allow(clippy::too_many_arguments)]
     fn update_metadata(
         states: &mut Vec<ChannelState>,
         log_object_positions: bool,
         sample_rate: u32,
         events: &[SpatialChannelEvent],
+        fixed_channels: usize,
         block_start: u64,
         strategy: &dyn RampStrategy,
         ctx: &RampContext,
@@ -680,6 +786,33 @@ impl SpatialRenderer {
                 update.far = true;
                 offset = 0;
             }
+            // Motion is judged on the positions the stream states, in stream
+            // order, and counts once the move is due: from the block holding
+            // its sample (the mute lifts under the first of it), to the end of
+            // its ramp. A fixed channel never moves, whatever places it; an
+            // object handed a channel takes it over with no history.
+            if state.motion.claim(event.object_id) {
+                state.schedule.forget_moves();
+            }
+            // A claim and nothing else (a declaration handing the channel
+            // over): the new occupant has no motion, so "mute static
+            // objects" mutes it until it moves; the rest of the channel's
+            // state is left as it is, as a declaration change always did.
+            // One naming no object releases the channel (a declaration
+            // dropped it).
+            if event.position.is_none()
+                && event.gain_db.is_none()
+                && event.size.is_none()
+                && event.ramp_length.is_none()
+            {
+                if event.object_id.is_none() {
+                    state.motion.release();
+                    state.schedule.forget_moves();
+                }
+                continue;
+            }
+            let moves = event.channel_idx >= fixed_channels
+                && event.position.is_some_and(|p| state.motion.restate(p));
             if log_object_positions
                 && let Some(target_position) = event.position
                 && state.ramp.target_position != target_position
@@ -696,25 +829,42 @@ impl SpatialRenderer {
                 );
             }
 
-            let (gain_db, ramp_length, size, position) = if offset == 0 && state.schedule.is_empty()
-            {
-                (gain_db, event.ramp_length, event.size, event.position)
-            } else {
-                update.scheduled = true;
-                let pushed_out = state.schedule.push(schedule::ScheduledEvent {
-                    at: block_start.saturating_add(offset),
-                    gain_db,
-                    ramp_length: event.ramp_length,
-                    size: event.size,
-                    position: event.position,
-                });
-                // A full schedule hands its earliest event back: it
-                // waits no longer.
-                match pushed_out {
-                    Some(early) => (early.gain_db, early.ramp_length, early.size, early.position),
-                    None => continue,
-                }
-            };
+            let (gain_db, ramp_length, size, position, moves) =
+                if offset == 0 && state.schedule.is_empty() {
+                    (
+                        gain_db,
+                        event.ramp_length,
+                        event.size,
+                        event.position,
+                        moves,
+                    )
+                } else {
+                    update.scheduled = true;
+                    let pushed_out = state.schedule.push(schedule::ScheduledEvent {
+                        at: block_start.saturating_add(offset),
+                        gain_db,
+                        ramp_length: event.ramp_length,
+                        size: event.size,
+                        position: event.position,
+                        moves,
+                    });
+                    // A full schedule hands its earliest event back: it
+                    // waits no longer.
+                    match pushed_out {
+                        Some(early) => (
+                            early.gain_db,
+                            early.ramp_length,
+                            early.size,
+                            early.position,
+                            early.moves,
+                        ),
+                        None => continue,
+                    }
+                };
+            if moves {
+                let ramp = ramp_length.map_or(state.ramp.ramp_length, u64::from);
+                state.motion.moved(block_start.saturating_add(ramp));
+            }
             state.initialized = true;
             if let Some(gain) = gain_db {
                 state.gain_db = gain;
@@ -765,6 +915,11 @@ impl SpatialRenderer {
                 state.initialized = true;
                 if let Some(gain) = event.gain_db.take() {
                     state.gain_db = gain;
+                }
+                // Its move counts from this block, as its gain does.
+                if std::mem::take(&mut event.moves) {
+                    let ramp = event.ramp_length.map_or(state.ramp.ramp_length, u64::from);
+                    state.motion.moved(event.at.saturating_add(ramp));
                 }
             }
             held |= !state.schedule.is_empty();
@@ -897,6 +1052,7 @@ impl SpatialRenderer {
         );
 
         // ── 1. Load the current immutable render topology and keep band engines in sync ──
+        self.speaker_stage.hold_band_switch = requested_output_mode != self.active_output_mode;
         let topology_guard = self.control.active_topology();
         let topology = &*topology_guard;
         if self
@@ -905,6 +1061,16 @@ impl SpatialRenderer {
         {
             self.speaker_stage_builds += 1;
         }
+        // The distance settings every request carries: those the installed
+        // bands were built with, from the topology they were built for —
+        // the published one, or the one before it while the worker builds
+        // the bands of a change, or for good if it could not. The published
+        // one's before the first build, which has none.
+        let distance = self
+            .speaker_stage
+            .installed_topology()
+            .map_or(topology, |installed| &**installed)
+            .distance;
         // Cascaded binaural geometry: derived from the topology the installed
         // bands were built for, not the published one. The virtual speakers
         // must stand where the gains feeding them place them, so they move
@@ -923,15 +1089,32 @@ impl SpatialRenderer {
             );
         }
 
-        // Bands built for a BRIR set's virtual loudspeakers are only ever
+        // Bands built for a BRIR set's virtual loudspeakers, or for the
+        // virtual room without the speakers' bass limits, are only ever
         // meant for the headphones. While a switch back to the speakers waits
         // for the bands of the speaker layout, their channels would land on
         // the wrong physical speakers (a full-range bus on a subwoofer
-        // output), so the speaker path stays silent until then.
-        let brir_bands_installed = self
-            .speaker_stage
-            .installed_topology()
-            .is_some_and(|t| t.brir_layout);
+        // output), or bass below a speaker's `freq_low` would reach it, so
+        // the speaker path stays silent until then.
+        let headphone_bands_installed = self.speaker_stage.virtual_room_bands_installed()
+            || self
+                .speaker_stage
+                .installed_topology()
+                .is_some_and(|t| t.brir_layout);
+        // The output-mode fade-in has usually run its 5 ms on that silence
+        // already, so the speaker bands landing get one of their own — unless
+        // the user flipped back and the speakers are fading out again.
+        if self.speaker_path_held
+            && !headphone_bands_installed
+            && self.mode_fade.as_ref().is_none_or(|fade| !fade.fading_out)
+        {
+            self.mode_fade = Some(OutputModeFade {
+                remaining: self.mode_fade_samples,
+                total: self.mode_fade_samples,
+                fading_out: false,
+            });
+        }
+        self.speaker_path_held = headphone_bands_installed && !binaural_active;
 
         // BRIR source: track the file and options (one compare per frame;
         // the load itself runs on the stage's worker) and find out whether a
@@ -942,8 +1125,14 @@ impl SpatialRenderer {
             let g = self.control.live.read();
             if let crate::binaural::HrirSource::Brir(path) = &g.binaural.hrir_source {
                 let opts = cascade::brir_load_options(&g.binaural);
-                self.brir
-                    .ensure_loaded(path, &opts, topology.speaker_layout.num_speakers());
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    topology.speaker_layout.num_speakers(),
+                );
             }
             self.brir.is_ready()
         } else {
@@ -1061,6 +1250,11 @@ impl SpatialRenderer {
                 master_gain: g.master_gain,
                 object_params: &self.object_params_buf[..input_channel_count],
                 source_bounds: g.source_bounds.is_active().then_some(g.source_bounds),
+                static_mute: g.static_objects.enabled.then(|| StaticMute {
+                    now: self.rendered_samples,
+                    hold: (self.sample_rate as f32 * g.static_objects.hold_secs) as u64,
+                    fixed: self.channel_routing.load().len(),
+                }),
                 ramp_mode: g.options.ramp_mode,
                 sample_ramp_stride: g.options.sample_ramp_stride,
                 use_loudness: g.options.use_loudness,
@@ -1074,14 +1268,16 @@ impl SpatialRenderer {
                 room_ratio_rear: topology.room.rear,
                 room_ratio_lower: topology.room.lower,
                 room_ratio_center_blend: topology.room.center_blend,
-                use_distance_diffuse: g.use_distance_diffuse,
-                distance_diffuse_threshold: g.distance_diffuse_threshold,
-                distance_diffuse_curve: g.distance_diffuse_curve,
-                diffuse_mirror_axes: g.distance_diffuse_mirror_axes,
+                use_distance_diffuse: distance.diffuse,
+                distance_diffuse_threshold: distance.diffuse_threshold,
+                distance_diffuse_curve: distance.diffuse_curve,
+                diffuse_mirror_axes: distance.diffuse_mirror_axes,
+                distance_model: distance.model,
             }
         };
         self.speaker_stage
             .sync_position_interpolation(live_position_interpolation);
+        self.static_mute = live.static_mute;
 
         // The clip is kept out of `LiveSnapshot` — that struct is copied around
         // the render path and an `Arc` in it would be cloned on every hop. Taken
@@ -1127,6 +1323,7 @@ impl SpatialRenderer {
                 self.log_object_positions,
                 self.sample_rate,
                 pending_events,
+                live.static_mute.map_or(0, |mute| mute.fixed),
                 block_start,
                 ramp_strategy,
                 &ramp_context,
@@ -1169,7 +1366,15 @@ impl SpatialRenderer {
                     &g.binaural.hrir_source,
                     g.binaural.head_radius_m,
                     g.binaural.diffuse_field_eq,
+                    self.control
+                        .hrir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
                 );
+                // The LFE's level over the mains, for both stages (the BRIR
+                // one renders in cascaded mode).
+                self.binaural
+                    .set_lfe_gain_db(g.options.binaural_lfe_gain_db);
+                self.brir.set_lfe_gain_db(g.options.binaural_lfe_gain_db);
                 (
                     crate::binaural::BinauralFrameParams {
                         head_pose: g.binaural.head_pose,
@@ -1288,6 +1493,7 @@ impl SpatialRenderer {
                         layout: active_layout,
                         object_params: live.object_params,
                         source_bounds: live.source_bounds,
+                        static_mute: live.static_mute,
                         ramp_mode: live.ramp_mode,
                         sample_ramp_stride: live.sample_ramp_stride,
                         ramp_strategy,
@@ -1315,15 +1521,20 @@ impl SpatialRenderer {
                 self.binaural_gain_buf
                     .resize(input_channel_count, crate::binaural::ChannelGain::flat(0.0));
                 self.binaural_direct_buf.clear();
-                self.binaural_direct_buf.resize(input_channel_count, false);
+                self.binaural_direct_buf
+                    .resize(input_channel_count, Default::default());
                 let num_routed = channel_routing.len();
                 {
                     let states = &mut self.channel_states;
                     for c in 0..input_channel_count {
                         // Object-level mute as a 0/1 factor (per-object output gain was
-                        // removed; only mute remains live-tunable), and the
-                        // source box, which mutes a channel outside it alike.
+                        // removed; only mute remains live-tunable), the
+                        // source box, which mutes a channel outside it alike,
+                        // and "mute static objects", anything not moving.
                         let muted = matches!(self.object_params_buf.get(c), Some(o) if o.muted);
+                        let still = live
+                            .static_mute
+                            .is_some_and(|mute| mute.mutes(c, states.get(c)));
                         let outside = live.source_bounds.is_some_and(|bounds| {
                             states.get(c).is_some_and(|state| {
                                 !bounds.admits(Self::source_position(
@@ -1335,7 +1546,7 @@ impl SpatialRenderer {
                                 ))
                             })
                         });
-                        let obj_gain = if muted || outside { 0.0 } else { 1.0 };
+                        let obj_gain = if muted || outside || still { 0.0 } else { 1.0 };
                         // Stream metadata gain, same semantics as the VBAP path:
                         // silent (−inf floor) until the first metadata arrives.
                         let gain_db = states
@@ -1367,14 +1578,24 @@ impl SpatialRenderer {
                         if let Some(label) = direct_label {
                             // Direct channel: place it at its resolved speaker's
                             // direction. A channel routed to a non-spatialized
-                            // speaker (the LFE) keeps the direct-routing intent in
+                            // speaker keeps the direct-routing intent in
                             // headphone mode too: fed to both ears equally, no
-                            // HRTF (issue #156).
+                            // HRTF (issue #156). Only the LFE itself gets the
+                            // LFE's low-pass and level (#891): a main bed kept
+                            // on a "fixed bed" speaker plays dry, full band.
                             if let Some(&spk) = active_label_to_speaker.get(&label) {
                                 if let Some(s) = active_layout.speakers.get(spk) {
                                     self.binaural_pos_buf[c] =
                                         speaker_position([s.x as f64, s.y as f64, s.z as f64]);
-                                    self.binaural_direct_buf[c] = !s.spatialize;
+                                    self.binaural_direct_buf[c] =
+                                        crate::binaural::ChannelFeed::for_speaker(
+                                            s.spatialize,
+                                            matches!(
+                                                label,
+                                                bridge_api::RChannelLabel::LFE
+                                                    | bridge_api::RChannelLabel::LFE2
+                                            ),
+                                        );
                                 }
                             }
                         } else if let Some(st) = states.get_mut(c) {
@@ -1455,7 +1676,7 @@ impl SpatialRenderer {
             let loudness = if live.use_loudness {
                 f32::from_bits(
                     self.loudness_gain
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                        .load(std::sync::atomic::Ordering::Acquire),
                 )
             } else {
                 1.0
@@ -1583,6 +1804,7 @@ impl SpatialRenderer {
             layout: active_layout,
             object_params: live.object_params,
             source_bounds: live.source_bounds,
+            static_mute: live.static_mute,
             ramp_mode: live.ramp_mode,
             sample_ramp_stride: live.sample_ramp_stride,
             ramp_strategy,
@@ -1609,7 +1831,7 @@ impl SpatialRenderer {
         let loudness = if live.use_loudness {
             f32::from_bits(
                 self.loudness_gain
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                    .load(std::sync::atomic::Ordering::Acquire),
             )
         } else {
             1.0
@@ -1694,7 +1916,7 @@ impl SpatialRenderer {
         };
         let test_active = test_active || measurement_active;
 
-        let (peak_sample, peak_speaker_idx) = if brir_bands_installed {
+        let (peak_sample, peak_speaker_idx) = if headphone_bands_installed {
             output.fill(0.0);
             (0.0, 0)
         } else {

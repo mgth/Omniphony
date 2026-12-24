@@ -1,28 +1,21 @@
-//! Construction of a [`SpatialRenderer`] from neutral, host-agnostic parameters.
+//! Construction of a [`SpatialRenderer`] from a render section.
 //!
 //! Both the `orender` CLI and `orender_ffi` build the renderer through this one
-//! function so that, given the same parameters, they produce an identical
-//! renderer (and therefore bit-identical audio). The CLI fills
-//! [`SpatialRendererParams`] from its parsed args; the FFI fills it from a YAML
-//! [`RenderConfig`].
+//! function so that, given the same render section, they produce an identical
+//! renderer (and therefore bit-identical audio). The CLI writes its explicit
+//! flags into the section first; what is not a setting of the section (the
+//! CLI's debug switches) is a [`HostBuildOptions`].
 
 use anyhow::{Result, anyhow, bail};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use renderer::config::RenderConfig;
-use renderer::evaluation_grid::{EvaluationGrid, EvaluationGridSource};
-use renderer::live_params::{LiveEvaluationMode, PreferredEvaluationMode, RendererControl};
-use renderer::spatial_renderer::{RendererSpec, SpatialRenderer};
-use renderer::spatial_vbap::{DistanceModel, VbapTableMode};
+use renderer::evaluation_grid::EvaluationGrid;
+use renderer::live_params::{PreferredEvaluationMode, RendererControl};
+use renderer::spatial_renderer::{RendererBuild, SpatialRenderer};
+use renderer::spatial_vbap::DistanceModel;
 use renderer::speaker_layout::SpeakerLayout;
 use std::path::PathBuf;
 use std::str::FromStr;
-
-/// VBAP pre-computed table mode (mirror of the CLI's `EvaluationModeArg`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvalMode {
-    Polar,
-    Cartesian,
-}
 
 /// Room proportions (`width,length,height`) when neither the config nor a flag
 /// sets `room_ratio`. Shared by the config resolution below and the CLI's
@@ -30,384 +23,126 @@ pub enum EvalMode {
 /// the room's config reading in `renderer::config_fields::room`.
 pub const DEFAULT_ROOM_RATIO: &str = renderer::config_fields::room::DEFAULT_RATIO;
 
-/// Parse a configured evaluation table mode (`render.render_evaluation_mode`)
-/// into the precomputed-table choice, or `None` for anything else (`auto`,
-/// `realtime`, unknown), which leaves the choice to the bridge.
-pub fn parse_eval_mode(value: &str) -> Option<EvalMode> {
-    if value.eq_ignore_ascii_case("precomputed_cartesian")
-        || value.eq_ignore_ascii_case("cartesian")
-    {
-        Some(EvalMode::Cartesian)
-    } else if value.eq_ignore_ascii_case("precomputed_polar") || value.eq_ignore_ascii_case("polar")
-    {
-        Some(EvalMode::Polar)
-    } else {
-        None
-    }
-}
-
-/// Host-neutral inputs to [`build_spatial_renderer`]. Field names and semantics
-/// mirror the `render` CLI args / config keys.
-#[derive(Debug, Clone)]
-pub struct SpatialRendererParams {
+/// What a host asks of a build beside its render section: the CLI's
+/// switches that the build reads apart from the section. The embedded
+/// engine and liborender take the default (so they ignore a `vbap_table`
+/// key in the file, which only the CLI reads into its flag).
+#[derive(Debug, Clone, Default)]
+pub struct HostBuildOptions {
+    /// A precomputed renderer state file: refused (no longer supported).
     pub vbap_table: Option<PathBuf>,
-    pub evaluation_polar_azimuth_resolution: i32,
-    pub evaluation_polar_elevation_resolution: i32,
-    pub evaluation_polar_distance_res: i32,
-    pub evaluation_polar_distance_max: f32,
-    /// Evaluation table mode chosen by the user (CLI flag or config YAML).
-    /// `None` means "no explicit choice" — the engine then follows the
-    /// `preferred_evaluation_mode` advertised by the format bridge and the
-    /// live evaluation mode starts at `Auto`; a choice also starts the live
-    /// mode on it.
-    pub render_evaluation_mode: Option<EvalMode>,
-    pub evaluation_cartesian_x_size: Option<usize>,
-    pub evaluation_cartesian_y_size: Option<usize>,
-    pub evaluation_cartesian_z_size: Option<usize>,
-    pub evaluation_cartesian_z_neg_size: Option<usize>,
-    pub vbap_allow_negative_z: bool,
-    pub no_vbap_allow_negative_z: bool,
-    /// Where the evaluation grid comes from (`render.evaluation_grid`). In
-    /// `bridge` the grid fields above are left unset: the build takes the
-    /// bridge's hint.
-    pub evaluation_grid: EvaluationGridSource,
-    pub render_evaluation_position_interpolation: bool,
-    pub vbap_distance_model: String,
-    pub spread_from_distance: bool,
-    pub spread_distance_range: f32,
-    pub spread_distance_curve: f32,
-    pub vbap_spread_min: f32,
-    pub vbap_spread_max: f32,
+    /// Log every object's position.
     pub log_object_positions: bool,
-    pub room_ratio: String,
-    pub room_ratio_rear: Option<f32>,
-    pub room_ratio_lower: Option<f32>,
-    pub room_ratio_center_blend: Option<f32>,
-    pub master_gain: f32,
-    pub auto_gain: bool,
-    pub use_loudness: bool,
-    pub distance_diffuse: bool,
-    pub distance_diffuse_threshold: f32,
-    pub distance_diffuse_curve: f32,
 }
 
-impl SpatialRendererParams {
-    /// Resolve renderer params from a YAML render config, applying the
-    /// built-in defaults for absent keys. This is the one config→params
-    /// resolution: the embedded engine uses it as is, the CLI lays its
-    /// explicit flags over it.
-    ///
-    /// `log_object_positions` and precomputed `vbap_table` loading are CLI-only
-    /// and stay off here. `render_evaluation_mode` is `None` when the config
-    /// doesn't pick a precomputed table — the engine then defers to the
-    /// bridge's preferred mode (cartesian for OAMD/spatial sources). A
-    /// config-set table mode is an explicit choice: the live evaluation mode
-    /// starts on it, so the config seed that follows construction finds it
-    /// already applied and does not rebuild the topology a second time.
-    ///
-    /// A grid that follows the bridge (`render.evaluation_grid`, see
-    /// [`renderer::evaluation_grid::resolve_config`]) reads none of the grid
-    /// keys: the bridge's hint is the grid. A host settles the config
-    /// against its bridges' hint first
-    /// ([`renderer::evaluation_grid::settle_config`]).
-    pub fn from_render_config(cfg: Option<&RenderConfig>) -> Self {
-        let evaluation_grid = cfg
-            .map(|c| renderer::evaluation_grid::resolve_config(c, None).source)
-            .unwrap_or_default();
-        let grid_keys = cfg.filter(|_| evaluation_grid == EvaluationGridSource::Custom);
-        let render_evaluation_mode = grid_keys
-            .and_then(|c| c.render_evaluation_mode.as_deref())
-            .and_then(parse_eval_mode);
-        Self {
-            vbap_table: None,
-            evaluation_polar_azimuth_resolution: cfg
-                .and_then(renderer::config_fields::vbap_azimuth_resolution::get)
-                .unwrap_or(renderer::config_fields::vbap_azimuth_resolution::DEFAULT),
-            evaluation_polar_elevation_resolution: cfg
-                .and_then(renderer::config_fields::vbap_elevation_resolution::get)
-                .unwrap_or(renderer::config_fields::vbap_elevation_resolution::DEFAULT),
-            evaluation_polar_distance_res: cfg
-                .and_then(renderer::config_fields::vbap_distance_res::get)
-                .unwrap_or(renderer::config_fields::vbap_distance_res::DEFAULT),
-            evaluation_polar_distance_max: cfg
-                .and_then(renderer::config_fields::vbap_distance_max::get)
-                .unwrap_or(renderer::config_fields::vbap_distance_max::DEFAULT),
-            render_evaluation_mode,
-            evaluation_cartesian_x_size: grid_keys.and_then(|c| c.evaluation_cartesian_x_size),
-            evaluation_cartesian_y_size: grid_keys.and_then(|c| c.evaluation_cartesian_y_size),
-            evaluation_cartesian_z_size: grid_keys.and_then(|c| c.evaluation_cartesian_z_size),
-            evaluation_cartesian_z_neg_size: grid_keys
-                .and_then(|c| c.evaluation_cartesian_z_neg_size),
-            vbap_allow_negative_z: matches!(
-                grid_keys.and_then(|c| c.vbap_allow_negative_z),
-                Some(true)
-            ),
-            no_vbap_allow_negative_z: matches!(
-                grid_keys.and_then(|c| c.vbap_allow_negative_z),
-                Some(false)
-            ),
-            evaluation_grid,
-            render_evaluation_position_interpolation: cfg
-                .and_then(renderer::config_fields::render_evaluation_position_interpolation::get)
-                .unwrap_or(
-                    renderer::config_fields::render_evaluation_position_interpolation::DEFAULT,
-                ),
-            vbap_distance_model: cfg
-                .and_then(renderer::config_fields::vbap_distance_model::get)
-                .unwrap_or_else(|| {
-                    renderer::config_fields::vbap_distance_model::DEFAULT.to_string()
-                }),
-            spread_from_distance: cfg
-                .and_then(renderer::config_fields::spread_from_distance::get)
-                .unwrap_or(renderer::config_fields::spread_from_distance::DEFAULT),
-            spread_distance_range: cfg
-                .and_then(renderer::config_fields::spread_distance_range::get)
-                .unwrap_or(renderer::config_fields::spread_distance_range::DEFAULT),
-            spread_distance_curve: cfg
-                .and_then(renderer::config_fields::spread_distance_curve::get)
-                .unwrap_or(renderer::config_fields::spread_distance_curve::DEFAULT),
-            vbap_spread_min: cfg
-                .and_then(renderer::config_fields::vbap_spread_min::get)
-                .unwrap_or(renderer::config_fields::vbap_spread_min::DEFAULT),
-            vbap_spread_max: cfg
-                .and_then(renderer::config_fields::vbap_spread_max::get)
-                .unwrap_or(renderer::config_fields::vbap_spread_max::DEFAULT),
-            log_object_positions: false,
-            room_ratio: cfg
-                .and_then(|c| c.room_ratio.clone())
-                .unwrap_or_else(|| DEFAULT_ROOM_RATIO.to_string()),
-            room_ratio_rear: cfg.and_then(|c| c.room_ratio_rear),
-            room_ratio_lower: cfg.and_then(|c| c.room_ratio_lower),
-            room_ratio_center_blend: cfg.and_then(|c| c.room_ratio_center_blend),
-            master_gain: cfg
-                .and_then(renderer::config_fields::master_gain::get)
-                .unwrap_or(renderer::config_fields::master_gain::DEFAULT),
-            auto_gain: cfg
-                .and_then(|c| c.options.auto_gain)
-                .unwrap_or(renderer::options::defaults::auto_gain),
-            use_loudness: cfg
-                .and_then(|c| c.options.use_loudness)
-                .unwrap_or(renderer::options::defaults::use_loudness),
-            distance_diffuse: cfg
-                .and_then(renderer::config_fields::distance_diffuse::get)
-                .unwrap_or(renderer::config_fields::distance_diffuse::DEFAULT),
-            distance_diffuse_threshold: cfg
-                .and_then(renderer::config_fields::distance_diffuse_threshold::get)
-                .unwrap_or(renderer::config_fields::distance_diffuse_threshold::DEFAULT),
-            distance_diffuse_curve: cfg
-                .and_then(renderer::config_fields::distance_diffuse_curve::get)
-                .unwrap_or(renderer::config_fields::distance_diffuse_curve::DEFAULT),
-        }
-    }
-}
-
-/// The room `params` describe, read by the same rule as the live seed
-/// (`renderer::config_fields::room`).
-fn parse_room_ratio(params: &SpatialRendererParams) -> Result<([f32; 3], f32, f32, f32)> {
-    let room = renderer::config_fields::room::parse(
-        &params.room_ratio,
-        params.room_ratio_rear,
-        params.room_ratio_lower,
-        params.room_ratio_center_blend,
-    )
-    .map_err(|e| anyhow!(e))?;
-    Ok((room.ratio, room.rear, room.lower, room.center_blend))
-}
-
-fn resolve_evaluation_table_mode(
-    params: &SpatialRendererParams,
-    vbap_cartesian_defaults: RVbapCartesianDefaults,
-    preferred_evaluation_mode: RVbapTableMode,
-) -> Result<(VbapTableMode, bool)> {
-    let vbap_allow_negative_z = if params.vbap_allow_negative_z {
-        true
-    } else if params.no_vbap_allow_negative_z {
-        false
-    } else {
-        vbap_cartesian_defaults.allow_negative_z
-    };
-    // If the user didn't pick a mode (CLI default + no config entry),
-    // honor the format bridge's preference — cartesian for OAMD/spatial
-    // sources, which is dramatically faster to precompute than the polar
-    // grid (the polar default could take ~6 s for 12 speakers).
-    let effective_mode =
-        params
-            .render_evaluation_mode
-            .unwrap_or_else(|| match preferred_evaluation_mode {
-                RVbapTableMode::Cartesian => EvalMode::Cartesian,
-                RVbapTableMode::Polar => EvalMode::Polar,
-            });
-    let vbap_table_mode = match effective_mode {
-        EvalMode::Polar => VbapTableMode::Polar,
-        EvalMode::Cartesian => {
-            let x_cells = params
-                .evaluation_cartesian_x_size
-                .unwrap_or(vbap_cartesian_defaults.x_size as usize);
-            let y_cells = params
-                .evaluation_cartesian_y_size
-                .unwrap_or(vbap_cartesian_defaults.y_size as usize);
-            let z_cells = params
-                .evaluation_cartesian_z_size
-                .unwrap_or(vbap_cartesian_defaults.z_size as usize);
-            let z_neg_cells = params
-                .evaluation_cartesian_z_neg_size
-                .unwrap_or(vbap_cartesian_defaults.z_neg_size as usize);
-            if x_cells < 1 || y_cells < 1 || z_cells < 1 {
-                bail!(
-                    "Invalid cartesian VBAP cell count: x={}, y={}, z+={} (each must be >= 1)",
-                    x_cells,
-                    y_cells,
-                    z_cells
-                );
-            }
-            VbapTableMode::Cartesian {
-                x_size: x_cells + 1,
-                y_size: y_cells + 1,
-                z_size: z_cells + 1,
-                z_neg_size: z_neg_cells,
-            }
-        }
-    };
-    Ok((vbap_table_mode, vbap_allow_negative_z))
-}
-
-/// Build a fully-configured [`SpatialRenderer`] from `params` and the bridge's
-/// suggested defaults, applying any backend/evaluation/experimental-distance
-/// overrides from `render_cfg`.
+/// Build a fully-configured [`SpatialRenderer`] from a render section (`None`:
+/// the built-in defaults) and the bridge's suggested defaults: constructed
+/// from the live settings the option registry reads in the section
+/// ([`construct`]), then seeded with what needs the renderer's control (the
+/// backend, the plugin settings), and rebuilt if that seed asks for it.
 pub fn build_spatial_renderer(
-    params: &SpatialRendererParams,
+    host: &HostBuildOptions,
     layout: SpeakerLayout,
     sample_rate: u32,
     vbap_cartesian_defaults: RVbapCartesianDefaults,
     preferred_evaluation_mode: RVbapTableMode,
     render_cfg: Option<&RenderConfig>,
 ) -> Result<SpatialRenderer> {
-    let distance_model = DistanceModel::from_str(&params.vbap_distance_model)
-        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
-    let (room_ratio, room_ratio_rear, room_ratio_lower, room_ratio_center_blend) =
-        parse_room_ratio(params)?;
+    let renderer = construct(
+        host,
+        layout,
+        sample_rate,
+        EvaluationGrid::from_hint(vbap_cartesian_defaults, preferred_evaluation_mode),
+        preferred_evaluation_mode,
+        render_cfg,
+    )?;
+    let control = renderer.renderer_control();
+    if seed_control_from_render_config(&control, render_cfg) {
+        if let Some(plan) = control.prepare_topology_rebuild() {
+            let topology = plan.build_topology()?;
+            control.publish_topology(topology);
+        }
+    }
+    Ok(renderer)
+}
 
-    let (vbap_table_mode, vbap_allow_negative_z) =
-        resolve_evaluation_table_mode(params, vbap_cartesian_defaults, preferred_evaluation_mode)?;
-
-    log::info!("VBAP allow_negative_z: {}", vbap_allow_negative_z);
-
-    if let Some(ref vbap_table_path) = params.vbap_table {
+/// The renderer of a render section before the seed of its control
+/// ([`seed_control_from_render_config`]), the backends of this host
+/// registered: its first topology is a VBAP one, on every other registry
+/// setting that shapes it, as the rows read them. The backends' own
+/// parameters (`backend_params`) are the control's, and wait for that seed
+/// ([`renderer::options::construction_live_params`]). There is no other
+/// reading of the section: a stale or out-of-range value builds what the live
+/// state says.
+///
+/// A malformed section ([`check_render_config`]) is refused. The grid is the
+/// bridge's `hint` or the section's own; a host settles the section against
+/// that hint first ([`renderer::evaluation_grid::settle_config`]).
+fn construct(
+    host: &HostBuildOptions,
+    layout: SpeakerLayout,
+    sample_rate: u32,
+    hint: EvaluationGrid,
+    preferred_evaluation_mode: RVbapTableMode,
+    render_cfg: Option<&RenderConfig>,
+) -> Result<SpatialRenderer> {
+    if let Some(ref vbap_table_path) = host.vbap_table {
         bail!(
             "loading precomputed renderer state from file is no longer supported ({})",
             vbap_table_path.display()
         );
     }
+    let defaults = RenderConfig::default();
+    let render = render_cfg.unwrap_or(&defaults);
+    check_render_config(render)?;
+    let live = renderer::options::construction_live_params(&layout, render, hint);
 
-    let renderer = {
-        log::info!(
-            "Speaker layout: {} speakers ({})",
-            layout.num_speakers(),
-            layout.speaker_names().join(", ")
-        );
-        let start_time = std::time::Instant::now();
-        let azimuth_cells = params.evaluation_polar_azimuth_resolution.max(1);
-        let elevation_cells = params.evaluation_polar_elevation_resolution.max(1);
-        let distance_cells = params.evaluation_polar_distance_res.max(1);
-        let azimuth_step_deg = (360.0f32 / (azimuth_cells as f32)).max(1.0).round() as i32;
-        let elevation_step_deg = (((if vbap_allow_negative_z { 180.0 } else { 90.0 })
-            / (elevation_cells as f32))
-            .max(1.0)
-            .round()) as i32;
-        let distance_step =
-            params.evaluation_polar_distance_max.max(0.01) / (distance_cells as f32);
-
-        let renderer = SpatialRenderer::new(RendererSpec {
+    log::info!(
+        "VBAP allow_negative_z: {}",
+        live.evaluation.allow_negative_z
+    );
+    log::info!(
+        "Speaker layout: {} speakers ({})",
+        layout.num_speakers(),
+        layout.speaker_names().join(", ")
+    );
+    let start_time = std::time::Instant::now();
+    let renderer = SpatialRenderer::from_live(
+        RendererBuild {
             speaker_layout: layout,
             sample_rate,
-            az_res_deg: azimuth_step_deg,
-            el_res_deg: elevation_step_deg,
-            spread_resolution: distance_step,
-            distance_max: params.evaluation_polar_distance_max,
-            table_mode: vbap_table_mode,
-            allow_negative_z: vbap_allow_negative_z,
-            vbap_position_interpolation: params.render_evaluation_position_interpolation,
-            distance_model,
-            spread_from_distance: params.spread_from_distance,
-            spread_distance_range: params.spread_distance_range,
-            spread_distance_curve: params.spread_distance_curve,
-            spread_min: params.vbap_spread_min,
-            spread_max: params.vbap_spread_max,
-            log_object_positions: params.log_object_positions,
-            room_ratio,
-            room_ratio_rear,
-            room_ratio_lower,
-            room_ratio_center_blend,
-            master_gain_db: params.master_gain,
-            auto_gain: params.auto_gain,
-            use_loudness: params.use_loudness,
-            distance_diffuse: params.distance_diffuse,
-            distance_diffuse_threshold: params.distance_diffuse_threshold,
-            distance_diffuse_curve: params.distance_diffuse_curve,
             preferred_evaluation_mode: match preferred_evaluation_mode {
                 RVbapTableMode::Polar => PreferredEvaluationMode::PrecomputedPolar,
                 RVbapTableMode::Cartesian => PreferredEvaluationMode::PrecomputedCartesian,
             },
-            initial_evaluation_mode: match params.render_evaluation_mode {
-                Some(EvalMode::Polar) => LiveEvaluationMode::PrecomputedPolar,
-                Some(EvalMode::Cartesian) => LiveEvaluationMode::PrecomputedCartesian,
-                None => LiveEvaluationMode::Auto,
-            },
-            cartesian_default_x_size: params
-                .evaluation_cartesian_x_size
-                .unwrap_or(vbap_cartesian_defaults.x_size as usize),
-            cartesian_default_y_size: params
-                .evaluation_cartesian_y_size
-                .unwrap_or(vbap_cartesian_defaults.y_size as usize),
-            cartesian_default_z_size: params
-                .evaluation_cartesian_z_size
-                .unwrap_or(vbap_cartesian_defaults.z_size as usize),
-            cartesian_default_z_neg_size: params
-                .evaluation_cartesian_z_neg_size
-                .unwrap_or(vbap_cartesian_defaults.z_neg_size as usize),
-        })?;
-        let elapsed = start_time.elapsed();
-        // No gain table yet: the speaker stage samples one per crossover band
-        // on the first frame, once the config seed below has landed.
-        log::info!("Spatial renderer built in {:.2}s", elapsed.as_secs_f64());
-        renderer
-    };
-
+            log_object_positions: host.log_object_positions,
+        },
+        live,
+    )?;
+    // No gain table yet: the speaker stage samples one per crossover band
+    // on the first frame, once the config seed has landed.
+    log::info!(
+        "Spatial renderer built in {:.2}s",
+        start_time.elapsed().as_secs_f64()
+    );
     log::info!("VBAP spatial rendering enabled");
-    {
-        let control = renderer.renderer_control();
-        // The grid: the bridge's hint, taken as the one in force, and where
-        // the grid comes from. A forced grid has a concrete mode: `auto`
-        // resolves to the table the renderer was just built with.
-        let hint = EvaluationGrid::from_hint(vbap_cartesian_defaults, preferred_evaluation_mode);
-        control.seed_bridge_grid(hint);
-        {
-            let mut live = control.live.write();
-            live.evaluation.source = params.evaluation_grid;
-            match params.evaluation_grid {
-                EvaluationGridSource::Bridge => hint.apply(&mut live),
-                EvaluationGridSource::Custom => {
-                    if live.evaluation.mode == LiveEvaluationMode::Auto {
-                        live.evaluation.mode = hint.mode;
-                    }
-                }
-            }
-        }
-        // The demonstration backend (`backend_id = "example"`), only in builds
-        // made with the `example-backend` feature.
-        #[cfg(feature = "example-backend")]
-        control.register_backend(Box::new(example_backend::ExampleFactory));
-        // User-scriptable (Lua) backend; selecting `backend_id = "script"` routes
-        // a rebuild through it, reading its `.lua` path from the param store.
-        control.register_backend(Box::new(script_backend::ScriptFactory));
-        if seed_control_from_render_config(&control, render_cfg) {
-            if let Some(plan) = control.prepare_topology_rebuild() {
-                let topology = plan.build_topology()?;
-                control.publish_topology(topology);
-            }
-        }
-    }
 
+    let control = renderer.renderer_control();
+    // The hint the grid was read against, taken as the one in force.
+    control.seed_bridge_grid(hint);
+    // The demonstration backend (`backend_id = "example"`), only in builds
+    // made with the `example-backend` feature.
+    #[cfg(feature = "example-backend")]
+    control.register_backend(Box::new(example_backend::ExampleFactory));
+    // User-scriptable (Lua) backend; selecting `backend_id = "script"` routes
+    // a rebuild through it, reading its `.lua` path from the param store.
+    #[cfg(feature = "script-backend")]
+    control.register_backend(Box::new(script_backend::ScriptFactory));
+    #[cfg(not(feature = "script-backend"))]
+    control.declare_absent_backend(
+        "script",
+        "the Lua script backend, left out: no `script-backend` feature",
+    );
     Ok(renderer)
 }
 
@@ -550,14 +285,16 @@ pub fn seed_control_from_render_config(
                     renderer::options::Rebuild::Evaluation => requires_rebuild = true,
                     renderer::options::Rebuild::None => {}
                 }
+                renderer::options::warn_absent_backends(
+                    &live,
+                    render,
+                    &renderer::options::OptionEnv::of(control),
+                );
             }
             // Per-frame live params (no topology rebuild): seed from config so a
             // saved value is honoured at startup, not only after an OSC tweak.
             if let Some(mode) = render_cfg.and_then(|cfg| cfg.size_to_spread_mode) {
                 live.size_to_spread_mode = mode;
-            }
-            if let Some(ceiling) = render_cfg.and_then(|cfg| cfg.options.auto_gain_ceiling_db) {
-                live.options.auto_gain_ceiling_db = ceiling;
             }
             // Binaural: the options are registry rows (seeded with the others
             // by `seed_live_from_config`). Seeded here: the ear mutes, and the
@@ -641,12 +378,6 @@ pub fn seed_runtime_state_from_render_config(
         live.options.drc_mode = render_cfg
             .and_then(|c| c.options.drc_mode.clone())
             .unwrap_or_else(|| "Off".to_string());
-        // A non-finite weight in the file reads as none: clamp keeps a NaN.
-        live.options.drc_weight = render_cfg
-            .and_then(|c| c.options.drc_weight)
-            .filter(|w| w.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
     }
 }
 
@@ -693,11 +424,18 @@ pub struct HostStateSeed<'a> {
     /// The config file the host runs on: its path and load status (About),
     /// its profiles view, and where Save writes.
     pub config_path: Option<&'a std::path::Path>,
-    /// The render section the host resolved (the file, live-handoff sidecar
-    /// included, plus the host's own overrides).
-    pub render_cfg: Option<&'a RenderConfig>,
+    /// The config the host runs: the file, or the live handoff it restored
+    /// in its place, with the host's own overrides folded into its render
+    /// section. The one source of the settings seeded, the profiles view and
+    /// the load status, as for [`crate::engine::Engine::from_host`]. `None` is
+    /// a host on the built-in defaults.
+    pub config: Option<&'a renderer::config::Config>,
+    /// `config` carries the unsaved state of a live handoff (a clean
+    /// handoff, which only says which profile ran, does not): what runs is
+    /// unsaved.
+    pub live_restored: bool,
     /// The bridge paths the host itself was asked for (CLI flags, the C
-    /// config's field); the config's own come from `render_cfg`.
+    /// config's field); the config's own come from `config`.
     pub requested_bridge_paths: &'a [std::path::PathBuf],
     /// This host's monitoring cadence fallback, meter then diag, in Hz.
     pub cadence_defaults_hz: (f32, f32),
@@ -708,43 +446,70 @@ pub struct HostStateSeed<'a> {
 /// the unsaved mark of a restored live handoff, the cadence fallback and the
 /// runtime seed ([`seed_runtime_state_from_render_config`]).
 ///
-/// Shared by the CLI's render bootstrap and the no-bridge runtime of both
-/// hosts ([`crate::degraded::NoBridgeRuntime`]), so a renderer that came up
-/// without a decoder publishes — and saves — the same state as one that did.
+/// The no-bridge runtime of both hosts ([`crate::degraded::NoBridgeRuntime`])
+/// records it, so a renderer that came up without a decoder publishes — and
+/// saves — the same state as one that did ([`crate::engine::Engine::from_host`]).
+/// Like the engine, it takes the settings, the unsaved mark, the load status
+/// and the profiles view from the one config the host loaded, never from a
+/// second look at the path: the handoff cached for a path can change between
+/// a host's load and this call (another start in the process consuming a
+/// newer one, a Save clearing it), and a host that read the file before an
+/// instance handed its state over must not run one and publish the other.
 pub fn seed_host_state(control: &RendererControl, seed: &HostStateSeed<'_>) {
+    let render_cfg = seed.config.and_then(|config| config.render.as_ref());
     record_bridge_paths(
         control,
         seed.requested_bridge_paths,
-        &seed
-            .render_cfg
-            .map(RenderConfig::bridges)
-            .unwrap_or_default(),
+        &render_cfg.map(RenderConfig::bridges).unwrap_or_default(),
     );
-    record_input_path(control, seed.render_cfg);
+    record_input_path(control, render_cfg);
+    // State restored from a live-handoff sidecar is by definition unsaved.
+    if seed.live_restored {
+        control.mark_dirty();
+    }
     if let Some(path) = seed.config_path {
-        // State restored from a live-handoff sidecar is by definition unsaved.
-        if renderer::config::live_overlay_active(path) {
-            control.mark_dirty();
-        }
         control.set_config_path(path.to_path_buf());
         // Whether the config actually loaded, so Studio's About can compare
-        // hosts; `render_cfg` can't tell, `load_or_default` collapses a
-        // missing or broken file into defaults. A restored sidecar that was
+        // hosts; the config can't tell, `load_or_default` collapses a
+        // missing or broken file into defaults. A restored handoff that was
         // the previous instance's fallback keeps parse_error.
-        control.set_config_status(Some(
-            renderer::config::boot_load_status(path)
-                .as_str()
-                .to_string(),
-        ));
+        let status = match seed.config {
+            Some(config) => renderer::config::live_load_status(path, config, seed.live_restored),
+            None => renderer::config::Config::load_status(path),
+        };
+        control.set_config_status(Some(status.as_str().to_string()));
         // Client-visible profiles view (active name + list); see
-        // docs/config-profiles.md.
-        control.set_profiles_info(renderer::config::Config::load_or_default(path).profiles_info());
+        // docs/config-profiles.md. The config's, as the engine publishes it
+        // (a restored handoff is built over the file, with the handed-over
+        // profile active); a host without one runs the built-in defaults.
+        control.set_profiles_info(
+            seed.config
+                .map(renderer::config::Config::profiles_info)
+                .unwrap_or_else(|| renderer::config::Config::default().profiles_info()),
+        );
     }
     // Declared before the seed, which falls back to it; a later profile
     // switch, which replays the same seed, falls back to it too.
     let (meter_hz, diag_hz) = seed.cadence_defaults_hz;
     control.set_cadence_defaults_hz(meter_hz, diag_hz);
-    seed_runtime_state_from_render_config(control, seed.render_cfg);
+    seed_runtime_state_from_render_config(control, render_cfg);
+}
+
+/// The checks a render section has to pass before a renderer is built on it
+/// ([`build_spatial_renderer`]) or it replaces a running engine's
+/// ([`apply_render_config_live`]): a room or a distance model that is no
+/// room and no model has no reading to fall back on, and fails it. A number
+/// out of its range does not: the registry's rows bring it within, at a start
+/// as in a switch. A switch, a resume and a reload run the checks before they
+/// change anything, so a section that would fail is refused whole rather than
+/// half-applied under its name, or committed as the profile the next start
+/// fails on.
+pub fn check_render_config(render_cfg: &RenderConfig) -> Result<()> {
+    renderer::config_fields::room::resolve(render_cfg).map_err(|e| anyhow!(e))?;
+    if let Some(model) = render_cfg.vbap_distance_model.as_deref() {
+        DistanceModel::from_str(model).map_err(|e| anyhow!("Invalid distance model: {}", e))?;
+    }
+    Ok(())
 }
 
 /// Re-apply a render config to a RUNNING engine — the live profile switch
@@ -757,13 +522,7 @@ pub fn apply_render_config_live(
     control: &RendererControl,
     render_cfg: &RenderConfig,
 ) -> Result<()> {
-    let params = SpatialRendererParams::from_render_config(Some(render_cfg));
-    // A malformed room or distance model fails the switch, as it fails a
-    // build; both are declared options, reset and seeded with the others
-    // below.
-    parse_room_ratio(&params)?;
-    DistanceModel::from_str(&params.vbap_distance_model)
-        .map_err(|e| anyhow!("Invalid distance model: {}", e))?;
+    check_render_config(render_cfg)?;
     {
         let mut live = control.live.write();
         // Absent-means-default first: the shared seeds below only assign the
@@ -772,29 +531,33 @@ pub fn apply_render_config_live(
         // absent key would silently keep the OUTGOING profile's value (the
         // persist layer deliberately stores defaults as absence), and the
         // next profile op would then commit that leak into the incoming
-        // profile. Return every profile-covered field to its default before
-        // seeding.
+        // profile. First the profile-covered state that is no registry row,
+        // then every registry row (`reset_live_to_defaults`, last: the
+        // binaural rows' defaults land on the fresh binaural state).
+        //
+        // The hybrid backend's curve (a point list, seeded below): back to
+        // the default first, so the seed finds the model changed only when
+        // the incoming profile's curve differs from it.
         live.hybrid.curve = renderer::live_params::HybridLiveParams::default().curve;
+        // Seeded below only when the config pins it.
         live.size_to_spread_mode = Default::default();
-        live.options.auto_gain_ceiling_db = renderer::options::defaults::auto_gain_ceiling_db;
+        // The binaural stage's state beside its registry rows (the ear mutes,
+        // the head-tracking reference and axes), seeded below from the
+        // config when it holds them.
         live.binaural = renderer::live_params::BinauralLiveParams::default();
-        renderer::options::reset_live_to_defaults(
-            &mut live,
-            &renderer::options::OptionEnv::of(control),
-        );
-
-        // Construction-time scalars that also exist as live params: the same
-        // values `SpatialRenderer::new` would receive for this config
-        // (`params` already encodes the config defaults for absent keys).
-        live.options.auto_gain = params.auto_gain;
-        live.options.use_loudness = params.use_loudness;
-        // Spread fallbacks (used when the vbap param bag has no entry) —
-        // construction seeds these from the same params.
-        live.spread_min = params.vbap_spread_min;
-        live.spread_max = params.vbap_spread_max;
-        live.spread_from_distance = params.spread_from_distance;
-        live.spread_distance_range = params.spread_distance_range;
-        live.spread_distance_curve = params.spread_distance_curve;
+        let env = renderer::options::OptionEnv::of(control);
+        renderer::options::reset_live_to_defaults(&mut live, &env);
+        // The two rows the render thread reads every frame to scale its
+        // output, seeded under the same lock as the reset, so that no frame
+        // rendered during the switch sees them at their defaults instead of
+        // the incoming profile's (the full seed below seeds them again).
+        for key in ["auto_gain", "use_loudness"] {
+            let spec = renderer::options::find(key).expect("a registry row");
+            (spec.config_seed)(&mut live, render_cfg, &env);
+        }
+        // The spread fallbacks (used when the vbap param bag has no entry),
+        // as construction seeds them.
+        renderer::options::seed_spread_fallbacks(&mut live, render_cfg);
     }
     // The replay in `seed_control_from_render_config` only inserts; without
     // the clear, the outgoing profile's plugin params would survive the
@@ -809,44 +572,494 @@ pub fn apply_render_config_live(
 mod tests {
     use super::*;
 
-    fn test_renderer() -> renderer::spatial_renderer::SpatialRenderer {
-        let params = SpatialRendererParams::from_render_config(None);
-        let layout = SpeakerLayout::preset("7.1.4").expect("preset layout");
-        build_spatial_renderer(
-            &params,
-            layout,
+    /// The hint most tests build against.
+    const HINT: RVbapCartesianDefaults = RVbapCartesianDefaults {
+        x_size: 9,
+        y_size: 9,
+        z_size: 5,
+        z_neg_size: 0,
+        allow_negative_z: true,
+    };
+
+    /// The renderer of `cfg` on 7.1.4 before its control is seeded.
+    fn constructed(
+        cfg: Option<&RenderConfig>,
+        hint: RVbapCartesianDefaults,
+        preferred: RVbapTableMode,
+    ) -> Result<SpatialRenderer> {
+        construct(
+            &HostBuildOptions::default(),
+            SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
-            bridge_api::RVbapCartesianDefaults {
-                x_size: 9,
-                y_size: 9,
-                z_size: 5,
-                z_neg_size: 0,
-                allow_negative_z: true,
-            },
+            EvaluationGrid::from_hint(hint, preferred),
+            preferred,
+            cfg,
+        )
+    }
+
+    /// A Cartesian size of no cell is one cell, as the registry reads it: a
+    /// section a switch accepts is one a start builds
+    /// (mgth/Omniphony#1083, review round 8), and both end on the same grid.
+    #[test]
+    fn a_grid_size_of_zero_is_one_cell_at_a_start_and_in_a_switch() {
+        for mode in ["precomputed_cartesian", "realtime", "auto"] {
+            for (x, y, z) in [(0, 7, 4), (7, 0, 4), (7, 7, 0)] {
+                let section = RenderConfig {
+                    render_evaluation_mode: Some(mode.into()),
+                    evaluation_cartesian_x_size: Some(x),
+                    evaluation_cartesian_y_size: Some(y),
+                    evaluation_cartesian_z_size: Some(z),
+                    ..RenderConfig::default()
+                };
+                let sizes = |renderer: &SpatialRenderer| {
+                    let control = renderer.renderer_control();
+                    let grid = control.live.read().evaluation.cartesian;
+                    (grid.x_size, grid.y_size, grid.z_size)
+                };
+                let started =
+                    constructed(Some(&section), HINT, RVbapTableMode::Cartesian).expect("a start");
+                let expected = (x.max(1), y.max(1), z.max(1));
+                assert_eq!(sizes(&started), expected, "{mode} {x} {y} {z}");
+                let built = started.renderer_control().active_topology().grid;
+                assert_eq!(
+                    built.map(|grid| grid.cartesian),
+                    Some(started.renderer_control().live.read().evaluation.cartesian),
+                );
+
+                let switched = test_renderer();
+                apply_render_config_live(&switched.renderer_control(), &section).expect("a switch");
+                assert_eq!(sizes(&switched), expected, "{mode} {x} {y} {z}");
+            }
+        }
+    }
+
+    /// A room or a distance model that names none fails a start as it fails a
+    /// switch, before anything is built or changed.
+    #[test]
+    fn a_malformed_room_or_distance_model_is_refused() {
+        for (section, reason) in [
+            (
+                RenderConfig {
+                    room_ratio: Some("wide".into()),
+                    ..RenderConfig::default()
+                },
+                "room-ratio",
+            ),
+            (
+                RenderConfig {
+                    vbap_distance_model: Some("cubic".into()),
+                    ..RenderConfig::default()
+                },
+                "distance model",
+            ),
+        ] {
+            let started = constructed(Some(&section), HINT, RVbapTableMode::Cartesian);
+            let error = started.err().expect("no start").to_string();
+            assert!(error.contains(reason), "{error}");
+            let switched = apply_render_config_live(&test_renderer().renderer_control(), &section);
+            let error = switched.expect_err("no switch").to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    /// What a renderer is built on, before any seed of its control: the live
+    /// state and the first topology.
+    fn first_build(
+        cfg: &RenderConfig,
+        hint: RVbapCartesianDefaults,
+    ) -> (
+        renderer::live_params::LiveParams,
+        std::sync::Arc<renderer::live_params::RenderTopology>,
+        renderer::live_params::VbapModelRebuildParams,
+    ) {
+        let renderer = constructed(Some(cfg), hint, RVbapTableMode::Cartesian).expect("renderer");
+        let control = renderer.renderer_control();
+        let captured = control.backend_rebuild_params().and_then(|p| p.vbap);
+        assert!(
+            !seed_control_from_render_config(&control, Some(cfg)),
+            "the seed that follows changes nothing"
+        );
+        (
+            (*control.live.read()).clone(),
+            control.active_topology(),
+            captured.expect("a VBAP build"),
+        )
+    }
+
+    /// `realtime` in a forced grid once read as no choice: the first topology
+    /// was planned on the bridge's table, then replaced. `auto` there is the
+    /// bridge's own table.
+    #[test]
+    fn the_first_topology_is_evaluated_as_the_config_says() {
+        use renderer::live_params::LiveEvaluationMode;
+        use renderer::render_backend::EffectiveEvaluationMode;
+        for (stored, live_mode, effective) in [
+            (
+                "realtime",
+                LiveEvaluationMode::Realtime,
+                EffectiveEvaluationMode::Realtime,
+            ),
+            (
+                "auto",
+                LiveEvaluationMode::PrecomputedCartesian,
+                EffectiveEvaluationMode::PrecomputedCartesian,
+            ),
+        ] {
+            let cfg = RenderConfig {
+                evaluation_grid: Some("custom".into()),
+                render_evaluation_mode: Some(stored.into()),
+                ..RenderConfig::default()
+            };
+            let (live, topology, _) = first_build(&cfg, HINT);
+            assert_eq!(live.evaluation.mode, live_mode, "{stored}");
+            assert_eq!(topology.backend.evaluation_mode(), effective, "{stored}");
+            assert_eq!(topology.grid.expect("a grid").mode, live_mode, "{stored}");
+        }
+    }
+
+    /// A `vbap_allow_negative_z` left over next to a grid that follows the
+    /// bridge: the polar cells span the elevations rendered, not the key's.
+    /// So a start whose host settled the grid (which drops the key), one
+    /// whose host did not, and a profile switch (which never does) lay out
+    /// the same cells, and the steps a rebuild falls back on are theirs.
+    #[test]
+    fn the_polar_cells_span_the_elevations_rendered() {
+        for (hinted, values) in [(false, 90), (true, 180)] {
+            let hint = RVbapCartesianDefaults {
+                allow_negative_z: hinted,
+                ..HINT
+            };
+            let stale = RenderConfig {
+                evaluation_grid: Some("bridge".into()),
+                vbap_allow_negative_z: Some(!hinted),
+                ..RenderConfig::default()
+            };
+            let mut settled = stale.clone();
+            renderer::evaluation_grid::settle_config(
+                &mut settled,
+                EvaluationGrid::from_hint(hint, RVbapTableMode::Cartesian),
+            );
+            assert_eq!(settled.vbap_allow_negative_z, None);
+            for cfg in [&settled, &stale] {
+                let (live, topology, captured) = first_build(cfg, hint);
+                assert_eq!(live.evaluation.allow_negative_z, hinted);
+                assert_eq!(topology.grid.expect("a grid").allow_negative_z, hinted);
+                assert_eq!(live.evaluation.polar.elevation_values, values, "a start");
+                assert_eq!(captured.el_res_deg, 1);
+            }
+
+            let switched = constructed(None, hint, RVbapTableMode::Cartesian).expect("renderer");
+            let control = switched.renderer_control();
+            apply_render_config_live(&control, &stale).expect("a switch");
+            let live = control.live.read();
+            assert_eq!(live.evaluation.allow_negative_z, hinted);
+            assert_eq!(live.evaluation.polar.elevation_values, values, "a switch");
+        }
+    }
+
+    /// A room given in metres only, in a section that never went through a
+    /// load (which derives the ratios), was built on the default room.
+    #[test]
+    fn a_room_in_metres_alone_is_the_room_built_in() {
+        let cfg = RenderConfig {
+            room_width_m: Some(4.0),
+            room_front_m: Some(3.0),
+            room_height_m: Some(2.4),
+            ..RenderConfig::default()
+        };
+        let (live, topology, _) = first_build(&cfg, HINT);
+        assert_eq!(topology.room.ratio, [1.0, 1.5, 1.2]);
+        assert_eq!(live.room_ratio, topology.room.ratio);
+    }
+
+    /// Numbers out of their range are within it from the first topology on.
+    #[test]
+    fn the_first_topology_is_built_within_the_options_ranges() {
+        let built = |cfg: RenderConfig| first_build(&cfg, HINT);
+        let greatest = match renderer::options::find("master_gain").expect("a row").kind {
+            renderer::options::OptionKind::Float { max, .. } => max,
+            other => panic!("{other:?}"),
+        };
+        for (saved, expected) in [(200.0, greatest), (f32::INFINITY, 1.0), (f32::NAN, 1.0)] {
+            let (live, ..) = built(RenderConfig {
+                master_gain: Some(saved),
+                ..RenderConfig::default()
+            });
+            assert_eq!(live.master_gain, expected, "{saved} dB");
+        }
+        for (saved, threshold, curve) in [(1e12, 100.0, 100.0), (f32::NAN, 1.0, 1.0)] {
+            let (_, topology, _) = built(RenderConfig {
+                distance_diffuse: Some(true),
+                distance_diffuse_threshold: Some(saved),
+                distance_diffuse_curve: Some(saved),
+                ..RenderConfig::default()
+            });
+            assert!(topology.distance.diffuse);
+            assert_eq!(topology.distance.diffuse_threshold, threshold, "{saved}");
+            assert_eq!(topology.distance.diffuse_curve, curve, "{saved}");
+        }
+        for (saved, range) in [(1e12, 1000.0), (f32::INFINITY, 2.0), (-3.0, 0.01)] {
+            let (live, _, captured) = built(RenderConfig {
+                vbap_distance_max: Some(saved),
+                ..RenderConfig::default()
+            });
+            assert_eq!(live.evaluation.polar.distance_max, range, "{saved}");
+            assert_eq!(captured.distance_max, range, "{saved}");
+            assert!(captured.spread_resolution > 0.0, "{saved}");
+        }
+    }
+
+    fn test_renderer() -> SpatialRenderer {
+        constructed(None, HINT, RVbapTableMode::Cartesian).expect("renderer")
+    }
+
+    /// The build constructs the renderer from the section it is given, not
+    /// only seeds it: the panner's grid is the section's, and the seed that
+    /// follows construction finds the model already built as configured
+    /// (no geometry change, so no second model build).
+    #[test]
+    fn the_build_constructs_from_the_section() {
+        let cfg = RenderConfig {
+            vbap_azimuth_resolution: Some(24),
+            vbap_distance_model: Some("linear".to_string()),
+            room_ratio: Some("1.0,1.5,0.8".to_string()),
+            ..Default::default()
+        };
+        let build = |cfg: Option<&RenderConfig>| {
+            build_spatial_renderer(
+                &HostBuildOptions::default(),
+                SpeakerLayout::preset("7.1.4").expect("preset layout"),
+                48_000,
+                bridge_api::RVbapCartesianDefaults::BALANCED,
+                bridge_api::RVbapTableMode::Cartesian,
+                cfg,
+            )
+            .expect("renderer")
+        };
+        let configured = build(Some(&cfg));
+        let unconfigured = build(None);
+        let az_res = |renderer: &renderer::spatial_renderer::SpatialRenderer| {
+            renderer
+                .renderer_control()
+                .backend_rebuild_params()
+                .and_then(|params| params.vbap)
+                .expect("a VBAP build")
+                .az_res_deg
+        };
+        assert_eq!(az_res(&configured), 15, "360 / 24 cells");
+        assert_ne!(az_res(&unconfigured), 15);
+        assert_eq!(
+            configured.renderer_control().geometry_generation(),
+            unconfigured.renderer_control().geometry_generation(),
+            "the seed found the configured model already built"
+        );
+    }
+
+    /// The CLI's precomputed-table flag still refuses the build, whatever
+    /// the section says: it is a host option, not a setting.
+    #[test]
+    fn a_precomputed_table_file_is_refused() {
+        let host = HostBuildOptions {
+            vbap_table: Some(PathBuf::from("table.bin")),
+            log_object_positions: false,
+        };
+        let error = build_spatial_renderer(
+            &host,
+            SpeakerLayout::preset("7.1.4").expect("preset layout"),
+            48_000,
+            bridge_api::RVbapCartesianDefaults::BALANCED,
             bridge_api::RVbapTableMode::Cartesian,
             None,
         )
-        .expect("renderer")
+        .err()
+        .expect("refused");
+        assert!(error.to_string().contains("no longer supported"), "{error}");
+    }
+
+    /// A live profile switch leaves nothing of the outgoing profile in the
+    /// profile-covered state that is no registry row: the spread fallbacks
+    /// take the incoming section's legacy keys or their defaults, and the
+    /// hybrid curve and the size-to-spread mode go back to their defaults
+    /// unless it pins them. The registry rows it also resets (`auto_gain`,
+    /// the auto-gain ceiling) read the incoming section as well.
+    #[test]
+    fn a_profile_switch_keeps_nothing_of_the_outgoing_profile() {
+        use renderer::render_backend::SizeToSpreadMode;
+        let renderer = test_renderer();
+        let control = renderer.renderer_control();
+        let outgoing = |control: &RendererControl| {
+            let mut live = control.live.write();
+            live.spread_min = 0.3;
+            live.spread_max = 0.4;
+            live.spread_from_distance = true;
+            live.spread_distance_range = 7.0;
+            live.spread_distance_curve = 3.0;
+            live.hybrid.curve = vec![[0.0, 0.5], [1.0, 0.5]];
+            live.size_to_spread_mode = SizeToSpreadMode::Mean;
+            live.options.auto_gain = true;
+            live.options.use_loudness = false;
+            live.options.auto_gain_ceiling_db = -6.0;
+        };
+        use renderer::config_fields::{
+            spread_distance_curve, spread_distance_range, spread_from_distance, vbap_spread_max,
+            vbap_spread_min,
+        };
+
+        // An incoming section that pins none of them: every default, and the
+        // gain models kept (the curve is back at the default before its seed
+        // compares, so it is no model change).
+        outgoing(&control);
+        let generation = control.geometry_generation();
+        apply_render_config_live(&control, &RenderConfig::default()).expect("switch");
+        assert_eq!(control.geometry_generation(), generation, "models kept");
+        {
+            let live = control.live.read();
+            assert_eq!(live.spread_min, vbap_spread_min::DEFAULT);
+            assert_eq!(live.spread_max, vbap_spread_max::DEFAULT);
+            assert_eq!(live.spread_from_distance, spread_from_distance::DEFAULT);
+            assert_eq!(live.spread_distance_range, spread_distance_range::DEFAULT);
+            assert_eq!(live.spread_distance_curve, spread_distance_curve::DEFAULT);
+            assert_eq!(
+                live.hybrid.curve,
+                renderer::live_params::HybridLiveParams::default().curve
+            );
+            assert_eq!(live.size_to_spread_mode, SizeToSpreadMode::default());
+            assert_eq!(
+                live.options.auto_gain,
+                renderer::options::defaults::auto_gain
+            );
+            assert_eq!(
+                live.options.use_loudness,
+                renderer::options::defaults::use_loudness
+            );
+            assert_eq!(
+                live.options.auto_gain_ceiling_db,
+                renderer::options::defaults::auto_gain_ceiling_db
+            );
+        }
+
+        // An incoming section that pins them: its values.
+        outgoing(&control);
+        let mut section = RenderConfig {
+            hybrid_curve: Some(vec![[0.0, 1.0], [2.0, 0.0]]),
+            size_to_spread_mode: Some(SizeToSpreadMode::Mean),
+            ..RenderConfig::default()
+        };
+        section.vbap_spread_min = Some(0.1);
+        section.vbap_spread_max = Some(0.9);
+        section.spread_from_distance = Some(true);
+        section.spread_distance_range = Some(4.0);
+        section.spread_distance_curve = Some(2.0);
+        section.options.auto_gain = Some(true);
+        section.options.use_loudness = Some(true);
+        section.options.auto_gain_ceiling_db = Some(-3.0);
+        apply_render_config_live(&control, &section).expect("switch");
+        let live = control.live.read();
+        assert_eq!(
+            (
+                live.spread_min,
+                live.spread_max,
+                live.spread_from_distance,
+                live.spread_distance_range,
+                live.spread_distance_curve,
+            ),
+            (0.1, 0.9, true, 4.0, 2.0)
+        );
+        assert_eq!(live.hybrid.curve, vec![[0.0, 1.0], [2.0, 0.0]]);
+        assert_eq!(live.size_to_spread_mode, SizeToSpreadMode::Mean);
+        assert!(live.options.auto_gain);
+        assert!(live.options.use_loudness);
+        assert_eq!(live.options.auto_gain_ceiling_db, -3.0);
     }
 
     /// The boot path a host takes, end to end: a float option written into
-    /// config.yaml as NaN, an infinity or 1e30 never reaches the live state
-    /// outside its bounds — not through the values the renderer is built
-    /// with, not through the copies the boot makes before and after the
-    /// registry seed. A renderer that refuses to build is an answer too.
+    /// config.yaml as NaN, an infinity or 1e30, or a count past what its table
+    /// or its type holds, never reaches the live state outside its bounds —
+    /// not through the values the renderer is built with, not through the
+    /// copies the boot makes before and after the registry seed, not through
+    /// a profile switch to the same section. A file that is refused, or a
+    /// renderer that refuses to build, is an answer too.
     #[test]
     fn a_hostile_float_in_the_file_never_reaches_the_live_state() {
         use renderer::options::{LIVE_OPTIONS, OptionKind};
         use std::sync::Mutex;
 
-        /// Boot from `yaml` as a host does; the options outside their kind, or
-        /// `None` when the file is refused or the renderer does not build.
+        /// Where the file holds an option: the section under `render`
+        /// (dotted), and its key there. The headphone options sit in
+        /// `binaural`, under shorter names.
+        fn place(key: &'static str) -> (&'static str, &'static str) {
+            const SECTIONS: [(&str, &str); 3] = [
+                ("reverb_", "binaural.reverb"),
+                ("reflections_", "binaural.reflections"),
+                ("head_tracking_", "binaural.head_tracking"),
+            ];
+            for (prefix, section) in SECTIONS {
+                if let Some(field) = key.strip_prefix(prefix) {
+                    return (section, field);
+                }
+            }
+            match key {
+                "binaural_lfe_gain_db" => ("", key),
+                "binaural_ear_gains" => ("binaural", "ear_gains"),
+                "binaural_unit_scale_m" => ("binaural", "unit_scale_m"),
+                "binaural_head_radius_m" => ("binaural", "head_radius_m"),
+                _ if key.starts_with("brir_") => ("binaural", key),
+                _ => ("", key),
+            }
+        }
+
+        /// The file whose `key` is `value`, over a small grid.
+        fn file(key: &'static str, value: &str) -> String {
+            let mut yaml = "render:\n".to_owned();
+            for (axis, cells) in [
+                ("evaluation_cartesian_x_size", 5),
+                ("evaluation_cartesian_y_size", 5),
+                ("evaluation_cartesian_z_size", 3),
+            ] {
+                if axis != key {
+                    yaml.push_str(&format!("  {axis}: {cells}\n"));
+                }
+            }
+            let (section, field) = place(key);
+            let mut indent = "  ".to_owned();
+            for name in section.split('.').filter(|name| !name.is_empty()) {
+                yaml.push_str(&format!("{indent}{name}:\n"));
+                indent.push_str("  ");
+            }
+            yaml.push_str(&format!("{indent}{field}: {value}\n"));
+            yaml
+        }
+
+        /// Whether the section holds a key nothing reads: the option was
+        /// written in the wrong place, and its boot checks nothing.
+        fn unread(render: &RenderConfig) -> bool {
+            let binaural = render.binaural.as_ref();
+            let sections = [
+                Some(&render.extra),
+                binaural.map(|b| &b.extra),
+                binaural.and_then(|b| b.reverb.as_ref()).map(|r| &r.extra),
+                binaural
+                    .and_then(|b| b.reflections.as_ref())
+                    .map(|r| &r.extra),
+                binaural
+                    .and_then(|b| b.head_tracking.as_ref())
+                    .map(|h| &h.extra),
+            ];
+            sections
+                .into_iter()
+                .flatten()
+                .any(|extra| !extra.is_empty())
+        }
+
+        /// Boot from `yaml` as a host does, then switch to it from an empty
+        /// section; the options outside their kind after either, or `None` when
+        /// the file is refused or the renderer does not build.
         fn boot(yaml: &str) -> Option<Vec<String>> {
             let config = serde_yaml_ng::from_str::<renderer::config::Config>(yaml).ok()?;
             let render = config.render.unwrap_or_default();
-            let params = SpatialRendererParams::from_render_config(Some(&render));
+            assert!(!unread(&render), "an option in the wrong place:\n{yaml}");
             let renderer = build_spatial_renderer(
-                &params,
+                &HostBuildOptions::default(),
                 SpeakerLayout::preset("7.1.4").expect("preset layout"),
                 48_000,
                 bridge_api::RVbapCartesianDefaults::BALANCED,
@@ -856,14 +1069,19 @@ mod tests {
             .ok()?;
             let control = renderer.renderer_control();
             seed_runtime_state_from_render_config(&control, Some(&render));
-            let live = control.live.read();
-            Some(
+            let outside = |when: &str| {
+                let live = control.live.read();
                 LIVE_OPTIONS
                     .iter()
                     .filter(|spec| !spec.kind.admits(&(spec.get_json)(&live)))
-                    .map(|spec| format!("{} = {}", spec.key, (spec.get_json)(&live)))
-                    .collect(),
-            )
+                    .map(|spec| format!("{} = {} {when}", spec.key, (spec.get_json)(&live)))
+                    .collect::<Vec<_>>()
+            };
+            let mut bad = outside("after a boot");
+            apply_render_config_live(&control, &RenderConfig::default()).expect("a switch");
+            apply_render_config_live(&control, &render).expect("a switch");
+            bad.extend(outside("after a switch"));
+            Some(bad)
         }
 
         let violations = Mutex::new(Vec::new());
@@ -871,35 +1089,43 @@ mod tests {
         // One thread per option: each boot builds a renderer.
         std::thread::scope(|scope| {
             for spec in LIVE_OPTIONS {
-                if !matches!(
-                    spec.kind,
-                    OptionKind::Float { .. } | OptionKind::FloatArray { .. }
-                ) {
-                    continue;
-                }
+                let values: &[&str] = match spec.kind {
+                    OptionKind::Float { .. } => &[".nan", ".inf", "-.inf", "1e30", "-1e30"],
+                    // A room is a text in the file, the ears a list.
+                    OptionKind::FloatArray { .. } => &[
+                        "[.nan, .nan]",
+                        "[.inf, -.inf]",
+                        "[1e30, -1e30]",
+                        "nan,nan,nan",
+                        "inf,1,1",
+                        "1e30,-1e30,1e30",
+                    ],
+                    // Past an `i32`, an `i64` and a `u64`.
+                    OptionKind::Int { .. } => &[
+                        "-1",
+                        "0",
+                        "2147483647",
+                        "2147483648",
+                        "9223372036854775808",
+                        "18446744073709551615",
+                        "18446744073709551616",
+                    ],
+                    _ => continue,
+                };
                 let (violations, booted) = (&violations, &booted);
                 scope.spawn(move || {
-                    for value in [
-                        ".nan",
-                        ".inf",
-                        "-.inf",
-                        "1e30",
-                        "-1e30",
-                        "[.nan, .nan, .nan]",
-                    ] {
-                        let yaml = format!(
-                            "render:\n  evaluation_cartesian_x_size: 5\n  \
-                             evaluation_cartesian_y_size: 5\n  evaluation_cartesian_z_size: 3\n  \
-                             {}: {}\n",
-                            spec.key, value
-                        );
+                    let mut seeded = 0;
+                    for value in values {
+                        let yaml = file(spec.key, value);
                         let Some(bad) = boot(&yaml) else { continue };
                         *booted.lock().unwrap() += 1;
+                        seeded += 1;
                         violations.lock().unwrap().extend(
                             bad.into_iter()
                                 .map(|b| format!("{}: {value} left {b}", spec.key)),
                         );
                     }
+                    assert!(seeded > 0, "{}: no file booted", spec.key);
                 });
             }
         });
@@ -910,12 +1136,11 @@ mod tests {
             violations.join("\n")
         );
         let booted = booted.into_inner().unwrap();
-        assert!(booted > 50, "too few boots to mean anything: {booted}");
+        assert!(booted > 150, "too few boots to mean anything: {booted}");
     }
 
-    /// A config-set evaluation table mode is where the live mode starts, so
-    /// the config seed that follows construction finds nothing left to
-    /// change. It used to start at `Auto` in the embedded host (unlike the
+    /// A renderer is constructed on the evaluation table mode the config sets,
+    /// so the seed that follows finds nothing left to change. It used to start at `Auto` in the embedded host (unlike the
     /// CLI), and every engine creation — every track a player opens — with
     /// such a config then built the VBAP topology a second time.
     #[test]
@@ -924,27 +1149,12 @@ mod tests {
             render_evaluation_mode: Some("precomputed_cartesian".to_string()),
             ..Default::default()
         };
-        let params = SpatialRendererParams::from_render_config(Some(&cfg));
-        let renderer = build_spatial_renderer(
-            &params,
-            SpeakerLayout::preset("7.1.4").expect("preset layout"),
-            48_000,
-            bridge_api::RVbapCartesianDefaults {
-                x_size: 9,
-                y_size: 9,
-                z_size: 5,
-                z_neg_size: 0,
-                allow_negative_z: true,
-            },
-            // The bridge prefers the other table: the config must win.
-            bridge_api::RVbapTableMode::Polar,
-            None,
-        )
-        .expect("renderer");
+        // The bridge prefers the other table: the config must win.
+        let renderer = constructed(Some(&cfg), HINT, RVbapTableMode::Polar).expect("renderer");
         let control = renderer.renderer_control();
         assert_eq!(
             control.live.read().evaluation.mode,
-            LiveEvaluationMode::PrecomputedCartesian
+            renderer::live_params::LiveEvaluationMode::PrecomputedCartesian
         );
         assert!(!seed_control_from_render_config(&control, Some(&cfg)));
     }
@@ -960,11 +1170,16 @@ mod tests {
             input_pipe: Some(std::path::PathBuf::from("/tmp/orender.pipe")),
             ..Default::default()
         };
+        let config = renderer::config::Config {
+            render: Some(cfg),
+            ..Default::default()
+        };
         seed_host_state(
             &control,
             &HostStateSeed {
                 config_path: None,
-                render_cfg: Some(&cfg),
+                config: Some(&config),
+                live_restored: false,
                 requested_bridge_paths: &[],
                 cadence_defaults_hz: (10.0, 10.0),
             },
@@ -979,8 +1194,7 @@ mod tests {
         );
     }
 
-    /// Configs whose declared options the renderer construction already
-    /// applies, and one per group that only the seed applies.
+    /// Configs that together set an option of every group a boot applies.
     fn option_configs() -> Vec<(&'static str, RenderConfig)> {
         vec![
             (
@@ -1044,6 +1258,7 @@ mod tests {
                         brir_head_tracking: Some(false),
                         brir_max_length_s: Some(1.5),
                         brir_tail_floor_db: Some(200.0),
+                        brir_room_level_db: Some(-9.0),
                         head_tracking: Some(renderer::config::HeadTrackingConfig {
                             osc_address: Some("/rotation".into()),
                             format: Some("euler".into()),
@@ -1069,13 +1284,19 @@ mod tests {
                 },
             ),
             (
-                "seed-only settings",
+                "realtime and metrics",
                 RenderConfig {
                     render_evaluation_mode: Some("realtime".into()),
                     evaluation_object_size_intervals: Some(2),
                     distance_model_metric: Some("chebyshev".into()),
                     distance_diffuse_metric: Some("chebyshev".into()),
                     distance_diffuse_mirror_axes: Some("z".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "backends",
+                RenderConfig {
                     render_backend: Some("hybrid".into()),
                     hybrid_external_backend: Some("experimental_distance".into()),
                     hybrid_internal_backend: Some("vbap".into()),
@@ -1087,20 +1308,16 @@ mod tests {
         ]
     }
 
-    fn built_with(cfg: Option<&RenderConfig>) -> renderer::spatial_renderer::SpatialRenderer {
-        let params = SpatialRendererParams::from_render_config(cfg);
+    fn built_with(cfg: Option<&RenderConfig>) -> SpatialRenderer {
         build_spatial_renderer(
-            &params,
+            &HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
-            bridge_api::RVbapCartesianDefaults {
-                x_size: 9,
-                y_size: 9,
-                z_size: 5,
-                z_neg_size: 0,
+            RVbapCartesianDefaults {
                 allow_negative_z: false,
+                ..HINT
             },
-            bridge_api::RVbapTableMode::Cartesian,
+            RVbapTableMode::Cartesian,
             cfg,
         )
         .expect("renderer")
@@ -1111,58 +1328,46 @@ mod tests {
     #[test]
     fn the_cells_below_the_floor_follow_the_bridge_unless_configured() {
         let hint = RVbapCartesianDefaults {
-            x_size: 9,
-            y_size: 9,
-            z_size: 5,
             z_neg_size: 4,
-            allow_negative_z: true,
+            ..HINT
         };
-        let z_neg = |params: &SpatialRendererParams| match resolve_evaluation_table_mode(
-            params,
-            hint,
-            RVbapTableMode::Cartesian,
-        )
-        .expect("resolve")
-        .0
-        {
-            VbapTableMode::Cartesian { z_neg_size, .. } => z_neg_size,
-            other => panic!("expected a Cartesian table, got {other:?}"),
+        let z_neg = |cfg: Option<&RenderConfig>| {
+            constructed(cfg, hint, RVbapTableMode::Cartesian)
+                .expect("renderer")
+                .renderer_control()
+                .active_topology()
+                .grid
+                .expect("a grid")
+                .cartesian
+                .z_neg_size
         };
-        let mut params = SpatialRendererParams::from_render_config(None);
-        assert_eq!(z_neg(&params), 4);
-        params.evaluation_cartesian_z_neg_size = Some(2);
-        assert_eq!(z_neg(&params), 2);
+        assert_eq!(z_neg(None), 4);
+        let forced = |z_neg_size| RenderConfig {
+            render_evaluation_mode: Some("precomputed_cartesian".into()),
+            evaluation_cartesian_z_neg_size: z_neg_size,
+            ..RenderConfig::default()
+        };
+        assert_eq!(z_neg(Some(&forced(None))), 4);
+        assert_eq!(z_neg(Some(&forced(Some(2)))), 2);
     }
 
-    /// The seed before the first rebuild asks for one only for what the
-    /// construction did not already apply: a renderer built from a config
-    /// finds the room, the distance model and diffuse, and the grids already
-    /// in force — laid out the same way, the polar grid's quantization
-    /// included — and is not rebuilt a second time at every boot.
+    /// Of the registry's settings, the seed that follows the construction asks
+    /// for a rebuild only for the backends, which need the host's: a renderer built from a config finds
+    /// every other setting of the topology already in force (the realtime
+    /// evaluation and the metrics included), and is not built a second time
+    /// at every boot.
     #[test]
-    fn the_seed_rebuilds_only_for_what_the_construction_left_out() {
+    fn the_seed_rebuilds_only_for_the_backends() {
         for (name, cfg) in option_configs() {
-            let params = SpatialRendererParams::from_render_config(Some(&cfg));
-            // Constructed without the config seed…
-            let renderer = build_spatial_renderer(
-                &params,
-                SpeakerLayout::preset("7.1.4").expect("preset layout"),
-                48_000,
-                bridge_api::RVbapCartesianDefaults {
-                    x_size: 9,
-                    y_size: 9,
-                    z_size: 5,
-                    z_neg_size: 0,
-                    allow_negative_z: false,
-                },
-                bridge_api::RVbapTableMode::Cartesian,
-                None,
-            )
-            .expect("renderer");
+            let hint = RVbapCartesianDefaults {
+                allow_negative_z: false,
+                ..HINT
+            };
+            let renderer =
+                constructed(Some(&cfg), hint, RVbapTableMode::Cartesian).expect("renderer");
             let control = renderer.renderer_control();
-            // …then seeded, as the build does.
             let rebuild = seed_control_from_render_config(&control, Some(&cfg));
-            assert_eq!(rebuild, name == "seed-only settings", "{name}");
+            assert_eq!(rebuild, name == "backends", "{name}");
         }
     }
 
@@ -1248,9 +1453,8 @@ mod tests {
         for (speaker, cutoff) in layout.speakers.iter_mut().zip([80.0, 200.0, 500.0]) {
             speaker.freq_low = Some(cutoff);
         }
-        let params = SpatialRendererParams::from_render_config(Some(&cfg));
         let mut renderer = build_spatial_renderer(
-            &params,
+            &HostBuildOptions::default(),
             layout,
             48_000,
             bridge_api::RVbapCartesianDefaults {

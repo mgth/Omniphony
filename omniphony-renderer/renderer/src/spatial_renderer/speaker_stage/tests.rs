@@ -328,6 +328,7 @@ fn scene_events(block: usize, block_len: usize, dated: bool) -> Vec<SpatialChann
             size: None,
             position: None,
             sample_pos: None,
+            object_id: None,
         })
         .collect();
     // Every third block carries no object metadata: the objects settle.
@@ -350,6 +351,7 @@ fn scene_events(block: usize, block_len: usize, dated: bool) -> Vec<SpatialChann
             } else {
                 0
             }),
+            object_id: None,
         });
     }
     events
@@ -419,6 +421,7 @@ fn assert_mix_matches_reference(
                 false,
                 48_000,
                 &events,
+                0,
                 block_start,
                 &strategy,
                 &ramp_context,
@@ -445,6 +448,7 @@ fn assert_mix_matches_reference(
             layout: &topology.speaker_layout,
             object_params: &object_params,
             source_bounds: None,
+            static_mute: None,
             ramp_mode,
             // The reference looks a moving object's gains up every sample.
             sample_ramp_stride: 1,
@@ -889,6 +893,14 @@ impl RampProbe {
     /// Mix one block; `(gains of speaker 0 per sample, positions per sample,
     /// lookups)`.
     fn block(&mut self, len: usize) -> (Vec<f32>, Vec<f64>, usize) {
+        self.block_with(len, &PositionRampStrategy)
+    }
+
+    fn block_with(
+        &mut self,
+        len: usize,
+        strategy: &dyn RampStrategy,
+    ) -> (Vec<f32>, Vec<f64>, usize) {
         const SPEAKERS: usize = 2;
         self.pass += 1;
         let bands = vec![vec![1.0f32; len]];
@@ -918,7 +930,7 @@ impl RampProbe {
             &mut self.ramp,
             &mut EventSchedule::default(),
             0,
-            &PositionRampStrategy,
+            strategy,
             &Self::context(),
             self.stride,
             &mut self.carry,
@@ -938,6 +950,66 @@ impl RampProbe {
         );
         let mixed = output.chunks_exact(SPEAKERS).map(|f| f[0]).collect();
         (mixed, positions, lookups)
+    }
+}
+
+/// Force the original per-sample walk by leaving as_position() at None.
+/// The interpolated positions themselves still come from the same strategy.
+struct WalkEverySample;
+
+impl RampStrategy for WalkEverySample {
+    fn name(&self) -> &'static str {
+        "walk"
+    }
+
+    fn update_target(
+        &self,
+        state: &mut ChannelRampState,
+        target: crate::ramp_strategy::RampTarget,
+        at: Option<u64>,
+        context: &RampContext,
+    ) {
+        PositionRampStrategy.update_target(state, target, at, context);
+    }
+
+    fn evaluate(
+        &self,
+        state: &mut ChannelRampState,
+        progress: RampProgress,
+        context: &RampContext,
+    ) -> crate::ramp_strategy::RampStatus {
+        PositionRampStrategy.evaluate(state, progress, context)
+    }
+}
+
+#[test]
+fn segment_ends_match_the_per_sample_walk_across_retargets() {
+    for stride in [2, 3, 8, MAX_SAMPLE_RAMP_STRIDE] {
+        let mut fast = RampProbe::new(stride);
+        let mut slow = RampProbe::new(stride);
+        for (x, duration, blocks) in [
+            (0.8, 120, &[40, 39, 41][..]),
+            (-0.25, 150, &[1, 16, 37, 46]),
+            (0.25, 32, &[31, 8]),
+            (0.25 + f64::EPSILON, 64, &[32, 32]),
+            (1.0, u64::MAX, &[40, 40]),
+            (-1.0, 40, &[40, 40]),
+        ] {
+            fast.move_to(x, duration);
+            slow.move_to(x, duration);
+            for &n in blocks {
+                let (got, _, lookups) = fast.block(n);
+                let (want, _, expected) = slow.block_with(n, &WalkEverySample);
+                assert_eq!(bits(&got), bits(&want), "stride {stride}, length {n}");
+                assert_eq!(lookups, expected);
+                assert_eq!(
+                    fast.ramp.remaining_ramp_units,
+                    slow.ramp.remaining_ramp_units
+                );
+                assert_eq!(fast.ramp.current_position, slow.ramp.current_position);
+                assert_eq!(fast.carry.pass, slow.carry.pass);
+            }
+        }
     }
 }
 
@@ -1005,6 +1077,14 @@ fn a_move_scheduled_inside_a_segment_does_not_reach_back_into_it() {
             position: Some([0.5, 0.0, 0.0]),
             ..Default::default()
         });
+        // The idle stretch after the jump may be skipped, but only
+        // up to the next event in this block.
+        schedule.push(schedule::ScheduledEvent {
+            at: 12,
+            ramp_length: Some(0),
+            position: Some([0.75, 0.0, 0.0]),
+            ..Default::default()
+        });
         let bands = vec![vec![1.0f32; BLOCK]];
         let mut planar = vec![0.0f32; BLOCK];
         let mut output = vec![0.0f32; BLOCK];
@@ -1035,7 +1115,8 @@ fn a_move_scheduled_inside_a_segment_does_not_reach_back_into_it() {
     for (i, &g) in exact[..4].iter().enumerate() {
         assert!((g - i as f32 * 0.01).abs() < 1e-6, "sample {i}: {g}");
     }
-    assert_eq!(exact[4], 0.5, "the jump lands on its sample");
+    assert_eq!(&exact[4..12], &[0.5; 8], "hold until the next jump");
+    assert_eq!(&exact[12..], &[0.75; 4], "resume on the scheduled sample");
     for stride in [2, 8, crate::live_params::MAX_SAMPLE_RAMP_STRIDE] {
         let strided = run(stride);
         for i in 0..4 {
@@ -1192,6 +1273,7 @@ fn stride_deviation(cartesian: bool, band_limited: bool, moving: bool) -> (f32, 
                                 0.1 + 0.002 * block as f64 * (obj % 3) as f64,
                             ]),
                             sample_pos: Some(0),
+                            object_id: None,
                         }
                     })
                     .collect()
@@ -1390,6 +1472,7 @@ fn a_band_set_comes_with_the_filter_memory_of_the_channels_in_use() {
             size: (channel_idx > 0).then_some([0.0, 0.0, 0.0]),
             position: (channel_idx > 0).then_some([0.3, 0.5, 0.2]),
             sample_pos: Some(0),
+            object_id: None,
         })
         .collect();
     r.render_frame(&noise_block(3, BLOCK, 0), 3, &events, Vec::new(), false)
@@ -1460,4 +1543,155 @@ fn speaker_delay_capacity_matches_advertised_limit_without_clamping_projector_al
             "wrong delay at {ms} ms"
         );
     }
+}
+
+/// A busy control reader must leave the ready set in the slot. The next
+/// block either installs it or discards it if the options have moved on.
+#[test]
+fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
+    for cancel in [false, true] {
+        let mut r = build_table_renderer(true, true);
+        let topology = r.control.active_topology();
+        let original = r.speaker_stage.built;
+        let first = r.control.crossover_info().unwrap();
+        assert_eq!(first.engine, CrossoverType::Lr4);
+        let mut reference = build_table_renderer(true, true);
+        let event = SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0; 3]),
+            position: Some([0.3, 0.5, 0.2]),
+            sample_pos: Some(0),
+            object_id: None,
+        };
+        for renderer in [&mut r, &mut reference] {
+            renderer
+                .render_frame(
+                    &noise_block(1, 40, 0),
+                    1,
+                    std::slice::from_ref(&event),
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+        }
+        let stage = &mut r.speaker_stage;
+        let answered = stage.worker.answered();
+        r.control.live.write().options.crossover_type = CrossoverType::Fir;
+        assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+        wait_for_answer(stage, answered + 1);
+
+        // A bounded wait on a separate thread keeps a regression from
+        // deadlocking the test. The render loop must never wait for it.
+        let control = Arc::clone(&r.control);
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let busy = control.try_band_publication(None).unwrap();
+                ready.send(()).unwrap();
+                done.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                drop(busy);
+            });
+            start.recv().unwrap();
+            for block in 1..=3 {
+                let input = noise_block(1, 40, block);
+                let actual = r.render_frame(&input, 1, &[], Vec::new(), false).unwrap();
+                let expected = reference
+                    .render_frame(&input, 1, &[], Vec::new(), false)
+                    .unwrap();
+                assert_eq!(bits(&actual.samples), bits(&expected.samples));
+                assert!(r.speaker_stage.worker.has_finished());
+                assert_eq!(r.speaker_stage.built, original);
+            }
+            release.send(()).unwrap();
+        });
+        let stage = &mut r.speaker_stage;
+        assert_eq!(r.control.crossover_info().unwrap(), first);
+        if cancel {
+            r.control.live.write().options.crossover_type = first.engine;
+        }
+        assert_eq!(
+            stage.refresh_for_topology(&r.control, &topology).unwrap(),
+            !cancel
+        );
+        assert!(!stage.worker.has_finished());
+        assert!(!stage.rebuild_pending());
+        assert_eq!(stage.worker.answered(), answered + 1);
+        let engine = if cancel {
+            first.engine
+        } else {
+            CrossoverType::Fir
+        };
+        assert_eq!(r.control.crossover_info().unwrap().engine, engine);
+        assert_eq!(stage.built.unwrap().crossover_type, engine);
+    }
+}
+
+#[test]
+fn a_busy_grid_leaves_both_publications_untouched() {
+    let r = build_table_renderer(true, true);
+    let grid = r.control.live_grid();
+    let before = r.control.crossover_info();
+    let locked = r.control.grid.installed.lock();
+    assert!(r.control.try_band_publication(Some(grid)).is_none());
+    // The failed attempt released the crossover lock. A set without a
+    // grid can still be published independently.
+    assert!(r.control.try_band_publication(None).is_some());
+    drop(locked);
+    assert_eq!(r.control.crossover_info(), before);
+    let mut duplicate = before.clone();
+    r.control.try_band_publication(Some(grid)).unwrap()(&mut duplicate);
+    assert_eq!(duplicate, before);
+    assert_eq!(r.control.installed_grid(), Some(grid));
+}
+
+#[test]
+fn band_publication_returns_displaced_and_duplicate_buffers() {
+    let r = build_table_renderer(true, true);
+    let mut next = r.control.crossover_info().unwrap();
+    next.cutoffs_hz = vec![400.0, 1800.0];
+    next.bands = 3;
+    r.control.set_crossover_info(next.clone());
+    let mut duplicate = Some(next.clone());
+    let ptr = duplicate.as_ref().unwrap().cutoffs_hz.as_ptr();
+    r.control.try_band_publication(None).unwrap()(&mut duplicate);
+    assert_eq!(duplicate.unwrap().cutoffs_hz.as_ptr(), ptr);
+    let mut replacement = Some(next.clone());
+    replacement.as_mut().unwrap().cutoffs_hz[1] = 1900.0;
+    r.control.try_band_publication(None).unwrap()(&mut replacement);
+    assert_eq!(replacement, Some(next));
+    assert_eq!(r.control.crossover_info().unwrap().cutoffs_hz[1], 1900.0);
+}
+
+#[test]
+fn eight_sample_ramps_preserve_sparse_sums_at_unaligned_offsets() {
+    const BLOCK: usize = 19;
+    const N: usize = 5;
+    let start = vec![vec![0.0, -0.0, 0.73, 0.0, -0.6]; 4];
+    let end = vec![vec![-0.0, 0.0, 0.0, -0.91, 0.32]; 4];
+    let bands: Vec<_> = (0..4).map(|i| noise_block(1, BLOCK, i)).collect();
+    let f = &SEGMENT_FRACTIONS[7][..8];
+    let mut got = vec![-0.0; BLOCK * N];
+    let mut expected = got.clone();
+    let mut planar = vec![0.0; BLOCK * N];
+    let mut bus = MixBus::over(&mut planar, &mut got, BLOCK, N);
+    for offset in [1, 9, 3, 11] {
+        bus.add_lerp(&bands, &flat(&start), &flat(&end), f, offset..offset + 8);
+        for (i, &fraction) in f.iter().enumerate() {
+            for (b, band) in bands.iter().enumerate() {
+                for (k, (&a, &z)) in start[b].iter().zip(&end[b]).enumerate() {
+                    if a != 0.0 || z != 0.0 {
+                        expected[(offset + i) * N + k] +=
+                            band[offset + i] * (a * (1.0 - fraction) + z * fraction);
+                    }
+                }
+            }
+        }
+    }
+    bus.finish();
+    assert_eq!(bits(&got), bits(&expected));
 }

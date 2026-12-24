@@ -347,6 +347,7 @@ impl ChannelObjectStages {
                 size: Some(spec.size),
                 position: Some(spec.position),
                 sample_pos: Some(0),
+                object_id: None,
             })
     }
 
@@ -371,6 +372,7 @@ impl ChannelObjectStages {
             fixed: false,
             label: String::new(),
             kind: spec.kind,
+            still: false,
         })
     }
 
@@ -594,7 +596,7 @@ pub(crate) mod tests {
 
     pub(crate) fn renderer_7_1_4() -> renderer::spatial_renderer::SpatialRenderer {
         crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             renderer::speaker_layout::SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {

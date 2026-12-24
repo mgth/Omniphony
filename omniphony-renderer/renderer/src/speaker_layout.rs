@@ -40,7 +40,6 @@ use omniphony_geometry::f32 as geometry;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 /// Legacy 0-9 bed id for a channel label. The renderer no longer routes by
@@ -489,11 +488,11 @@ impl SpeakerLayout {
     /// Load speaker layout from YAML file
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let file = File::open(path)
+        // A regular file within a bound far above any layout: a device or a
+        // FIFO named as a layout is not read without end.
+        let text = crate::bounded_read::read_to_string(path, 16 << 20)
             .with_context(|| format!("Failed to open speaker layout file: {}", path.display()))?;
-
-        let reader = BufReader::new(file);
-        let layout: SpeakerLayout = serde_yaml_ng::from_reader(reader)
+        let layout: SpeakerLayout = serde_yaml_ng::from_str(&text)
             .with_context(|| format!("Failed to parse speaker layout YAML: {}", path.display()))?;
 
         layout.validate()?;

@@ -36,6 +36,8 @@ fn layout_eq(a: &OverlayLayout, b: &OverlayLayout) -> bool {
 
 pub struct StudioSpike {
     pub(crate) args: Args,
+    /// Rebuilt for each UI language (`ui::fonts`).
+    pub(crate) fonts: crate::ui::fonts::Fonts,
     pub(crate) osc_stats: Arc<OscStats>,
     pub(crate) camera: OrbitCamera,
     /// The camera is still gliding (or being dragged): its resting place is
@@ -76,6 +78,8 @@ pub struct StudioSpike {
     pub(crate) log_filter: String,
     /// OSC form fields (`osc_config.json`, the file the Tauri Studio wrote too).
     pub(crate) osc_host: String,
+    /// The pairing link being pasted (`osc_section`); cleared once sent.
+    pub(crate) pairing_link: String,
     pub(crate) osc_port: u16,
     /// `auto_start_renderer` / `keep_renderer_alive_on_quit`, as last saved:
     /// the switches write the file straight away, the rest of the form on
@@ -95,6 +99,9 @@ pub struct StudioSpike {
     pub(crate) output_path_edit: crate::ui::text_draft::TextDraft,
     pub(crate) speaker_name_edit: crate::ui::text_draft::TextDraft,
     pub(crate) head_address_edit: crate::ui::text_draft::TextDraft,
+    /// The head tracker's helper setting: the Sony app's port, committed on
+    /// Enter or blur.
+    pub(crate) tracker_port_edit: crate::ui::text_draft::TextDraft,
     /// Speaker editor: tab, and the test pane's own settings (the web keeps
     /// these in `localStorage`, keyed `speakerTest.*`).
     pub(crate) speaker_tab: crate::panels::speaker_editor::SpeakerTab,
@@ -131,6 +138,8 @@ pub struct StudioSpike {
     pub(crate) file_picker: Option<crate::ui::file_dialogs::PendingPicker>,
     pub(crate) layout_transfer: crate::ui::layout_transfer::LayoutTransfer,
     pub(crate) profiles: crate::panels::profiles::ProfilePanel,
+    /// Pair a device: the form's view state (`panels::pairing`).
+    pub(crate) pairing: crate::panels::pairing::PairingPanel,
     /// A bulk delay tool waiting for its confirmation: both rewrite every
     /// speaker, so neither runs on a single click.
     pub(crate) delay_tool_confirm: Option<crate::panels::speaker_editor::DelayTool>,
@@ -248,6 +257,7 @@ impl StudioSpike {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         args: Args,
+        fonts: crate::ui::fonts::Fonts,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let rs = cc
             .wgpu_render_state
@@ -362,6 +372,7 @@ impl StudioSpike {
         // The language is applied before the first frame, so nothing is drawn
         // in English and then redrawn.
         crate::i18n::set_locale(prefs.locale.as_deref().unwrap_or("auto"));
+        fonts.apply(&cc.egui_ctx, crate::i18n::active_locale());
         let mut layout = prefs.side_panels;
         layout.clamp_all(cc.egui_ctx.content_rect().width().max(800.0));
         prefs.side_panels = layout;
@@ -454,6 +465,7 @@ impl StudioSpike {
             advanced: false,
             log_filter: String::new(),
             osc_host,
+            pairing_link: String::new(),
             osc_port,
             osc_auto_start: osc_config.auto_start_renderer,
             osc_keep_alive: osc_config.keep_renderer_alive_on_quit,
@@ -465,6 +477,7 @@ impl StudioSpike {
             output_path_edit: Default::default(),
             speaker_name_edit: Default::default(),
             head_address_edit: Default::default(),
+            tracker_port_edit: Default::default(),
             speaker_tab: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
             speaker_test_isolation: "test_only".to_owned(),
@@ -486,6 +499,7 @@ impl StudioSpike {
             file_picker: None,
             layout_transfer: Default::default(),
             profiles: Default::default(),
+            pairing: Default::default(),
             delay_tool_confirm: None,
             placement_reset_confirm: None,
             object_test_playing: false,
@@ -531,6 +545,7 @@ impl StudioSpike {
             host_operations: Default::default(),
             config_dir,
             ctx: cc.egui_ctx.clone(),
+            fonts,
             sofa_browser: None,
             script_editor: None,
             unsaved_quit: Default::default(),
@@ -859,7 +874,7 @@ impl StudioSpike {
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let height = ui.available_height();
                     crate::ui::overlay::panel_scroll(
                         ui,
@@ -870,6 +885,11 @@ impl StudioSpike {
                             // needs (`panels::essentials`).
                             if self.advanced {
                                 self.osc_section(ui);
+                            }
+                            // In both views: pairing a phone or a laptop is
+                            // what a listener without a terminal does here.
+                            self.pairing_section(ui);
+                            if self.advanced {
                                 self.audio_input_section(ui);
                                 self.sources_2d_section(ui);
                                 self.room_geometry_section(ui);
@@ -889,7 +909,7 @@ impl StudioSpike {
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let height = ui.available_height();
                     crate::ui::overlay::panel_scroll(
                         ui,
@@ -972,7 +992,7 @@ impl StudioSpike {
             if folded {
                 continue;
             }
-            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::new(id))) {
+            if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::unique(id))) {
                 backdrop.rects[backdrop.count as usize] =
                     [r.min.x * ppp, r.min.y * ppp, r.max.x * ppp, r.max.y * ppp];
                 backdrop.count += 1;
@@ -1025,6 +1045,13 @@ impl StudioSpike {
 }
 
 impl eframe::App for StudioSpike {
+    /// Opaque, the page's own colour. eframe's default is 70 % opaque, and
+    /// KWin then shows stale frames or the wallpaper wherever only the clear
+    /// colour is drawn (egui#8761).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        crate::ui::theme::PAGE_BG.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.guard_unsaved_quit(ctx);
         self.poll_file_picker(ctx);

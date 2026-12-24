@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,6 +39,36 @@ pub(crate) enum Delivery {
     /// Telemetry (frames, meters, diag, timing, head pose, logs): dropped
     /// for a client too slow to take it, as a datagram is.
     Droppable,
+}
+
+/// Set once a sender of this process binds its reply socket to a loopback
+/// address (`super::reply_socket`): until then no send asks where its
+/// socket is bound.
+pub(crate) static LOOPBACK_BOUND_SENDERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `socket` sends from a loopback address only.
+fn bound_to_loopback(socket: &UdpSocket) -> bool {
+    socket
+        .local_addr()
+        .is_ok_and(|local| local.ip().is_loopback())
+}
+
+/// The socket datagrams to another machine leave through when the engine's
+/// own is bound to a loopback address: bound to any address, with the send
+/// buffer the engine's has, made the first time one is needed, shared by
+/// every engine of the process.
+fn off_machine_socket() -> Option<&'static UdpSocket> {
+    static SOCKET: std::sync::OnceLock<Option<UdpSocket>> = std::sync::OnceLock::new();
+    SOCKET
+        .get_or_init(|| {
+            let socket = UdpSocket::bind("0.0.0.0:0")
+                .inspect_err(|e| log::warn!("OSC: no socket to reach another machine from ({e})"))
+                .ok()?;
+            super::transport::ensure_send_buffer(&socket);
+            Some(socket)
+        })
+        .as_ref()
 }
 
 /// A client: the address of a datagram client, or a stream connection.
@@ -60,18 +91,40 @@ impl Peer {
         delivery: Delivery,
     ) -> io::Result<()> {
         match self {
+            // A socket bound to a loopback address (`osc_bind: 127.0.0.2`,
+            // so its local clients hear the engine from there) cannot reach
+            // another machine: a monitoring target there (`osc_host`) is
+            // sent to from any address instead. Decided by the destination,
+            // not by a failed send (a stack may drop such a datagram without
+            // an error), and only looked at at all once a sender of this
+            // process is bound so: the common path pays nothing.
+            Self::Udp(addr)
+                if !addr.ip().is_loopback()
+                    && LOOPBACK_BOUND_SENDERS.load(Ordering::Relaxed)
+                    && bound_to_loopback(socket) =>
+            {
+                off_machine_socket()
+                    .ok_or_else(|| io::Error::other("no socket to reach another machine from"))?
+                    .send_to(bytes, addr)
+                    .map(|_| ())
+            }
             Self::Udp(addr) => socket.send_to(bytes, addr).map(|_| ()),
             Self::Tcp(peer) => peer.push(bytes, delivery),
         }
     }
 
-    /// Whether the client is on this machine: what gates absolute paths in
-    /// the backend-file controls. A stream client always is (the listener
-    /// binds loopback only).
-    pub(crate) fn is_loopback(&self) -> bool {
+    /// Who the client is to `runtime_control::remote_policy`: what gates
+    /// its controls, and absolute paths in the backend-file controls. A
+    /// datagram from this machine and a client of the loopback stream
+    /// listener are local, unless the connection carries a relayed session
+    /// (`osc_contract::RELAY_SESSION`), which holds it to its client's role;
+    /// a datagram from another machine has no identity, and is an operator;
+    /// a client of the authenticated listener is what it was paired as.
+    pub(crate) fn role(&self) -> Role {
         match self {
-            Self::Udp(addr) => addr.ip().is_loopback(),
-            Self::Tcp(_) => true,
+            Self::Udp(addr) if addr.ip().is_loopback() => Role::Local,
+            Self::Udp(_) => Role::Operator,
+            Self::Tcp(peer) => peer.role(),
         }
     }
 
@@ -80,6 +133,15 @@ impl Peer {
         match self {
             Self::Udp(_) => false,
             Self::Tcp(peer) => peer.is_closed(),
+        }
+    }
+
+    /// A stream client whose credential was revoked or replaced: nothing it
+    /// sent is acted on any more, queued or not.
+    pub(crate) fn is_revoked(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(peer) => peer.revoked.load(Ordering::SeqCst),
         }
     }
 
@@ -157,6 +219,15 @@ pub(crate) struct StreamPeer {
     /// A handle on the connection, to shut it down from any thread (which
     /// also wakes the reader blocked on it).
     stream: TcpStream,
+    /// Who the client is: local on the loopback listener, the role it was
+    /// paired with on the authenticated one. Lowered at most once, by a
+    /// relay's first packet, before anything the connection sent is
+    /// dispatched ([`Self::relay_as`]).
+    role: std::sync::atomic::AtomicU8,
+    /// Its credential was revoked or replaced: what it sent and is still
+    /// queued is not to be acted on. A connection that merely ended keeps
+    /// its last packets.
+    revoked: std::sync::atomic::AtomicBool,
     queue: Mutex<Outbox>,
     ready: Condvar,
 }
@@ -174,10 +245,17 @@ impl StreamPeer {
     /// Wrap an accepted connection. `stream` is a clone kept for shutdown;
     /// the reader and the writer own their own.
     pub(crate) fn new(stream: TcpStream, addr: SocketAddr) -> Arc<Self> {
+        Self::with_role(stream, addr, Role::Local)
+    }
+
+    /// [`Self::new`] for a client of the authenticated listener, as `role`.
+    pub(crate) fn with_role(stream: TcpStream, addr: SocketAddr, role: Role) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             addr,
             stream,
+            role: std::sync::atomic::AtomicU8::new(role_code(role)),
+            revoked: std::sync::atomic::AtomicBool::new(false),
             queue: Mutex::new(Outbox::default()),
             ready: Condvar::new(),
         })
@@ -187,8 +265,43 @@ impl StreamPeer {
         self.id
     }
 
+    /// Who the client is now (see [`Peer::role`]).
+    pub(crate) fn role(&self) -> Role {
+        role_from_code(self.role.load(Ordering::SeqCst))
+    }
+
+    /// Hold this connection to `role` from now on: it carries a remote
+    /// client's session for a relay (`osc_contract::RELAY_SESSION`). Only a
+    /// local connection may, and only to a role a remote client can have:
+    /// the rights it ends with are never more than it had. `false`, and
+    /// nothing changed, otherwise.
+    pub(crate) fn relay_as(&self, role: Role) -> bool {
+        role != Role::Local
+            && self
+                .role
+                .compare_exchange(
+                    role_code(Role::Local),
+                    role_code(role),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.lock().unwrap().closed
+    }
+
+    /// End the connection because its client no longer holds the credential
+    /// it was let in with: [`Peer::is_revoked`] from here on.
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+        self.close();
+    }
+
+    /// Queue one packet that is never dropped (see [`Delivery::Reliable`]).
+    pub(crate) fn send_reliable(&self, packet: &[u8]) -> io::Result<()> {
+        self.push(packet, Delivery::Reliable)
     }
 
     /// Queue one packet, framed. Never blocks on the connection.
@@ -233,7 +346,7 @@ impl StreamPeer {
 
     /// The writer thread's loop: write queued frames in order until the
     /// connection closes or a write fails.
-    pub(crate) fn run_writer(&self, mut out: TcpStream) {
+    pub(crate) fn run_writer(&self, mut out: impl Write) {
         loop {
             let (frame, dropped) = {
                 let mut queue = self.queue.lock().unwrap();
@@ -262,10 +375,62 @@ impl StreamPeer {
     }
 }
 
+/// [`Role`] as kept in [`StreamPeer::role`].
+fn role_code(role: Role) -> u8 {
+    match role {
+        Role::Viewer => 0,
+        Role::Operator => 1,
+        Role::Admin => 2,
+        Role::Local => 3,
+    }
+}
+
+/// The [`Role`] a [`role_code`] stands for. Only codes made by it are ever
+/// stored; anything else reads as the least trusted role.
+fn role_from_code(code: u8) -> Role {
+    match code {
+        3 => Role::Local,
+        2 => Role::Admin,
+        1 => Role::Operator,
+        _ => Role::Viewer,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A relay lowers a local connection's role once, to a remote one;
+    /// never raises it, never sets `local`, never moves it twice.
+    #[test]
+    fn a_relay_only_ever_lowers_a_local_connection_once() {
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            let (peer, _server, _client) = pair();
+            assert_eq!(peer.role(), Role::Local);
+            assert!(!peer.relay_as(Role::Local), "never to local");
+            assert_eq!(peer.role(), Role::Local);
+            assert!(peer.relay_as(role));
+            assert_eq!(peer.role(), role);
+            for again in [Role::Viewer, Role::Operator, Role::Admin, Role::Local] {
+                assert!(!peer.relay_as(again), "{role:?} then {again:?}");
+                assert_eq!(peer.role(), role);
+            }
+        }
+        // A client of the authenticated listener is never relayed for.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, addr) = listener.accept().unwrap();
+        let viewer = StreamPeer::with_role(server, addr, Role::Viewer);
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            assert!(!viewer.relay_as(role));
+        }
+        assert_eq!(viewer.role(), Role::Viewer);
+        for role in [Role::Viewer, Role::Operator, Role::Admin, Role::Local] {
+            assert_eq!(role_from_code(role_code(role)), role);
+        }
+        assert_eq!(role_from_code(200), Role::Viewer);
+    }
 
     fn pair() -> (Arc<StreamPeer>, TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 12;
+pub const CONTRACT_REVISION: u32 = 16;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -166,6 +166,22 @@ pub const CONTROL_DIAG_ENABLED: &str = "/omniphony/control/diag/enabled";
 pub const CONTROL_DIAG_RATE_HZ: &str = "/omniphony/control/diag/rate_hz";
 pub const CONTROL_DISTANCE_MODEL: &str = "/omniphony/control/distance_model";
 pub const CONTROL_DISTANCE_MODEL_METRIC: &str = "/omniphony/control/distance_model_metric";
+/// Upload of a file into one of the engine's stores (`hrtf`, `filters`,
+/// `clips`): `begin [store s, name s, total_bytes int|long, upload_id s?]`,
+/// then `chunk [index int, blob]` in order, then `end [chunk_count int]`.
+/// One upload at a time; answered on [`STATE_FILE_UPLOAD`]. The optional
+/// `upload_id` (1 to 64 visible ASCII characters; anything else is no id)
+/// is echoed as the fifth argument of every outcome of that upload, which
+/// every client receives: the uploader tells its own outcome from another
+/// client's upload of the same name. An engine that echoes ids says so in
+/// its capabilities (`uploadIds: true`); there, an outcome without an id is
+/// another client's. A `begin` refused before it starts (by the sender's
+/// role) is answered with a control error, not an outcome.
+pub const CONTROL_FILE_UPLOAD_BEGIN: &str = "/omniphony/control/file/upload/begin";
+pub const CONTROL_FILE_UPLOAD_CHUNK: &str = "/omniphony/control/file/upload/chunk";
+pub const CONTROL_FILE_UPLOAD_END: &str = "/omniphony/control/file/upload/end";
+/// `[store s]`: ask for the store's files, answered on [`STATE_FILE_LIST`].
+pub const CONTROL_FILE_LIST: &str = "/omniphony/control/file/list";
 pub const CONTROL_GAIN: &str = "/omniphony/control/gain";
 pub const CONTROL_HEAD_ORIENTATION: &str = "/omniphony/control/head/orientation";
 pub const CONTROL_HEAD_QUAT: &str = "/omniphony/control/head/quat";
@@ -177,6 +193,13 @@ pub const CONTROL_HEAD_TRACKING_ADDRESS: &str = "/omniphony/control/head/trackin
 pub const CONTROL_HEAD_TRACKING_FORMAT: &str = "/omniphony/control/head/tracking/format";
 pub const CONTROL_HEAD_TRACKING_INVERT: &str = "/omniphony/control/head/tracking/invert";
 pub const CONTROL_HEAD_TRACKING_SMOOTHING: &str = "/omniphony/control/head/tracking/smoothing";
+/// `s`: `osc` | `nx` | `sony` — where poses come from. The two hardware
+/// sources are read by the `omniphony-tracker` helper, which this version
+/// does not start yet: the choice is stored and published, OSC poses are
+/// ignored under it, and the helper status stays `off`.
+pub const CONTROL_HEAD_TRACKING_SOURCE: &str = "/omniphony/control/head/tracking/source";
+/// `i`: UDP port of the Sony Head Tracker app (`sony` source).
+pub const CONTROL_HEAD_TRACKING_SONY_PORT: &str = "/omniphony/control/head/tracking/sony_port";
 pub const CONTROL_INPUT_APPLY: &str = "/omniphony/control/input/apply";
 pub const CONTROL_INPUT_DRC_MODE: &str = "/omniphony/control/input/drc_mode";
 pub const CONTROL_INPUT_DRC_WEIGHT: &str = "/omniphony/control/input/drc_weight";
@@ -435,29 +458,6 @@ pub const CONTROL_SPREAD_SIZE_TO_SPREAD_MODE: &str =
 /// fell behind the engine's. Unlike a re-registration it resends nothing else
 /// (no log backlog, no metering state), and leaves the registration as it is.
 pub const CONTROL_STATE_REFRESH: &str = "/omniphony/control/state/refresh";
-/// Revision 12: the first message of a guarded bundle, args
-/// `[instance_epoch (int), profile_generation (int)]`: the engine instance
-/// (the epoch of [`HEARTBEAT_ACK`]) and the profile generation (`generation`
-/// in [`STATE_PROFILES`]) the bundle's controls were validated for. The engine
-/// applies the bundle's other messages, in order, only while both are still
-/// current; otherwise it applies none of them and answers its sender with
-/// [`CONTROL_ERROR_STALE_DESTINATION`]. The other messages must all be
-/// `/omniphony/control/…` controls, none of them a guard, a state refresh or a
-/// measurement request, and only the last may change what the guard
-/// validated (a profile operation, a reload, a save, the engine's
-/// lifecycle); the guard must carry two ints and the bundle the immediate
-/// timetag or one not in the future; otherwise it is refused whole
-/// ([`CONTROL_ERROR_INVALID_ARGUMENTS`]). A bundle holding a guard anywhere
-/// but first is refused the same way. A bundle that is not framed whole at
-/// every depth, or holds a message with malformed type tags, is not decoded
-/// at all, guarded or not: it is answered as
-/// [`CONTROL_ERROR_UNDECODABLE`] with an empty address, at most once per 5 s,
-/// and nothing in it is applied. An
-/// engine about to restart, stand by or stop refuses every guarded bundle as
-/// stale. Sent alone, outside a bundle, it is refused as invalid. An engine older than revision 12 does not dispatch
-/// controls from a bundle at all: a client sends guarded bundles only to an
-/// engine whose `contractRevision` is 12 or more.
-pub const CONTROL_GUARD: &str = "/omniphony/control/guard";
 pub const CONTROL_YIELD_PORT: &str = "/omniphony/control/yield_port";
 /// Sent to a standing-by instance (on the dynamic resume port it advertised in
 /// reply to a yield) to ask it to re-acquire the OSC port + audio and resume.
@@ -475,6 +475,26 @@ pub const CONTROL_OBJECT_PREFIX: &str = "/omniphony/control/object/";
 /// cube still pass it. Transient, like a mute: never saved, off at start.
 /// Echoed on [`STATE_SOURCE_BOUNDS`].
 pub const CONTROL_SOURCE_BOUNDS: &str = "/omniphony/control/source_bounds";
+
+/// "Mute static objects", so that only what moves is heard: args `[on (int
+/// 0|1), hold_ms (float, optional)]`. While on, every input channel that is
+/// not moving is muted: the bed, direct or virtualized, and every object at
+/// rest. An object moves along a move's ramp and for `hold_ms` after its end
+/// (clamped to 40 – 5000 ms; left out, it keeps its value), since a movement
+/// arrives in steps; being placed is not moving. Which slots it mutes rides
+/// the fifth argument of `/omniphony/object/{id}/meta`. Transient, like a
+/// mute: never saved, off at start. Echoed on [`STATE_MUTE_STATIC_OBJECTS`].
+pub const CONTROL_MUTE_STATIC_OBJECTS: &str = "/omniphony/control/mute_static_objects";
+
+/// The first [`CONTRACT_REVISION`] that knows
+/// [`CONTROL_MUTE_STATIC_OBJECTS`]: an older engine answers it
+/// `unknown_address`, so a client offers it only from this one.
+pub const MUTE_STATIC_OBJECTS_SINCE_REVISION: u32 = 14;
+
+/// The first [`CONTRACT_REVISION`] that knows [`PAIR_WITHDRAW`] and checks
+/// the instance a pairing request names: an older engine has no way to take
+/// back a code alone, so a client offers it only from this one.
+pub const PAIR_WITHDRAW_SINCE_REVISION: u32 = 16;
 
 // Families the engine matches by prefix and then by tail, rather than as whole
 // addresses. Naming the prefix is what both sides can share: the engine strips
@@ -505,8 +525,12 @@ pub const CONTROL_ERROR_UNKNOWN_ADDRESS: &str = "unknown_address";
 /// one, a value out of range or not one it accepts.
 pub const CONTROL_ERROR_INVALID_ARGUMENTS: &str = "invalid_arguments";
 /// The address is in the contract, but nothing on this engine applied it: its
-/// handler refused the arguments without saying which, or this host does not
-/// implement it (an audio-output control sent to an engine embedded in mpv).
+/// handler refused the arguments without saying which, this host does not
+/// implement it (an audio-output control sent to an engine embedded in mpv),
+/// or, from revision 12, a well-formed command the engine's current state
+/// does not support (a head recenter or calibration step the tracker's poses
+/// do not support: no pose yet, a step out of order, no turn or no nod; the
+/// reason in the message).
 pub const CONTROL_ERROR_NOT_APPLIED: &str = "not_applied";
 /// The datagram is not OSC the engine can decode, or nests deeper than
 /// [`nesting::MAX_NESTING`]. Its address is unknown, so the reply's is empty.
@@ -516,10 +540,6 @@ pub const CONTROL_ERROR_UNDECODABLE: &str = "undecodable";
 /// tracking from a phone, a remote Studio), but only a client on this
 /// machine may stop the engine or take its port.
 pub const CONTROL_ERROR_NOT_ALLOWED: &str = "not_allowed";
-/// Revision 12: a guarded bundle ([`CONTROL_GUARD`]) built for another engine
-/// instance or another profile generation than the current ones. None of its
-/// controls was applied; the reply's address is the guard's.
-pub const CONTROL_ERROR_STALE_DESTINATION: &str = "stale_destination";
 
 // ── State: engine → clients ─────────────────────────────────────────────────
 
@@ -551,6 +571,12 @@ pub const STATE_DEBUG_SPEAKER_GAINTABLE_UPTODATE: &str =
 pub const STATE_DECODE_TIME_MS: &str = "/omniphony/state/decode_time_ms";
 pub const STATE_DIAG_SCHEMA: &str = "/omniphony/state/diag_schema";
 pub const STATE_DIAG_VALUES: &str = "/omniphony/state/diag_values";
+/// `[store s, json s]`: the files of a store, `[{"name":…,"bytes":…}]`.
+pub const STATE_FILE_LIST: &str = "/omniphony/state/file/list";
+/// `[store s, name s, status s, message s, upload_id s?]`: an upload's
+/// outcome, `status` `"stored"` or `"error"`; `upload_id` is the one its
+/// `begin` gave, when it gave one (see [`CONTROL_FILE_UPLOAD_BEGIN`]).
+pub const STATE_FILE_UPLOAD: &str = "/omniphony/state/file/upload";
 pub const STATE_FRAME_DURATION_MS: &str = "/omniphony/state/frame_duration_ms";
 /// Where the control-plane state a client holds stands: args
 /// `[generation (int), full (int), part (int), parts (int)]`.
@@ -584,6 +610,11 @@ pub const STATE_OBJECT_TEST_POSITION: &str = "/omniphony/state/object_test/posit
 /// The source box in force: the arguments of [`CONTROL_SOURCE_BOUNDS`], as the
 /// engine clamped them. Sent on every change and in the snapshot.
 pub const STATE_SOURCE_BOUNDS: &str = "/omniphony/state/source_bounds";
+
+/// "Mute static objects" in force: the arguments of
+/// [`CONTROL_MUTE_STATIC_OBJECTS`], `[on, hold_ms]`, as the engine clamped
+/// them. Sent on every change and in the snapshot.
+pub const STATE_MUTE_STATIC_OBJECTS: &str = "/omniphony/state/mute_static_objects";
 /// Schema of the declared live options (`renderer::options` registry rows),
 /// as a JSON string. Same pattern as `/state/object_generators` / `/state/phantom`.
 pub const STATE_OPTIONS_SCHEMA: &str = "/omniphony/state/options_schema";
@@ -594,13 +625,8 @@ pub const STATE_OPTIONS_SCHEMA: &str = "/omniphony/state/options_schema";
 /// the `/state/renderer` `options` block.
 pub const STATE_HOST_OPTIONS: &str = "/omniphony/state/host_options";
 pub const STATE_PHANTOM: &str = "/omniphony/state/phantom";
-/// Named config profiles view as JSON: `{"active": "...", "names": ["..."],
-/// "generation": n, "instance_epoch": e}`. Broadcast in the state snapshot and
-/// after every profile mutation. `generation` (revision 12, an unsigned 32-bit
-/// count that wraps) moves with every profile operation the engine carries
-/// out, every config reload and every resume from standby; `instance_epoch`
-/// (revision 12) is the engine instance, as in [`HEARTBEAT_ACK`]. The pair is
-/// what [`CONTROL_GUARD`] checks. Compare for equality only.
+/// Named config profiles view as JSON: `{"active": "...", "names": ["..."]}`.
+/// Broadcast in the state snapshot and after every profile mutation.
 pub const STATE_PROFILES: &str = "/omniphony/state/profiles";
 pub const STATE_OSC_DIAG: &str = "/omniphony/state/osc/diag";
 pub const STATE_OSC_METERING: &str = "/omniphony/state/osc/metering";
@@ -669,6 +695,68 @@ pub const STATE_WRITE_TIME_MS: &str = "/omniphony/state/write_time_ms";
 // rate makes them their own family (objects, meters, timestamps).
 
 pub const BED_CONFIG: &str = "/omniphony/bed/config";
+/// The authenticated listener (`docs/remote-control.md`): the first packet
+/// of a connection, `[token s]`, answered with [`AUTH_OK`] `[role s, name s]`
+/// or [`AUTH_REFUSED`] `[reason s]` and a close; `reason` is `not_recognised`,
+/// `locked_out` (too many failed attempts from that address) or, after a
+/// [`PAIR`], `not_saved` (a right code whose pairing could not be written
+/// down) or `full` (a right code, but the engine keeps no more clients):
+/// the client is not paired, and the code still works, so it may try again.
+/// Nothing else is read before.
+pub const AUTH: &str = "/omniphony/auth";
+pub const AUTH_OK: &str = "/omniphony/auth/ok";
+pub const AUTH_REFUSED: &str = "/omniphony/auth/refused";
+/// In place of [`AUTH`], by a client not paired yet: `[code s]`, the one-time
+/// code. Answered with [`PAIR_TOKEN`] `[token s]`, the client's long-term
+/// token, then [`AUTH_OK`]; or with [`AUTH_REFUSED`].
+pub const PAIR: &str = "/omniphony/pair";
+pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
+/// From a client on the engine's machine only. `begin [name s, role s]` asks
+/// for a one-time code; `list` for the paired clients; `revoke [name s]`
+/// forgets one; `withdraw [name s, code s]` takes back a waiting code and
+/// nothing else. Each is answered to its sender alone on [`PAIR_REPLY`]
+/// `[json s]`: `{ok, error?, code?, expiresSeconds?, fingerprint?, port?,
+/// clients?: [{name, role}], service?, listener?, instance?, withdrawn?,
+/// replaces?}`. `instance` (every answer) is the engine's heartbeat epoch;
+/// `service` (the answer to `list`) whether it runs as the Windows service;
+/// `listener` (a refusal because the authenticated listener is off)
+/// `unconfigured` (the config gives it no address) or `failed` (it could not
+/// open); `withdrawn` whether the code was still waiting; `replaces` (the
+/// answer to `begin`) whether a client was paired under the name when the
+/// code was made. A request may end with `[instance i]`, the epoch it is
+/// meant for: another instance refuses it. `withdraw`, that argument and the
+/// keys after `clients` came in revision 16.
+pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";
+pub const PAIR_LIST: &str = "/omniphony/pair/list";
+pub const PAIR_REVOKE: &str = "/omniphony/pair/revoke";
+pub const PAIR_WITHDRAW: &str = "/omniphony/pair/withdraw";
+pub const PAIR_REPLY: &str = "/omniphony/pair/reply";
+/// The first packet of a loopback stream connection that carries a remote
+/// client's session for it (an engine in standby relaying its authenticated
+/// listener to the engine that holds the control port):
+/// `[role s, name s]`, `role` being `viewer`, `operator` or `admin`. From then
+/// on the connection is held to that role, as a client of the authenticated
+/// listener paired with it would be. A local client may only lower its own
+/// rights with it: anywhere else it changes nothing, and a first packet that
+/// names no such role ends the connection. Answered, before anything else,
+/// with [`RELAY_SESSION_OK`] `[role s, session h, instance h]`: the role the
+/// connection is now held to, the engine's number for the session, and a
+/// number random to that engine's process, both of which
+/// [`RELAY_SESSION_REVOKED`] names. An engine that does not send it (older
+/// than revision 15) did not lower the connection, and a relay sends it
+/// nothing more. Revision 15.
+pub const RELAY_SESSION: &str = "/omniphony/relay/session";
+pub const RELAY_SESSION_OK: &str = "/omniphony/relay/session/ok";
+/// `[session h, instance h]`, the only packet of a new loopback stream
+/// connection: the client of the relayed session the engine numbered
+/// `session` (in its [`RELAY_SESSION_OK`]) was revoked, or paired again
+/// under its name. Only the engine whose `instance` it names acts on it:
+/// another engine that took the port since numbers its own sessions. The
+/// engine ends that session as it ends a revoked client's: what it sent and
+/// the engine has not handled yet is dropped. Said on a connection of its
+/// own, so it is not queued behind what the session sent. The engine then
+/// closes the connection it came on, without an answer. Revision 15.
+pub const RELAY_SESSION_REVOKED: &str = "/omniphony/relay/session/revoked";
 pub const HEARTBEAT: &str = "/omniphony/heartbeat";
 /// Reply to a registered client's [`HEARTBEAT`]: args `[instance_epoch (int),
 /// state_generation (int)]`. The epoch is random per engine instance, so a
@@ -786,6 +874,10 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_DIAG_ENABLED,
     CONTROL_DIAG_RATE_HZ,
     CONTROL_DISTANCE_MODEL,
+    CONTROL_FILE_LIST,
+    CONTROL_FILE_UPLOAD_BEGIN,
+    CONTROL_FILE_UPLOAD_CHUNK,
+    CONTROL_FILE_UPLOAD_END,
     CONTROL_DISTANCE_MODEL_METRIC,
     CONTROL_GAIN,
     CONTROL_INPUT_APPLY,
@@ -824,6 +916,7 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_RENDER_BRIDGE_PATHS,
     CONTROL_OBJECT_TEST,
     CONTROL_SOURCE_BOUNDS,
+    CONTROL_MUTE_STATIC_OBJECTS,
     CONTROL_OBJECT_TEST_CLIP,
     CONTROL_OBJECT_TEST_ROTATION,
     CONTROL_RENDER_EVALUATION_MODE,
@@ -843,7 +936,6 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_SPREAD_MIN,
     CONTROL_SPREAD_SIZE_TO_SPREAD_MODE,
     CONTROL_STATE_REFRESH,
-    CONTROL_GUARD,
     CONTROL_YIELD_PORT,
     CONTROL_BINAURAL_AIR_ABSORPTION,
     CONTROL_BINAURAL_BRIR_HEAD_TRACKING,
@@ -881,6 +973,8 @@ pub const ALL_CONTROL: &[&str] = &[
     CONTROL_HEAD_TRACKING_FORMAT,
     CONTROL_HEAD_TRACKING_INVERT,
     CONTROL_HEAD_TRACKING_SMOOTHING,
+    CONTROL_HEAD_TRACKING_SOURCE,
+    CONTROL_HEAD_TRACKING_SONY_PORT,
     CONTROL_LATENCY_TARGET,
     CONTROL_OUTPUT_MODE,
     CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
@@ -909,6 +1003,8 @@ pub const ALL_STATE: &[&str] = &[
     STATE_DECODE_TIME_MS,
     STATE_DIAG_SCHEMA,
     STATE_DIAG_VALUES,
+    STATE_FILE_LIST,
+    STATE_FILE_UPLOAD,
     STATE_FRAME_DURATION_MS,
     STATE_GENERATION,
     STATE_INPUT,
@@ -961,6 +1057,7 @@ pub const ALL_STATE: &[&str] = &[
     STATE_PHANTOM,
     STATE_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
     STATE_SOURCE_BOUNDS,
+    STATE_MUTE_STATIC_OBJECTS,
 ];
 
 /// Session handshake and high-rate stream addresses: everything under
@@ -970,6 +1067,9 @@ pub const ALL_STATE: &[&str] = &[
 /// see the whole wire surface, not just the part that happens to be named after
 /// a direction.
 pub const ALL_SESSION: &[&str] = &[
+    AUTH,
+    AUTH_OK,
+    AUTH_REFUSED,
     BED_CONFIG,
     HEARTBEAT,
     HEARTBEAT_ACK,
@@ -977,9 +1077,19 @@ pub const ALL_SESSION: &[&str] = &[
     LOG,
     METER_DRC_GAIN,
     METER_MASTER,
+    PAIR,
+    PAIR_BEGIN,
+    PAIR_LIST,
+    PAIR_REPLY,
+    PAIR_REVOKE,
+    PAIR_TOKEN,
+    PAIR_WITHDRAW,
     PLAYOUT_BLOCK,
     PLAYOUT_HEARD,
     REGISTER,
+    RELAY_SESSION,
+    RELAY_SESSION_OK,
+    RELAY_SESSION_REVOKED,
     SPATIAL_FRAME,
     SYNC,
     SYNC_ACK,
@@ -1062,6 +1172,8 @@ mod tests {
             "../omniphony-renderer/host_audio/src/lib.rs",
             "../omniphony-renderer/orender_engine/src/osc.rs",
             "../omniphony-renderer/orender_engine/src/osc/dispatch.rs",
+            // dispatch.rs's test modules, in files of their own.
+            "../omniphony-renderer/orender_engine/src/osc/dispatch/",
             "../omniphony-renderer/orender_engine/src/osc/transport.rs",
             "../omniphony-renderer/orender_engine/src/osc/export.rs",
             "../omniphony-renderer/orender_engine/src/osc/recompute.rs",
@@ -1143,35 +1255,113 @@ mod tests {
         );
     }
 
-    /// `docs/osc-control-contract.md` indexes every catalogued address, so an
-    /// address added here without documentation fails instead of drifting.
+    /// The index sections of `docs/osc-control-contract.md`: title, catalogue.
+    const INDEX: [(&str, &[&str]); 3] = [
+        ("Control", ALL_CONTROL),
+        ("State", ALL_STATE),
+        ("Session and streams", ALL_SESSION),
+    ];
+
+    /// One section of the index as the document holds it: the catalogue
+    /// sorted, under a heading that counts it.
+    fn index_section(title: &str, catalogue: &[&str]) -> String {
+        let mut addresses = catalogue.to_vec();
+        addresses.sort_unstable();
+        let mut section = format!(
+            "<details><summary>{title} ({})</summary>\n\n",
+            addresses.len()
+        );
+        for address in addresses {
+            section.push_str(&format!("- `{address}`\n"));
+        }
+        section.push_str("\n</details>\n");
+        section
+    }
+
+    /// Where the section titled `title` lies in `doc`.
+    fn index_span(doc: &str, title: &str) -> std::ops::Range<usize> {
+        let open = format!("<details><summary>{title} (");
+        let start = doc
+            .find(&open)
+            .unwrap_or_else(|| panic!("no index section {title:?} in the contract doc"));
+        assert_eq!(doc.matches(&open).count(), 1, "two sections {title:?}");
+        let close = "</details>\n";
+        let end = doc[start..]
+            .find(close)
+            .unwrap_or_else(|| panic!("section {title:?} is not closed"));
+        start..start + end + close.len()
+    }
+
+    /// The address index of `docs/osc-control-contract.md` is the catalogue,
+    /// no more and no less: each section lists exactly its sorted catalogue
+    /// and its heading counts it, so the index can be read as exhaustive. It
+    /// is generated, never edited: `UPDATE_OSC_CONTRACT_INDEX=1 cargo test`
+    /// in this crate rewrites it after a catalogue change.
     #[test]
     fn every_catalogued_address_is_indexed_in_the_contract_doc() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../docs/osc-control-contract.md"
         );
-        let doc = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"));
-        let missing: Vec<&str> = ALL_CONTROL
-            .iter()
-            .chain(ALL_STATE)
-            .chain(ALL_SESSION)
-            .copied()
-            .filter(|a| !doc.contains(&format!("`{a}`")))
-            .collect();
+        // As the repository holds it: a Windows checkout may end lines CRLF.
+        let mut doc = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("guard is stale: cannot read {path}: {e}"))
+            .replace("\r\n", "\n");
+        // Never in CI, where a rewritten index would pass unseen.
+        let update = std::env::var_os("UPDATE_OSC_CONTRACT_INDEX").is_some_and(|v| v == "1")
+            && std::env::var_os("CI").is_none();
+        let mut stale = Vec::new();
+        for (title, catalogue) in INDEX {
+            let span = index_span(&doc, title);
+            let generated = index_section(title, catalogue);
+            if doc[span.clone()] != generated {
+                stale.push(title);
+                doc.replace_range(span, &generated);
+            }
+        }
+        if update && !stale.is_empty() {
+            std::fs::write(path, &doc).unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
+            return;
+        }
         assert!(
-            missing.is_empty(),
-            "addresses missing from the docs/osc-control-contract.md index:\n  {}",
-            missing.join("\n  ")
+            stale.is_empty(),
+            "the address index of docs/osc-control-contract.md does not match the catalogue \
+             (sections: {stale:?}): an address or a count is missing, extra or out of order. \
+             Regenerate it with UPDATE_OSC_CONTRACT_INDEX=1 cargo test"
         );
+    }
+
+    /// The index check sees what a hand edit gets wrong: a count that is off,
+    /// an address missing though named elsewhere in the document, one that
+    /// is not catalogued, a wrong order.
+    #[test]
+    fn the_index_check_catches_every_way_a_section_drifts() {
+        let good = index_section("Control", &["/b", "/a"]);
+        assert_eq!(
+            good,
+            "<details><summary>Control (2)</summary>\n\n- `/a`\n- `/b`\n\n</details>\n"
+        );
+        let doc = format!("The address `/c` is described here.\n\n{good}\nAfter.\n");
+        let span = index_span(&doc, "Control");
+        assert_eq!(&doc[span], good);
+        for drifted in [
+            good.replace("(2)", "(3)"),
+            good.replace("- `/b`\n", ""),
+            good.replace("- `/b`\n", "- `/b`\n- `/c`\n"),
+            good.replace("- `/a`\n- `/b`\n", "- `/b`\n- `/a`\n"),
+        ] {
+            assert_ne!(drifted, good);
+            assert_ne!(drifted, index_section("Control", &["/a", "/b"]));
+        }
+        // A catalogue that grew: the section made from it differs.
+        assert_ne!(index_section("Control", &["/a", "/b", "/c"]), good);
     }
 
     /// The address set [`CONTRACT_REVISION`] was last bumped for, as
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (12, 0x7082ee046a069366);
+    const PINNED_ADDRESS_SET: (u32, u64) = (16, 0x0bb9225eaca9b0f7);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

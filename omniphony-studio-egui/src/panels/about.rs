@@ -84,7 +84,7 @@ impl StudioSpike {
                     == crate::osc::ConnectionState::Connected,
             }
         };
-        let modal = egui::Modal::new(egui::Id::new("about-modal"))
+        let modal = egui::Modal::new(egui::Id::unique("about-modal"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);

@@ -6,23 +6,6 @@ use rosc::{OscMessage, OscType};
 use serde::Deserialize;
 use std::hash::{Hash, Hasher};
 
-/// In-flight SOFA upload (single slot — Studio serialises uploads).
-struct HrtfUpload {
-    name: String,
-    total: usize,
-    data: Vec<u8>,
-    chunks: u32,
-}
-
-/// 1 GiB cap on an uploaded HRTF file.
-const HRTF_UPLOAD_MAX_BYTES: usize = 1 << 30;
-
-fn hrtf_upload_state() -> &'static std::sync::Mutex<Option<HrtfUpload>> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<Option<HrtfUpload>>> =
-        std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
 #[derive(Debug, Clone)]
 pub enum BroadcastValue {
     Int(i32),
@@ -109,6 +92,13 @@ pub struct ControlEffects {
     /// still apply, so a grouped write reports the pairs it dropped and keeps
     /// the ones it took.
     pub rejected: Option<String>,
+    /// Why a well-formed message could not be applied in the engine's
+    /// current state (a head-tracker capture the tracker's poses do not
+    /// support: no pose yet, a step out of order, no turn or no nod):
+    /// returned to its sender (`/state/control_error`, `not_applied`), so a
+    /// client can tell it from a malformed command. `rejected` wins when both
+    /// are set. The rest of the effects still apply.
+    pub not_applied: Option<String>,
 }
 
 impl ControlEffects {
@@ -149,7 +139,22 @@ impl ControlEffects {
             ..Self::default()
         }
     }
+
+    /// A well-formed message that could not be applied now, for `reason`:
+    /// nothing changes.
+    pub fn not_applied(reason: impl Into<String>) -> Self {
+        Self {
+            not_applied: Some(reason.into()),
+            ..Self::default()
+        }
+    }
 }
+
+/// The highest linear gain a client may set on the master or a speaker:
+/// +12 dB, the bound the headphone ears already had (Studio's sliders stop at
+/// 2, +6 dB). Without it a client could drive every output as hard as a
+/// float carries, into the speakers and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = renderer::live_params::MAX_LINEAR_GAIN;
 
 /// Validate and apply a master gain (linear) from any control address.
 ///
@@ -158,9 +163,10 @@ impl ControlEffects {
 /// negative gain went straight to the audio thread (and on to the config as a
 /// NaN dB value). Both now land here. Returns the applied gain, or `None` when
 /// the value is rejected (non-finite or negative: a negative linear gain is a
-/// polarity flip, never what a gain control means).
+/// polarity flip, never what a gain control means; or above
+/// [`MAX_LINEAR_GAIN`]).
 pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f32) -> Option<f32> {
-    if !gain.is_finite() || gain < 0.0 {
+    if !renderer::live_params::is_settable_gain(gain) {
         log::warn!("OSC master gain: rejected value {gain}");
         return None;
     }
@@ -180,7 +186,7 @@ pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f
 /// cutoff could be changed but never blanked. Pair with
 /// `#[serde(default, deserialize_with = "double_option")]`: `default` covers the
 /// absent case (the helper is only called when the field is present).
-fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -567,18 +573,17 @@ fn apply_layout_speaker_patch(
     let use_cartesian = has_cartesian && (!has_polar || coord_mode == "cartesian");
     let use_polar = has_polar && (!has_cartesian || coord_mode == "polar");
 
+    // Whether the speaker moved is read from the block the patch gives,
+    // before the other one is derived from it: a position sent again as it
+    // is (a client echoing the speakers it was shown) is no edit, although
+    // the round trip through the other representation need not give back
+    // the same bits.
     if use_cartesian {
         let x = patch.x.unwrap_or(speaker.x).clamp(-1.0, 1.0);
         let y = patch.y.unwrap_or(speaker.y).clamp(-1.0, 1.0);
         let z = patch.z.unwrap_or(speaker.z).clamp(-1.0, 1.0);
-        let (azimuth, elevation, distance) = geometry::hydrate_from_cartesian(x, y, z);
-        if speaker.x != x
-            || speaker.y != y
-            || speaker.z != z
-            || speaker.azimuth != azimuth
-            || speaker.elevation != elevation
-            || speaker.distance != distance
-        {
+        if speaker.x != x || speaker.y != y || speaker.z != z {
+            let (azimuth, elevation, distance) = geometry::hydrate_from_cartesian(x, y, z);
             speaker.x = x;
             speaker.y = y;
             speaker.z = z;
@@ -597,14 +602,11 @@ fn apply_layout_speaker_patch(
             .unwrap_or(speaker.elevation)
             .clamp(-90.0, 90.0);
         let distance = patch.distance.unwrap_or(speaker.distance).max(0.01);
-        let (x, y, z) = geometry::hydrate_from_spherical(azimuth, elevation, distance);
         if speaker.azimuth != azimuth
             || speaker.elevation != elevation
             || speaker.distance != distance
-            || speaker.x != x
-            || speaker.y != y
-            || speaker.z != z
         {
+            let (x, y, z) = geometry::hydrate_from_spherical(azimuth, elevation, distance);
             speaker.azimuth = azimuth;
             speaker.elevation = elevation;
             speaker.distance = distance;
@@ -648,7 +650,12 @@ fn build_layout_speaker_from_patch(
         speaker.freq_high = freq_high.filter(|value| *value > 0.0);
     }
     if let Some(gain_db) = patch.gain_db.filter(|value| value.is_finite()) {
-        speaker.gain_db = gain_db.max(renderer::live_params::SPEAKER_GAIN_FLOOR_DB);
+        // Under the ceiling every gain path shares; the layout's dB is
+        // clamped into it, as the rest of a layout patch is.
+        speaker.gain_db = gain_db.clamp(
+            renderer::live_params::SPEAKER_GAIN_FLOOR_DB,
+            renderer::live_params::MAX_GAIN_DB,
+        );
     }
     speaker.correction_filter = patch
         .correction_filter
@@ -715,18 +722,6 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
     Command::exact(osc_contract::CONTROL_BINAURAL_EAR_MUTE, binaural_ear_mute),
     Command::exact(osc_contract::CONTROL_HEAD_ORIENTATION, head_orientation),
     Command::exact(osc_contract::CONTROL_HEAD_QUAT, head_quat),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
-        binaural_hrtf_upload_begin,
-    ),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
-        binaural_hrtf_upload_chunk,
-    ),
-    Command::exact(
-        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
-        binaural_hrtf_upload_end,
-    ),
     Command::exact(osc_contract::CONTROL_HEAD_CALIBRATE, head_calibrate),
     Command::exact(osc_contract::CONTROL_HEAD_RECENTER, head_recenter),
     Command::exact(osc_contract::CONTROL_BACKEND_PARAM, backend_param),
@@ -755,6 +750,10 @@ pub static SIMPLE_CONTROL_COMMANDS: &[Command<SimpleHandler>] = &[
     ),
     Command::prefix(osc_contract::CONTROL_HYBRID_PREFIX, hybrid),
     Command::exact(osc_contract::CONTROL_SOURCE_BOUNDS, source_bounds),
+    Command::exact(
+        osc_contract::CONTROL_MUTE_STATIC_OBJECTS,
+        mute_static_objects,
+    ),
     Command::prefix(osc_contract::CONTROL_OBJECT_PREFIX, object),
 ];
 
@@ -830,21 +829,38 @@ fn hybrid(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffect
     Some(effects)
 }
 
+/// The highest object index a control may name, plus one: above every
+/// stream's object count, so a mute set before its object appears is kept,
+/// while a sender cannot make the live map grow without bound.
+pub const MAX_OBJECT_INDEX: usize = 4096;
+
 /// `object/<index>/mute`; any other tail passes on.
 fn object(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     let mut effects = ControlEffects::default();
     let rest = msg.addr.strip_prefix(osc_contract::CONTROL_OBJECT_PREFIX)?;
     if let Some(idx_str) = rest.strip_suffix("/mute") {
-        if let Ok(idx) = idx_str.parse::<usize>() {
+        if let Ok(idx) = idx_str.parse::<usize>().map_err(|_| ()).and_then(|idx| {
+            if idx < MAX_OBJECT_INDEX {
+                Ok(idx)
+            } else {
+                Err(())
+            }
+        }) {
             if let Some(muted) = parse_bool_arg(msg.args.first()) {
-                ctx.renderer
-                    .live
-                    .write()
-                    .objects
-                    .entry(idx)
-                    .or_default()
-                    .muted = muted;
-                ctx.renderer.mark_object_params_dirty();
+                // Unmuting an object nothing was set for changes nothing: no
+                // entry and no render update (the state is still published,
+                // for a client that thought otherwise).
+                let stored = {
+                    let mut live = ctx.renderer.live.write();
+                    let stored = muted || live.objects.contains_key(&idx);
+                    if stored {
+                        live.objects.entry(idx).or_default().muted = muted;
+                    }
+                    stored
+                };
+                if stored {
+                    ctx.renderer.mark_object_params_dirty();
+                }
                 // Transient, like a speaker mute: its own state address
                 // publishes it, and no Save is for it.
                 effects.broadcasts.push(BroadcastUpdate {
@@ -899,6 +915,57 @@ fn source_bounds(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
     Some(effects)
 }
 
+/// `[on, hold_ms]`: "mute static objects" — only what moves is heard: the
+/// bed and every object at rest are muted. `hold_ms`, how long an object still
+/// moves after the end of its last move, is clamped to 40 ms – 5 s; left out,
+/// it keeps its value. Transient, like a mute: its own state address publishes
+/// it and no Save is for it.
+fn mute_static_objects(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
+    let Some(on) = parse_bool_arg(msg.args.first()) else {
+        return Some(ControlEffects::rejected(
+            "mute_static_objects takes on (0|1), then hold_ms",
+        ));
+    };
+    // A hold left out keeps its value; one given must be a finite number,
+    // or nothing changes (the switch included).
+    let hold_ms = match msg.args.get(1) {
+        None => None,
+        Some(arg) => match parse_f32_arg(Some(arg)).filter(|ms| ms.is_finite()) {
+            Some(ms) => Some(ms),
+            None => {
+                return Some(ControlEffects::rejected(
+                    "mute_static_objects: hold_ms must be a finite number",
+                ));
+            }
+        },
+    };
+    let mute = {
+        let mut live = ctx.renderer.live.write();
+        let hold_secs = hold_ms.map_or(live.static_objects.hold_secs, |ms| ms / 1000.0);
+        live.static_objects = renderer::live_params::StaticObjectMute::new(on, hold_secs);
+        live.static_objects
+    };
+    let mut effects = ControlEffects::transient(Notify::DirtyOnly);
+    effects.broadcasts.push(BroadcastUpdate {
+        addr: osc_contract::STATE_MUTE_STATIC_OBJECTS.to_string(),
+        value: BroadcastValue::Args(mute_static_objects_args(&mute)),
+    });
+    effects.log_message = Some(format!(
+        "OSC: mute_static_objects -> {}, hold {} ms",
+        if mute.enabled { "on" } else { "off" },
+        mute.hold_secs * 1000.0
+    ));
+    Some(effects)
+}
+
+/// The arguments of `/state/mute_static_objects`: the control's, as clamped.
+pub fn mute_static_objects_args(mute: &renderer::live_params::StaticObjectMute) -> Vec<OscType> {
+    vec![
+        OscType::Int(i32::from(mute.enabled)),
+        OscType::Float(mute.hold_secs * 1000.0),
+    ]
+}
+
 /// The arguments of `/state/source_bounds`: the control's, as clamped.
 pub fn source_bounds_args(bounds: &renderer::live_params::SourceBounds) -> Vec<OscType> {
     vec![
@@ -910,467 +977,6 @@ pub fn source_bounds_args(bounds: &renderer::live_params::SourceBounds) -> Vec<O
         OscType::Float(bounds.min[2]),
         OscType::Float(bounds.max[2]),
     ]
-}
-
-/// Gain-table chunking at both sizes (#680, step 3).
-#[cfg(test)]
-mod gaintable_chunk_tests {
-    use super::*;
-
-    fn chunks(updates: &[BroadcastUpdate]) -> Vec<(u32, Vec<u8>)> {
-        updates
-            .iter()
-            .filter_map(|u| match &u.value {
-                BroadcastValue::Blob(blob) => Some((
-                    u32::from_le_bytes(blob[4..8].try_into().unwrap()),
-                    blob[8..].to_vec(),
-                )),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_table_chunks_back_to_itself_at_either_size() {
-        let table: Vec<u8> = (0..(3 << 19)).map(|i| (i * 7 % 251) as u8).collect();
-        for (size, count) in [
-            (GAINTABLE_CHUNK_BYTES, 1536),
-            (GAINTABLE_STREAM_CHUNK_BYTES, 3),
-        ] {
-            let updates = gaintable_chunk_broadcasts(&table, None, size);
-            let BroadcastValue::String(meta) = &updates[0].value else {
-                panic!("meta first")
-            };
-            let meta: serde_json::Value = serde_json::from_str(meta).unwrap();
-            assert_eq!(meta["chunk_count"], count);
-            assert_eq!(meta["chunk_bytes"], size);
-            let chunks = chunks(&updates);
-            assert_eq!(chunks.len(), count);
-            let joined: Vec<u8> = chunks.into_iter().flat_map(|(_, bytes)| bytes).collect();
-            assert_eq!(joined, table);
-        }
-    }
-
-    /// A NACK is answered with the chunks of the same chunking.
-    #[test]
-    fn a_nack_resends_the_chunks_of_that_size() {
-        let table = vec![9u8; GAINTABLE_STREAM_CHUNK_BYTES * 2 + 10];
-        let version = gaintable_version(&table);
-        let resent = chunks(&gaintable_chunk_broadcasts(
-            &table,
-            Some((version, vec![2])),
-            GAINTABLE_STREAM_CHUNK_BYTES,
-        ));
-        assert_eq!(resent, [(2, vec![9u8; 10])]);
-    }
-}
-
-#[cfg(test)]
-mod freq_cutoff_clear_tests {
-    use super::*;
-
-    fn speaker_patch(json: &str) -> LayoutSpeakerPatch {
-        serde_json::from_str(json).expect("valid LayoutSpeakerPatch")
-    }
-
-    /// The editor sends `freqLow: null` to remove a cutoff; an unrelated edit
-    /// omits the field entirely. These must be distinguishable, which plain
-    /// `Option<Option<f32>>` + `#[serde(default)]` was not (`null` collapsed to
-    /// the outer `None`, so a clear was silently dropped).
-    #[test]
-    fn double_option_distinguishes_absent_null_and_value() {
-        // Absent → leave untouched.
-        assert_eq!(speaker_patch(r#"{"id":0}"#).freq_low, None);
-        // Explicit null → clear the cutoff.
-        assert_eq!(
-            speaker_patch(r#"{"id":0,"freqLow":null}"#).freq_low,
-            Some(None)
-        );
-        // A value → set the cutoff.
-        assert_eq!(
-            speaker_patch(r#"{"id":0,"freqLow":80.0}"#).freq_low,
-            Some(Some(80.0))
-        );
-        // freq_high follows the same rule.
-        assert_eq!(
-            speaker_patch(r#"{"id":0,"freqHigh":null}"#).freq_high,
-            Some(None)
-        );
-    }
-
-    #[test]
-    fn explicit_null_clears_an_existing_cutoff() {
-        let mut speaker =
-            renderer::speaker_layout::Speaker::from_polar("FL", 30.0, 0.0, 1.0, true, 0.0)
-                .with_freq_low(120.0)
-                .with_freq_high(18_000.0);
-        assert_eq!(speaker.freq_low, Some(120.0));
-
-        let changed =
-            apply_layout_speaker_patch(&mut speaker, &speaker_patch(r#"{"id":0,"freqLow":null}"#));
-        assert!(changed, "clearing a set cutoff is a change");
-        assert_eq!(
-            speaker.freq_low, None,
-            "explicit null must blank the cutoff"
-        );
-        // freq_high was absent from the patch → left untouched.
-        assert_eq!(speaker.freq_high, Some(18_000.0));
-    }
-
-    #[test]
-    fn absent_cutoff_field_leaves_value_untouched() {
-        let mut speaker =
-            renderer::speaker_layout::Speaker::from_polar("FL", 30.0, 0.0, 1.0, true, 0.0)
-                .with_freq_low(120.0);
-        apply_layout_speaker_patch(
-            &mut speaker,
-            &speaker_patch(r#"{"id":0,"spatialize":true}"#),
-        );
-        assert_eq!(speaker.freq_low, Some(120.0));
-    }
-
-    /// Every OSC numeric tag must reach the same value.
-    ///
-    /// The sender picks the tag: Studio sends `f`, a scripted client sends `i`,
-    /// most Python bindings turn `1.0` into `d`. Before these parsers agreed,
-    /// which of those a control accepted depended on the address you sent it
-    /// to, and the ones it did not accept were dropped without a word.
-    #[test]
-    fn every_numeric_tag_parses_to_the_same_value() {
-        let tags = [
-            OscType::Int(3),
-            OscType::Long(3),
-            OscType::Float(3.0),
-            OscType::Double(3.0),
-        ];
-        for tag in &tags {
-            assert_eq!(parse_f32_arg(Some(tag)), Some(3.0), "{tag:?}");
-            assert_eq!(parse_positive_f32_arg(Some(tag)), Some(3.0), "{tag:?}");
-            assert_eq!(parse_nonnegative_f32_arg(Some(tag)), Some(3.0), "{tag:?}");
-            assert_eq!(parse_positive_u32_arg(Some(tag)), Some(3), "{tag:?}");
-            assert_eq!(parse_nonnegative_u32_arg(Some(tag)), Some(3), "{tag:?}");
-            assert_eq!(parse_bool_arg(Some(tag)), Some(true), "{tag:?}");
-        }
-    }
-
-    /// A `T`/`F` argument is the natural way to send a toggle, and it used to
-    /// work on some addresses and be silently ignored on others.
-    #[test]
-    fn bool_tags_and_numbers_both_read_as_booleans() {
-        assert_eq!(parse_bool_arg(Some(&OscType::Bool(true))), Some(true));
-        assert_eq!(parse_bool_arg(Some(&OscType::Bool(false))), Some(false));
-        for zero in [
-            OscType::Int(0),
-            OscType::Long(0),
-            OscType::Float(0.0),
-            OscType::Double(0.0),
-        ] {
-            assert_eq!(parse_bool_arg(Some(&zero)), Some(false), "{zero:?}");
-        }
-        assert_eq!(parse_bool_arg(Some(&OscType::Float(-1.0))), Some(true));
-    }
-
-    /// Widening must not have swallowed the sign filters.
-    #[test]
-    fn sign_filters_still_reject_out_of_range_values() {
-        for negative in [OscType::Int(-1), OscType::Double(-0.5)] {
-            assert_eq!(
-                parse_positive_u32_arg(Some(&negative)),
-                None,
-                "{negative:?}"
-            );
-            assert_eq!(
-                parse_positive_f32_arg(Some(&negative)),
-                None,
-                "{negative:?}"
-            );
-            assert_eq!(
-                parse_nonnegative_u32_arg(Some(&negative)),
-                None,
-                "{negative:?}"
-            );
-        }
-        assert_eq!(parse_positive_u32_arg(Some(&OscType::Int(0))), None);
-        assert_eq!(parse_nonnegative_u32_arg(Some(&OscType::Int(0))), Some(0));
-        // NaN is not a value any of these should accept.
-        assert_eq!(
-            parse_positive_f32_arg(Some(&OscType::Float(f32::NAN))),
-            None
-        );
-        assert_eq!(
-            parse_nonnegative_f32_arg(Some(&OscType::Float(f32::NAN))),
-            None
-        );
-    }
-
-    /// Widening the numeric tags must not turn non-numbers into numbers.
-    #[test]
-    fn non_numeric_arguments_are_still_rejected() {
-        for junk in [
-            OscType::String("7".to_string()),
-            OscType::Blob(vec![1, 2, 3]),
-            OscType::Nil,
-            OscType::Char('7'),
-        ] {
-            assert_eq!(parse_f32_arg(Some(&junk)), None, "{junk:?}");
-            assert_eq!(parse_bool_arg(Some(&junk)), None, "{junk:?}");
-            assert_eq!(parse_positive_u32_arg(Some(&junk)), None, "{junk:?}");
-        }
-        assert_eq!(parse_f32_arg(None), None);
-        assert_eq!(parse_bool_arg(None), None);
-    }
-}
-
-/// What a write does to the Save button (docs/persistence-policy.md).
-#[cfg(test)]
-mod persistence_class_tests {
-    use super::*;
-
-    fn apply(addr: &str, args: Vec<OscType>) -> (ControlEffects, RuntimeControlContext) {
-        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
-        let msg = OscMessage {
-            addr: addr.to_string(),
-            args,
-        };
-        let effects = apply_simple_osc_control(&msg, &ctx).expect("handled");
-        (effects, ctx)
-    }
-
-    /// Mutes and a manual head pose are listening gestures: published to
-    /// every client, never saved, so they must not light the Save button.
-    #[test]
-    fn transient_writes_leave_the_config_clean() {
-        let (effects, ctx) = apply(
-            osc_contract::CONTROL_CONFIG_SPEAKERS,
-            vec![OscType::String(
-                r#"{"speakerEdits":[{"id":0,"muted":true}]}"#.into(),
-            )],
-        );
-        assert!(!effects.mark_dirty, "speaker mute");
-        assert!(effects.publish_only, "speaker mute is still published");
-        assert!(ctx.renderer.live.read().speakers[&0].muted);
-
-        let (effects, _) = apply(
-            osc_contract::CONTROL_HEAD_ORIENTATION,
-            vec![
-                OscType::Float(30.0),
-                OscType::Float(0.0),
-                OscType::Float(0.0),
-            ],
-        );
-        assert!(!effects.mark_dirty, "head orientation");
-        assert!(effects.publish_only);
-
-        let (effects, ctx) = apply(
-            &format!("{}3/mute", osc_contract::CONTROL_OBJECT_PREFIX),
-            vec![OscType::Int(1)],
-        );
-        assert!(!effects.mark_dirty, "object mute");
-        assert_eq!(
-            effects.broadcasts.len(),
-            1,
-            "object mute is still published"
-        );
-        assert!(ctx.renderer.live.read().objects[&3].muted);
-
-        let (effects, ctx) = apply(
-            osc_contract::CONTROL_SOURCE_BOUNDS,
-            vec![
-                OscType::Int(1),
-                OscType::Float(0.5),
-                OscType::Float(-0.5),
-                OscType::Float(-1.0),
-                OscType::Float(1.0),
-                OscType::Float(0.0),
-                OscType::Float(2.0),
-            ],
-        );
-        assert!(!effects.mark_dirty, "source bounds");
-        assert!(effects.publish_only, "source bounds are still published");
-        let bounds = ctx.renderer.live.read().source_bounds;
-        assert!(bounds.enabled);
-        assert_eq!(bounds.min, [-0.5, -1.0, 0.0], "ordered and clamped");
-        assert_eq!(bounds.max, [0.5, 1.0, 1.0]);
-        let echoed = &effects.broadcasts[0];
-        assert_eq!(echoed.addr, osc_contract::STATE_SOURCE_BOUNDS);
-        match &echoed.value {
-            BroadcastValue::Args(args) => assert_eq!(*args, source_bounds_args(&bounds)),
-            other => panic!("source bounds echoed as {other:?}"),
-        }
-    }
-
-    /// Source bounds missing a side are refused whole: nothing changes.
-    #[test]
-    fn source_bounds_need_every_side() {
-        let (effects, ctx) = apply(
-            osc_contract::CONTROL_SOURCE_BOUNDS,
-            vec![OscType::Int(1), OscType::Float(0.0)],
-        );
-        assert!(effects.rejected.is_some());
-        assert_eq!(
-            ctx.renderer.live.read().source_bounds,
-            renderer::live_params::SourceBounds::default()
-        );
-    }
-
-    /// A delay in the same patch as a mute is a setting: the patch dirties.
-    #[test]
-    fn a_delay_next_to_a_mute_still_waits_for_save() {
-        let (effects, _) = apply(
-            osc_contract::CONTROL_CONFIG_SPEAKERS,
-            vec![OscType::String(
-                r#"{"speakerEdits":[{"id":0,"muted":true,"delayMs":2.5}]}"#.into(),
-            )],
-        );
-        assert!(effects.mark_dirty);
-    }
-
-    /// A correction filter is a saved speaker setting applied live: the
-    /// layout keeps the path for Save, the live filters follow it, `null`
-    /// removes it, and moving the speaker carries its filter along.
-    #[test]
-    fn a_correction_filter_follows_its_speaker() {
-        use renderer::output_correction::FilterSource;
-        let (effects, ctx) = apply(
-            osc_contract::CONTROL_CONFIG_SPEAKERS,
-            vec![OscType::String(
-                r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/one.wav"}]}"#.into(),
-            )],
-        );
-        assert!(effects.mark_dirty);
-        assert_eq!(
-            ctx.renderer.editable_layout().speakers[1]
-                .correction_filter
-                .as_deref(),
-            Some("/f/one.wav")
-        );
-        let one = Some(FilterSource::File("/f/one.wav".into()));
-        assert_eq!(
-            ctx.renderer.live.read().output_filters.source(1),
-            one.as_ref()
-        );
-
-        let send = |addr: &str, json: &str| {
-            let msg = OscMessage {
-                addr: addr.to_string(),
-                args: vec![OscType::String(json.into())],
-            };
-            apply_simple_osc_control(&msg, &ctx).expect("handled")
-        };
-        send(
-            osc_contract::CONTROL_CONFIG_LAYOUT,
-            r#"{"moveSpeaker":{"from":1,"to":0}}"#,
-        );
-        let live = ctx.renderer.live.read().output_filters.clone();
-        assert_eq!((live.source(0), live.source(1)), (one.as_ref(), None));
-
-        send(
-            osc_contract::CONTROL_CONFIG_SPEAKERS,
-            r#"{"speakerEdits":[{"id":0,"correctionFilter":null}]}"#,
-        );
-        assert!(!ctx.renderer.live.read().output_filters.any());
-        assert_eq!(
-            ctx.renderer.editable_layout().speakers[0].correction_filter,
-            None
-        );
-    }
-
-    /// An inline filter (a measurement client's upload, not saved yet) is
-    /// laid over the layout by speaker name: layout edits rebuild the live
-    /// filters from the layout, and must carry it with its speaker through
-    /// a move, a removal of another speaker and a whole-layout replacement,
-    /// never silently fall back to the file. Choosing a file for that
-    /// speaker replaces it.
-    #[test]
-    fn an_inline_filter_follows_its_speaker_through_layout_edits() {
-        use renderer::output_correction::{FilterSamples, FilterSource};
-        let ctx = RuntimeControlContext::new(crate::test_support::fixture_control());
-        let send = |addr: &str, json: &str| {
-            let msg = OscMessage {
-                addr: addr.to_string(),
-                args: vec![OscType::String(json.into())],
-            };
-            apply_simple_osc_control(&msg, &ctx).expect("handled")
-        };
-        let names: Vec<String> = ctx
-            .renderer
-            .editable_layout()
-            .speakers
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        // Speaker 2 names a file, and has a measured inline filter over it.
-        send(
-            osc_contract::CONTROL_CONFIG_SPEAKERS,
-            r#"{"speakerEdits":[{"id":2,"correctionFilter":"/f/two.wav"}]}"#,
-        );
-        let samples = std::sync::Arc::new(
-            FilterSamples::new(48_000, vec![0.5, 0.25, 0.125], 48_000).unwrap(),
-        );
-        {
-            let mut live = ctx.renderer.live.write();
-            let mut inline = (*live.inline_filters).clone();
-            inline.insert(names[2].clone(), std::sync::Arc::clone(&samples));
-            live.inline_filters = std::sync::Arc::new(inline);
-        }
-        refresh_output_filters(&ctx.renderer);
-        let inline = Some(FilterSource::Samples(std::sync::Arc::clone(&samples)));
-        let at = |index: usize| {
-            ctx.renderer
-                .live
-                .read()
-                .output_filters
-                .source(index)
-                .cloned()
-        };
-        assert_eq!(at(2), inline);
-
-        send(
-            osc_contract::CONTROL_CONFIG_LAYOUT,
-            r#"{"moveSpeaker":{"from":2,"to":0}}"#,
-        );
-        assert_eq!((at(0), at(2)), (inline.clone(), None));
-        send(
-            osc_contract::CONTROL_CONFIG_LAYOUT,
-            r#"{"removeSpeaker":1}"#,
-        );
-        assert_eq!(at(0), inline);
-
-        // A wholesale replacement (the Studio's layout editor) keeps it on
-        // the speaker of the same name, wherever it lands.
-        let replaced = format!(
-            r#"{{"replaceLayout":{{"speakers":[{{"name":"Other","azimuth":30}},{{"name":"{}","azimuth":-30,"correctionFilter":"/f/two.wav"}}]}}}}"#,
-            names[2]
-        );
-        send(osc_contract::CONTROL_CONFIG_LAYOUT, &replaced);
-        assert_eq!((at(0), at(1)), (None, inline.clone()));
-
-        // A file chosen for the speaker (even the one it already names)
-        // replaces the unsaved inline filter.
-        let effects = send(
-            osc_contract::CONTROL_CONFIG_SPEAKERS,
-            r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/two.wav"}]}"#,
-        );
-        assert!(effects.mark_dirty);
-        assert_eq!(at(1), Some(FilterSource::File("/f/two.wav".into())));
-        assert!(ctx.renderer.live.read().inline_filters.is_empty());
-    }
-
-    /// A replaced layout seeds the live output gains from the speakers it
-    /// carries, as a boot does.
-    #[test]
-    fn a_replaced_layout_seeds_its_speaker_gains() {
-        let (_, ctx) = apply(
-            osc_contract::CONTROL_CONFIG_LAYOUT,
-            vec![OscType::String(
-                r#"{"replaceLayout":{"speakers":[{"name":"L","azimuth":30,"gainDb":-6},{"name":"R","azimuth":-30}]}}"#
-                    .into(),
-            )],
-        );
-        let live = ctx.renderer.live.read();
-        assert!((live.speakers[&0].gain - 0.501).abs() < 1e-3);
-        assert!(!live.speakers.contains_key(&1), "unity needs no entry");
-    }
 }
 
 fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEffects> {
@@ -1410,7 +1016,9 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
 
         if let Some(radius_m) = patch.radius_m {
             let radius_m = radius_m.max(0.01);
-            changed |= ctx.renderer.with_editable_layout(|layout| {
+            // The room's size, not the speakers: no edit of a stand-in
+            // layout's own (see below).
+            let _ = ctx.renderer.with_editable_layout(|layout| {
                 if (layout.radius_m - radius_m).abs() > f32::EPSILON {
                     layout.radius_m = radius_m;
                     true
@@ -1423,18 +1031,15 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         if let Some(add_speaker) = patch.add_speaker {
             let idx = ctx.renderer.editable_layout().speakers.len();
             let speaker = build_layout_speaker_from_patch(add_speaker, format!("spk-{idx}"));
-            let delay_ms = speaker.delay_ms;
+            // Seeded as a layout's speaker is (`speaker_live_from_layout`):
+            // its delay and gain are what it plays from the start.
+            let seeded = (speaker.delay_ms != 0.0 || speaker.gain_db != 0.0)
+                .then(|| renderer::live_params::speaker_live_seed(&speaker));
             ctx.renderer.with_editable_layout(|layout| {
                 layout.speakers.push(speaker);
             });
-            if delay_ms > 0.0 {
-                ctx.renderer
-                    .live
-                    .write()
-                    .speakers
-                    .entry(idx)
-                    .or_default()
-                    .delay_ms = delay_ms;
+            if let Some(seeded) = seeded {
+                ctx.renderer.live.write().speakers.insert(idx, seeded);
                 ctx.renderer.mark_speaker_params_dirty();
             }
             sync_output_filters(ctx);
@@ -1508,7 +1113,14 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         // amplification (stage → broadcast, apply → broadcast, recompute →
         // broadcast) for a single user edit, which previously fed back into the
         // studio's heatmap pull and saturated the renderer.
-        let _ = changed;
+
+        // The user's own edit of the speakers in use (another layout put in
+        // their place, one added, removed, moved, changed): where that
+        // layout stood in for a configured one that did not load, it is
+        // theirs from here on, and saved like any layout.
+        if changed {
+            ctx.renderer.adopt_layout_in_use();
+        }
     }
     Some(effects)
 }
@@ -1552,21 +1164,38 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     let patch = parse_json_string_arg::<SpeakersConfigPatch>(msg.args.first());
     if let Some(patch) = patch {
         let mut changed = false;
+        let mut adopted = false;
         if let Some(speaker_edits) = patch.speaker_edits {
+            let speakers = ctx.renderer.editable_layout().speakers.len();
             for speaker_patch in speaker_edits {
+                // A speaker of the layout only: an index past it would make
+                // a live entry, and a render update, for nothing.
+                if speaker_patch.id >= speakers {
+                    continue;
+                }
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
-                    ctx.renderer
-                        .live
-                        .write()
-                        .speakers
-                        .entry(speaker_patch.id)
-                        .or_default()
-                        .delay_ms = delay_ms;
-                    ctx.renderer.with_editable_layout(|layout| {
-                        if let Some(speaker) = layout.speakers.get_mut(speaker_patch.id) {
-                            speaker.delay_ms = delay_ms;
-                        }
+                    // Compared with the delay the speaker plays, as the
+                    // snapshot publishes it and a Save writes it: its live
+                    // one, else its layout's. The two can differ, as after a
+                    // reload whose layout did not load, which keeps the live
+                    // delays over the layout standing in.
+                    let seed = ctx.renderer.with_editable_layout(|layout| {
+                        let speaker = layout.speakers.get_mut(speaker_patch.id)?;
+                        let seed = renderer::live_params::speaker_live_seed(speaker);
+                        speaker.delay_ms = delay_ms;
+                        Some(seed)
                     });
+                    let previous = {
+                        let mut live = ctx.renderer.live.write();
+                        let params = live
+                            .speakers
+                            .entry(speaker_patch.id)
+                            .or_insert_with(|| seed.clone().unwrap_or_default());
+                        let previous = seed.is_some().then_some(params.delay_ms);
+                        params.delay_ms = delay_ms;
+                        previous
+                    };
+                    adopted |= previous.is_some_and(|previous| previous.max(0.0) != delay_ms);
                     ctx.renderer.mark_speaker_params_dirty();
                     changed = true;
                 }
@@ -1597,17 +1226,26 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     if edited || dropped_inline {
                         sync_output_filters(ctx);
                         changed = true;
+                        adopted = true;
                     }
                 }
                 // A mute is a listening gesture, not a setting: it is
                 // published, never saved (docs/persistence-policy.md).
                 if let Some(muted) = speaker_patch.muted {
+                    // A live entry made for the mute keeps the gain and
+                    // delay the speaker plays.
+                    let seed = ctx.renderer.with_editable_layout(|layout| {
+                        layout
+                            .speakers
+                            .get(speaker_patch.id)
+                            .map(renderer::live_params::speaker_live_seed)
+                    });
                     ctx.renderer
                         .live
                         .write()
                         .speakers
                         .entry(speaker_patch.id)
-                        .or_default()
+                        .or_insert_with(|| seed.unwrap_or_default())
                         .muted = muted;
                     ctx.renderer.mark_speaker_params_dirty();
                     effects.publish_only = true;
@@ -1616,6 +1254,11 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
         }
         if changed {
             effects.mark_dirty = true;
+        }
+        // A delay or a filter changed on a speaker of a stand-in layout:
+        // the user's own from here on (see `config_layout`).
+        if adopted {
+            ctx.renderer.adopt_layout_in_use();
         }
     }
     Some(effects)
@@ -1820,7 +1463,7 @@ fn object_test_clip(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
             .sample_rate
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(1);
-        match renderer::object_test::clip::load(&path, rate) {
+        match renderer::object_test::clip::load(&path, &ctx.renderer.stores(), rate) {
             Ok(clip) => {
                 let name = std::path::Path::new(&clip.path)
                     .file_name()
@@ -1935,7 +1578,10 @@ fn head_orientation(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Con
     let pitch = parse_f32_arg(msg.args.get(1)).unwrap_or(0.0);
     let roll = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_euler_deg(yaw, pitch, roll);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_euler_deg(
+            yaw, pitch, roll,
+        ));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some(format!("OSC: head/orientation -> {yaw},{pitch},{roll}"));
@@ -1950,126 +1596,11 @@ fn head_quat(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<ControlEff
     let y = parse_f32_arg(msg.args.get(2)).unwrap_or(0.0);
     let z = parse_f32_arg(msg.args.get(3)).unwrap_or(0.0);
     let mut live = ctx.renderer.live.write();
-    live.binaural.head_pose = renderer::binaural::HeadPose::from_quat(w, x, y, z);
+    live.binaural
+        .set_manual_pose(renderer::binaural::HeadPose::from_quat(w, x, y, z));
     // A manual pose, like the tracker's, is transient: never saved.
     effects.publish_only = true;
     effects.log_message = Some("OSC: head/quat".to_string());
-    Some(effects)
-}
-
-/// ── SOFA upload (Studio → renderer, chunked OSC blobs) ──────────────────
-/// For setups where Studio does not share a filesystem with the renderer:
-/// begin [s name, i total_bytes] → chunk [i seq, b data]* → end [i chunks].
-/// The file lands in <config dir>/hrtf/ and is activated on completion.
-fn binaural_hrtf_upload_begin(
-    msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let name = parse_string_arg(msg.args.first()).unwrap_or_default();
-    let total = match msg.args.get(1) {
-        Some(rosc::OscType::Int(i)) if *i > 0 => *i as usize,
-        _ => 0,
-    };
-    let base = std::path::Path::new(&name)
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut upload = hrtf_upload_state().lock().unwrap();
-    if base.is_empty() || !base.to_ascii_lowercase().ends_with(".sofa") {
-        *upload = None;
-        effects.log_message = Some(format!("hrtf upload rejected: bad name {name:?}"));
-    } else if total == 0 || total > HRTF_UPLOAD_MAX_BYTES {
-        *upload = None;
-        effects.log_message = Some(format!("hrtf upload rejected: bad size {total}"));
-    } else {
-        *upload = Some(HrtfUpload {
-            name: base.clone(),
-            total,
-            data: Vec::with_capacity(total),
-            chunks: 0,
-        });
-        effects.log_message = Some(format!("hrtf upload started: {base} ({total} bytes)"));
-    }
-    Some(effects)
-}
-
-fn binaural_hrtf_upload_chunk(
-    msg: &OscMessage,
-    _ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let seq = match msg.args.first() {
-        Some(rosc::OscType::Int(i)) if *i >= 0 => *i as u32,
-        _ => return Some(effects),
-    };
-    let mut upload = hrtf_upload_state().lock().unwrap();
-    let abort = match (upload.as_mut(), msg.args.get(1)) {
-        (Some(up), Some(rosc::OscType::Blob(data))) => {
-            if seq != up.chunks || up.data.len() + data.len() > up.total {
-                true
-            } else {
-                up.data.extend_from_slice(data);
-                up.chunks += 1;
-                false
-            }
-        }
-        _ => return Some(effects),
-    };
-    if abort {
-        *upload = None;
-        effects.log_message =
-            Some("hrtf upload aborted: chunk out of sequence or oversize".to_string());
-    }
-    Some(effects)
-}
-
-fn binaural_hrtf_upload_end(
-    msg: &OscMessage,
-    ctx: &RuntimeControlContext,
-) -> Option<ControlEffects> {
-    let mut effects = ControlEffects::default();
-    let chunks = match msg.args.first() {
-        Some(rosc::OscType::Int(i)) if *i >= 0 => *i as u32,
-        _ => 0,
-    };
-    let done = hrtf_upload_state().lock().unwrap().take();
-    match done {
-        Some(up) if up.chunks == chunks && up.data.len() == up.total => {
-            let dir = renderer::config::default_config_path()
-                .and_then(|p| p.parent().map(|d| d.join("hrtf")))
-                .unwrap_or_else(|| std::path::PathBuf::from("hrtf"));
-            let write = std::fs::create_dir_all(&dir)
-                .and_then(|_| std::fs::write(dir.join(&up.name), &up.data));
-            match write {
-                Ok(()) => {
-                    let path = dir.join(&up.name).to_string_lossy().into_owned();
-                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
-                    let mut live = ctx.renderer.live.write();
-                    renderer::options::remember_hrir_file(&mut live.binaural, &source);
-                    live.binaural.hrir_source = source;
-                    drop(live);
-                    effects.mark_dirty = true;
-                    effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
-                }
-                Err(e) => {
-                    effects.log_message = Some(format!("hrtf upload write failed: {e}"));
-                }
-            }
-        }
-        Some(up) => {
-            effects.log_message = Some(format!(
-                "hrtf upload incomplete: {}/{} bytes, {}/{} chunks",
-                up.data.len(),
-                up.total,
-                up.chunks,
-                chunks
-            ));
-        }
-        None => {
-            effects.log_message = Some("hrtf upload end without begin".to_string());
-        }
-    }
     Some(effects)
 }
 
@@ -2080,9 +1611,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         _ => None,
     });
     let Some(step) = step else {
-        effects.log_message =
-            Some("OSC: head/calibrate expects front | left | up | reset".to_string());
-        return Some(effects);
+        return Some(ControlEffects::rejected(
+            "head/calibrate expects front | left | up | reset",
+        ));
     };
     let mut live = ctx.renderer.live.write();
     match live.binaural.tracking.calibrate(step) {
@@ -2107,7 +1638,9 @@ fn head_calibrate(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
         Err(reason) => {
             // Nothing changed, but the step's state is published.
             effects.publish_only = true;
-            effects.log_message = Some(format!("OSC: head/calibrate {step:?} refused: {reason}"));
+            // A well-formed step the tracker's poses do not support yet:
+            // not applied, never invalid arguments.
+            effects.not_applied = Some(format!("head/calibrate {step:?} refused: {reason}"));
         }
     }
     Some(effects)
@@ -2118,7 +1651,24 @@ fn head_recenter(_msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contr
     // Capture the current raw tracker orientation as "forward" and snap the
     // rendered pose to identity so the scene faces straight ahead.
     let mut live = ctx.renderer.live.write();
-    live.binaural.tracking.recenter();
+    let captured = live.binaural.tracking.recenter();
+    if let Err(reason) = captured
+        && live.binaural.tracking.in_use()
+    {
+        // Nothing of the tracker's to take as forward yet: not applied,
+        // the command itself is well formed.
+        return Some(ControlEffects::not_applied(format!(
+            "head/recenter refused: {reason}"
+        )));
+    }
+    if captured.is_err() {
+        // No tracker: only the manual pose goes back to forward.
+        live.binaural
+            .set_manual_pose(renderer::binaural::HeadPose::identity());
+        effects.publish_only = true;
+        effects.log_message = Some("OSC: head/recenter".to_string());
+        return Some(effects);
+    }
     live.binaural.head_pose = renderer::binaural::HeadPose::identity();
     // Persist the new reference to config right away so the centering survives
     // an engine rebuild (mpv track change) and a restart.
@@ -2244,3 +1794,16 @@ fn spread_size_to_spread_mode(
     }
     Some(effects)
 }
+
+#[cfg(test)]
+mod freq_cutoff_clear_tests;
+#[cfg(test)]
+mod gaintable_chunk_tests;
+#[cfg(test)]
+mod head_capture_tests;
+#[cfg(test)]
+mod master_gain_tests;
+#[cfg(test)]
+mod persistence_class_tests;
+#[cfg(test)]
+mod position_echo_tests;

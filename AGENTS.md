@@ -1,5 +1,51 @@
 # Agent instructions
 
+## Working in this repository
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) is the contributor guide: the layout, the
+build and test commands, how to write a test, the DSP goldens, what CI gates.
+It applies to an agent as it does to a person, and
+[`docs/README.md`](docs/README.md) says what each design page is for. What
+follows is what an agent most often gets wrong.
+
+- **English only**: code, comments, commit messages, pull requests, docs. The
+  older history contains French; new work does not.
+- **Pull requests only.** One topic branch per concern (`feat/…`, `fix/…`,
+  `docs/…`, `ci/…`, `chore/…`), with a generic descriptive name; never push to
+  `main` or `release`. "For pull request authors" below says how a pull
+  request is opened and reviewed.
+- **The realtime path stays cheap.** In render, decode and output code: no
+  allocation, lock, hashmap lookup or repeated computation per sample or per
+  frame, and static decisions hoisted out of the loops. Malformed input is
+  refused or bounded, never a panic. The long-term target includes embedded
+  hardware: of two designs, take the one with the simpler steady-state cost
+  and the least memory churn, not the one that is quicker to write.
+- **Contracts are held by tests**: the pages under "Design" in
+  `docs/README.md`. Change the page, the code and the test together.
+- **The bridge describes the source; the renderer decides how to render it**
+  ([`docs/channel-object-contract.md`](docs/channel-object-contract.md)). Do
+  not fabricate metadata, positions, bed ids or objects for a fixed-channel
+  source.
+- **Persistence** follows
+  [`docs/persistence-policy.md`](docs/persistence-policy.md): display and
+  cosmetic state is kept the moment it changes; anything that changes what is
+  heard, or how the engine behaves, reaches `config.yaml` only through Save.
+  Classify a new setting or control before wiring it.
+- **Ratchets and tripwires only tighten**: the clippy baseline, the Studio's
+  architecture baseline, the persistence-policy tests. When one fails, change
+  the code. Do not raise a baseline or widen an allow-list to get a change
+  through, unless the maintainer asked for exactly that.
+- **The Studio is `omniphony-studio-egui`**, and the only one: the web (Tauri)
+  Studio was removed in 0.7.0 (#677) and is not to be reintroduced. Read
+  [`omniphony-studio-egui/AGENTS.md`](omniphony-studio-egui/AGENTS.md) before
+  touching it.
+- **Cryptography**: a change that touches it updates
+  [`docs/crypto-inventory.md`](docs/crypto-inventory.md) in the same pull
+  request.
+- **Test media stays anonymous** in everything tracked: no title, source file
+  name, local media path or content hash. Use neutral names (`input.mkv`),
+  configuration or environment variables.
+
 ## Review guidelines
 
 Every review posted on a pull request into `main` follows this contract. The
@@ -7,17 +53,20 @@ Every review posted on a pull request into `main` follows this contract. The
 reads it and nothing else, so the format is not optional: a review that does
 not follow it does not count, and the pull request waits.
 
-1. **One review per head commit.** The first line of the review body is
-   exactly this, and nothing else (an HTML comment, invisible on GitHub):
+1. **One review per head commit**, except the final review, which may
+   follow another review of the same commit in the cases rule 4 lists. The
+   first line of the review body is exactly this, and nothing else (an HTML
+   comment, invisible on GitHub):
 
    ```
-   <!-- review-gate v1 sha=<full 40-character head SHA> verdict=<clean|blocking> -->
+   <!-- review-gate v1 sha=<full 40-character head SHA> verdict=<clean|blocking> scope=<full|delta> -->
    ```
 
-   `sha` is the commit you reviewed. `blocking` means at least one P0-P2
-   finding is open after this review, yours or an earlier one. Then, in
-   prose: what you checked, how (tests run, with counts), and the limits of
-   the review (what was not run or not covered).
+   `sha` is the commit you reviewed, `scope` what you reviewed (rule 4).
+   `blocking` means at least one blocking finding (rule 2) is open after
+   this review, yours or an earlier one. Then, in prose: what you checked,
+   how (tests run, with counts), and the limits of the review (what was not
+   run or not covered).
 
 2. **Each new finding is one top-level inline comment** on the line it is
    about, submitted with the review. First line, in column one:
@@ -28,7 +77,18 @@ not follow it does not count, and the pull request waits.
    - **P1**: wrong behaviour on a reachable path; a realtime-path regression
      (allocation, lock or unbounded work per sample or per frame).
    - **P2**: an edge-case bug, or changed behaviour without a test.
-   - **P3**: style, documentation, naming. Never blocking.
+   - **P3**: style, documentation, naming.
+
+   **Blocking**: P0 and P1 always; P2 only on the realtime render and output
+   path (the files `.github/scripts/listened-check.sh` calls HOT, outside its
+   COLD exclusions); P3 never. Non-blocking findings are follow-ups: they
+   stay visible, become issues after the final review (rule 4), and do not
+   hold the merge.
+
+   **Severity bar**: a scenario that needs two or more independent failures,
+   races or unusual maintainer actions to happen together is at most P2,
+   unless it is a security issue. Report what a user or the maintainer can
+   reach, not every interleaving of events.
 
 3. **On a re-review** (the head moved), answer every finding still open, in
    its own thread, starting the reply, in column one, with exactly one of
@@ -44,22 +104,72 @@ not follow it does not count, and the pull request waits.
    reopens a finding. Then post the new review with its marker for the new
    head.
 
-4. If the head differs from your last reviewed commit only by merges of
+4. **Rounds.** The first review of a pull request, and the last one, cover
+   the whole change (`scope=full`); the rounds in between cover the delta
+   (`scope=delta`).
+   - A **delta review** reads `git diff <last reviewed sha>..HEAD` and the
+     code it touches, answers the open findings, and reports new findings
+     only in that delta or regressions it causes. A defect it notices
+     elsewhere that the pull request did not introduce is a P3 follow-up,
+     unless it is P0. At most five new findings per review: the most
+     severe.
+   - Once a delta review leaves nothing blocking, the **final review**
+     covers the whole change again (`scope=full`). The gate only passes on a
+     full review. Its non-blocking findings (P3, and P2 outside the
+     realtime path) are follow-ups: the review queue opens an issue for
+     each, and the gate resolves their threads. A P2 on the realtime path
+     still blocks there.
+   - When a blocking review has no blocking finding left open (decisions
+     settled them, or they no longer block under the current rules), the
+     gate waits for a new review of the same commit; the review queue runs
+     it as the final, full review, which confirms or blocks again. A
+     blocking review never passes without that new review.
+   - After **three blocking reviews in a row**, the review queue stops
+     re-reviewing that pull request and asks the maintainer to decide:
+     accept the remaining risk (rule 6), split the pull request, or waive it.
+     Once the maintainer's decisions leave nothing blocking, the confirming
+     review runs despite that budget.
+
+5. If the head differs from your last reviewed commit only by merges of
    `main`, post nothing: the gate carries the review forward when the head's
    tree is exactly the conflict-free merge of the reviewed commit with that
    `main`.
 
-5. Never resolve threads (the gate resolves its findings' threads once it
+6. **Maintainer decisions.** A maintainer may settle a finding by replying,
+   in its thread and in column one, `Accepted risk by maintainer:` and the
+   reason. It counts like `Accepted risk on`. Lasting risks belong under
+   "Accepted risks" below.
+
+7. Never resolve threads (the gate resolves its findings' threads once it
    passes), never merge, never push. Write in English.
 
 ### For pull request authors
 
 - Answer a finding in its thread with `Fixed in <sha>: ...` (or explain why
-  not). Never start a reply with `Verified fixed on`, `Still open on` or
-  `Accepted risk on`, or put a `<!-- review-gate` line in a review: those
-  are the reviewer's, and the gate counts them.
-- A risk is accepted only by a maintainer, by adding it to "Accepted risks"
-  in a reviewed change; an author never adds one to settle their own finding.
+  not). Never start a reply with `Verified fixed on`, `Still open on`,
+  `Accepted risk on` or `Accepted risk by maintainer:`, or put a
+  `<!-- review-gate` line in a review: those are the reviewer's or the
+  maintainer's, and the gate counts them.
+- Fix what a finding reports, not more: a finding that would need a new
+  mechanism (a new label, record, mode or workflow) is answered with
+  `Deferred: needs its own pull request` and raised with the maintainer,
+  not built into the pull request under review.
+- Before pushing a fix, look for the same class of bug elsewhere in the
+  change, and run the gate on the pull request's real reviews
+  (`PR=<n> GITHUB_REPOSITORY=mgth/Omniphony DRY_RUN=1 .github/scripts/review-gate.sh`).
+- A risk is accepted only by a maintainer: for this pull request, by a
+  reply in the finding's thread (rule 6), which needs no commit; for a
+  lasting risk, by adding it to "Accepted risks" in a reviewed change. An
+  author never does either to settle their own finding.
+- CI skips a draft pull request (its jobs show as "<job> (draft, not run)",
+  which no branch rule accepts): it runs when the pull request is marked
+  ready for review. A draft from a branch of this repository with the
+  `local-review` label is reviewed by the local review queue, which marks it
+  ready once its review is clean; without the label, a draft is not reviewed.
+  To test such a draft on every platform anyway, run CI on its branch
+  (`gh workflow run ci.yml --ref <branch>`). A draft from a fork is never
+  reviewed or marked ready by the queue: its author marks it ready (CI then
+  runs here), or runs CI in their fork if it has Actions enabled.
 - A change that needs no review (CI configuration only, for instance) can
   carry the `review-waived` label, set by a maintainer. It covers the commit
   it was added on; after a push that changes the change, add it again.
@@ -70,8 +180,9 @@ not follow it does not count, and the pull request waits.
   the change adds the `review-requested` label. The review gate workflow
   records the head the label was added on; the reviewer only builds and
   reviews that recorded head, never a later push, once per addition of the
-  label. The label stays; to ask for another review (after a push), add it
-  again.
+  label. The label stays; to ask for another review (after a push, or for
+  the final full review of the same head after a clean delta review, rule
+  4), remove it and add it again.
 
 ### Accepted risks
 

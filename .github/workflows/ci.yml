@@ -4,22 +4,39 @@ name: CI
 # Linux x64 validates formatting and tests (build-and-test) and, in a job of
 # its own beside it, the native Studio (studio), skipped on a pull request
 # that touches nothing it builds. macOS (arm64) and Windows (x64) build and
-# test the renderer workspace, the OSC contract and the native Studio;
-# Windows also checks that its binaries need no Visual C++ runtime.
-# Linux arm64 builds and tests the renderer workspace,
-# the engine an embedded box runs. Release archives are built by release.yml.
+# test the renderer workspace, the OSC contract, the head-tracker helper
+# (omniphony-tracker) and the native Studio; Windows also checks that its
+# binaries need no Visual C++ runtime. Linux arm64 builds and tests the
+# renderer workspace and the helper, the engine an embedded box runs. Android
+# arm64 builds liborender with the runner's NDK and runs nothing
+# (build-android). Release archives are built by release.yml.
 # The supported targets, and what each job guarantees for them, are listed in
 # the README ("Supported platforms"); keep the two in step.
 #
 # The `lint` job ratchets clippy (counts per crate and lint can only go down,
-# omniphony-renderer/scripts/clippy-ratchet.sh), runs cargo-deny and checks
+# omniphony-renderer/scripts/clippy-ratchet.sh), runs cargo-deny on the
+# renderer, native Studio and head-tracker lockfiles, and checks
 # that every action is pinned by commit; `msrv` builds the renderer on its
 # declared minimum Rust.
+#
+# A draft pull request is not tested: every job skips it, and CI runs when it
+# is marked ready for review. A draft is still under local review, which runs
+# the Linux tests on each round; CI ran on every push of those rounds (55 runs
+# for 60 rounds from 2026-12-08 to 12-11), each about 25 minutes of runners.
+# To test a draft on every platform anyway, run this workflow on its branch:
+# `gh workflow run ci.yml --ref <branch>`.
+#
+# A skipped job still publishes a check under its name, and branch protection
+# counts a skipped check as passed. So on a draft each job takes another name
+# ("<job> (draft, not run)"): the required names stay unmet until the run that
+# marking it ready starts, on the same commit, publishes them.
 on:
   push:
     branches: [main, release, dev/calibration]
   pull_request:
     branches: [main, release, dev/calibration]
+    # The default three, and the end of a draft.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Cancel superseded runs on the same ref to save Actions minutes.
@@ -38,7 +55,10 @@ env:
 
 jobs:
   build-and-test:
-    # Ubuntu 24.04: its stock PipeWire (1.0) satisfies pipewire-rs 0.9
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-and-test (draft, not run)' || 'build-and-test' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Ubuntu 24.04: its stock PipeWire (1.0) meets Omniphony's minimum
     # (>= 0.3.65), so the gate needs nothing from Launchpad. On 22.04 it
     # needed the pipewire-upstream PPA, and every Launchpad outage blocked
     # every PR (2026-10-21: 503 on each attempt for hours). The release build
@@ -94,6 +114,7 @@ jobs:
           workspaces: |
             omniphony-renderer
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -114,6 +135,10 @@ jobs:
         working-directory: omniphony-renderer
         run: cargo fmt --all -- --check
 
+      - name: Check the head-tracker helper's formatting
+        working-directory: omniphony-tracker
+        run: cargo fmt --all -- --check
+
       # The release version is written in a dozen manifests and lockfiles; a
       # copy left behind is a release whose parts disagree on what they are
       # (#676). The script needs tomllib (3.11): pinned here so the check
@@ -129,7 +154,9 @@ jobs:
       # ── Platform dependencies ─────────────────────────────────────────────
       # What the renderer workspace links: PipeWire for the output and input
       # backends, ALSA, xkbcommon and Wayland, and libclang for the bindgen
-      # run in pipewire-sys and libspa-sys. All from Ubuntu's own archive.
+      # run in pipewire-sys and libspa-sys. D-Bus for the head-tracker
+      # helper's Bluetooth source (btleplug, through libdbus-sys). All from
+      # Ubuntu's own archive.
       - name: Install Linux system dependencies
         run: |
           # `apt-get update` can hang rather than fail when a mirror is
@@ -154,12 +181,14 @@ jobs:
           done
           for attempt in 1 2 3; do
             if sudo apt-get install -y \
+              dbus-daemon \
               libpipewire-0.3-dev \
               libasound2-dev \
               libxkbcommon-dev \
               libwayland-dev \
               libclang-dev \
               clang \
+              libdbus-1-dev \
               pkg-config; then
               break
             fi
@@ -171,7 +200,7 @@ jobs:
           done
           installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
           if ! dpkg --compare-versions "$installed" ge 0.3.65; then
-            echo "libpipewire-0.3-dev $installed installed; pipewire-rs 0.9 needs >= 0.3.65" >&2
+            echo "libpipewire-0.3-dev $installed installed; Omniphony supports >= 0.3.65" >&2
             exit 1
           fi
           echo "libpipewire-0.3-dev $installed"
@@ -213,6 +242,13 @@ jobs:
           cd omniphony-renderer
           ORENDER_PREVIOUS_RELEASE_BRIDGE="$target/debug/libreference_bridge.so" \
             cargo test --locked -p orender_engine --test previous_release_bridge -- --ignored --nocapture
+
+      # The engine without its Lua backend, for constrained targets. The step
+      # above has just compiled it so: `-p orender_engine` alone turns none of
+      # its features on, where a workspace build has the hosts' defaults.
+      - name: Test the engine without the script backend
+        working-directory: omniphony-renderer
+        run: cargo test --locked -p orender_engine --test script_backend_feature
 
       # The renderer's unit tests, optimised. Its hot loops have CPU-specific
       # builds picked at run time (AVX2 today, wider where a CPU has it), each
@@ -285,6 +321,27 @@ jobs:
       - name: Test the OSC contract
         run: cargo test --locked --manifest-path osc-contract/Cargo.toml
 
+      # The head-tracker helper the engine starts as a child process: a
+      # workspace of its own (so the Bluetooth stack is never linked into the
+      # renderer), shipped next to orender (the Studio's packages) and next to
+      # the player (mpv-omniphony's). Its end-to-end
+      # tests spawn the built binary on loopback and against a simulated BlueZ
+      # (tests/bluez.rs, on a private dbus-daemon); no tracker is needed. Both
+      # feature sets are tested: the default one (the `nx` Bluetooth source,
+      # btleplug and tokio, what the releases ship) and
+      # the `sony`-only one without them.
+      - name: Build the head-tracker helper
+        working-directory: omniphony-tracker
+        run: cargo build --locked
+
+      - name: Test the head-tracker helper
+        working-directory: omniphony-tracker
+        run: cargo test --locked
+
+      - name: Test the head-tracker helper without the Bluetooth source
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-default-features
+
       # ── C ABI smoke test (liborender) ──────────────────────────────────────
       # Compile and run the header/link smoke test against the debug cdylib
       # (debug builds skip the soname so the bare .so links directly). Guards
@@ -340,6 +397,9 @@ jobs:
   # every job. Anything but a pull request, and any failure to list the
   # files, runs everything.
   changes:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'changes (draft, not run)' || 'changes' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -388,9 +448,13 @@ jobs:
   # time and its file dialogs go through the desktop portal, so it links
   # nothing it would need a -dev package for.
   studio:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'studio (draft, not run)' || 'studio' }}
     needs: changes
-    # Skipped only on an explicit "false": if `changes` failed, run.
-    if: ${{ !cancelled() && needs.changes.outputs.studio != 'false' }}
+    # Skipped only on an explicit "false": if `changes` failed, run. Not on a
+    # draft: `changes` is skipped then, and `!cancelled()` would still run this.
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.studio != 'false'
+      && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -415,6 +479,7 @@ jobs:
           workspaces: |
             omniphony-studio-egui
             omniphony-renderer
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -504,17 +569,19 @@ jobs:
       # another workspace's lock). So bump for real, resolve both workspaces
       # `--locked` as the builds will, then put the tree back. Offline, for
       # this runner's platform only: the native Studio build fetched its
-      # dependencies and the fetch below the renderer's (this job does not
-      # build it), not the Windows/macOS-only ones, and the lockfile is
-      # checked as a whole either way.
+      # dependencies and the fetch below the renderer's and the head-tracker
+      # helper's (this job builds neither), not the Windows/macOS-only ones,
+      # and the lockfile is checked as a whole either way.
       - name: Bump the release version and resolve every lockfile
         run: |
           set -euo pipefail
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          (cd omniphony-renderer && cargo fetch --locked --target "$host")
+          for workspace in omniphony-renderer omniphony-tracker; do
+            (cd "$workspace" && cargo fetch --locked --target "$host")
+          done
           trap 'git checkout -- .' EXIT
           python3 scripts/release_version.py set 99.0.0 --player mpv-v99.0.0
-          for workspace in omniphony-renderer omniphony-studio-egui; do
+          for workspace in omniphony-renderer omniphony-studio-egui omniphony-tracker; do
             (cd "$workspace" && cargo metadata --locked --offline --filter-platform "$host" \
               --format-version 1 > /dev/null)
             echo "$workspace: lockfile valid at 99.0.0"
@@ -529,6 +596,9 @@ jobs:
         run: node omniphony-studio-egui/scripts/check-i18n.mjs
 
   build-macos:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-macos (draft, not run)' || 'build-macos' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # macOS arm64 build and test gate. The renderer workspace pulls the
     # CoreAudio output backend (cpal) and the `sys` signal/IO layer, both of
     # which carry macOS-specific code paths. No PipeWire; the
@@ -568,6 +638,7 @@ jobs:
             omniphony-renderer
             omniphony-studio-egui
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -624,10 +695,39 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
+      # tests/macos_bundle.rs reads the template as text; macOS's own parser
+      # says whether cargo-packager will read it and what the key holds.
+      - name: Check the .app's Info.plist template (macOS arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-studio-egui
+        run: |
+          plutil -lint macos/Info.plist
+          usage="$(plutil -extract NSBluetoothAlwaysUsageDescription raw macos/Info.plist)"
+          [ -n "$usage" ]
+          echo "NSBluetoothAlwaysUsageDescription: $usage"
+
+      # The head-tracker helper ships beside orender here too. No tracker is
+      # needed by the tests: the runner has no Bluetooth radio it can use, so
+      # the Nx source (CoreBluetooth) is only seen to fail cleanly or to scan
+      # for nothing and leave on time. Without it, the helper's other source
+      # and its errors.
+      - name: Test the head-tracker helper without the Bluetooth source (macOS arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
+      - name: Test the head-tracker helper (macOS arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast
+
   build-windows:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-windows (draft, not run)' || 'build-windows' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
-    # (audio_output enables the feature per-target; the workspace `asio` feature
-    # is a legacy no-op alias), so this is the only job that exercises asio-sys:
+    # (audio_output enables the feature per-target; no feature of the workspace
+    # selects it), so this is the only job that exercises asio-sys:
     # fetching the SDK, running bindgen over asio.h, compiling the SDK's C++ into
     # libasio.a, and linking it. Until this job existed, that whole path was only
     # ever built by the tag-triggered release.yml — a broken SDK setup surfaced at
@@ -660,6 +760,7 @@ jobs:
             omniphony-renderer
             omniphony-studio-egui
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -707,6 +808,22 @@ jobs:
         working-directory: omniphony-studio-egui
         run: cargo test --workspace --locked --no-fail-fast
 
+      # The head-tracker helper ships beside orender here too; its default
+      # build takes btleplug's WinRT backend, which only this job compiles
+      # natively. No tracker is needed by the tests (the runner has no
+      # Bluetooth: the `nx` source must end with an error status there).
+      # One step per build: two cargo commands in one PowerShell script would
+      # only report the last one's exit code.
+      - name: Test the head-tracker helper without the Bluetooth source (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast --no-default-features
+
+      - name: Test the head-tracker helper (Windows x64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: cargo test --locked --no-fail-fast
+
       # The static C runtime (each workspace's .cargo/config.toml): a binary
       # built without it runs here, where the redistributable is installed,
       # and fails on a fresh Windows. Only its import table tells.
@@ -717,31 +834,40 @@ jobs:
           python scripts/check_windows_crt_imports.py \
             omniphony-renderer/target/debug/orender.exe \
             omniphony-renderer/target/debug/orender.dll \
-            omniphony-studio-egui/target/debug/omniphony-studio-egui.exe
+            omniphony-studio-egui/target/debug/omniphony-studio-egui.exe \
+            omniphony-tracker/target/debug/omniphony-tracker.exe
 
       # The asio-sys the workspace pins ([patch.crates-io], the mgth/cpal
       # fork) must clear both output buffer halves before the first ASIO
       # cycle, or a driver that does not (JackRouter) plays garbage at every
-      # stream start. Its test drives a mock driver from the stub bindings
-      # (DOCS_RS), so it needs no SDK or device; it fails on stock 0.2.6. Own
-      # target dir: the stub build must not replace the SDK-built crate.
-      - name: Test the pinned asio-sys clears the first output period (Windows x64)
+      # stream start; refuse kAsioBufferSizeChange, which cpal accepts
+      # without reallocating those halves; keep the callback flag on a
+      # repeated buffer index, or cpal stops clearing the halves of a driver
+      # that calls back twice per half; and decline kAsioOverload, which
+      # would lock and allocate on the driver's thread. Its tests drive a mock
+      # driver from the stub bindings (DOCS_RS), so they need no SDK or
+      # device; they fail on stock 0.4.0. Own target dir: the stub build must
+      # not replace the SDK-built crate.
+      - name: Test the pinned asio-sys fixes (first output period, buffer size changes, repeated callbacks, overloads) (Windows x64)
         if: ${{ !cancelled() }}
         working-directory: omniphony-renderer
         shell: bash
         run: DOCS_RS=1 cargo test --locked -p asio-sys --lib --target-dir target/asio-stub
 
   build-linux-arm64:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-linux-arm64 (draft, not run)' || 'build-linux-arm64' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Linux arm64 build and test gate, on GitHub's native arm64 runner (no
     # emulation). The embedded target — an aarch64 box running mpv with
     # liborender — is this platform, and until this job existed CI compiled
     # nothing for it: the aarch64 code paths (the FPCR flush-to-zero the
     # render thread claims, see renderer/src/dsp) were only ever built on
-    # macOS and only ever run by hand. The engine only: the native Studio
-    # is not shipped for Linux arm64.
+    # macOS and only ever run by hand. The engine and the head-tracker
+    # helper it starts: the native Studio is not shipped for Linux arm64.
     #
     # Ubuntu 24.04, like the x64 job, because its stock PipeWire (1.0)
-    # already satisfies pipewire-rs 0.9 (>= 0.3.65), so no PPA is needed.
+    # already meets Omniphony's minimum (>= 0.3.65), so no PPA is needed.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -763,6 +889,7 @@ jobs:
           workspaces: |
             omniphony-renderer
             osc-contract
+            omniphony-tracker
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -772,13 +899,14 @@ jobs:
         run: git ls-files -z | xargs -0 touch -c
 
       # PipeWire for the output and input backends; libclang for the
-      # bindgen run in pipewire-sys and libspa-sys. Bounded and retried for
-      # the same reasons as the x64 job's install.
+      # bindgen run in pipewire-sys and libspa-sys; D-Bus for the head-tracker
+      # helper's Bluetooth source. Bounded and retried for the same reasons
+      # as the x64 job's install.
       - name: Install Linux system dependencies
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang pkg-config; then
+              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang libdbus-1-dev dbus-daemon pkg-config; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -813,13 +941,82 @@ jobs:
              -L target/debug -lorender -o target/debug/orender_smoke
           LD_LIBRARY_PATH=target/debug target/debug/orender_smoke
 
+      - name: Test the head-tracker helper (Linux arm64)
+        if: ${{ !cancelled() }}
+        working-directory: omniphony-tracker
+        run: |
+          cargo test --locked --no-fail-fast --no-default-features
+          cargo test --locked --no-fail-fast
+
+  build-android:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-android (draft, not run)' || 'build-android' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # liborender for Android arm64, built with the runner's NDK: the library
+    # an Android player would load (#885). Built only, nothing runs: there is
+    # no device. Until this job, nothing compiled the engine for Android, and
+    # a libc constant Android lacks (AT_EACCESS) broke it unseen.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ANDROID_TARGET: aarch64-linux-android
+      ANDROID_API: "29"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          targets: aarch64-linux-android
+
+      # Dependencies only, saved from main only: see build-and-test.
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        continue-on-error: true
+        with:
+          workspaces: omniphony-renderer
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # See the x64 job: a restored build tree can be newer than this checkout.
+      - name: Date the checkout after the restored build trees
+        shell: bash
+        run: git ls-files -z | xargs -0 touch -c
+
+      # The NDK's clang compiles the C the build scripts carry (aws-lc,
+      # Lua) and links the library.
+      - name: Point Cargo at the runner's NDK
+        shell: bash
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            echo "::error::no Android NDK on this runner (ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME unset)"
+            exit 1
+          fi
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="$bin/${ANDROID_TARGET}${ANDROID_API}-clang"
+          test -x "$clang"
+          echo "NDK: $ndk"
+          {
+            echo "CC_aarch64_linux_android=$clang"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang"
+          } >> "$GITHUB_ENV"
+
+      - name: Build liborender (Android arm64)
+        working-directory: omniphony-renderer
+        run: cargo build --locked -p orender_ffi --target "$ANDROID_TARGET"
+
   lint:
-    # Static gates that need no test run: action pinning, cargo-deny and the
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'lint (draft, not run)' || 'lint' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # Static gates that need no test run: action pinning, cargo-deny on the
+    # three lockfiles (renderer, native Studio, head-tracker helper) and the
     # clippy ratchet for the renderer workspace.
     #
     # Ubuntu 24.04, like build-and-test: clippy compiles the PipeWire -sys
-    # build scripts, and 24.04's stock PipeWire (1.0) already satisfies
-    # pipewire-rs 0.9, so this job needs no PPA.
+    # build scripts, and 24.04's stock PipeWire (1.0) already meets
+    # Omniphony's minimum (>= 0.3.65), so this job needs no PPA.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -864,6 +1061,22 @@ jobs:
       # updating the crate, or ignore the advisory in deny.toml with a reason.
       - name: cargo-deny
         working-directory: omniphony-renderer
+        run: cargo deny --workspace --locked check
+
+      # The same for the two other lockfiles, each against its own deny.toml:
+      # the native Studio's (egui, wgpu, the update check's TLS stack) and the
+      # head-tracker helper's (btleplug, tokio). Nobody saw their advisories or
+      # yanked versions before (#1033). The Studio's pinned toolchain is not
+      # needed here: cargo-deny only reads the graph, and `--locked` makes any
+      # cargo resolve the same one, so stable spares installing it.
+      - name: cargo-deny (native Studio)
+        working-directory: omniphony-studio-egui
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo deny --workspace --locked check
+
+      - name: cargo-deny (head-tracker helper)
+        working-directory: omniphony-tracker
         run: cargo deny --workspace --locked check
 
       # The ratchet installs its toolchain after the cache is restored, so the
@@ -923,6 +1136,9 @@ jobs:
         run: packaging/installer/linux/test.sh
 
   msrv:
+    # Not on a draft, and under another name then (see the top of this file).
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'msrv (draft, not run)' || 'msrv' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # The renderer workspace on the minimum Rust it declares
     # (`rust-version` in omniphony-renderer/Cargo.toml, read from there so the
     # two cannot drift). Every other job builds on the latest stable, so a

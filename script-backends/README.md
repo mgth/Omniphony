@@ -6,6 +6,10 @@ function only while building its precomputed gain table — never per audio
 sample — so an embedded scripting language is fast enough, and you can iterate
 on a panning law without recompiling.
 
+Every released build has it. A custom build made without the default
+`script-backend` feature does not: it logs that the backend is missing, runs on
+the default one and the config file keeps the setting.
+
 ## Selecting a script
 
 In Studio, pick **Script** as the render backend; a **Script file** field

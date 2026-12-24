@@ -38,19 +38,15 @@ pub struct Snapshot {
     pub list: Option<BridgeList>,
     /// The single path (`render/bridge_path`), for that fallback.
     pub single_path: String,
-    /// Whether the renderer runs on this machine, where a file picked here
-    /// names the same file for it.
+    /// Whether the renderer shares this machine's file system, where a file
+    /// picked here names the same file for it
+    /// ([`super::engine_files::engine_shares_files_now`]).
     pub local: bool,
 }
 
 impl Snapshot {
     pub fn read(state: &SharedState) -> Self {
-        let local = state
-            .stats
-            .target
-            .lock()
-            .unwrap()
-            .is_some_and(|target| target.ip().is_loopback());
+        let local = super::engine_files::engine_shares_files_now(state);
         let live = state.read();
         Self {
             list: live.app.render_bridges.as_ref().map(|bridges| {

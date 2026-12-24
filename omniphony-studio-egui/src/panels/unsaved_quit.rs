@@ -89,7 +89,7 @@ impl StudioSpike {
         }
         let saving = self.unsaved_quit == UnsavedQuit::Saving;
         let stops = crate::host::commands::orender::quitting_stops_renderer(&self.host);
-        let modal = egui::Modal::new(egui::Id::new("unsaved-quit"))
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-quit"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(400.0);
@@ -159,7 +159,7 @@ impl StudioSpike {
         if !self.reload_confirm_open {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("reload-confirm"))
+        let modal = egui::Modal::new(egui::Id::unique("reload-confirm"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(380.0);

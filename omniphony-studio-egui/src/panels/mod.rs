@@ -26,6 +26,7 @@ pub mod log;
 pub mod mpv_overlay;
 pub mod object_test;
 pub mod object_test_sheet;
+pub mod pairing;
 pub mod path_badge;
 pub mod profiles;
 pub mod renderer;

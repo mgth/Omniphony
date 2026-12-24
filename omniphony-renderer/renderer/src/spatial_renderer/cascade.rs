@@ -9,11 +9,19 @@
 //! idle in binaural mode anyway — so:
 //!
 //! - every rendering option applies (room mapping, distance, spread,
-//!   crossover, ramp modes, backend), exactly as on the physical room;
+//!   crossover, ramp modes, backend), exactly as on the physical room —
+//!   except the speakers' bass limits: headphones have none, so no
+//!   speaker's `freq_low` applies to its virtual twin (#891). The crossover
+//!   splits at the same edges, every virtual speaker in every band below
+//!   its `freq_high`. A layout that declares a `freq_low` has its bands
+//!   rebuilt on a speaker↔headphone switch (on the first frame of the
+//!   incoming mode), and the speaker path stays silent until its own are
+//!   back;
 //! - the per-speaker live params (gain / mute / delay rows in Studio) drive
 //!   the virtual speakers one-for-one;
 //! - delay-line and crossover state carry over seamlessly across
-//!   speaker↔headphone switches (same stage, same width);
+//!   speaker↔headphone switches (same stage, same width, same crossover
+//!   bank, whose filter memory a rebuild of the bands keeps);
 //! - the per-object monitoring outputs index the app layout, so the object
 //!   meters stay valid in cascade mode.
 //!
@@ -47,12 +55,13 @@ use super::speaker_stage::{SpeakerRenderStage, SpeakerStageDiagnostics, SpeakerS
 pub(super) struct CascadeStage {
     /// Identity of the topology this geometry was derived from.
     pub(super) topology_identity: usize,
-    /// One entry per speaker of the app layout. Non-spatialized entries (the
-    /// LFE) are flagged direct: both ears, −3 dB, no HRTF — the binaural
-    /// stage's standing policy (issue #156).
+    /// One entry per speaker of the app layout. Non-spatialized entries are
+    /// fed direct: both ears, no HRTF (issue #156). The speaker the LFE
+    /// labels map to is low-passed and at the LFE level (#891, see
+    /// `binaural::lfe`); any other plays dry, full band.
     pub(super) bin_pos: Vec<[f64; 3]>,
     pub(super) bin_gain: Vec<crate::binaural::ChannelGain>,
-    pub(super) bin_direct: Vec<bool>,
+    pub(super) bin_direct: Vec<crate::binaural::ChannelFeed>,
     /// The topology is a BRIR set's own loudspeakers
     /// ([`RenderTopology::brir_layout`]): the editable layout's per-speaker
     /// rows index other speakers, so none applies.
@@ -100,9 +109,24 @@ impl CascadeStage {
                 [p[0] as f64, p[1] as f64, p[2] as f64]
             })
             .collect();
-        let mut bin_direct: Vec<bool> = speakers.iter().map(|s| !s.spatialize).collect();
+        // Where the LFE plays: the speaker(s) its labels map to.
+        let lfe_speakers = [
+            bridge_api::RChannelLabel::LFE,
+            bridge_api::RChannelLabel::LFE2,
+        ]
+        .map(|label| topology.label_to_speaker.get(&label).copied());
+        let mut bin_direct: Vec<crate::binaural::ChannelFeed> = speakers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                crate::binaural::ChannelFeed::for_speaker(
+                    s.spatialize,
+                    lfe_speakers.contains(&Some(i)),
+                )
+            })
+            .collect();
         bin_pos.resize(total, [0.0, 1.0, 0.0]);
-        bin_direct.resize(total, true);
+        bin_direct.resize(total, crate::binaural::ChannelFeed::Dry);
         Self {
             topology_identity,
             bin_pos,
@@ -155,15 +179,11 @@ pub(super) fn reseed_interp_on_width_change(
 
 /// What the BRIR loader keeps resident for the live selection: every
 /// measured head orientation when the listener is tracked (an explicit
-/// choice, else whether a head-tracking OSC address is configured), a
-/// single one otherwise — the whole set's memory versus one orientation's.
+/// choice, else whether head tracking is in use: an OSC address with the
+/// `osc` source, or a helper source), a single one otherwise — the whole
+/// set's memory versus one orientation's.
 pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
-    let tracked = b.brir.head_tracking.unwrap_or_else(|| {
-        b.tracking
-            .address
-            .as_deref()
-            .is_some_and(|a| !a.trim().is_empty())
-    });
+    let tracked = b.brir.head_tracking.unwrap_or_else(|| b.tracking.in_use());
     BrirLoadOptions {
         orientations: if tracked {
             OrientationSelection::All
@@ -172,6 +192,7 @@ pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
         },
         max_length_s: b.brir.max_length_s,
         tail_floor_db: b.brir.tail_floor_db,
+        room_level_db: b.brir.room_level_db,
     }
 }
 

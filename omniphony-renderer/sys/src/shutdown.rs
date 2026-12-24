@@ -87,8 +87,10 @@ pub fn take_resume_request() -> bool {
     RESUME_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
-// Windows: HANDLE of the manual-reset event used to wake process_chunks_with_shutdown.
-// Stored as isize so it can live in an AtomicIsize (HANDLE is isize under the hood).
+// Windows: HANDLE of the manual-reset event `wake` signals (see `ShutdownSignal`).
+// Stored as isize so it can live in an AtomicIsize. HANDLE wraps a pointer
+// (windows >= 0.58); a handle is an opaque value we never dereference, so the
+// cast to isize and back is lossless.
 // 0 = not yet created.
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
@@ -153,7 +155,7 @@ unsafe fn make_nonblock_cloexec_pipe(fds: *mut libc::c_int) -> libc::c_int {
 
 /// Ctrl event handler — Ctrl+C, Ctrl+Break, console close, system shutdown.
 #[cfg(windows)]
-unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
+unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
     use windows::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     };
@@ -163,12 +165,11 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows::Win32::Founda
         || ctrl_type == CTRL_SHUTDOWN_EVENT
         || ctrl_type == CTRL_LOGOFF_EVENT
     {
-        // Wakes any thread blocked in WaitForMultipleObjects inside
-        // process_chunks_with_shutdown.
+        // Signals the shutdown event (`wake`), for a thread waiting on it.
         request_shutdown();
-        windows::Win32::Foundation::BOOL(1) // handled
+        windows::core::BOOL(1) // handled
     } else {
-        windows::Win32::Foundation::BOOL(0) // not handled — OS takes default action
+        windows::core::BOOL(0) // not handled — OS takes default action
     }
 }
 
@@ -192,8 +193,8 @@ pub struct ShutdownHandle {
     pub read_fd: i32,
 
     /// Windows manual-reset event signaled by ctrl_handler.
-    /// Pass to process_chunks_with_shutdown so it can WaitForMultipleObjects
-    /// alongside the I/O completion event.
+    /// Handed out through [`ShutdownSignal`](crate::ShutdownSignal), for a read that waits on it
+    /// beside its own I/O completion event.
     #[cfg(windows)]
     pub shutdown_event: isize, // HANDLE stored as isize
 }
@@ -272,33 +273,33 @@ impl ShutdownHandle {
             use windows::Win32::System::Threading::CreateEventW;
 
             // Create a manual-reset, initially non-signaled event.
-            // ctrl_handler calls SetEvent on it so that WaitForMultipleObjects
-            // in process_chunks_with_shutdown wakes up immediately.
+            // ctrl_handler and `wake` call SetEvent on it, so a wait on it
+            // ends at once.
             let event = unsafe {
                 CreateEventW(
-                    None,                                // default security
-                    windows::Win32::Foundation::BOOL(1), // manual-reset
-                    windows::Win32::Foundation::BOOL(0), // not signaled initially
-                    windows::core::PCWSTR::null(),       // unnamed
+                    None,                          // default security
+                    true,                          // manual-reset
+                    false,                         // not signaled initially
+                    windows::core::PCWSTR::null(), // unnamed
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create shutdown event: {e}"))?
             };
 
-            SHUTDOWN_EVENT_HANDLE.store(event.0, Ordering::Relaxed);
+            SHUTDOWN_EVENT_HANDLE.store(event.0 as isize, Ordering::Relaxed);
 
             unsafe {
-                SetConsoleCtrlHandler(Some(ctrl_handler), windows::Win32::Foundation::BOOL(1))
+                SetConsoleCtrlHandler(Some(ctrl_handler), true)
                     .map_err(|e| anyhow::anyhow!("Failed to register Ctrl handler: {e}"))?;
             }
 
             log::debug!(
                 "Windows Ctrl handler registered (Ctrl+C / close / shutdown → shutdown), \
                  shutdown_event handle={:#x}",
-                event.0
+                event.0 as isize
             );
 
             return Ok(Self {
-                shutdown_event: event.0,
+                shutdown_event: event.0 as isize,
             });
         }
 
@@ -323,14 +324,6 @@ impl ShutdownHandle {
     #[inline]
     pub fn is_reload_requested() -> bool {
         RELOAD_REQUESTED.load(Ordering::Relaxed)
-    }
-
-    /// Returns the Windows shutdown event handle if signal handling has already
-    /// been installed, or `0` otherwise.
-    #[cfg(windows)]
-    #[inline]
-    pub(crate) fn current_shutdown_event() -> isize {
-        SHUTDOWN_EVENT_HANDLE.load(Ordering::Relaxed)
     }
 
     /// Clear the reload flag after the reload has been handled.
@@ -359,8 +352,8 @@ impl ShutdownHandle {
         RESTART_KEEPS_LIVE.load(Ordering::Relaxed)
     }
 
-    /// Return a platform-agnostic shutdown signal suitable for passing to
-    /// interrupt-aware I/O helpers such as `InputReader::process_chunks_with_shutdown`.
+    /// Return a platform-agnostic shutdown signal, for interrupt-aware I/O
+    /// that waits on it beside its own descriptor or handle.
     pub fn shutdown_signal(&self) -> crate::ShutdownSignal {
         crate::ShutdownSignal {
             #[cfg(unix)]
@@ -397,11 +390,11 @@ impl Drop for ShutdownHandle {
             unsafe {
                 let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(
                     Some(ctrl_handler),
-                    windows::Win32::Foundation::BOOL(0),
+                    false,
                 );
                 let h = SHUTDOWN_EVENT_HANDLE.swap(0, Ordering::Relaxed);
                 if h != 0 {
-                    let _ = CloseHandle(HANDLE(h));
+                    let _ = CloseHandle(HANDLE(h as *mut std::ffi::c_void));
                 }
             }
         }
@@ -417,10 +410,10 @@ const WAKE_RELOAD: u8 = 1;
 const WAKE_RESTART_FROM_CONFIG: u8 = 2;
 const WAKE_STANDBY: u8 = 3;
 
-/// Wake the render loop out of a blocking input read so it checks the request
-/// flags promptly, even when its input is idle: a byte on the self-pipe it
-/// polls on Unix, the overlapped-I/O event `process_chunks_with_shutdown`
-/// waits on under Windows.
+/// Signal a pending request to a read that waits through [`ShutdownSignal`](crate::ShutdownSignal):
+/// a byte on the self-pipe on Unix, the shutdown event on Windows. No input
+/// read in this repository waits on them any more (`sync_host` wakes its
+/// reader itself); the flags are what the render loop checks.
 ///
 /// Async-signal-safe on Unix (an atomic load and `write(2)`), so the signal
 /// handlers use it too.
@@ -440,7 +433,7 @@ fn wake(code: u8) {
         let h = SHUTDOWN_EVENT_HANDLE.load(Ordering::Relaxed);
         if h != 0 {
             unsafe {
-                let _ = SetEvent(HANDLE(h));
+                let _ = SetEvent(HANDLE(h as *mut std::ffi::c_void));
             }
         }
     }

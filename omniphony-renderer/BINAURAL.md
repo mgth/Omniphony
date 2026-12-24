@@ -14,7 +14,8 @@ position → rotate(head pose) → (azimuth, elevation, distance)
          → per-ear ITD delay → per-ear HRIR convolution   (authored level, no 1/d)
          → + 6 first-order shoebox reflections (per-ear delay incl. the image's
              ITD + ILD pan, level relative to the direct: d_source / d_image,
-             low-passed by the wall and by the air over the image path)
+             low-passed by the wall and by the air over the image path;
+             the reflections of every source then high-passed at 150 Hz)
          → + shared late-reverb tail (stereo FDN, send ∝ distance)
          → mix into [L, R]
 ```
@@ -43,11 +44,46 @@ Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 
 One exception: a bed mapped to a **`spatialize: false` speaker** (the LFE)
 keeps its direct-routing intent. Sub-bass carries no usable direction, so the
-channel skips the whole pipeline above and feeds **both ears equally at
-constant power** (−3 dB each), dry and full-range — no HRIR, no ITD, no
-reverb send, and head rotation has no effect on it. Level is unity overall
-(no +10 dB LFE convention), matching the speaker path's untouched one-hot
-routing.
+channel skips the whole pipeline above and feeds **both ears alike**, dry —
+no HRIR, no ITD, no reverb send, and head rotation has no effect on it.
+
+Its level is the LFE's own (#891). The LFE channel is mixed 10 dB down, to
+be played 10 dB up in its band. On loudspeakers the engine sends it out at
+unity and the subwoofer's calibration (or the receiver's bass management)
+adds those 10 dB; over headphones nothing comes after the engine, so the
+binaural stage adds them itself. Each ear gets the LFE
+**`binaural_lfe_gain_db` above the level a main channel's bass reaches it
+with** — +10 dB by default, from −20 to +15 dB (`render.binaural_lfe_gain_db`
+in the config, `/control/option binaural_lfe_gain_db` live). The reference is
+the HRIR set's own bass (the RMS over the sphere of its kernels' DC gain), so
+the balance holds whatever the set and its diffuse-field equalisation: the
+embedded KEMAR set unequalised, whose bass sits 7 dB under the others', moves
+its LFE with it. Measured from 20 to 40 Hz, the LFE sits at the asked level
+over a source in front and at 30° (10.0 dB at the default, for every set
+tried, equalised or not); above that the low-pass's slope takes it down,
+−0.6 dB at 63 Hz.
+
+Like a subwoofer, the feed is **low-passed at 120 Hz** (4th-order
+Linkwitz-Riley: −0.5 dB at 60 Hz, −6 dB at 120 Hz, −24 dB per octave above),
+before the gain: the +10 dB is the LFE band's, not a boost of whatever the
+channel carries above it. The filter adds the low-pass's phase lag to the
+LFE (a few milliseconds of group delay in the band), as a subwoofer's does.
+
+That is a level a hot LFE can clip at: a full-scale LFE comes out some 10 dB
+over full scale. The engine has no limiter; `auto_gain`
+(off by default) lowers the master gain on the first clip, and the master
+gain or this option give the headroom by hand.
+
+Before #891 the LFE went to each ear at −3 dB of unity (#156), whatever the
+set: 2 to 5 dB *under* one main channel's bass, and 4 dB over it only with
+the embedded KEMAR set unequalised.
+
+All that is the LFE's alone: the channel the LFE labels carry, or, in the
+cascaded and BRIR renders, the speaker they map to. Any other bed on a
+`spatialize: false` speaker (a "fixed bed" speaker, such as a centre kept
+out of object panning) is direct too, but plays as before #891: both ears
+alike, dry, **full band**, at −3 dB of unity each (constant power), and in
+a BRIR room never through its LFE loudspeakers.
 
 ## Enabling it
 
@@ -109,12 +145,15 @@ smaller.
 | `hrir_source` | `saf` | `saf`/`kemar` (embedded measured KEMAR), `synthetic` (analytic head shadow), `sofa` (personalised set, needs the `sofa` build feature), `brir` (a measured room, see *Room responses* below; same build feature) |
 | `hrtf_sofa_path` | — | SOFA file used when `hrir_source: sofa`; kept while another source is selected, and reopened by a bare `sofa` |
 | `brir_sofa_path` | — | SOFA room-response file used when `hrir_source: brir`; kept while another source is selected, and reopened by a bare `brir` |
-| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows `head_tracking.osc_address` (orientations are loaded when it is set, a single one otherwise) |
+| `brir_head_tracking` | — | keep every measured head orientation of the BRIR resident. Unset: follows head tracking (orientations are loaded while it is in use: `head_tracking.osc_address` set with the `osc` source, or the `nx` or `sony` source; a single one otherwise) |
 | `brir_max_length_s` | `2.0` | longest response kept, seconds (`0` = whole responses) |
 | `brir_tail_floor_db` | `60` | decibels below a response's total energy at which its tail is cut |
+| `brir_room_level_db` | `0` | level of the room against the direct sound, decibels (−30 to +6): what each ear receives more than 2.7 ms after its direct sound is scaled by this much above 150 Hz, the bass kept. `0` plays the room as measured; see *Room level* under *Room responses* |
 | `head_tracking.osc_address` | — | OSC address carrying the orientation (empty disables tracking) |
 | `head_tracking.format` | `auto` | `auto` / `quat` / `rotvec` / `euler` |
-| `reflections.enabled` | `false` | shoebox early reflections (externalization) |
+| `head_tracking.source` | `osc` | `osc` (the address above), `nx` or `sony` (tracker hardware through the `omniphony-tracker` helper, which the engine starts while one of them is selected with the binaural output; OSC poses are then ignored). A value this build does not know is kept in the file until a source is chosen. Saved with the Save button, like every render setting |
+| `head_tracking.sony_port` | `4243` | UDP port of the Sony Head Tracker app (`sony` source); a stored value out of [1, 65535] is brought into it |
+| `reflections.enabled` | `false` | shoebox early reflections (externalization). They leave the bass to the direct sound: their sum goes through a 150 Hz high-pass, without which each reflection, a copy of the direct sound a few milliseconds late, carved comb notches into the bass (11 dB at 63 Hz in the default room) |
 | `reflections.room_width_m` | `4.0` | room extent, x (clamped 1–20 m). The three extents are minimums: the room grows to contain the scene (see *Scale* below) |
 | `reflections.room_depth_m` | `5.0` | room extent, y |
 | `reflections.room_height_m` | `2.7` | room extent, z |
@@ -128,7 +167,7 @@ smaller.
 | `reverb.rt60_low_ratio` | `1.0` | decay time below ~250 Hz as a ratio of `rt60_s` (0.25–4): above 1 the bass lingers (hard walls), below 1 it dies first |
 | `reverb.rt60_high_ratio` | `1.0` | decay time above ~4 kHz as a ratio of `rt60_s` (0.25–4): below 1 the treble dies first (air, soft furnishings), on top of the network's fixed wall damping |
 | `air_absorption` | `true` | distance low-pass on the direct path (HF dies with distance — true outdoors too) |
-| `diffuse_field_eq` | `false` | divide the HRIR set by its own diffuse-field response (third-octave smoothed, ±12 dB, 200 Hz–16 kHz) at build time: removes the measured head's tonal signature, keeps every interaural difference |
+| `diffuse_field_eq` | `true` | divide the HRIR set by its own diffuse-field response (third-octave smoothed, ±12 dB, 40 Hz–16 kHz) at build time: removes the measured head's tonal signature, keeps every interaural difference. The bass is equalised with the rest, within the ±12 dB bound and what a short kernel can hold: the built-in KEMAR set comes out flat from 40 Hz up, while a set measured with little bass (some SOFA files) keeps part of its roll-off. On by default: without it a measured set keeps the bass tilt its level normalisation gives it (KEMAR: about 8 dB under the 2–12 kHz average) |
 | `sphere_coordinates` | `false` | read room coordinates on the listener's sphere rather than in the room cube: the room's corners are heard where a layout's speakers stand (see *Sphere coordinates* below). Direct path only |
 
 ## Sphere coordinates
@@ -201,6 +240,22 @@ follow the same reading (the cartesian columns stay the room position).
 
 ## Head tracking
 
+`head_tracking.source` says where poses come from. `osc` (the default) is
+described below. `nx` (Waves Nx Head Tracker) and `sony` (Sony's Head Tracker
+app) are read by the `omniphony-tracker` helper, which the engine starts,
+restarts and stops itself while one of them is selected with the binaural
+output, and whose state it publishes as `binaural.tracking.helper`. Under
+them OSC poses are ignored, and a recenter or calibration step is refused
+(answered `not_applied`) until the helper has sent a pose. The helper is found where it is
+installed (next to the executable, next to the engine library, the
+folder of `$ORENDER_LIBRARY`, the per-user engine directory, then
+`PATH`) or at the full path in the environment variable
+`ORENDER_TRACKER_HELPER`; there is no setting for it (see the
+[control contract](../docs/osc-control-contract.md#tracker-helper)).
+Changing the source, the OSC
+address under `osc` or the Sony port under `sony` returns the head to the
+front unless the pose was set by hand.
+
 Any app or device that sends an orientation over OSC works; the address and
 format are free. The reference setup is the Android app **Sensors2OSC** with
 the phone strapped to the headband:
@@ -210,16 +265,21 @@ the phone strapped to the headband:
    filtering adds 20–50 ms of latency and drifts near magnets (headphone
    drivers qualify). Game Rotation Vector is gyro+accelerometer only and
    tracks with no perceptible lag.
-2. Point it at the renderer's OSC port (default `9000`) and set
+2. Open the renderer's OSC port to the network: it listens on loopback
+   only by default. Set `render.osc_bind: 0.0.0.0` in the config (or pass
+   `--osc-bind 0.0.0.0`). A remote sender can then drive the live controls,
+   head tracking included, but never the ones that touch files or the
+   process (see `OSC_PROTOCOL.md`, *Listening address*).
+3. Point the app at the renderer's OSC port (default `9000`) and set
    `head_tracking.osc_address: /gamerotationvector` (`format: auto` handles
    the 4/5-float quaternion payload).
-3. If the renderer sees nothing while `tcpdump` does, check the host
-   firewall: incoming UDP on the OSC port must be allowed.
-4. Put the headphones on, look at the screen, press **Recenter** (Studio
+4. If the renderer sees nothing while `tcpdump` does, check `osc_bind`, then
+   the host firewall: incoming UDP on the OSC port must be allowed.
+5. Put the headphones on, look at the screen, press **Recenter** (Studio
    panel or `/omniphony/control/head/recenter`). That direction becomes
    "front".
-5. If the scene rotates the wrong way, toggle **Invert rotation**.
-6. If it rotates about the wrong axis — the phone is strapped on in some
+6. If the scene rotates the wrong way, toggle **Invert rotation**.
+7. If it rotates about the wrong axis — the phone is strapped on in some
    other orientation than "screen up, top forward" — run the **axis
    calibration** (Studio button **Calibrate axes**, or
    `/omniphony/control/head/calibrate` with `front`, `left`, `up`): look
@@ -283,7 +343,44 @@ How it renders:
   measurement did.
 - **Nothing else is added**: no ITD model, air absorption, reflections or
   reverb — they are in the measurement. The LFE keeps its direct feed to
-  both ears.
+  both ears, low-passed and at `binaural_lfe_gain_db` like the HRTF path's,
+  referenced to unity (the set is normalised to unit direct-sound energy,
+  the engine's scale for a loudspeaker): the mains carry their measured
+  room's bass, modes and all, so in a BRIR room the LFE's balance with them
+  is the room's. A 22.2 room plays it through its measured LFE loudspeakers,
+  low-passed and leveled the same way. Another direct bus (a fixed bed
+  speaker) goes to both ears dry, at constant power.
+- **Room level** (`brir_room_level_db`, default `0`): a measured listening
+  room is wetter than the synthetic one. The direct-to-reverberant ratio of
+  the centre loudspeaker, direct sound taken as the first 2.7 ms, is 4.4 dB
+  in the IoSR listening room and 7.7 dB in BBC R&D's System G room, against
+  16.8 dB for the HRTF stage's default reflections and 10.7 dB at their
+  maximum. Most of that room is early reflections (2.7–50 ms; C50 is over
+  20 dB in both), which colour dialogue and blur it (#891), so cutting the
+  tail (`brir_tail_floor_db`) does not dry it. The room level scales, per
+  ear, everything after the direct sound (a 1 ms crossfade 2.7 ms past its
+  onset) above 150 Hz: the room is high-passed with a second-order
+  Butterworth run forward and backward (zero phase, the Linkwitz-Riley
+  magnitude) and that part is scaled, so the room's gain is real at every
+  frequency and goes monotonically from unity in the bass to the set level
+  over the octave or so around 150 Hz (at −6 dB, −0.75 dB at 100 Hz),
+  without a notch. Zero phase because nothing else may turn: in the bass
+  the direct sound and the room are one sum at the ear (a period of 100 Hz
+  is longer than the direct-sound window), and the LFE is fed to both ears
+  beside the convolved loudspeakers. A causal split puts an allpass phase on
+  the room or on the whole response and changes that bass by several
+  decibels at any level but zero; here a level a hair from zero is a hair
+  from the measurement, and the response's bass and the direct sound's
+  treble are as measured. The price is that the room's bass, smoothed by
+  the backward pass, starts a few milliseconds early, inside the
+  direct-sound window: shorter than a period at those frequencies, and some
+  30 dB below the direct sound in the measured sets. The LFE's own
+  level (`binaural_lfe_gain_db`) is untouched by it: the room level leaves
+  the bass at unity, where the LFE and the mains' bass meet. The set
+  keeps the normalisation of the measurement. −6 dB brings the centre's
+  ratio to 9.5 dB (IoSR) and 13.1 dB (System G), −12 dB to 13.4 and
+  17.5 dB. It is applied once, when
+  the set loads: a change reloads it, and it costs nothing per sample.
 - **Head tracking** selects, per loudspeaker, the response measured at the
   head orientation nearest to the tracked one (yaw and pitch; the sets
   measure yaw), blended over a few milliseconds. The first 19 ms of the
@@ -422,6 +519,23 @@ How it renders:
   shadow, no pinna colouration) — useful as an A/B reference.
   SOFA support is compiled into liborender and `orender` by default (`sofa`
   feature of each).
+- **Bass of a SOFA set**: most measured sets lose their bass in the data,
+  because the measurement loudspeakers roll off (3D3A falls about 17 dB
+  from 100 Hz down to 25 Hz, ARI 15 to 25 dB below 200 Hz), and the
+  128-tap kernels (at 48 kHz) would spread that slope up to about 250 Hz:
+  a high-pass on every source. When a set is loaded from a SOFA file, every
+  response is therefore given one bass level below 150 Hz, the same for
+  every direction and both ears (the set's mean over 150–300 Hz), and
+  fades back to its own magnitude between 150 and 300 Hz. Above 300 Hz
+  nothing changes. A set whose authors already extended the bass (3D3A's
+  `*_HRIRs_lfc.sofa`) stays within about 2 dB of its data. A set short of
+  bass well above 300 Hz (ARI) is only partly mended: the band its level
+  is taken from is short too. This assumes the far field, where the bass
+  of either ear is the same from every direction: a set measured closer
+  than 0.5 m keeps its bass as measured, since a lateral source that near
+  still has a level difference between the ears in the bass. The embedded
+  KEMAR set is not touched; its bass is flat and the same in every
+  direction.
 - **Head-tracking reaction latency under mpv**: rendered audio waits in mpv's
   output queue, so rotation is only audible once that queue drains. Set
   `audio-buffer=0.05` in `mpv.conf` (default is 0.2 s) to cut the dominant
@@ -484,6 +598,8 @@ carry no license at all). Accordingly:
 | `/omniphony/control/head/tracking/format` | `s` | `auto\|quat\|rotvec\|euler` |
 | `/omniphony/control/head/tracking/smoothing` | `f` (0–0.99) | pose smoothing |
 | `/omniphony/control/head/tracking/invert` | `i` (bool) | mirror the rotation |
+| `/omniphony/control/head/tracking/source` | `s` | `osc\|nx\|sony` |
+| `/omniphony/control/head/tracking/sony_port` | `i` (1–65535) | Sony Head Tracker app port |
 
 State broadcast: the `binaural` object inside `/omniphony/state/renderer`
 (10 Hz when the pose moves) — including `reflections.roomEffectiveM`, the

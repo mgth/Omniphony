@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rosc::{OscMessage, OscPacket};
-use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -10,11 +10,13 @@ use renderer::live_params::RendererControl;
 use runtime_control::HostControlHandler;
 
 mod client_registry;
-mod decode;
+pub(crate) mod decode;
 mod dispatch;
 mod export;
 mod gaintable;
-mod guard;
+#[cfg(test)]
+mod handoff_tests;
+mod hrtf_upload;
 mod inbound;
 mod measurement;
 mod metadata_emit;
@@ -22,16 +24,23 @@ mod peer;
 mod playout;
 mod profiles;
 mod recompute;
+mod remote_auth;
+#[cfg(test)]
+mod remote_tests;
 mod state_emit;
 #[cfg(test)]
 mod stream_tests;
 mod telemetry;
+mod tls;
 mod transport;
 
 pub use self::telemetry::MeterTimings;
 
 use self::client_registry::OscClientRegistry;
-use self::dispatch::{ControlOutcome, RealtimeSeqState, handle_control_message};
+use self::dispatch::{
+    ControlOutcome, RealtimeSeqState, handle_control_message, hrtf_upload_peer_closed,
+    hrtf_upload_waited, store_upload_peer_closed, store_upload_waited,
+};
 use self::export::{broadcast_live_state, send_live_state_to};
 use self::gaintable::GaintableCache;
 use self::peer::Peer;
@@ -65,7 +74,12 @@ static RESUME_TARGET: Mutex<Option<u16>> = Mutex::new(None);
 /// port on which it will accept a later `resume`; we stash it in
 /// [`RESUME_TARGET`]. A holder that just shuts down (older, or non-standby)
 /// sends no reply — harmless.
-fn send_yield_request(rx_port: u16) {
+///
+/// The request goes to the address this instance listens on ([`local_address`]):
+/// two engines sharing a config share `render.osc_bind`, and a holder bound to
+/// `127.0.0.2` never sees a datagram sent to `127.0.0.1`.
+fn send_yield_request(bind: Ipv4Addr, rx_port: u16) {
+    let target = local_address(bind);
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
         return;
     };
@@ -74,13 +88,13 @@ fn send_yield_request(rx_port: u16) {
         args: vec![],
     };
     if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(msg)) {
-        let _ = socket.send_to(&bytes, ("127.0.0.1", rx_port));
+        let _ = socket.send_to(&bytes, (target, rx_port));
     }
     // Wait briefly for the standby's resume-port reply (point-to-point).
     let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf = [0u8; 256];
     if let Ok((len, _)) = socket.recv_from(&mut buf) {
-        if let Ok((_, OscPacket::Message(reply))) = rosc::decoder::decode_udp(&buf[..len]) {
+        if let Ok((_, OscPacket::Message(reply))) = decode::decode_datagram(&buf[..len]) {
             if reply.addr == STANDBY_RESUME_REPLY {
                 if let Some(rosc::OscType::Int(port)) = reply.args.first() {
                     if let Ok(port) = u16::try_from(*port) {
@@ -91,6 +105,46 @@ fn send_yield_request(rx_port: u16) {
             }
         }
     }
+}
+
+/// The loopback address a program on this machine reaches the engine at,
+/// for a control port bound to `bind`: that address when it is a loopback
+/// one (`127.0.0.2`), `127.0.0.1` when the port listens on every interface.
+/// Where the holder of the RX port is asked to yield, where the stream
+/// transport listens, and where the engine's replies come from. Never an
+/// outside address: the holder only takes `yield_port` from loopback, and
+/// the stream transport is loopback only.
+pub fn local_address(bind: Ipv4Addr) -> Ipv4Addr {
+    if bind.is_loopback() {
+        bind
+    } else {
+        Ipv4Addr::LOCALHOST
+    }
+}
+
+/// The socket every reply and state bundle leaves through. On a control
+/// port bound to a loopback address other than `127.0.0.1`, it is bound to
+/// that address: a client that asked `127.0.0.2` only takes the engine's
+/// answers from `127.0.0.2`, and a datagram from a wildcard socket to a
+/// loopback client would come from `127.0.0.1` (a monitoring target on
+/// another machine is then sent to apart, `Peer::send_with`). Otherwise any
+/// address, so a client on the network (`0.0.0.0`) is reached from the
+/// interface that leads to it. Also any address when the address cannot be
+/// bound (only `127.0.0.1` exists on macOS): the engine still runs, its
+/// control port then failing to bind there too.
+fn reply_socket(bind: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    if bind.is_loopback() && bind != Ipv4Addr::LOCALHOST {
+        match UdpSocket::bind((bind, 0)) {
+            Ok(socket) => {
+                self::peer::LOOPBACK_BOUND_SENDERS.store(true, Ordering::Relaxed);
+                return Ok(socket);
+            }
+            Err(e) => {
+                log::warn!("OSC: cannot send from {bind} ({e}); replies leave from any address")
+            }
+        }
+    }
+    UdpSocket::bind("0.0.0.0:0")
 }
 
 /// Send `/omniphony/control/resume` to the standby port we recorded when we took
@@ -141,24 +195,104 @@ pub(crate) fn prepare_standby_resume_port() -> Option<u16> {
 /// live-state sidecar meant for this instance.
 static PORT_RESERVATION: Mutex<Option<(u16, UdpSocket)>> = Mutex::new(None);
 
-/// Stop-flag of the OSC listener currently bound in THIS process. A successor
+/// The OSC listener currently registered in THIS process ([`LocalRelease`]:
+/// its stop flag and its handoff; the entry outlives a standby until the
+/// sender starts a listener again or is dropped). A successor
 /// engine built while the old one is still alive — mpv switching audio tracks
 /// creates the new track's engine before tearing the old one down — signals it
 /// to drop the port directly, instead of the multi-second UDP yield wait that a
 /// same-process, non-`--osc-yield` holder would just ignore (the cause of the
 /// seconds-long stall on track change). External standby holders live in another
 /// process and are handled by the UDP yield dance below, untouched.
-static LOCAL_RX_RELEASE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static LOCAL_RX_RELEASE: Mutex<Option<Arc<LocalRelease>>> = Mutex::new(None);
 
-/// How long to wait for the local listener to notice its stop-flag, exit, and
-/// drop its socket (its read timeout is 200 ms). Far below [`YIELD_REBIND_BUDGET`].
+/// How long to wait for the local listener to notice its stop-flag, exit,
+/// hand its live state over (at most one config read and one sidecar
+/// write, see [`write_live_handoff_sidecar`]) and drop its socket (its read timeout is 200 ms). Far
+/// below [`YIELD_REBIND_BUDGET`].
 const LOCAL_RELEASE_GRACE: Duration = Duration::from_millis(800);
+
+/// What a successor in this process reaches of the listener it replaces: the
+/// listener's stop flag, and the handoff of what that listener accepted.
+///
+/// The successor reads its configuration as soon as it holds the port, while
+/// the engine it replaces is still alive (mpv creates the new track's engine
+/// before it destroys the old one). So the handoff cannot wait for that
+/// engine's `Drop`: the listener thread itself writes the live sidecar before
+/// it lets go of the port, and the successor, which polls the bind, cannot
+/// read before that.
+struct LocalRelease {
+    /// The listener's stop flag ([`OscSender::listener_stop`]).
+    stop: Arc<AtomicBool>,
+    /// Raised with `stop` by a same-process successor: the listener hands
+    /// its live state over before it releases the port.
+    handoff_requested: AtomicBool,
+    /// Whether this listener's state has been handed over (or deliberately
+    /// not, on a reload), held for the duration of the capture. One capture
+    /// per listener: once its port went to someone else with the handoff,
+    /// that someone owns the live state, and a later write by this sender (its
+    /// teardown, a standby entered again after a resume that could not rebind)
+    /// would put an older state on disk for whatever starts next. Re-armed
+    /// only when the sender binds the port again for a new listener. A
+    /// sender starts with nothing to hand over: until it has held the port,
+    /// whoever holds it owns the live state, and this sender's teardown
+    /// (one whose first bind failed, the port held by an engine that would
+    /// not yield) must not replace that owner's handoff with its own state.
+    handed_off: Mutex<bool>,
+}
+
+impl LocalRelease {
+    fn new(stop: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            stop,
+            handoff_requested: AtomicBool::new(false),
+            // Nothing held yet: armed by the first successful bind.
+            handed_off: Mutex::new(true),
+        })
+    }
+
+    /// Run `capture` unless this listener's state was already handed over,
+    /// and count it as handed over from then on. Whoever comes second waits
+    /// for the capture in progress: the listener thread does so before it
+    /// releases the port. Counted before the capture runs, so that one
+    /// that panics (the listener unwinding frees the port) is not retried
+    /// after the port is gone.
+    fn hand_off_once(&self, capture: impl FnOnce()) {
+        let mut handed_off = self.handed_off.lock().unwrap_or_else(|e| e.into_inner());
+        if !*handed_off {
+            *handed_off = true;
+            capture();
+        }
+    }
+
+    /// The sender took its entry out of the registry to start a listener of
+    /// its own: whatever a successor asked of the listener that is gone (its
+    /// stop, its handoff) is not asked of the next one. Called once the
+    /// entry has left the registry, after which no successor reaches these
+    /// flags.
+    fn withdraw_request(&self) {
+        self.handoff_requested.store(false, Ordering::SeqCst);
+        self.stop.store(false, Ordering::Release);
+    }
+
+    /// This sender holds the port again, for a new listener: whatever that
+    /// one accepts is handed over when it gives the port up.
+    fn rearm(&self) {
+        *self.handed_off.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    #[cfg(test)]
+    fn is_handed_off(&self) -> bool {
+        *self.handed_off.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Bind the OSC RX socket. On `AddrInUse` with `request_yield`, ask the local
 /// holder to yield (honoured only by `--osc-yield` instances) and poll for the
 /// port to free up within `budget`. The non-conflict path is a single bind.
 /// Releases this process's own port reservation first.
 fn bind_rx_socket(
+    bind: Ipv4Addr,
     rx_port: u16,
     request_yield: bool,
     budget: Duration,
@@ -172,7 +306,7 @@ fn bind_rx_socket(
             *reservation = None;
         }
     }
-    let first_err = match UdpSocket::bind(("0.0.0.0", rx_port)) {
+    let first_err = match UdpSocket::bind((bind, rx_port)) {
         Ok(socket) => return Ok(socket),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && request_yield => e,
         Err(e) => return Err(e),
@@ -182,20 +316,43 @@ fn bind_rx_socket(
     // engine still holds the port). It won't honour the UDP yield (not a
     // `--osc-yield` standby), so signal its listener to drop the port directly —
     // it exits within a poll and frees the port in ~250 ms instead of stalling
-    // the new engine (and playback) for the full yield budget.
-    let local_release = LOCAL_RX_RELEASE.lock().unwrap().clone();
-    if let Some(stop) = local_release {
-        stop.store(true, Ordering::Relaxed);
+    // the new engine (and playback) for the full yield budget. The listener
+    // hands its unsaved live state over before it lets go (`LocalRelease`),
+    // so the caller may read its configuration as soon as this returns.
+    let local_release = {
+        let registry = LOCAL_RX_RELEASE.lock().unwrap();
+        // Under the registry's lock: a sender restarting its own listener
+        // takes its entry out under the same lock (and withdraws what was
+        // asked of it once out), so no request reaches the listener it
+        // starts next. The request before the stop flag, which the listener
+        // reads first (`Release` here, `Acquire` there): a listener that
+        // sees the flag sees the request.
+        if let Some(release) = registry.as_ref() {
+            release.handoff_requested.store(true, Ordering::SeqCst);
+            release.stop.store(true, Ordering::Release);
+        }
+        registry.is_some()
+    };
+    if local_release {
         let deadline = std::time::Instant::now() + LOCAL_RELEASE_GRACE;
         loop {
             std::thread::sleep(YIELD_REBIND_POLL);
-            match UdpSocket::bind(("0.0.0.0", rx_port)) {
+            match UdpSocket::bind((bind, rx_port)) {
                 Ok(socket) => {
                     log::info!("OSC RX port {} reclaimed from the local listener", rx_port);
                     return Ok(socket);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                     if std::time::Instant::now() >= deadline {
+                        // Not fatal: the port is still polled below, and the
+                        // listener, when it does let go, has written its
+                        // handoff first.
+                        log::warn!(
+                            "OSC RX port {}: the local listener has not let go within {} ms; \
+                             still waiting for it through the yield path",
+                            rx_port,
+                            LOCAL_RELEASE_GRACE.as_millis()
+                        );
                         break; // fall through to the external-holder yield dance
                     }
                 }
@@ -208,12 +365,12 @@ fn bind_rx_socket(
         "OSC RX port {} is busy; asking the holder to yield",
         rx_port
     );
-    send_yield_request(rx_port);
+    send_yield_request(bind, rx_port);
     let start = std::time::Instant::now();
     let mut resent = false;
     loop {
         std::thread::sleep(YIELD_REBIND_POLL);
-        match UdpSocket::bind(("0.0.0.0", rx_port)) {
+        match UdpSocket::bind((bind, rx_port)) {
             Ok(socket) => {
                 log::info!("OSC RX port {} acquired after yield", rx_port);
                 return Ok(socket);
@@ -225,7 +382,7 @@ fn bind_rx_socket(
                 // One UDP retry in case the first request was lost.
                 if !resent && start.elapsed() >= budget / 2 {
                     resent = true;
-                    send_yield_request(rx_port);
+                    send_yield_request(bind, rx_port);
                 }
             }
             Err(e) => return Err(e),
@@ -239,8 +396,8 @@ fn bind_rx_socket(
 /// as a process-wide reservation, released when the real listener (or the
 /// degraded reporter) binds via `bind_rx_socket` — so the port is never
 /// observably free between negotiation and the listener coming up.
-pub fn negotiate_rx_port(rx_port: u16) -> bool {
-    match bind_rx_socket(rx_port, true, YIELD_REBIND_BUDGET) {
+pub fn negotiate_rx_port(bind: Ipv4Addr, rx_port: u16) -> bool {
+    match bind_rx_socket(bind, rx_port, true, YIELD_REBIND_BUDGET) {
         Ok(socket) => {
             *PORT_RESERVATION.lock().unwrap() = Some((rx_port, socket));
             true
@@ -276,6 +433,9 @@ pub struct ObjectMeta {
     /// the same reason as `fixed`: clients used to read it off the name with a
     /// regular expression, so a rename silently reclassified everything.
     pub kind: crate::object_gen::ObjectKind,
+    /// "Mute static objects" mutes this slot's channel: it is on, and the
+    /// channel is not moving (`SpatialRenderer::channel_muted_as_static`).
+    pub still: bool,
 }
 
 impl Clone for ObjectMeta {
@@ -303,6 +463,7 @@ impl Clone for ObjectMeta {
         self.fixed = source.fixed;
         self.label.clone_from(&source.label);
         self.kind = source.kind;
+        self.still = source.still;
     }
 }
 
@@ -315,6 +476,7 @@ struct ObjectSnapshot {
     name: String,
     fixed: bool,
     label: String,
+    still: bool,
     x: f32,
     y: f32,
     z: f32,
@@ -331,6 +493,7 @@ impl ObjectSnapshot {
             name: o.name.clone(),
             fixed: o.fixed,
             label: o.label.clone(),
+            still: o.still,
             x: o.x,
             y: o.y,
             z: o.z,
@@ -354,7 +517,7 @@ impl ObjectSnapshot {
     }
 
     fn matches_meta(&self, o: &ObjectMeta) -> bool {
-        self.fixed == o.fixed && self.label == o.label
+        self.fixed == o.fixed && self.label == o.label && self.still == o.still
     }
 
     fn matches_size(&self, o: &ObjectMeta) -> bool {
@@ -392,15 +555,28 @@ pub struct OscSender {
     /// swap) even when the link never visibly dropped, and can re-handshake.
     /// Stable for the lifetime of the instance (incl. standby/resume cycles).
     instance_epoch: i32,
+    /// Keeps the locality probe this engine advertises (`locality` in its
+    /// capabilities) for as long as the sender exists: the file goes with
+    /// the last engine of the process that holds it.
+    locality: Option<runtime_control::locality::Holder>,
     /// Stop flag for the background OSC listener thread.
     listener_stop: Arc<AtomicBool>,
-    /// Closed to guarded bundles while a standby or the teardown captures
-    /// the live state (`guard::GuardGate`).
-    guard_gate: Arc<guard::GuardGate>,
+    /// This sender's entry in [`LOCAL_RX_RELEASE`] while it listens: the
+    /// stop flag above and the one handoff of what the listener accepted.
+    local_release: Arc<LocalRelease>,
     /// Join handle for the background OSC listener thread.
     listener_thread: Mutex<Option<JoinHandle<()>>>,
     /// RX port the listener last bound, so `resume` re-acquires the same one.
     rx_port: u16,
+    /// Address the RX port is bound to (`render.osc_bind`): loopback unless
+    /// the host opened it with [`OscSender::listening_on`].
+    rx_bind: Ipv4Addr,
+    /// Where the authenticated listener for clients on other machines binds
+    /// (`render.remote_control_port`), when the config asks for one.
+    remote_control: Option<std::net::SocketAddrV4>,
+    /// Where that listener keeps its identity and its clients, when not the
+    /// engine's config directory (the tests).
+    remote_control_dir: Option<std::path::PathBuf>,
     /// Stop flag + handle for the standby resume-listener thread (active only
     /// while this instance is standing by, waiting for `resume`).
     standby_stop: Arc<AtomicBool>,
@@ -424,6 +600,9 @@ pub struct OscSender {
     /// another instance; the first `start_listener` of a process follows the
     /// engine's own startup load, which already consumed any sidecar.
     adopt_live_on_listen: bool,
+    /// Signalled by the listener `resume` started once it has applied the
+    /// handed-off live state; `resume` waits on it.
+    adopted: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Receive buffer of the control listener: larger than any UDP payload, so no
@@ -499,79 +678,6 @@ impl WarnLimiter {
     }
 }
 
-/// Apply one control message from `src` and tell it what became of it: the
-/// path of a lone control and of each control of a guarded bundle. While a
-/// measurement session owns the renderer (`measuring`), none is applied. A
-/// guard alone, outside a bundle, guards nothing and is refused.
-/// A control refused before it reaches its handler. A lone guard is
-/// malformed whatever the engine is doing: said first, so a client is not
-/// told to retry what can never be valid.
-fn refused_before_dispatch(addr: &str, measuring: bool) -> Option<ControlOutcome> {
-    if addr == osc_contract::CONTROL_GUARD {
-        Some(ControlOutcome::Invalid(
-            "a guard opens a bundle; sent alone it guards nothing".into(),
-        ))
-    } else if measuring {
-        Some(ControlOutcome::NotAllowed(
-            "a measurement session owns the renderer; end it before changing settings".into(),
-        ))
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-mod refused_before_dispatch_tests {
-    use super::*;
-
-    /// A lone guard is invalid, a measurement running or not; other
-    /// controls are refused only while one runs.
-    #[test]
-    fn a_lone_guard_is_invalid_before_the_measurement_lock() {
-        for measuring in [false, true] {
-            assert!(matches!(
-                refused_before_dispatch(osc_contract::CONTROL_GUARD, measuring),
-                Some(ControlOutcome::Invalid(_))
-            ));
-        }
-        assert!(refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, false).is_none());
-        assert!(matches!(
-            refused_before_dispatch(osc_contract::CONTROL_ROOM_RATIO_REAR, true),
-            Some(ControlOutcome::NotAllowed(_))
-        ));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_control(
-    msg: &OscMessage,
-    src: &Peer,
-    ctrl: &Arc<RendererControl>,
-    measuring: bool,
-    host: Option<&Arc<dyn HostControlHandler>>,
-    realtime_seq: &mut RealtimeSeqState,
-    socket: &Arc<UdpSocket>,
-    clients: &Arc<OscClientRegistry>,
-    gaintable_cache: &Arc<GaintableCache>,
-    control_errors: &mut WarnLimiter,
-) {
-    let outcome = if let Some(refused) = refused_before_dispatch(&msg.addr, measuring) {
-        refused
-    } else {
-        handle_control_message(
-            msg,
-            src,
-            ctrl,
-            host,
-            realtime_seq,
-            socket,
-            clients,
-            gaintable_cache,
-        )
-    };
-    report_control_outcome(socket, src, &msg.addr, outcome, control_errors);
-}
-
 /// Tell the sender of a control message what became of it, when it was not
 /// applied ([`osc_contract::STATE_CONTROL_ERROR`]). Every refusal is answered:
 /// the reply goes to the one sender, the way the message came. The log is held
@@ -587,6 +693,7 @@ fn report_control_outcome(
     let (code, message) = match outcome {
         ControlOutcome::Handled => return,
         ControlOutcome::Invalid(reason) => (osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS, reason),
+        ControlOutcome::NotApplied(reason) => (osc_contract::CONTROL_ERROR_NOT_APPLIED, reason),
         ControlOutcome::NotAllowed(reason) => (osc_contract::CONTROL_ERROR_NOT_ALLOWED, reason),
         ControlOutcome::Unhandled if osc_contract::is_known_control(addr) => (
             osc_contract::CONTROL_ERROR_NOT_APPLIED,
@@ -605,7 +712,16 @@ fn report_control_outcome(
 
 impl OscSender {
     pub fn new(default_target: SocketAddrV4) -> Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        Self::listening_on(default_target, Ipv4Addr::LOCALHOST)
+    }
+
+    /// A sender whose control port will be bound to `bind`
+    /// (`render.osc_bind`): `0.0.0.0` opens it to the network, a loopback
+    /// address other than `127.0.0.1` keeps it to this machine at that
+    /// address (its local clients hear it from there; a monitoring target
+    /// on another machine is still sent to).
+    pub fn listening_on(default_target: SocketAddrV4, bind: Ipv4Addr) -> Result<Self> {
+        let socket = reply_socket(bind)?;
         // Every state bundle and every reply leaves through this socket.
         ensure_send_buffer(&socket);
         let clients = Arc::new(OscClientRegistry::new(CLIENT_TIMEOUT));
@@ -628,6 +744,7 @@ impl OscSender {
             Arc::clone(&clients),
             Arc::clone(&force_full_next),
         )?;
+        let listener_stop = Arc::new(AtomicBool::new(false));
         Ok(Self {
             socket,
             clients,
@@ -636,16 +753,31 @@ impl OscSender {
             force_full_next,
             telemetry,
             instance_epoch,
-            listener_stop: Arc::new(AtomicBool::new(false)),
-            guard_gate: Default::default(),
+            locality: Some(runtime_control::locality::Holder::new()),
+            local_release: LocalRelease::new(Arc::clone(&listener_stop)),
+            listener_stop,
             listener_thread: Mutex::new(None),
             rx_port: 0,
+            rx_bind: bind,
+            remote_control: None,
+            remote_control_dir: None,
             standby_stop: Arc::new(AtomicBool::new(false)),
             standby_thread: Mutex::new(None),
             listener_bound: false,
             stream_bound: false,
             adopt_live_on_listen: false,
+            adopted: None,
         })
+    }
+
+    /// Publishes the live head pose on `/state/head_pose` to this server's
+    /// clients, throttled to ~30 Hz like the OSC-fed pose: what the
+    /// head-tracker helper's poses go out through, since they never cross
+    /// the listener.
+    pub fn head_pose_publisher(&self) -> crate::head_tracker::PosePublisher {
+        let socket = Arc::clone(&self.socket);
+        let clients = Arc::clone(&self.clients);
+        Arc::new(move |ctrl: &RendererControl| maybe_broadcast_head_pose(ctrl, &socket, &clients))
     }
 
     /// Attach the renderer control object so the OSC listener can read/write live params
@@ -659,6 +791,28 @@ impl OscSender {
     /// embedded liborender host registers nothing so the core stays audio-free.
     pub fn attach_host_handler(&mut self, handler: Arc<dyn HostControlHandler>) {
         self.host_handler = Some(handler);
+    }
+
+    /// Where the next [`Self::start_listener`] opens the authenticated
+    /// listener for clients on other machines (`docs/remote-control.md`);
+    /// `None`, the default, opens none.
+    pub fn set_remote_control(&mut self, addr: Option<std::net::SocketAddrV4>) {
+        self.remote_control = addr;
+    }
+
+    /// Keep the authenticated listener's identity and clients in `dir`
+    /// rather than in the engine's config directory.
+    #[cfg(test)]
+    pub(crate) fn set_remote_control_dir(&mut self, dir: std::path::PathBuf) {
+        self.remote_control_dir = Some(dir);
+    }
+
+    /// Advertise no locality probe: for a sender that may outlive every
+    /// exit path that would remove it (the library's process-wide degraded
+    /// reporter), and that has no engine whose files a client could share.
+    /// Its clients treat it as remote, which is always safe.
+    pub fn without_locality(&mut self) {
+        self.locality = None;
     }
 
     /// Start the OSC registration listener on `rx_port`.
@@ -681,84 +835,154 @@ impl OscSender {
         let host_handler = self.host_handler.clone();
         let force_full_next = Arc::clone(&self.force_full_next);
         let instance_epoch = self.instance_epoch;
-        if let Some(ctrl) = &control {
-            ctrl.set_instance_epoch(instance_epoch);
-        }
         let stop = Arc::clone(&self.listener_stop);
 
-        if let Some(handle) = self.listener_thread.lock().unwrap().take() {
-            self.listener_stop.store(true, Ordering::Relaxed);
-            let _ = handle.join();
-            self.listener_stop.store(false, Ordering::Relaxed);
-        }
-        // This sender holds no port now, whatever the same-process registry
-        // still says of it (its entry outlives a standby). Left there, a bind
-        // that finds the port held by another process for a moment (a resume
-        // sent before the departing host has let go) would "release" this
-        // sender's own listener: raise the very stop flag the listener about
-        // to start reads, which then ends at once and leaves the host deaf
-        // while it reports that it listens.
+        // Out of the same-process registry first, whatever it still says of
+        // this sender (its entry outlives a standby): no successor reaches
+        // this sender's flags from here on, so a request it made before is
+        // seen by the listener stopping below (which then hands over; the
+        // successor still has to win the port back from this sender's
+        // rebind), and none can come in between that
+        // stop and the withdrawal after it. Left there, a bind that finds the
+        // port held by another process for a moment (a resume sent before the
+        // departing host has let go) would "release" this sender's own
+        // listener: raise the very stop flag the listener about to start
+        // reads, which then ends at once and leaves the host deaf while it
+        // reports that it listens.
         {
             let mut local = LOCAL_RX_RELEASE.lock().unwrap();
             if local
                 .as_ref()
-                .is_some_and(|flag| Arc::ptr_eq(flag, &self.listener_stop))
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.local_release))
             {
                 *local = None;
             }
         }
+        if let Some(handle) = self.listener_thread.lock().unwrap().take() {
+            self.listener_stop.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+        // Whatever was asked of the listener that is gone (its stop, its
+        // handoff) is not asked of the next one.
+        self.local_release.withdraw_request();
         // Whatever listener ran before is gone, and with it its stream port.
         self.stream_bound = false;
 
-        let rx_socket = match bind_rx_socket(rx_port, request_yield, YIELD_REBIND_BUDGET) {
-            Ok(socket) => socket,
-            Err(e) => {
-                log::error!(
-                    "OSC listener: failed to bind port {} ({}); running without OSC control",
-                    rx_port,
-                    e
-                );
-                self.listener_bound = false;
-                return Ok(());
-            }
-        };
+        if !self.rx_bind.is_loopback() {
+            log::warn!(
+                "OSC: the control port listens on {}:{rx_port}, reachable from the network \
+                 (render.osc_bind); remote clients cannot reach the controls that touch \
+                 files or the process",
+                self.rx_bind
+            );
+        }
+        let rx_socket =
+            match bind_rx_socket(self.rx_bind, rx_port, request_yield, YIELD_REBIND_BUDGET) {
+                Ok(socket) => socket,
+                Err(e) => {
+                    log::error!(
+                        "OSC listener: failed to bind port {} ({}); running without OSC control",
+                        rx_port,
+                        e
+                    );
+                    self.listener_bound = false;
+                    return Ok(());
+                }
+            };
         // The stream transport on the same port number, loopback only (#680).
         // Without it the engine runs on datagrams, as before revision 2.
         let bound_port = rx_socket.local_addr().map(|a| a.port()).unwrap_or(rx_port);
-        let tcp_listener = match std::net::TcpListener::bind(("127.0.0.1", bound_port)) {
+        // On the loopback address the datagrams are taken at: two engines on
+        // 127.0.0.2 and 127.0.0.3 share a port number, each its own.
+        let stream_ip = local_address(self.rx_bind);
+        let tcp_listener = match std::net::TcpListener::bind((stream_ip, bound_port)) {
             Ok(listener) => Some(listener),
             Err(e) => {
                 log::warn!(
-                    "OSC: stream transport unavailable on 127.0.0.1:{bound_port} ({e}); \
+                    "OSC: stream transport unavailable on {stream_ip}:{bound_port} ({e}); \
                      datagrams only"
                 );
                 None
             }
         };
+        // The authenticated listener for clients on other machines, when the
+        // config asks for one (docs/remote-control.md).
+        let remote_listener = self.remote_control.map(|addr| {
+            let dir = self
+                .remote_control_dir
+                .clone()
+                // Next to this engine's config (`RendererControl::stores`),
+                // never another engine's of the same process.
+                .or_else(|| match control.as_ref() {
+                    Some(control) => control.stores().dir(),
+                    None => renderer::managed_files::config_dir(),
+                });
+            inbound::RemoteListener::open(addr, dir.as_deref())
+        });
+        // What a pairing request is answered with: the desk, or why there is
+        // none (the listener is not asked for, or could not be opened).
+        let pairing: Result<inbound::PairingDesk, ListenerOff> = match &remote_listener {
+            Some(Ok(listener)) => Ok(listener.desk()),
+            Some(Err(reason)) => Err(ListenerOff {
+                unconfigured: false,
+                why: format!("the authenticated listener is off: {reason}"),
+            }),
+            None => Err(ListenerOff {
+                unconfigured: true,
+                why: "the authenticated listener is off: set render.remote_control_port in \
+                      config.yaml and restart the engine (with the port set, \
+                      render.remote_control_bind must be an IPv4 address: the engine's log \
+                      says when it is not)"
+                    .to_string(),
+            }),
+        };
+        let remote_listener = remote_listener.and_then(Result::ok);
         let stream_bound = tcp_listener.is_some();
         let (feeds, inbound) = inbound::spawn_feeds(
             Arc::new(rx_socket),
             tcp_listener,
+            remote_listener,
             Arc::clone(&clients),
             Arc::clone(&stop),
         )?;
         // Register this listener so a same-process successor (mpv track switch)
         // can reclaim the port instantly instead of timing out the UDP yield.
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&stop));
+        {
+            let mut local = LOCAL_RX_RELEASE.lock().unwrap();
+            // The port is this sender's again: what the listener about to
+            // start accepts is handed over afresh, before the entry is there
+            // for a successor to find.
+            self.local_release.rearm();
+            *local = Some(Arc::clone(&self.local_release));
+        }
+        let local_release = Arc::clone(&self.local_release);
         log::info!("OSC listener ready on port {}", rx_port);
 
         // Taken only once the bind above succeeded: a resume that could not
         // re-acquire the port re-arms standby, and the next attempt must still
         // adopt the handoff.
         let adopt_live = std::mem::take(&mut self.adopt_live_on_listen);
-        // A listener of its own from here on, serving what is current.
-        self.guard_gate.open();
-        let guard_gate = Arc::clone(&self.guard_gate);
+        // Dropped by the listener once the adoption is done (or if the
+        // thread never runs it), which is what `resume` waits for.
+        let adoption_done = adopt_live.then(|| {
+            let (done, adopted) = std::sync::mpsc::sync_channel::<()>(0);
+            self.adopted = Some(adopted);
+            done
+        });
 
         let handle = std::thread::Builder::new()
             .name("osc-listener".into())
             .spawn(move || {
                 let mut realtime_seq = RealtimeSeqState::default();
+                // The SOFA upload in progress, if any: this thread's, so it
+                // goes when the listener does (standby, shutdown).
+                let mut hrtf_upload = hrtf_upload::HrtfUpload::with_idle_timeout(
+                    hrtf_upload::listener_idle_timeout(),
+                );
+                // The upload into a store in progress, if any: the same.
+                let mut store_upload = runtime_control::file_upload::FileUpload::with_idle_timeout(
+                    hrtf_upload::listener_idle_timeout(),
+                );
                 let mut measurement = control.as_ref().map(|ctrl|
                     measurement::Service::new(Arc::clone(ctrl), instance_epoch, host_handler.clone()));
                 // Serialized gain table is cached here and shared with the
@@ -797,6 +1021,7 @@ impl OscSender {
                         );
                     }
                 }
+                drop(adoption_done);
 
                 // This loop follows `render_layout_outdated` (below) and tells
                 // the clients; the renderer's own follower stands down while
@@ -818,7 +1043,7 @@ impl OscSender {
                 let mut decode_errors = WarnLimiter::default();
                 let mut control_errors = WarnLimiter::default();
                 loop {
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
                     if let Some(service) = measurement.as_mut() {
@@ -924,8 +1149,34 @@ impl OscSender {
                             );
                         }
                     }
-                    match inbound.recv_timeout(Duration::from_millis(200)) {
-                        Ok(inbound::Inbound { bytes, from }) => {
+                    let wait_started = std::time::Instant::now();
+                    let received = inbound.recv_timeout(Duration::from_millis(200));
+                    // Before the packet is dispatched: one that comes after
+                    // an upload's idle time does not revive it.
+                    let waited = wait_started.elapsed();
+                    hrtf_upload_waited(&mut hrtf_upload, waited);
+                    store_upload_waited(&mut store_upload, waited, &socket, &clients);
+                    // A test holds the dispatcher here, a packet in hand.
+                    #[cfg(test)]
+                    if let Ok(inbound::Inbound::Packet { from, .. }) = &received {
+                        remote_tests::dispatch_hold_point(from);
+                    }
+                    match received {
+                        Ok(inbound::Inbound::Closed(peer)) => {
+                            hrtf_upload_peer_closed(&mut hrtf_upload, &peer);
+                            store_upload_peer_closed(&mut store_upload, &peer, &socket, &clients);
+                        }
+                        // A connection whose credential was revoked or
+                        // replaced since: what it queued before is dropped,
+                        // never dispatched with the role it no longer has.
+                        Ok(inbound::Inbound::Packet { from, .. }) if from.is_revoked() => {}
+                        // The credit goes back once the packet is dispatched,
+                        // at the end of this arm.
+                        Ok(inbound::Inbound::Packet {
+                            bytes,
+                            from,
+                            credit: _credit,
+                        }) => {
                             let src = &from;
                             let len = bytes.len();
                             match decode::decode_datagram(&bytes) {
@@ -933,19 +1184,27 @@ impl OscSender {
                                     if msg.addr == osc_contract::REGISTER =>
                                 {
                                     let client = resolve_register_addr(src, &msg.args);
-                                    let (is_new, metering_enabled) = clients.register(&client);
-                                    if is_new {
-                                        log::info!("OSC client registered: {}", client);
+                                    match clients.register(&client) {
+                                        Some((is_new, metering_enabled)) => {
+                                            if is_new {
+                                                log::info!("OSC client registered: {}", client);
+                                            }
+                                            // A new/reconnected client needs a complete object snapshot.
+                                            force_full_next.store(true, Ordering::Relaxed);
+                                            // Send the current state bundle, including layout and speakers.
+                                            if let Some(ref ctrl) = control {
+                                                send_live_state_to(ctrl, host_handler.as_ref(), &socket, &clients, &client);
+                                            }
+                                            send_buffered_logs_to_client(&socket, &client, 0);
+                                            send_metering_state(&socket, &client, metering_enabled);
+                                            measurement::send_noise_to(&socket, &client, last_noise);
+                                        }
+                                        // The registry is full: not served.
+                                        None => log::debug!(
+                                            "OSC client {client} not registered: {} clients already",
+                                            client_registry::MAX_CLIENTS
+                                        ),
                                     }
-                                    // A new/reconnected client needs a complete object snapshot.
-                                    force_full_next.store(true, Ordering::Relaxed);
-                                    // Send the current state bundle, including layout and speakers.
-                                    if let Some(ref ctrl) = control {
-                                        send_live_state_to(ctrl, host_handler.as_ref(), &socket, &clients, &client);
-                                    }
-                                    send_buffered_logs_to_client(&socket, &client, 0);
-                                    send_metering_state(&socket, &client, metering_enabled);
-                                    measurement::send_noise_to(&socket, &client, last_noise);
                                 }
                                 Ok((_, OscPacket::Message(msg)))
                                     if msg.addr == osc_contract::HEARTBEAT =>
@@ -1042,90 +1301,58 @@ impl OscSender {
                                     }
                                 }
 
+                                // Pairing a client of another machine, asked
+                                // from this one (docs/remote-control.md).
+                                Ok((_, OscPacket::Message(msg)))
+                                    if matches!(
+                                        msg.addr.as_str(),
+                                        osc_contract::PAIR_BEGIN
+                                            | osc_contract::PAIR_LIST
+                                            | osc_contract::PAIR_REVOKE
+                                            | osc_contract::PAIR_WITHDRAW
+                                    ) =>
+                                {
+                                    let reply = pairing_reply(
+                                        &msg,
+                                        src.role(),
+                                        pairing.as_ref(),
+                                        instance_epoch,
+                                    );
+                                    let reply = OscMessage {
+                                        addr: osc_contract::PAIR_REPLY.to_string(),
+                                        args: vec![rosc::OscType::String(reply.to_string())],
+                                    };
+                                    if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(reply)) {
+                                        let _ = src.send(&socket, &bytes);
+                                    }
+                                }
+
                                 // ── Live-parameter control messages ─────────────────────────────────
                                 Ok((_, OscPacket::Message(msg)))
                                     if msg.addr.starts_with("/omniphony/control/") =>
                                 {
                                     if let Some(ref ctrl) = control {
-                                        let measuring = measurement.as_ref().is_some_and(|service| service.active());
-                                        apply_control(
+                                        let outcome = if measurement.as_ref().is_some_and(|service| service.active()) {
+                                            ControlOutcome::NotAllowed("a measurement session owns the renderer; end it before changing settings".into())
+                                        } else { handle_control_message(
                                             &msg,
                                             src,
                                             ctrl,
-                                            measuring,
                                             host_handler.as_ref(),
                                             &mut realtime_seq,
+                                            &mut hrtf_upload,
+                                            &mut store_upload,
                                             &socket,
                                             &clients,
                                             &gaintable_cache,
+                                        ) };
+                                        report_control_outcome(
+                                            &socket,
+                                            src,
+                                            &msg.addr,
+                                            outcome,
                                             &mut control_errors,
                                         );
-                                    }
-                                }
-
-                                // A guarded bundle (osc_contract::CONTROL_GUARD):
-                                // its controls, all of them in order, only
-                                // while the engine instance and the profile
-                                // generation they were validated for are
-                                // current. Checked here, in the thread that
-                                // also carries out profile operations.
-                                // Any bundle holding a guard comes here, a
-                                // misplaced one included: refused before
-                                // anything in it is applied.
-                                Ok((unconsumed, OscPacket::Bundle(bundle))) if guard::holds_guard(&bundle) => {
-                                    if let Some(ref ctrl) = control {
-                                        // Held to the bundle's last control: a
-                                        // capture that closes the gate waits.
-                                        let _applying = guard_gate.applying();
-                                        let current = guard::Current {
-                                            instance_epoch,
-                                            profile_generation: ctrl.profile_generation(),
-                                            ending: guard_gate.is_closed()
-                                                || guard::ending(
-                                                    sys::ShutdownHandle::is_restart_from_config_requested(),
-                                                    sys::shutdown::is_standby_requested(),
-                                                    sys::ShutdownHandle::is_requested(),
-                                                    sys::shutdown::is_restartable(),
-                                                ),
-                                            // A clock that cannot be read
-                                            // takes every dated bundle as
-                                            // future: only immediate ones
-                                            // pass.
-                                            now: rosc::OscTime::try_from(std::time::SystemTime::now())
-                                                .unwrap_or(rosc::OscTime { seconds: 0, fractional: 0 }),
-                                        };
-                                        match guard::check(&bundle, unconsumed, current) {
-                                            Ok(controls) => {
-                                                let measuring = measurement.as_ref().is_some_and(|service| service.active());
-                                                for msg in controls {
-                                                    apply_control(
-                                                        msg,
-                                                        src,
-                                                        ctrl,
-                                                        measuring,
-                                                        host_handler.as_ref(),
-                                                        &mut realtime_seq,
-                                                        &socket,
-                                                        &clients,
-                                                        &gaintable_cache,
-                                                        &mut control_errors,
-                                                    );
-                                                }
-                                            }
-                                            Err(refusal) => {
-                                                control_errors.report(format_args!(
-                                                    "OSC: guarded bundle from {src}: {}",
-                                                    refusal.message
-                                                ));
-                                                send_control_error(
-                                                    &socket,
-                                                    src,
-                                                    osc_contract::CONTROL_GUARD,
-                                                    refusal.code,
-                                                    &refusal.message,
-                                                );
-                                            }
-                                        }
                                     }
                                 }
 
@@ -1133,7 +1360,10 @@ impl OscSender {
                                 // head-tracking feed on a user-configured address
                                 // (e.g. SensorsOSC `/android/rotationvector`).
                                 Ok((_, packet)) => {
-                                    if let Some(ref ctrl) = control {
+                                    // A viewer watches: its packets move nothing.
+                                    if let Some(ref ctrl) = control
+                                        && src.role() >= runtime_control::remote_policy::Role::Operator
+                                    {
                                         if apply_head_tracking_packet(&packet, ctrl) {
                                             maybe_broadcast_head_pose(ctrl, &socket, &clients);
                                         }
@@ -1162,6 +1392,20 @@ impl OscSender {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                // A successor in this process asked for the port
+                // (`bind_rx_socket`): it reads its configuration as soon as
+                // it binds, long before this sender is dropped. Nothing is
+                // dispatched any more, so what was accepted is final: write
+                // the handoff once, and only then let go of the port. What
+                // still arrives on the port is dropped with it, never half
+                // applied.
+                if stop.load(Ordering::Acquire)
+                    && local_release.handoff_requested.load(Ordering::SeqCst)
+                {
+                    local_release.hand_off_once(|| {
+                        write_live_handoff_sidecar(control.as_ref(), host_handler.as_deref());
+                    });
+                }
                 // Release the ports before this thread ends: whoever joins it
                 // (a standby, a successor in this process) binds them next.
                 feeds.join();
@@ -1174,40 +1418,53 @@ impl OscSender {
         Ok(())
     }
 
-    /// Write the unsaved live-state handoff sidecar so a successor instance
-    /// (a restarting CLI, or the mpv-embedded renderer taking the RX port over)
-    /// picks the changes up. Best-effort and a no-op when there's nothing dirty
-    /// or no config path. Callers must invoke this **while the RX port is still
-    /// held**: the FFI host settles port ownership before reading the config
-    /// (`negotiate_rx_port` → `from_paths` → `load_or_default_with_live`), so a
-    /// sidecar written before the port frees is guaranteed to be consumed.
+    /// Stop and join the listener thread, which frees the port; with
+    /// `hand_over`, the thread hands the live state over first, once out of
+    /// its dispatch loop (`LocalRelease`), as for a successor in this process.
+    fn stop_listener_handing_over(&self, hand_over: bool) {
+        if hand_over {
+            self.local_release
+                .handoff_requested
+                .store(true, Ordering::SeqCst);
+        }
+        self.listener_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.listener_thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        self.local_release
+            .handoff_requested
+            .store(false, Ordering::SeqCst);
+    }
+
+    /// Give the port up for good (the teardown): the listener thread hands
+    /// the live state over once out of its dispatch loop, then frees the
+    /// port; with no listener running, this thread writes it. `keep_live`
+    /// false is a reload, whose contract is to discard the live state: the
+    /// state is marked handed over first, so that a successor's request
+    /// coinciding with the reload does not make the listener write it
+    /// (unless the listener had already begun that write: the port went to
+    /// the successor first).
+    fn release_port(&self, keep_live: bool) {
+        if !keep_live {
+            self.local_release.hand_off_once(|| {});
+        }
+        self.stop_listener_handing_over(keep_live);
+        self.hand_off_live_state();
+    }
+
+    /// The handoff write itself, outside the once-latch and the listener
+    /// thread, for the tests of what [`write_live_handoff_sidecar`] writes.
+    #[cfg(test)]
     fn write_live_handoff_sidecar(&self) {
-        let Some(control) = self.control.as_ref() else {
-            return;
-        };
-        // Only unsaved changes are worth handing over; a clean state would just
-        // make the successor flag a phantom "unsaved" diff.
-        if !control.config_dirty.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(path) = control.config_path.lock().as_ref().cloned() else {
-            return;
-        };
-        let sidecar = renderer::config::live_sidecar_path(&path);
-        match runtime_control::persist::save_live_config_to_path(
-            control,
-            self.host_handler.as_deref(),
-            &path,
-            &sidecar,
-        ) {
-            Ok(()) => {
-                // A fresh sidecar invalidates any overlay this process consumed
-                // earlier (destroy→create cycles of the FFI host re-read it).
-                renderer::config::clear_live_overlay_cache(&path);
-                log::info!("live state handed off to {}", sidecar.display());
-            }
-            Err(e) => log::warn!("failed to write live-state sidecar: {e}"),
-        }
+        write_live_handoff_sidecar(self.control.as_ref(), self.host_handler.as_deref());
+    }
+
+    /// Hand this sender's unsaved live state over ([`write_live_handoff_sidecar`]),
+    /// unless it already was since the sender last bound its port.
+    fn hand_off_live_state(&self) {
+        self.local_release.hand_off_once(|| {
+            write_live_handoff_sidecar(self.control.as_ref(), self.host_handler.as_deref());
+        });
     }
 
     /// Enter standby: stop the OSC RX listener (freeing `rx_port` for an
@@ -1220,30 +1477,26 @@ impl OscSender {
         // Hand off any unsaved live state to the successor (e.g. the mpv-embedded
         // renderer that just asked us to yield) *before* we release the RX port.
         // The successor's `negotiate_rx_port` waits for the port to free, then
-        // `from_paths` reads `config + sidecar` — so writing here, while the port
-        // is still ours, guarantees it sees the file. Without this a live import
+        // `from_paths` reads `config + sidecar` — so writing before the port
+        // frees guarantees it sees the file. Without this a live import
         // (or any unsaved edit) made in this instance was stranded in memory and
         // mpv came up on the stale on-disk config. Mirrors the `Drop` handoff,
         // except we stay alive and keep our in-memory state for a later resume.
-        // The gate closes the listener to guarded bundles from before the
-        // capture until the listener has exited. The host loop takes the
-        // standby request only after this returns, so the pending flag and
-        // the gate together leave no moment open between the request and
-        // the listener's exit.
-        self.guard_gate.close();
-        self.write_live_handoff_sidecar();
-
-        // Release the RX port: stop + join the listener thread.
-        self.listener_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.listener_thread.lock().unwrap().take() {
-            let _ = handle.join();
-        }
-        self.listener_stop.store(false, Ordering::Relaxed);
+        // Written by the listener thread once it is out of its dispatch loop,
+        // before it frees the port: what it accepted up to then is in the
+        // handoff, and nothing after. Once: a standby entered again after a
+        // resume that could not rebind (the taker still holds the port)
+        // writes nothing, the taker owns the live state.
+        self.stop_listener_handing_over(true);
+        // No listener to write it (none was running).
+        self.hand_off_live_state();
+        self.listener_stop.store(false, Ordering::Release);
         self.listener_bound = false;
         self.stream_bound = false;
 
         let resume_socket = RESUME_SOCKET.lock().unwrap().take();
         let rx_port = self.rx_port;
+        let rx_bind = self.rx_bind;
         let stop = Arc::clone(&self.standby_stop);
         stop.store(false, Ordering::Relaxed);
         let handle = std::thread::Builder::new()
@@ -1259,7 +1512,7 @@ impl OscSender {
                     if let Some(ref sock) = resume_socket {
                         if let Ok((len, _)) = sock.recv_from(&mut buf) {
                             if let Ok((_, OscPacket::Message(msg))) =
-                                rosc::decoder::decode_udp(&buf[..len])
+                                decode::decode_datagram(&buf[..len])
                             {
                                 if msg.addr == runtime_control::osc_contract::CONTROL_RESUME {
                                     sys::shutdown::request_resume();
@@ -1273,7 +1526,7 @@ impl OscSender {
                     // release immediately so `resume` can re-bind cleanly).
                     if last_probe.elapsed() >= Duration::from_secs(2) {
                         last_probe = std::time::Instant::now();
-                        if let Ok(probe) = UdpSocket::bind(("0.0.0.0", rx_port)) {
+                        if let Ok(probe) = UdpSocket::bind((rx_bind, rx_port)) {
                             drop(probe);
                             sys::shutdown::request_resume();
                             return;
@@ -1288,6 +1541,8 @@ impl OscSender {
 
     /// Resume from standby: stop the resume-watch thread and re-acquire the RX
     /// port (re-binding `rx_port`, asking any lingering holder to yield).
+    /// With the port taken, returns once the listener has adopted the live
+    /// state the departing host handed off (at most 10 s).
     pub fn resume(&mut self) -> Result<()> {
         self.standby_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.standby_thread.lock().unwrap().take() {
@@ -1301,7 +1556,17 @@ impl OscSender {
         // silently discard everything done while the other host held the port.
         self.adopt_live_on_listen = true;
         let rx_port = self.rx_port;
-        self.start_listener(rx_port, true)
+        let started = self.start_listener(rx_port, true);
+        // Return once the listener has applied the handed-off state: what
+        // the caller does next (the engine takes its head tracker back)
+        // must follow the returned settings, not the pre-yield ones.
+        if let Some(adopted) = self.adopted.take()
+            && adopted.recv_timeout(Duration::from_secs(10))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            log::warn!("standby resume: the handed-off state took over 10 s to apply");
+        }
+        started
     }
 
     /// Whether the OSC RX listener is currently bound and running. After
@@ -1344,6 +1609,22 @@ impl OscSender {
     }
 }
 
+impl OscSender {
+    /// Whether dropping this server now would send a resume to a standby
+    /// renderer of another process: it holds the RX port as this process's
+    /// current listener (not superseded by a same-process successor, a
+    /// track change) and a displaced standby left its resume port. What the
+    /// engine checks to yield its head tracker before the drop.
+    pub(crate) fn resumes_external_standby_on_drop(&self) -> bool {
+        let still_port_owner = LOCAL_RX_RELEASE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.local_release));
+        still_port_owner && RESUME_TARGET.lock().unwrap().is_some()
+    }
+}
+
 impl Drop for OscSender {
     fn drop(&mut self) {
         // What the render path queued goes out before the goodbye below.
@@ -1351,14 +1632,14 @@ impl Drop for OscSender {
 
         // Are we still the current same-process RX-port registrant? A successor
         // engine (mpv switching audio tracks) overwrites LOCAL_RX_RELEASE with
-        // its own stop flag when it reclaims the port in `start_listener`, which
+        // its own entry when it reclaims the port in `start_listener`, which
         // runs *before* this (now superseded) engine is dropped. If we no longer
         // match, this drop is a handoff to that successor, not a real release.
         let still_port_owner = LOCAL_RX_RELEASE
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &self.listener_stop));
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.local_release));
 
         // If we took the RX port over from a standby instance, wake it back up
         // as we release the port (e.g. mpv quitting). Done while the port is
@@ -1372,21 +1653,21 @@ impl Drop for OscSender {
             send_resume_to_standby();
         }
 
-        // Whatever ends this sender (a quit, a restart, the end of a run, an
-        // embedded host destroying its engine), no guarded bundle is applied
-        // from here on: not into the state being handed off, nor after it.
-        // Closed before the restart mode is read: a bundle being applied may
-        // end with `reload_config`, and its request must be seen here.
-        self.guard_gate.close();
         // Graceful-shutdown handoff, done while the RX port is still held so a
         // successor polling for the port is guaranteed to see the sidecar by
         // the time the port frees up. Skipped on reload_config, whose contract
         // is "discard live state and re-read the config"; kept on a restart
         // that hands the live state over to the next pipeline.
+        //
+        // Not when this sender's state was already handed over with its port
+        // (`LocalRelease`: to a successor in this process, or at a standby it
+        // has not resumed from): whoever took the port owns the live state
+        // now, so a second sidecar would hold a state it never saw, or an
+        // older one than it left, and be picked up by whatever starts next.
+        // Written by the listener thread once it is out of its dispatch loop
+        // (`release_port`).
         let reloading = sys::ShutdownHandle::is_restart_from_config_requested();
-        if !reloading || sys::ShutdownHandle::is_restart_keeping_live() {
-            self.write_live_handoff_sidecar();
-        }
+        let keep_live = !reloading || sys::ShutdownHandle::is_restart_keeping_live();
         if !reloading {
             // Goodbye broadcast: lets clients reconnect to the next instance
             // immediately instead of waiting out their heartbeat timeout.
@@ -1399,10 +1680,7 @@ impl Drop for OscSender {
             }
         }
 
-        self.listener_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.listener_thread.lock().unwrap().take() {
-            let _ = handle.join();
-        }
+        self.release_port(keep_live);
         // Also stop + join the standby resume-watch thread if this engine is
         // dropped while in standby (RX port yielded to an mpv-embedded renderer).
         // Without this it outlives the OscSender, probing `rx_port` after its
@@ -1412,22 +1690,241 @@ impl Drop for OscSender {
             let _ = handle.join();
         }
         // Deregister from the same-process release registry only if we are still
-        // the entry there (a successor may have already overwritten it — see
-        // `still_port_owner` above, computed atomically at the start of drop).
-        if still_port_owner {
-            *LOCAL_RX_RELEASE.lock().unwrap() = None;
+        // the entry there: a successor may have overwritten it, before this
+        // drop (`still_port_owner`) or while the listener wrote the handoff.
+        let mut local = LOCAL_RX_RELEASE.lock().unwrap();
+        if local
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.local_release))
+        {
+            *local = None;
         }
     }
 }
 
-/// Numeric OSC args → `f32`, dropping anything that is not a number.
+/// Write the unsaved live-state handoff sidecar so a successor instance
+/// (a restarting CLI, or the mpv-embedded renderer taking the RX port over)
+/// picks the changes up. Best-effort. Written when the state is unsaved, or
+/// when it runs another profile than the file's active one (a clean handoff,
+/// `live_saved`); otherwise nothing is written and the overlay this process
+/// consumed is dropped (kept when the file fails to parse), so that the next
+/// read in this process is the file's. A no-op without a config path. Written **while the RX port is still held** (by the
+/// listener thread, before it frees the port), or by a sender with no
+/// listener running: the FFI host settles port ownership before reading the
+/// config (`negotiate_rx_port` → `from_paths` → `load_or_default_with_live`),
+/// so a sidecar written before the port frees is guaranteed to be consumed. A
+/// failed write still counts as the handoff: the port goes with it, and a
+/// retry after that would be the late sidecar this ordering prevents. Called
+/// through [`LocalRelease::hand_off_once`], so one listener's state is
+/// written once: by its own thread for a successor in this process, else by
+/// the standby or the teardown, whichever gives the port up.
+fn write_live_handoff_sidecar(
+    control: Option<&Arc<RendererControl>>,
+    host_handler: Option<&dyn HostControlHandler>,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    let Some(path) = control.config_path.lock().as_ref().cloned() else {
+        return;
+    };
+    // Unsaved changes are worth handing over, and so is which profile
+    // runs when the file has another one active; a clean state of the
+    // file's own profile would hand over nothing.
+    if !runtime_control::persist::live_handoff_wanted(control, &path) {
+        // An overlay consumed earlier is the file's state by now (a clean
+        // host of the file's active profile): the next instance in this
+        // process reads the file, not that copy. Unless the file fails
+        // to parse: the copy is then the last state that ran.
+        if control.config_status().as_deref()
+            != Some(renderer::config::ConfigLoadStatus::ParseError.as_str())
+        {
+            renderer::config::clear_live_overlay_cache(&path);
+        }
+        return;
+    }
+    let sidecar = renderer::config::live_sidecar_path(&path);
+    match runtime_control::persist::save_live_config_to_path(control, host_handler, &path, &sidecar)
+    {
+        Ok(()) => {
+            // A fresh sidecar invalidates any overlay this process consumed
+            // earlier (destroy→create cycles of the FFI host re-read it).
+            renderer::config::clear_live_overlay_cache(&path);
+            log::info!("live state handed off to {}", sidecar.display());
+        }
+        Err(e) => log::warn!("failed to write live-state sidecar: {e}"),
+    }
+}
+
+/// The orientation components of a pose message: its leading numeric
+/// arguments, at most the four a quaternion takes. The first argument that
+/// is not a number ends them, so a component that is a string leaves too
+/// few for any format instead of letting the next number slide into its
+/// place; arguments after them (a sensor app's metadata) are ignored.
+/// Whether each is finite is for [`parse_pose`], which knows how many the
+/// format reads.
 ///
 /// Sensor apps pick their own tag for the same reading, so this goes through
 /// the shared parser rather than deciding again which tags count.
 fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
     args.iter()
-        .filter_map(|a| runtime_control::osc::parse_f32_arg(Some(a)))
+        .map_while(|a| runtime_control::osc::parse_f32_arg(Some(a)))
+        .take(4)
         .collect()
+}
+
+/// The pose `format` reads from `components` ([`collect_f32`]). A component
+/// the format reads that is not finite refuses the message; one past them
+/// (a fourth number after Euler angles or a rotation vector) is metadata.
+/// `auto` and `quat` read four when there are four, so a fourth that is not
+/// finite refuses them, instead of `auto` falling back to the three before
+/// it as a rotation vector.
+fn parse_pose(
+    format: renderer::binaural::HeadTrackingFormat,
+    components: &[f32],
+) -> Option<renderer::binaural::HeadPose> {
+    use renderer::binaural::HeadTrackingFormat::{Euler, RotVec};
+    let read = match format {
+        Euler | RotVec => 3,
+        _ => 4,
+    };
+    let used = &components[..components.len().min(read)];
+    used.iter()
+        .all(|v| v.is_finite())
+        .then(|| format.parse(used))
+        .flatten()
+}
+
+#[cfg(test)]
+mod pose_argument_tests {
+    use super::{collect_f32, parse_pose};
+    use renderer::binaural::HeadTrackingFormat;
+    use rosc::OscType::{self, Double, Float, Int, String as Str};
+
+    fn parse(format: HeadTrackingFormat, args: &[OscType]) -> bool {
+        parse_pose(format, &collect_f32(args)).is_some()
+    }
+
+    /// A component that is not a number, or not finite, refuses the
+    /// message in every format: no later number takes its place. Metadata
+    /// after complete components is still ignored.
+    #[test]
+    fn a_pose_component_out_of_place_refuses_the_message() {
+        use HeadTrackingFormat::{Auto, Euler, Quat, RotVec};
+        let bad = Str("bad".into());
+        for format in [Auto, Quat, RotVec, Euler] {
+            assert!(
+                !parse(format, &[Float(0.0), Float(0.0), bad.clone(), Float(1.0)]),
+                "{format:?}"
+            );
+            assert!(
+                !parse(format, &[bad.clone(), Float(0.0), Float(0.0), Float(1.0)]),
+                "{format:?}"
+            );
+            assert!(
+                !parse(
+                    format,
+                    &[Float(f32::NAN), Float(0.0), Float(0.0), Float(1.0)]
+                ),
+                "{format:?}"
+            );
+            assert!(
+                !parse(
+                    format,
+                    &[
+                        Float(0.0),
+                        Float(f32::INFINITY),
+                        Float(0.0),
+                        Float(1.0),
+                        Float(0.0)
+                    ]
+                ),
+                "{format:?}"
+            );
+        }
+        // A last component that is not finite refuses the message, also in
+        // `auto`, where the three numbers before it would otherwise read as
+        // a rotation vector.
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for format in [Auto, Quat] {
+                assert!(
+                    !parse(format, &[Float(0.0), Float(0.0), Float(1.0), Float(last)]),
+                    "{format:?} {last}"
+                );
+            }
+        }
+        // A fourth number after Euler angles or a rotation vector is
+        // metadata, finite or not.
+        for last in [f32::NAN, f32::INFINITY] {
+            assert!(parse(
+                Euler,
+                &[Int(90), Float(0.0), Float(0.0), Float(last)]
+            ));
+            assert!(parse(
+                RotVec,
+                &[Float(0.1), Float(0.0), Float(0.0), Float(last)]
+            ));
+        }
+        // Complete components, then metadata: read.
+        let meta = Str("sensor-7".into());
+        assert!(parse(
+            Quat,
+            &[Float(0.0), Float(0.0), Float(0.0), Float(1.0), meta.clone()]
+        ));
+        assert!(parse(
+            Auto,
+            &[Float(0.0), Float(0.0), Float(0.0), Float(1.0), meta.clone()]
+        ));
+        assert!(parse(
+            RotVec,
+            &[Float(0.1), Float(0.0), Float(0.0), meta.clone()]
+        ));
+        assert!(parse(
+            Euler,
+            &[Int(90), Double(0.0), Float(0.0), meta.clone()]
+        ));
+        // Auto reads three leading numbers as a rotation vector, as before.
+        assert_eq!(
+            collect_f32(&[Float(0.1), Float(0.0), Float(0.0), meta]),
+            vec![0.1, 0.0, 0.0]
+        );
+        // At most four components are kept.
+        assert_eq!(collect_f32(&vec![Float(1.0); 6]).len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod pose_packet_tests {
+    use super::apply_head_tracking_packet;
+    use rosc::{OscMessage, OscPacket, OscType::Float};
+
+    /// A pose message whose fourth number is not finite is refused in
+    /// `auto` before anything changes: the rendered pose and the last
+    /// sample stay those of the message before.
+    #[test]
+    fn a_non_finite_fourth_component_leaves_the_pose_as_it_was() {
+        let control = renderer::test_support::fixture_control();
+        control.live.write().binaural.tracking.address = Some("/rot".into());
+        let send = |args: Vec<f32>| {
+            let packet = OscPacket::Message(OscMessage {
+                addr: "/rot".into(),
+                args: args.into_iter().map(Float).collect(),
+            });
+            apply_head_tracking_packet(&packet, &control)
+        };
+        let state = || {
+            let live = control.live.read();
+            (live.binaural.head_pose, live.binaural.tracking.last_raw)
+        };
+        // A quarter turn about z, as a rotation vector (the quaternion's
+        // vector part, sin 45°): not the half turn `[0, 0, 1]` would read as.
+        assert!(send(vec![0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2]));
+        let before = state();
+        for last in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!send(vec![0.0, 0.0, 1.0, last]), "{last}");
+            assert_eq!(state(), before, "{last}");
+        }
+    }
 }
 
 /// Apply a head-tracking packet if its address matches the configured tracking
@@ -1437,44 +1934,18 @@ fn collect_f32(args: &[rosc::OscType]) -> Vec<f32> {
 fn apply_head_tracking_packet(packet: &OscPacket, ctrl: &RendererControl) -> bool {
     match packet {
         OscPacket::Message(msg) => {
-            let format = {
-                let live = ctrl.live.read();
-                if !live.binaural.tracking.matches(&msg.addr) {
-                    return false;
-                }
-                live.binaural.tracking.format
-            };
-            let args = collect_f32(&msg.args);
-            if let Some(raw) = format.parse(&args) {
-                {
-                    let mut live = ctrl.live.write();
-                    let current = live.binaural.head_pose;
-                    live.binaural.head_pose =
-                        live.binaural
-                            .tracking
-                            .ingest(raw, current, std::time::Instant::now());
-                }
-                // The moving pose rides the dedicated ~30 Hz `/state/head_pose`
-                // channel (see `maybe_broadcast_head_pose`); the full live-state
-                // bundle only needs to go out when the *stream* (re)starts, so
-                // Studio's tracking gate arms from a snapshot that carries a
-                // valid pose. Bumping it per packet — even throttled — kept the
-                // entire state bundle rebroadcasting for as long as the tracker
-                // ran, and every idle client re-applied an unchanged snapshot.
-                static LAST_PACKET_MS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                const STREAM_RESUME_GAP_MS: u64 = 2_000;
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let last = LAST_PACKET_MS.swap(now_ms, std::sync::atomic::Ordering::Relaxed);
-                if last == 0 || now_ms.saturating_sub(last) >= STREAM_RESUME_GAP_MS {
-                    ctrl.bump_live_state();
-                }
-                return true;
+            // Most messages are not poses: leave the write lock to those
+            // that are, which are checked again under it.
+            if !ctrl.live.read().binaural.tracking.accepts_osc(&msg.addr) {
+                return false;
             }
-            false
+            let args = collect_f32(&msg.args);
+            // Checked again, decoded with the format in force and committed
+            // in one write section, which a change of source or format waits
+            // for: no pose read the old way lands after it.
+            crate::head_tracker::ingest_osc_pose(ctrl, &msg.addr, |format| {
+                parse_pose(format, &args)
+            })
         }
         OscPacket::Bundle(bundle) => {
             let mut updated = false;
@@ -1517,6 +1988,143 @@ fn maybe_broadcast_head_pose(
     );
 }
 
+/// Why an engine has no pairing desk.
+struct ListenerOff {
+    /// The config gives the listener no address: `render.remote_control_port`
+    /// is not set, or `render.remote_control_bind` is not an IPv4 address.
+    /// Otherwise the listener was asked for and could not be opened.
+    unconfigured: bool,
+    why: String,
+}
+
+/// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke}`):
+/// from a client on this machine only, and only while the authenticated
+/// listener runs. `Err` is why it does not, told to the one who asks. The
+/// answer names this engine's instance (the heartbeat's epoch): a client
+/// that asked one engine can tell an answer from the one that took the
+/// control port after it.
+fn pairing_reply(
+    msg: &OscMessage,
+    role: runtime_control::remote_policy::Role,
+    desk: Result<&inbound::PairingDesk, &ListenerOff>,
+    instance_epoch: i32,
+) -> serde_json::Value {
+    // A request that names the instance it was meant for (an integer last
+    // argument) is refused by any other: a client that read one engine's
+    // list never revokes or withdraws on the engine that took the port
+    // since, however late its request arrives.
+    let meant_for = match msg.args.last() {
+        Some(rosc::OscType::Int(instance)) => Some(*instance),
+        _ => None,
+    };
+    let mut reply = match meant_for {
+        Some(meant_for)
+            if meant_for != instance_epoch
+                && role == runtime_control::remote_policy::Role::Local =>
+        {
+            serde_json::json!({
+                "ok": false,
+                "error": "another engine answers on this port now: nothing was changed",
+            })
+        }
+        _ => pairing_answer(msg, role, desk),
+    };
+    reply["instance"] = serde_json::json!(instance_epoch);
+    reply
+}
+
+fn pairing_answer(
+    msg: &OscMessage,
+    role: runtime_control::remote_policy::Role,
+    desk: Result<&inbound::PairingDesk, &ListenerOff>,
+) -> serde_json::Value {
+    use serde_json::json;
+    let refuse = |error: &str| json!({ "ok": false, "error": error });
+    if role != runtime_control::remote_policy::Role::Local {
+        return refuse("pairing is asked from the engine's own machine");
+    }
+    let desk = match desk {
+        Ok(desk) => desk,
+        // `listener` says what a client may advise: give the listener an
+        // address in the config, or read why the engine could not open it.
+        Err(off) => {
+            return json!({
+                "ok": false,
+                "error": off.why,
+                "listener": if off.unconfigured { "unconfigured" } else { "failed" },
+            });
+        }
+    };
+    let text = |index: usize| match msg.args.get(index) {
+        Some(rosc::OscType::String(text)) => text.trim().to_string(),
+        _ => String::new(),
+    };
+    let clients = || -> Vec<serde_json::Value> {
+        desk.auth
+            .clients()
+            .into_iter()
+            .map(|(name, role)| json!({ "name": name, "role": role.as_str() }))
+            .collect()
+    };
+    match msg.addr.as_str() {
+        osc_contract::PAIR_BEGIN => {
+            let Some(role) = runtime_control::remote_policy::Role::parse_remote(&text(1)) else {
+                return refuse("role must be viewer, operator or admin");
+            };
+            match desk.auth.begin_code(&text(0), role) {
+                Ok(issued) => json!({
+                    "ok": true,
+                    "code": issued.code,
+                    // Whether the name was paired when the code was made,
+                    // decided with it: the list a client read before may
+                    // be older.
+                    "replaces": issued.replaces,
+                    "expiresSeconds": remote_auth::CODE_LIFETIME.as_secs(),
+                    "fingerprint": desk.fingerprint,
+                    "port": desk.port,
+                }),
+                Err(error) => refuse(&error),
+            }
+        }
+        // The waiting code itself, never a paired client: what a code for a
+        // name already paired would replace stays.
+        osc_contract::PAIR_WITHDRAW => json!({
+            "ok": true,
+            "withdrawn": desk.auth.withdraw_code(&text(0), &text(1)),
+            "clients": clients(),
+        }),
+        osc_contract::PAIR_REVOKE => match desk.revoke(&text(0)) {
+            Ok(true) => json!({ "ok": true, "clients": clients() }),
+            Ok(false) => refuse("no such client"),
+            Err(error) => refuse(&error),
+        },
+        _ => json!({
+            "ok": true,
+            "clients": clients(),
+            "fingerprint": desk.fingerprint,
+            "port": desk.port,
+            // Which engine a client on this machine is pairing others with:
+            // Studio names it (#1048), since the service and a player's
+            // engine take the control port in turn.
+            "service": runs_as_service(),
+        }),
+    }
+}
+
+/// Whether this engine runs as the operating system's service: the Windows
+/// service, where the service manager started it. `false` anywhere else,
+/// a Linux unit included: nothing there tells the two runs apart.
+fn runs_as_service() -> bool {
+    #[cfg(windows)]
+    {
+        sys::windows::running_as_service()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Scaffolding shared by the tests, here and in the submodules, that start a
 /// real listener or otherwise reach the process-wide port state.
 #[cfg(test)]
@@ -1528,10 +2136,62 @@ mod test_support {
     /// registry and [`RESUME_TARGET`] slot.
     pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// Grab a free UDP port by binding port 0, then release it.
+    /// The ports [`free_port`] and [`free_port_on_both`] have handed out in
+    /// this process. A port is released before its test binds it again, and
+    /// the system may give the same number to the next caller: two tests
+    /// running in parallel would then start on one port.
+    static HANDED_OUT: Mutex<std::collections::BTreeSet<u16>> =
+        Mutex::new(std::collections::BTreeSet::new());
+
+    /// `true` the first time `port` is asked for in this process.
+    fn first_handed_out(port: u16) -> bool {
+        HANDED_OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port)
+    }
+
+    /// Grab a free UDP port by binding port 0, then release it. Never the
+    /// same port twice in one process.
     pub(super) fn free_port() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.local_addr().unwrap().port()
+        // Kept bound until a new port comes, so the system gives another.
+        let mut already_handed_out = Vec::new();
+        loop {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if first_handed_out(port) {
+                return port;
+            }
+            already_handed_out.push(s);
+        }
+    }
+
+    /// A port that was free on both transports a moment ago, bound the way
+    /// the listener binds them, then released. Never the same port twice in
+    /// one process.
+    ///
+    /// The number comes from the stream side. Asked for a free datagram port,
+    /// the system can hand out, time after time, numbers that cannot be bound
+    /// for a stream: in use as a loopback connection's ephemeral end, or
+    /// inside a range Windows excludes for TCP alone. Where ephemeral ports
+    /// come in sequence, a run of candidates taken from the datagram side
+    /// can fall in such a stretch whole: on Windows CI eight in a row had no
+    /// stream side, in several tests of one run.
+    pub(super) fn free_port_on_both() -> u16 {
+        // Kept bound until a port passes, so the system gives another.
+        let mut refused = Vec::new();
+        loop {
+            let stream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = stream.local_addr().unwrap().port();
+            if UdpSocket::bind(("0.0.0.0", port)).is_ok() && first_handed_out(port) {
+                return port;
+            }
+            refused.push(stream);
+            assert!(
+                refused.len() < 256,
+                "no stream port whose datagram side is free"
+            );
+        }
     }
 
     pub(super) fn test_sender() -> OscSender {
@@ -1541,13 +2201,12 @@ mod test_support {
     /// A sender driving `control` whose listener is bound on both transports
     /// (datagram and stream), and its port.
     ///
-    /// [`free_port`] leaves the port unclaimed until the listener binds it,
-    /// and a test that does not hold [`SERIAL`] may be handed it meanwhile.
-    /// It is also only known free for UDP: the same number may be in use on
-    /// TCP (a loopback connection's ephemeral end, from any test), and then
-    /// `start_listener` runs on datagrams alone. Either way, take another port.
+    /// [`free_port_on_both`] leaves the port unclaimed until the listener
+    /// binds it, and a socket bound to port 0 elsewhere (any test's client)
+    /// may be given it meanwhile: the listener then misses a transport, and
+    /// the next candidate is tried.
     pub(super) fn listening_sender(control: &Arc<RendererControl>) -> (OscSender, u16) {
-        listening_sender_on(control, std::iter::repeat_with(free_port).take(8))
+        listening_sender_on(control, std::iter::repeat_with(free_port_on_both).take(32))
     }
 
     /// [`listening_sender`] over the given candidate ports, in order.
@@ -1576,6 +2235,178 @@ mod test_support {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod head_tracking_packet_tests {
+    use super::*;
+    use renderer::binaural::{HeadPose, HeadTrackingFormat, HeadTrackingSource};
+    use rosc::{OscBundle, OscTime, OscType};
+
+    fn message(addr: &str, args: &[f32]) -> OscPacket {
+        OscPacket::Message(OscMessage {
+            addr: addr.to_string(),
+            args: args.iter().map(|v| OscType::Float(*v)).collect(),
+        })
+    }
+
+    fn bundle(content: Vec<OscPacket>) -> OscPacket {
+        OscPacket::Bundle(OscBundle {
+            timetag: OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content,
+        })
+    }
+
+    fn control(source: HeadTrackingSource) -> Arc<RendererControl> {
+        let control = renderer::test_support::fixture_control();
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.address = Some("/rot".into());
+            live.binaural.tracking.format = HeadTrackingFormat::Quat;
+            live.binaural.tracking.smoothing = 0.0;
+            live.binaural.tracking.source = source;
+        }
+        control
+    }
+
+    /// What the packet left: the sample a capture would use, and the pose.
+    fn left(control: &RendererControl) -> (bool, HeadPose) {
+        let live = control.live.read();
+        (
+            live.binaural.tracking.last_raw.is_some(),
+            live.binaural.head_pose,
+        )
+    }
+
+    /// A quarter turn about the vertical, as `[x, y, z, w]`.
+    const TURN: [f32; 4] = [
+        0.0,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+
+    /// While a helper source is selected, an OSC feed left running on the
+    /// configured address neither turns the head nor gives a recenter or a
+    /// calibration step a sample: alone, in a bundle, or in a nested one.
+    #[test]
+    fn a_helper_source_refuses_osc_poses_alone_and_in_bundles() {
+        let packets = || {
+            [
+                message("/rot", &TURN),
+                bundle(vec![message("/rot", &TURN)]),
+                bundle(vec![
+                    message("/other", &TURN),
+                    bundle(vec![message("/rot", &TURN), message("/rot", &TURN)]),
+                ]),
+            ]
+        };
+        for source in [HeadTrackingSource::Nx, HeadTrackingSource::Sony] {
+            let control = control(source);
+            for (i, packet) in packets().iter().enumerate() {
+                assert!(
+                    !apply_head_tracking_packet(packet, &control),
+                    "{source:?} packet {i}"
+                );
+                assert_eq!(left(&control), (false, HeadPose::identity()));
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err());
+            }
+        }
+        // The OSC source takes each of them.
+        for (i, packet) in packets().iter().enumerate() {
+            let control = control(HeadTrackingSource::Osc);
+            assert!(apply_head_tracking_packet(packet, &control), "packet {i}");
+            let (sampled, pose) = left(&control);
+            assert!(sampled && pose != HeadPose::identity(), "packet {i}");
+        }
+        // And only on its address.
+        let control = control(HeadTrackingSource::Osc);
+        assert!(!apply_head_tracking_packet(
+            &message("/other", &TURN),
+            &control
+        ));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+    }
+
+    /// A message that carries no orientation (an empty quaternion, a value
+    /// that is no number, too few values) is not a sample: it arms no
+    /// capture and leaves the pose alone, where the genuine identity does
+    /// count as one.
+    #[test]
+    fn a_message_without_an_orientation_is_no_sample() {
+        let nan = f32::NAN;
+        let invalid: [&[f32]; 5] = [
+            &[0.0, 0.0, 0.0, 0.0],
+            &[0.0, nan, 0.0, 1.0],
+            &[0.0, 0.0, f32::INFINITY, 1.0],
+            &[0.0, 0.0, 1.0],
+            &[],
+        ];
+        for args in invalid {
+            let control = control(HeadTrackingSource::Osc);
+            for packet in [message("/rot", args), bundle(vec![message("/rot", args)])] {
+                assert!(!apply_head_tracking_packet(&packet, &control), "{args:?}");
+                assert_eq!(left(&control), (false, HeadPose::identity()), "{args:?}");
+                let mut live = control.live.write();
+                assert!(live.binaural.tracking.recenter().is_err(), "{args:?}");
+            }
+            // After a real sample, it neither moves the pose nor replaces it.
+            assert!(apply_head_tracking_packet(
+                &message("/rot", &TURN),
+                &control
+            ));
+            let before = left(&control);
+            let raw = control.live.read().binaural.tracking.last_raw;
+            assert!(!apply_head_tracking_packet(
+                &message("/rot", args),
+                &control
+            ));
+            assert_eq!(left(&control), before, "{args:?}");
+            assert_eq!(control.live.read().binaural.tracking.last_raw, raw);
+        }
+        // A non-float argument among the four leaves too few values.
+        let control = control(HeadTrackingSource::Osc);
+        let mixed = OscPacket::Message(OscMessage {
+            addr: "/rot".to_string(),
+            args: vec![
+                OscType::Float(0.0),
+                OscType::String("x".into()),
+                OscType::Float(0.0),
+                OscType::Float(1.0),
+            ],
+        });
+        assert!(!apply_head_tracking_packet(&mixed, &control));
+        assert_eq!(left(&control), (false, HeadPose::identity()));
+
+        // The identity is an orientation: a sample, and a recenter on it.
+        assert!(apply_head_tracking_packet(
+            &message("/rot", &[0.0, 0.0, 0.0, 1.0]),
+            &control
+        ));
+        assert_eq!(left(&control), (true, HeadPose::identity()));
+        assert!(control.live.write().binaural.tracking.recenter().is_ok());
+    }
+}
+
+/// The locality probe lives as long as an engine that advertises it: one
+/// engine of the process going (a session destroyed) leaves the probe the
+/// other still advertises in place.
+#[cfg(test)]
+mod locality_tests {
+    #[test]
+    fn one_engine_going_leaves_the_others_probe() {
+        let first = super::test_support::test_sender();
+        let second = super::test_support::test_sender();
+        let (path, token) = runtime_control::locality::probe().expect("probe written");
+        drop(first);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(runtime_control::locality::probe().unwrap().1, token);
+        drop(second);
     }
 }
 
@@ -1628,6 +2459,12 @@ mod yield_tests {
     use super::test_support::{SERIAL, free_port, test_sender};
     use super::*;
 
+    /// Where these tests hold or probe the control port: the address the
+    /// listener itself binds. Not `0.0.0.0`: Windows lets a socket on one
+    /// address and a socket on every address share a port, so a wildcard
+    /// holder would not be in the listener's way there, as it is on Unix.
+    const HELD: &str = "127.0.0.1";
+
     /// A socket of the test's own to send to, held for the test's duration:
     /// a sender's drop broadcasts its goodbye to its target, which must never
     /// be a port a live instance listens on (9000 is the default one).
@@ -1646,7 +2483,7 @@ mod yield_tests {
     fn local_listener_releases_port_without_yield() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let holder = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let holder = UdpSocket::bind((HELD, port)).unwrap();
         // Simulate the osc-listener thread: drop its socket once the stop-flag is
         // set, freeing the port — like its read-timeout tick does on shutdown.
         let stop = Arc::new(AtomicBool::new(false));
@@ -1657,9 +2494,9 @@ mod yield_tests {
             }
             drop(holder);
         });
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&stop));
+        *LOCAL_RX_RELEASE.lock().unwrap() = Some(LocalRelease::new(Arc::clone(&stop)));
 
-        let socket = bind_rx_socket(port, true, YIELD_REBIND_BUDGET)
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, YIELD_REBIND_BUDGET)
             .expect("reclaims the port from the local listener");
         assert_eq!(socket.local_addr().unwrap().port(), port);
         // The local listener was signalled (the fast path ran, not a yield).
@@ -1708,13 +2545,10 @@ mod yield_tests {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let control = renderer::test_support::fixture_control();
         let (mut sender, port) = super::test_support::listening_sender(&control);
-        assert!(!sender.guard_gate.is_closed());
         sender.enter_standby();
-        // Closed to guarded bundles from before the handoff was captured.
-        assert!(sender.guard_gate.is_closed());
 
         // The taker: still on the port for a moment after its "resume".
-        let taker = UdpSocket::bind(("0.0.0.0", port)).expect("the standby released the port");
+        let taker = UdpSocket::bind((HELD, port)).expect("the standby released the port");
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(taker);
@@ -1723,10 +2557,6 @@ mod yield_tests {
         release.join().unwrap();
 
         assert!(sender.is_listening());
-        assert!(
-            !sender.guard_gate.is_closed(),
-            "the resumed listener serves guards"
-        );
         // A listener started on a raised stop flag would be gone by now.
         std::thread::sleep(Duration::from_millis(600));
         assert!(
@@ -1734,13 +2564,9 @@ mod yield_tests {
             "the resumed listener was told to stop"
         );
         assert!(
-            UdpSocket::bind(("0.0.0.0", port)).is_err(),
+            UdpSocket::bind((HELD, port)).is_err(),
             "the resumed listener let go of the port"
         );
-        // The teardown closes it before it captures the handoff.
-        let gate = Arc::clone(&sender.guard_gate);
-        drop(sender);
-        assert!(gate.is_closed());
     }
 
     /// A resume that cannot re-acquire the port re-arms standby and tries again
@@ -1752,7 +2578,7 @@ mod yield_tests {
         let port = free_port();
         // A squatter that never answers the yield: bind_rx_socket exhausts its
         // budget and start_listener returns without a listener.
-        let _squatter = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let _squatter = UdpSocket::bind((HELD, port)).unwrap();
         *LOCAL_RX_RELEASE.lock().unwrap() = None;
 
         let mut sender = test_sender();
@@ -1799,7 +2625,7 @@ mod yield_tests {
         });
 
         *RESUME_TARGET.lock().unwrap() = None;
-        send_yield_request(rx_port);
+        send_yield_request(Ipv4Addr::LOCALHOST, rx_port);
         assert_eq!(*RESUME_TARGET.lock().unwrap(), Some(resume_port));
 
         send_resume_to_standby();
@@ -1832,7 +2658,7 @@ mod yield_tests {
         // A successor reclaimed the port: the registry points at a *different*
         // stop flag than this (now superseded) sender's.
         let successor_stop = Arc::new(AtomicBool::new(false));
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&successor_stop));
+        *LOCAL_RX_RELEASE.lock().unwrap() = Some(LocalRelease::new(successor_stop));
         *RESUME_TARGET.lock().unwrap() = Some(12345);
 
         drop(sender);
@@ -1859,7 +2685,7 @@ mod yield_tests {
         let sender = OscSender::new(target).unwrap();
 
         // This sender is still the current registrant (no handoff happened).
-        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&sender.listener_stop));
+        *LOCAL_RX_RELEASE.lock().unwrap() = Some(Arc::clone(&sender.local_release));
         let (standby, standby_addr) = sink();
         standby
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1895,7 +2721,8 @@ mod yield_tests {
         // EADDRINUSE — observed as a flake in a repeated release run.
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let socket = bind_rx_socket(port, true, Duration::from_millis(200)).expect("free port");
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, Duration::from_millis(200))
+            .expect("free port");
         assert_eq!(socket.local_addr().unwrap().port(), port);
     }
 
@@ -1903,12 +2730,12 @@ mod yield_tests {
     fn bind_fails_after_budget_when_holder_keeps_port_and_yield_was_sent() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let holder = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let holder = UdpSocket::bind((HELD, port)).unwrap();
         holder
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
 
-        let err = bind_rx_socket(port, true, Duration::from_millis(200))
+        let err = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, Duration::from_millis(200))
             .expect_err("holder never releases the port");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 
@@ -1924,20 +2751,120 @@ mod yield_tests {
         }
     }
 
+    /// Two engines configured with `osc_bind: 127.0.0.2`: the one that starts
+    /// (the player) must ask the standby where it listens. Sent to
+    /// `127.0.0.1`, the request reached nobody, the standby kept the port and
+    /// the player ran without OSC control.
+    #[cfg(not(target_os = "macos"))] // only 127.0.0.1 is configured there
+    #[test]
+    fn yield_request_reaches_a_holder_on_another_loopback_address() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let bind = Ipv4Addr::new(127, 0, 0, 2);
+        let holder = UdpSocket::bind((bind, 0)).unwrap();
+        holder
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let port = holder.local_addr().unwrap().port();
+        // The standby: releases the port when it is asked to yield, and only
+        // then.
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let (len, _) = holder.recv_from(&mut buf).expect("yield datagram");
+            let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
+            match packet {
+                OscPacket::Message(msg) => {
+                    assert_eq!(msg.addr, runtime_control::osc_contract::CONTROL_YIELD_PORT)
+                }
+                other => panic!("expected a message, got {other:?}"),
+            }
+        });
+        let socket = bind_rx_socket(bind, port, true, Duration::from_secs(3))
+            .expect("the holder yields the port");
+        assert_eq!(socket.local_addr().unwrap().port(), port);
+        h.join().unwrap();
+    }
+
+    /// Replies leave from the loopback address the control port is bound
+    /// to, and from any address when it is 127.0.0.1 or 0.0.0.0 or when
+    /// the address cannot be bound: never a reason for the engine not to
+    /// start. A monitoring target on another machine is still reached from
+    /// a socket bound to 127.0.0.2, while a local client keeps hearing the
+    /// engine from 127.0.0.2 (review remark 69).
+    #[test]
+    fn replies_leave_from_the_control_ports_address() {
+        let ip = |bind| reply_socket(bind).unwrap().local_addr().unwrap().ip();
+        let any = std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(ip(Ipv4Addr::LOCALHOST), any);
+        assert_eq!(ip(Ipv4Addr::UNSPECIFIED), any);
+        // macOS has no 127.0.0.2: the engine starts all the same.
+        #[cfg(target_os = "macos")]
+        assert_eq!(ip(Ipv4Addr::new(127, 0, 0, 2)), any);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bound = Ipv4Addr::new(127, 0, 0, 2);
+            let socket = reply_socket(bound).unwrap();
+            assert_eq!(
+                socket.local_addr().unwrap().ip(),
+                std::net::IpAddr::V4(bound)
+            );
+            // A local client hears it from 127.0.0.2.
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            Peer::Udp(client.local_addr().unwrap())
+                .send(&socket, b"local")
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let (_, from) = client.recv_from(&mut buf).unwrap();
+            assert_eq!(from.ip(), std::net::IpAddr::V4(bound));
+            // Another machine (a documentation address, never answered) is
+            // reached wherever this machine has a route to it: the socket
+            // bound to 127.0.0.2 cannot send there itself.
+            let outside: SocketAddr = "192.0.2.1:9".parse().unwrap();
+            let routed = UdpSocket::bind("0.0.0.0:0")
+                .unwrap()
+                .send_to(b"probe", outside)
+                .is_ok();
+            if routed {
+                assert!(
+                    socket.send_to(b"direct", outside).is_err(),
+                    "loopback reached out"
+                );
+                Peer::Udp(outside)
+                    .send(&socket, b"monitor")
+                    .expect("sent from any address");
+            }
+        }
+    }
+
+    #[test]
+    fn yield_request_never_leaves_the_machine() {
+        assert_eq!(local_address(Ipv4Addr::UNSPECIFIED), Ipv4Addr::LOCALHOST);
+        assert_eq!(local_address(Ipv4Addr::LOCALHOST), Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            local_address(Ipv4Addr::new(127, 0, 0, 2)),
+            Ipv4Addr::new(127, 0, 0, 2)
+        );
+    }
+
     #[test]
     fn negotiation_reservation_holds_the_port_until_the_listener_binds() {
         // Losing the `free_port` window makes the negotiation ask the local
         // listener to release the port: whichever one a sibling test started.
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        assert!(negotiate_rx_port(port), "free port must negotiate");
+        assert!(
+            negotiate_rx_port(Ipv4Addr::LOCALHOST, port),
+            "free port must negotiate"
+        );
         // The reservation keeps the port held: an external bind must fail …
         assert_eq!(
-            UdpSocket::bind(("0.0.0.0", port)).unwrap_err().kind(),
+            UdpSocket::bind((HELD, port)).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse
         );
         // … but this process's own listener bind releases it and succeeds.
-        let socket = bind_rx_socket(port, false, Duration::from_millis(100))
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, false, Duration::from_millis(100))
             .expect("listener bind must reuse the reserved port");
         assert_eq!(socket.local_addr().unwrap().port(), port);
     }
@@ -1946,7 +2873,7 @@ mod yield_tests {
     fn bind_recovers_when_holder_yields() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let port = free_port();
-        let holder = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let holder = UdpSocket::bind((HELD, port)).unwrap();
         holder
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1957,8 +2884,8 @@ mod yield_tests {
             drop(holder);
         });
 
-        let socket =
-            bind_rx_socket(port, true, Duration::from_secs(5)).expect("port freed after yield");
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, Duration::from_secs(5))
+            .expect("port freed after yield");
         assert_eq!(socket.local_addr().unwrap().port(), port);
         t.join().unwrap();
     }
@@ -1994,5 +2921,107 @@ mod send_size_tests {
         let mut buf = vec![0u8; 70_000];
         let len = receiver.recv(&mut buf).expect("the datagram arrives");
         assert_eq!(len, MAX_STATE_DATAGRAM);
+    }
+}
+
+#[cfg(test)]
+mod handoff_running_profile {
+    use super::*;
+    use renderer::config::{Config, live_sidecar_path};
+    use renderer::live_params::ProfilesInfo;
+
+    /// A departing host hands its state over when it holds unsaved changes,
+    /// and also when it runs another profile than the one the file has
+    /// active, which the next instance would otherwise run instead; a clean
+    /// host of the file's own profile hands over nothing.
+    #[test]
+    fn a_departing_host_hands_over_the_profile_it_runs() {
+        let dir = renderer::test_support::TempDir::new("orender-handoff-running-profile");
+        let path = dir.join("config.yaml");
+        let mut file = Config {
+            active_profile: Some("b".into()),
+            render: Some(Default::default()),
+            ..Default::default()
+        };
+        file.profiles.insert("a".into(), Default::default());
+        file.save(&path).unwrap();
+        let sidecar = live_sidecar_path(&path);
+        for (running, dirty, handed_over) in
+            [("a", false, true), ("b", false, false), ("b", true, true)]
+        {
+            let control = renderer::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            control.set_profiles_info(ProfilesInfo {
+                active: running.into(),
+                names: vec!["a".into(), "b".into()],
+            });
+            if dirty {
+                control.mark_dirty();
+            }
+            let mut sender = test_support::test_sender();
+            sender.attach_renderer_control(control);
+
+            sender.write_live_handoff_sidecar();
+
+            assert_eq!(
+                sidecar.exists(),
+                handed_over,
+                "running {running}, dirty {dirty}"
+            );
+            if handed_over {
+                let handed = Config::load(&sidecar).unwrap();
+                assert_eq!(handed.active_profile_name(), running);
+                assert_eq!(handed.live_saved, !dirty);
+            }
+            // Its drop hands over again, as a host's quit does.
+            drop(sender);
+            renderer::config::discard_live_sidecar(&path);
+            renderer::config::clear_live_overlay_cache(&path);
+        }
+    }
+
+    /// A clean host of the file's active profile hands nothing over, and
+    /// drops the overlay it consumed at its start: the next instance in the
+    /// process reads the file, not that copy. A host on the fallback of a
+    /// file that fails to parse keeps it: it is the last state that ran.
+    #[test]
+    fn a_host_that_hands_nothing_over_drops_its_consumed_overlay() {
+        for parse_error in [false, true] {
+            let dir = renderer::test_support::TempDir::new(&format!(
+                "orender-handoff-drops-overlay-{parse_error}"
+            ));
+            let path = dir.join("config.yaml");
+            let file = Config {
+                render: Some(Default::default()),
+                ..Default::default()
+            };
+            file.save(&path).unwrap();
+            file.save_without_backup(&live_sidecar_path(&path)).unwrap();
+            let _ = Config::load_or_default_with_live(&path);
+            assert!(renderer::config::live_overlay_active(&path));
+            let control = renderer::test_support::fixture_control();
+            control.set_config_path(path.clone());
+            control.set_profiles_info(Config::load(&path).unwrap().profiles_info());
+            if parse_error {
+                control.set_config_status(Some(
+                    renderer::config::ConfigLoadStatus::ParseError
+                        .as_str()
+                        .into(),
+                ));
+            }
+            let mut sender = test_support::test_sender();
+            sender.attach_renderer_control(control);
+
+            sender.write_live_handoff_sidecar();
+
+            assert!(!live_sidecar_path(&path).exists(), "nothing handed over");
+            assert_eq!(
+                renderer::config::live_overlay_active(&path),
+                parse_error,
+                "parse error: {parse_error}"
+            );
+            drop(sender);
+            renderer::config::clear_live_overlay_cache(&path);
+        }
     }
 }

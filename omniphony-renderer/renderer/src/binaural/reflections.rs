@@ -84,6 +84,28 @@ fn gain_smooth_for(sample_rate: u32) -> f32 {
     1.0 - crate::dsp::iir::pole_at_rate(1.0 - GAIN_SMOOTH_48K, sample_rate)
 }
 
+/// Corner (Hz) of the 2nd-order Butterworth high-pass the summed reflections
+/// go through (#891).
+///
+/// Each reflection is a copy of the direct sound a few milliseconds behind
+/// it (about 2 to 15 ms in a living room), so the sum of the two is a comb
+/// filter whose first notches fall in the bass: with the default room, a
+/// third-octave dip of about 11 dB at 63 Hz, averaged over the directions.
+/// A real room does the same, but there the bass is set by the room's modes,
+/// not by six images of a source, and what the reflections bring to the
+/// render (where the source is, how far, the room around it) is carried
+/// above a few hundred hertz. Below this corner the direct sound is left
+/// alone.
+pub const HIGHPASS_HZ: f32 = 150.0;
+
+/// The reflections' high-pass at `sample_rate` (see [`HIGHPASS_HZ`]).
+pub fn highpass(sample_rate: u32) -> crate::dsp::iir::Biquad {
+    crate::dsp::iir::Biquad::new(crate::dsp::iir::BiquadCoeffs::butterworth2_hp(
+        HIGHPASS_HZ,
+        sample_rate,
+    ))
+}
+
 /// Number of first-order images of a shoebox (one per wall).
 pub const NUM_REFLECTIONS: usize = 6;
 
@@ -408,6 +430,20 @@ impl ReflectionBank {
         }
     }
 
+    /// Keep the same history as repeated push calls, with one copy per
+    /// contiguous run while no reflection tap needs to read the ring.
+    pub(super) fn push_block(&mut self, mut input: &[f32]) {
+        while !input.is_empty() {
+            let n = input.len().min(self.ring.len() - self.write_pos);
+            self.ring[self.write_pos..self.write_pos + n].copy_from_slice(&input[..n]);
+            self.write_pos += n;
+            if self.write_pos == self.ring.len() {
+                self.write_pos = 0;
+            }
+            input = &input[n..];
+        }
+    }
+
     /// Write one input sample and return the summed (left, right) reflection
     /// contribution.
     #[inline]
@@ -442,6 +478,28 @@ impl ReflectionBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_blocks_preserve_ring_history_across_wraps() {
+        let mut scalar = ReflectionBank::new(48_000);
+        let mut batched = ReflectionBank::new(48_000);
+        let cap = scalar.ring.len();
+        for n in [0, 1, cap - 1, cap, 37, 2 * cap + 3] {
+            let input: Vec<_> = (0..n).map(|i| -(i as f32)).collect();
+            for &sample in &input {
+                scalar.push(sample);
+            }
+            batched.push_block(&input);
+            assert_eq!(scalar.write_pos, batched.write_pos);
+            assert!(
+                scalar
+                    .ring
+                    .iter()
+                    .zip(&batched.ring)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
 
     #[test]
     fn source_at_the_ears_images_sit_one_room_dimension_away() {

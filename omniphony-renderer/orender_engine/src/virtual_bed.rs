@@ -608,6 +608,7 @@ pub fn build_virtual_bed_events(
             size: None,
             position: Some([x as f64, y as f64, z as f64]),
             sample_pos: Some(0),
+            object_id: None,
         });
     }
 
@@ -680,6 +681,7 @@ pub fn build_virtual_bed_objects(
             // A bed channel at its canonical pose: `fixed` already says what
             // it is, so it is not one of the synthesized kinds.
             kind: crate::object_gen::ObjectKind::Dynamic,
+            still: false,
         });
     }
     if objects.is_empty() {
@@ -827,6 +829,7 @@ fn build_virtual_bed_plan(
                         size: None,
                         position: Some([x as f64, y as f64, z as f64]),
                         sample_pos: Some(0),
+                        object_id: None,
                     });
                 }
                 // No resolvable pose: keep index alignment, route nowhere.
@@ -854,6 +857,7 @@ fn build_virtual_bed_plan(
                         size: None,
                         position: None,
                         sample_pos: Some(0),
+                        object_id: None,
                     });
                 }
                 // No direct slot for a channel asked to route direct: silent.
@@ -2639,7 +2643,7 @@ pub(crate) mod tests {
         use renderer::placement::PlacementMode;
         use renderer::speaker_layout::Speaker;
         let renderer = crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -2759,7 +2763,7 @@ pub(crate) mod tests {
 
     fn small_renderer(layout: SpeakerLayout) -> renderer::spatial_renderer::SpatialRenderer {
         crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             layout,
             48_000,
             bridge_api::RVbapCartesianDefaults {

@@ -49,6 +49,9 @@ const LEFTOVER_ALLOW_KEYS = new Set([
   // verbatim in every locale.
   'audio.formatCaf',
   'binaural.hrtfSource.prtf',
+  // Product names of the head trackers the engine reads, kept verbatim.
+  'binaural.trackSource.nx',
+  'binaural.trackSource.sony',
   // "File", "Stream" and "named pipe" are standard loanwords in Italian, so
   // these labels are legitimately identical to English there.
   'audio.backendFile',

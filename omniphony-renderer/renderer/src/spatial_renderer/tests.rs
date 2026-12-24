@@ -32,6 +32,7 @@ fn assert_unified_table_matches_per_band(build: fn() -> SpatialRenderer, why: &s
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.3, -0.2, 0.4]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let a = unified
@@ -315,6 +316,7 @@ fn the_published_topology_samples_no_gain_table() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.3, -0.2, 0.4]),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let frame = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     assert_eq!(r.speaker_stage_builds(), 1);
@@ -860,6 +862,7 @@ fn virtual_bed_mixes_direct_and_virtualized_channels() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some([0.0, 1.0, 0.0]), // front-centre object
             sample_pos: Some(0),
+            object_id: None,
         },
         SpatialChannelEvent {
             channel_idx: 1,
@@ -869,6 +872,7 @@ fn virtual_bed_mixes_direct_and_virtualized_channels() {
             size: None,
             position: None,
             sample_pos: Some(0),
+            object_id: None,
         },
     ];
     let ea = energy(
@@ -961,6 +965,7 @@ fn spatialized_lfe_alone_in_low_band_routes_object_bass() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some([0.0, 1.0, 0.0]),
             sample_pos: Some(0),
+            object_id: None,
         }];
         rms(&r
             .render_frame(&pcm, 1, &events, Vec::new(), false)
@@ -1028,6 +1033,7 @@ fn spatialized_lfe_alone_in_low_band_routes_object_bass() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some([0.0, 1.0, 0.0]),
             sample_pos: Some(0),
+            object_id: None,
         },
         SpatialChannelEvent {
             channel_idx: 1,
@@ -1037,6 +1043,7 @@ fn spatialized_lfe_alone_in_low_band_routes_object_bass() {
             size: None,
             position: None,
             sample_pos: Some(0),
+            object_id: None,
         },
     ];
     let out = r
@@ -1093,6 +1100,7 @@ fn all_four_ramp_modes_render_distinctly() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some(position),
             sample_pos: Some(0),
+            object_id: None,
         }]
     };
     let block_a = event_at([-0.7, 0.5, 0.2]);
@@ -1176,6 +1184,7 @@ fn frame_ramp_follows_the_ramp_without_steps_at_block_boundaries() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some(position),
             sample_pos: Some(0),
+            object_id: None,
         }]
     };
     // A constant input of one: each output sample is the gain it was mixed with.
@@ -1285,6 +1294,7 @@ fn binaural_object_ramp_advances_and_lateralizes() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([1.0, 0.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let first = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
@@ -1355,6 +1365,7 @@ fn render_binaural_object(
         size: Some([0.0, 0.0, 0.0]),
         position: Some(position),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let mut out = Vec::new();
     for i in 0..6 {
@@ -1450,6 +1461,7 @@ fn binaural_sphere_reading_keeps_a_direct_beds_distance() {
                 size: None,
                 position: None,
                 sample_pos: Some(0),
+                object_id: None,
             },
             SpatialChannelEvent {
                 channel_idx: 1,
@@ -1459,6 +1471,7 @@ fn binaural_sphere_reading_keeps_a_direct_beds_distance() {
                 size: Some([0.0; 3]),
                 position: Some(object),
                 sample_pos: Some(0),
+                object_id: None,
             },
         ];
         let mut out = Vec::new();
@@ -1523,6 +1536,7 @@ fn binaural_output_follows_master_gain() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.5, 1.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let render = |master: f32| -> Vec<f32> {
@@ -1577,6 +1591,7 @@ fn binaural_ear_mute_uses_dedicated_ear_params() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.0, 1.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let mut out = Vec::new();
     for i in 0..4 {
@@ -1612,6 +1627,7 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.5, 1.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let hot = |auto_gain: bool| -> SpatialRenderer {
@@ -1683,8 +1699,9 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
 
 /// In binaural mode a bed mapped to a `spatialize: false` speaker (the LFE)
 /// keeps its direct-routing intent (issue #156): both ears receive the
-/// identical dry feed at constant power — no HRIR tail, no ITD, no head-pose
-/// effect — instead of being HRTF-spatialized at the sub's direction.
+/// identical dry feed — the LFE band's low-pass at the LFE level (#891), no
+/// HRIR, no ITD, no head-pose effect — instead of being HRTF-spatialized at
+/// the sub's direction.
 #[test]
 fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
     let layout = SpeakerLayout::preset("7.1.4").unwrap();
@@ -1707,6 +1724,7 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
         size: None,
         position: None,
         sample_pos: Some(0),
+        object_id: None,
     }];
     // Warm up the per-channel gain slew (channels fade in over
     // GAIN_SLEW_SECS from silence) with one long silent block, so the
@@ -1724,23 +1742,20 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
     // it plays with — the latency `output_latency_samples` reports.
     let at = r.output_latency_samples() * 2;
     assert_eq!(at, crate::binaural::itd_delay::LOOKAHEAD * 2);
-    let expected = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
-    assert!(
-        (out[at] - expected).abs() < 1e-6,
-        "constant-power direct feed expected {expected}, got {}",
-        out[at]
-    );
-    assert_eq!(
-        out[at],
-        out[at + 1],
-        "both ears must carry the identical feed"
-    );
-    assert!(
-        out.iter()
-            .enumerate()
-            .all(|(i, &x)| i == at || i == at + 1 || x == 0.0),
-        "direct feed must not ring (no HRIR/ITD tail)"
-    );
+    // The impulse's low-pass at the LFE level, both ears alike: anything
+    // else (an HRIR, an ITD) would show as a difference.
+    let gain = r.binaural.lfe_ear_gain();
+    let mut lp = crate::binaural::lfe::LfeFilter::new(48_000);
+    let feed: Vec<f32> = (0..n)
+        .map(|i| lp.process(if i == 0 { 0.8 } else { 0.0 }) * gain)
+        .collect();
+    for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
+        let want = t.checked_sub(at / 2).map_or(0.0, |k| feed[k]);
+        assert!(
+            (f[0] - want).abs() < 1e-6 && f[0] == f[1],
+            "sample {t}: {f:?}, the LFE feed {want} in both ears expected"
+        );
+    }
 }
 
 /// After claiming the FP environment, subnormal arithmetic must flush to
@@ -1821,6 +1836,7 @@ speakers:
             size: None,
             position: Some(pos),
             sample_pos: Some(0),
+            object_id: None,
         }];
         let mut r = build();
         r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
@@ -1919,6 +1935,7 @@ fn cascaded_binaural_builds_stage_and_lateralizes() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([1.0, 0.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let first = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
@@ -1938,9 +1955,15 @@ fn cascaded_binaural_builds_stage_and_lateralizes() {
         "the virtual room must mirror the app layout (7.1.4 = 12 speakers)"
     );
     assert_eq!(
-        stage.bin_direct.iter().filter(|&&d| d).count(),
+        stage.bin_direct.iter().filter(|d| d.is_direct()).count(),
         1,
         "exactly the LFE entry must bypass the HRTF as a direct bus"
+    );
+    assert!(
+        stage
+            .bin_direct
+            .contains(&crate::binaural::ChannelFeed::Lfe),
+        "and it is fed as the LFE"
     );
 
     let (mut e_l, mut e_r) = (0.0f32, 0.0f32);
@@ -1992,6 +2015,7 @@ fn cascaded_matches_direct_at_virtual_speaker_direction() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some(pos),
             sample_pos: Some(0),
+            object_id: None,
         }];
         // Deterministic pseudo-noise, same seed for both runs.
         let mut lcg: u32 = 0xBEEF_CAFE;
@@ -2032,6 +2056,112 @@ fn cascaded_matches_direct_at_virtual_speaker_direction() {
     );
 }
 
+/// Third-octave band power (dB) of an interleaved stereo response, both ears
+/// summed, for each centre in `centres_hz`.
+fn stereo_band_levels_db(stereo: &[f32], sample_rate: u32, centres_hz: &[f64]) -> Vec<f64> {
+    let frames = stereo.len() / 2;
+    let len = frames.next_power_of_two();
+    let mut planner = realfft::RealFftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(len);
+    let mut power = vec![0.0f64; len / 2 + 1];
+    for ear in 0..2 {
+        let mut buf = fft.make_input_vec();
+        for (d, s) in buf.iter_mut().zip(stereo.as_chunks::<2>().0) {
+            *d = s[ear] as f64;
+        }
+        let mut spec = fft.make_output_vec();
+        fft.process(&mut buf, &mut spec).unwrap();
+        for (p, c) in power.iter_mut().zip(&spec) {
+            *p += c.norm_sqr();
+        }
+    }
+    let bin_hz = sample_rate as f64 / len as f64;
+    centres_hz
+        .iter()
+        .map(|&fc| {
+            let lo = ((fc / 2f64.powf(1.0 / 6.0)) / bin_hz).ceil() as usize;
+            let hi = ((fc * 2f64.powf(1.0 / 6.0)) / bin_hz).floor() as usize;
+            let sum: f64 = power[lo..=hi].iter().sum();
+            10.0 * (sum + 1e-30).log10()
+        })
+        .collect()
+}
+
+/// Headphones have no bass limit (#891): in the virtual room a speaker's
+/// `freq_low` must not cut the bass. With every speaker of the layout
+/// declared from 80 Hz up and the LFE not spatialized, the crossover's low
+/// band had no speaker — a coverage gap — and the cascade dropped it
+/// (−42 dB at 30 Hz). A source on a virtual speaker direction must render
+/// with the bass of the direct per-object path, the 1 kHz band as reference.
+#[test]
+fn cascade_keeps_the_bass_below_the_speakers_freq_low() {
+    const BLOCK: usize = 480;
+    const PRIME: usize = 10; // 100 ms: past the gain slew and HRIR fade-in
+    const TAIL: usize = 34; // ~340 ms of response after the impulse
+    // FL of 7.1.4: one-hot under realtime VBAP.
+    let pos = [-1.0, 1.0, 0.0];
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    for s in layout.speakers.iter_mut().filter(|s| s.spatialize) {
+        s.freq_low = Some(80.0);
+    }
+    let render = |cascaded: bool| -> Vec<f32> {
+        let mut r = SpatialRenderer::new(RendererSpec {
+            distance_model: DistanceModel::None,
+            room_ratio: [1.0, 1.0, 1.0],
+            room_ratio_rear: 1.0,
+            room_ratio_lower: 1.0,
+            initial_evaluation_mode: LiveEvaluationMode::Realtime,
+            ..test_support::spec(layout.clone())
+        })
+        .unwrap();
+        r.set_synchronous_stage_builds(true);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = if cascaded {
+                crate::live_params::BinauralMode::Cascaded
+            } else {
+                crate::live_params::BinauralMode::Direct
+            };
+        }
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some(pos),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        let mut out = Vec::new();
+        for i in 0..PRIME + TAIL {
+            let mut pcm = vec![0.0f32; BLOCK];
+            if i == PRIME {
+                pcm[0] = 1.0;
+            }
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            let f = r.render_frame(&pcm, 1, ev, Vec::new(), false).unwrap();
+            if i >= PRIME {
+                out.extend_from_slice(&f.samples);
+            }
+        }
+        out
+    };
+    const CENTRES: [f64; 6] = [31.5, 40.0, 50.0, 63.0, 80.0, 1000.0];
+    let direct = stereo_band_levels_db(&render(false), 48_000, &CENTRES);
+    let cascaded = stereo_band_levels_db(&render(true), 48_000, &CENTRES);
+    let reference = cascaded[5] - direct[5];
+    for (i, fc) in CENTRES[..5].iter().enumerate() {
+        let deviation = cascaded[i] - direct[i] - reference;
+        assert!(
+            deviation.abs() <= 1.5,
+            "cascade at {fc} Hz is {deviation:+.1} dB off the direct render \
+             (1 kHz-normalised); every band: direct {direct:.1?}, cascade {cascaded:.1?}"
+        );
+    }
+}
+
 /// Master gain must scale the cascaded output exactly like every other path
 /// (applied once, on the final stereo — never inside the virtual mix too).
 #[test]
@@ -2045,6 +2175,7 @@ fn cascaded_binaural_follows_master_gain() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.5, 1.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let render = |master: f32| -> Vec<f32> {
@@ -2078,7 +2209,8 @@ fn cascaded_binaural_follows_master_gain() {
 }
 
 /// An LFE-routed bed must bypass the virtual pan onto the direct bus and keep
-/// the LFE policy: both ears equal at −3 dB, no HRTF colouration.
+/// the LFE policy: both ears equal, at the LFE level over the set's bass
+/// (+10 dB in band, which a steady input sits in), no HRTF colouration.
 #[test]
 fn cascaded_lfe_routes_direct_to_both_ears() {
     let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
@@ -2097,19 +2229,23 @@ fn cascaded_lfe_routes_direct_to_both_ears() {
         size: None,
         position: None,
         sample_pos: Some(0),
+        object_id: None,
     }];
     const IN: f32 = 0.5;
     let pcm = vec![IN; 40];
     let mut out = Vec::new();
-    // Render past the 20 ms gain slew (24 blocks of 40 samples).
-    for i in 0..30 {
+    // Render past the 20 ms gain slew (24 blocks of 40 samples) and the
+    // low-pass's settling.
+    for i in 0..150 {
         let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
         out = r
             .render_frame(&pcm, 1, ev, Vec::new(), false)
             .unwrap()
             .samples;
     }
-    let expected = IN * std::f32::consts::FRAC_1_SQRT_2;
+    // The low-pass passes DC at unity, to the f32 rounding of its
+    // coefficients (a few 1e-4 that low: 0.005 dB).
+    let expected = IN * r.binaural.lfe_ear_gain();
     for s in out.chunks_exact(2) {
         assert!(
             (s[0] - s[1]).abs() < 1e-6,
@@ -2118,10 +2254,167 @@ fn cascaded_lfe_routes_direct_to_both_ears() {
             s[1]
         );
         assert!(
-            (s[0] - expected).abs() < 1e-4,
-            "LFE must land at −3 dB dry: got {} expected {expected}",
+            (s[0] - expected).abs() < 1e-3 * expected,
+            "LFE must land at its level, dry: got {} expected {expected}",
             s[0]
         );
+    }
+}
+
+/// The live option `binaural_lfe_gain_db` sets the LFE's level in every
+/// binaural render: the same steady LFE bed at the default +10 dB and at
+/// 0 dB comes out 10 dB apart, in the direct, the cascaded and the BRIR
+/// render.
+#[test]
+fn the_binaural_lfe_level_follows_its_option() {
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: true,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: None,
+        position: None,
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    #[derive(Debug, Clone, Copy)]
+    enum Render {
+        Direct,
+        Cascaded,
+        Brir,
+    }
+    let level = |render: Render, db: Option<f32>| -> f32 {
+        let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            match render {
+                Render::Direct => {}
+                Render::Cascaded => {
+                    live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+                }
+                Render::Brir => {
+                    live.binaural.hrir_source =
+                        crate::binaural::HrirSource::Brir("synthetic (installed below)".into());
+                }
+            }
+            if let Some(db) = db {
+                live.options.binaural_lfe_gain_db = db;
+            }
+        }
+        if matches!(render, Render::Brir) {
+            use crate::binaural::brir_stage::test_support::synth_set;
+            let set = synth_set(&[30.0, -30.0, 0.0, 90.0, -90.0, 150.0, -150.0], &[0.0], 400);
+            r.brir.install_set(set, 12);
+        }
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::LFE)]);
+        let pcm = vec![0.25f32; 40];
+        let mut out = Vec::new();
+        for i in 0..150 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            out = r
+                .render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples;
+        }
+        out[out.len() - 2]
+    };
+    for render in [Render::Direct, Render::Cascaded, Render::Brir] {
+        let default = level(render, None);
+        let unity = level(render, Some(0.0));
+        assert!(unity > 0.05, "{render:?}: the LFE plays: {unity}");
+        let ratio_db = 20.0 * (default / unity).log10();
+        assert!(
+            (ratio_db - crate::binaural::lfe::DEFAULT_GAIN_DB).abs() < 0.01,
+            "{render:?}: the default sits {ratio_db:.3} dB over 0 dB"
+        );
+    }
+}
+
+/// Only the LFE gets the LFE's low-pass and level. A main bed kept on a
+/// "fixed bed" speaker (the centre with `spatialize` off, which the Studio
+/// offers on any speaker) is direct too, but plays dry and full band, at
+/// constant power as before #891, in the direct, the cascaded and the BRIR
+/// render alike. Before the fix it went through the LFE's 120 Hz low-pass
+/// at +10 dB: the dialogue gone, a rumble in its place.
+#[test]
+fn a_fixed_bed_speaker_plays_dry_not_as_the_lfe() {
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: true,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: None,
+        position: None,
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    #[derive(Debug, Clone, Copy)]
+    enum Render {
+        Direct,
+        Cascaded,
+        Brir,
+    }
+    // The centre's peak in each ear, a full-band signal on it: the
+    // Nyquist tone, which the LFE's low-pass would take 100 dB down.
+    let peaks = |render: Render| -> (f32, f32) {
+        let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+        let centre = layout.speakers.iter_mut().find(|s| s.name == "C").unwrap();
+        centre.spatialize = false;
+        let mut r = SpatialRenderer::new(RendererSpec {
+            distance_model: DistanceModel::None,
+            initial_evaluation_mode: LiveEvaluationMode::PrecomputedCartesian,
+            ..test_support::spec(layout)
+        })
+        .unwrap();
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            match render {
+                Render::Direct => {}
+                Render::Cascaded => {
+                    live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+                }
+                Render::Brir => {
+                    live.binaural.hrir_source =
+                        crate::binaural::HrirSource::Brir("synthetic (installed below)".into());
+                }
+            }
+        }
+        if matches!(render, Render::Brir) {
+            use crate::binaural::brir_stage::test_support::synth_set;
+            let set = synth_set(&[30.0, -30.0, 0.0, 90.0, -90.0, 150.0, -150.0], &[0.0], 400);
+            r.brir.install_set(set, 12);
+        }
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::C)]);
+        let pcm: Vec<f32> = (0..40)
+            .map(|i| if i % 2 == 0 { 0.25 } else { -0.25 })
+            .collect();
+        let mut out = Vec::new();
+        for i in 0..150 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            out = r
+                .render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples;
+        }
+        let peak = |ear: usize| {
+            out.iter()
+                .skip(ear)
+                .step_by(2)
+                .fold(0.0f32, |m, &v| m.max(v.abs()))
+        };
+        (peak(0), peak(1))
+    };
+    let want = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    for render in [Render::Direct, Render::Cascaded, Render::Brir] {
+        let (l, r) = peaks(render);
+        for (ear, v) in [("left", l), ("right", r)] {
+            assert!(
+                (v - want).abs() < 0.02 * want,
+                "{render:?}, {ear} ear: the centre at {v}, want {want} (dry, constant power)"
+            );
+        }
     }
 }
 
@@ -2149,6 +2442,7 @@ fn interp_survives_speaker_cascade_width_switch() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.4, 0.6, 0.2]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let set_mode = |r: &mut SpatialRenderer, mode: crate::live_params::OutputMode| {
@@ -2197,6 +2491,7 @@ fn width_before_the_first_frame_is_the_width_it_renders_at() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.0, 1.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let out = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     assert_eq!(out.n_channels, 2, "the width the first frame renders at");
@@ -2262,6 +2557,7 @@ fn rendered_frame_reports_the_geometry_it_produced() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.3, -0.2, 0.4]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let speakers = renderer.num_speakers();
@@ -2323,6 +2619,7 @@ fn a_playing_renderer_survives_layout_and_sample_rate_changes() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.3, 0.8, 0.2]),
         sample_pos: Some(0),
+        object_id: None,
     };
     let mut block = 0;
     // Render until a frame sounds on channels `from..used` and on none past
@@ -2446,6 +2743,7 @@ fn an_output_mode_change_is_ramped_not_stepped() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.3, -0.2, 0.4]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let speakers = r.num_speakers();
@@ -2623,6 +2921,7 @@ fn a_layout_wider_than_24_speakers_renders() {
                 size: Some([0.0; 3]),
                 position: Some([x as f64, y as f64, z as f64]),
                 sample_pos: Some(0),
+                object_id: None,
             }]
         };
         // Let the object's gain slew settle at unity before anything is
@@ -2734,6 +3033,7 @@ fn per_speaker_streams(setup: impl Fn(&RendererControl)) -> Vec<Vec<f32>> {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([-0.4, 1.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     };
     let mut streams: Vec<Vec<f32>> = Vec::new();
     for block in 0..SETTLE + KEEP {
@@ -2841,6 +3141,7 @@ fn hostile_render_inputs_never_panic_or_reach_the_output_as_nan() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some(position),
         sample_pos: Some(0),
+        object_id: None,
     };
     let nan = f64::NAN;
     let inf = f64::INFINITY;
@@ -3308,6 +3609,7 @@ fn a_recycled_output_buffer_renders_identically_to_a_fresh_one() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([0.3, -0.2, 0.4]),
         sample_pos: Some(0),
+        object_id: None,
     }];
 
     let fresh = build()
@@ -3354,6 +3656,7 @@ fn fir_crossover_keeps_beds_aligned_with_objects() {
             size: None,
             position: None,
             sample_pos: Some(0),
+            object_id: None,
         },
         SpatialChannelEvent {
             channel_idx: 1,
@@ -3363,6 +3666,7 @@ fn fir_crossover_keeps_beds_aligned_with_objects() {
             size: Some([0.0, 0.0, 0.0]),
             position: Some([0.0, 1.0, 0.0]),
             sample_pos: Some(0),
+            object_id: None,
         },
     ];
 
@@ -3495,6 +3799,7 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([1.0, 0.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let first = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     assert_eq!(first.samples.len(), 40 * 2, "stereo out");
@@ -3529,6 +3834,48 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
         e_r > 1.5 * e_l,
         "a hard-right object favours the right ear through the set: L {e_l:.4} R {e_r:.4}"
     );
+}
+
+/// BRIR `auto` loads every measured orientation whenever head tracking is
+/// in use, a helper source with no OSC address included; `on` and `off`
+/// (front only) are kept whatever the tracking.
+#[test]
+fn brir_auto_follows_head_tracking_in_use_helper_sources_included() {
+    use crate::binaural::HeadTrackingSource;
+    use crate::binaural::brir::OrientationSelection::{All, FrontOnly};
+
+    let control = test_support::fixture_control();
+    let orientations = |choice: Option<bool>, source, address: Option<&str>| {
+        let mut live = control.live.write();
+        live.binaural.brir.head_tracking = choice;
+        live.binaural.tracking.source = source;
+        live.binaural.tracking.address = address.map(Into::into);
+        cascade::brir_load_options(&live.binaural).orientations
+    };
+    use HeadTrackingSource::{Nx, Osc, Sony};
+    assert_eq!(orientations(None, Osc, None), FrontOnly);
+    assert_eq!(orientations(None, Osc, Some("  ")), FrontOnly);
+    assert_eq!(orientations(None, Osc, Some("/rotation")), All);
+    assert_eq!(orientations(None, Sony, None), All);
+    assert_eq!(orientations(None, Nx, Some("")), All);
+    assert_eq!(orientations(Some(true), Osc, None), All);
+    assert_eq!(orientations(Some(false), Sony, None), FrontOnly);
+    assert_eq!(orientations(Some(false), Osc, Some("/rotation")), FrontOnly);
+}
+
+/// The BRIR load-time choices the live params hold reach the loader: a
+/// change of any of them is a new key, and so a reload.
+#[test]
+fn brir_load_options_carry_the_live_load_choices() {
+    let control = test_support::fixture_control();
+    let mut live = control.live.write();
+    live.binaural.brir.max_length_s = 0.7;
+    live.binaural.brir.tail_floor_db = 45.0;
+    live.binaural.brir.room_level_db = -9.0;
+    let opts = cascade::brir_load_options(&live.binaural);
+    assert_eq!(opts.max_length_s, 0.7);
+    assert_eq!(opts.tail_floor_db, 45.0);
+    assert_eq!(opts.room_level_db, -9.0);
 }
 
 /// A renderer on the 7.1.4 layout with a resident BRIR set of the 7.1
@@ -3781,6 +4128,7 @@ fn a_measured_rooms_buses_ignore_the_users_room_per_frame() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some(position),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let mut energy = vec![0.0f32; 12];
     for i in 0..40 {
@@ -3851,6 +4199,7 @@ fn render_noise_object(r: &mut SpatialRenderer, frames: usize) -> (f32, f32) {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([1.0, 0.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let (mut e_l, mut e_r) = (0.0f32, 0.0f32);
     for i in 0..frames {
@@ -4040,12 +4389,359 @@ fn the_speaker_path_is_silent_while_a_brir_sets_bands_are_installed() {
         size: Some([0.0, 0.0, 0.0]),
         position: Some([1.0, 0.0, 0.0]),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let out = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     assert!(!out.samples.is_empty());
     assert!(
         out.samples.iter().all(|&s| s == 0.0),
         "no BRIR bus reaches a physical speaker"
+    );
+}
+
+/// The 7.1.4 layout with every spatializable speaker declared from 80 Hz
+/// up: the speaker room has a coverage gap below 80 Hz.
+fn layout_from_80_hz() -> SpeakerLayout {
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    for s in layout.speakers.iter_mut().filter(|s| s.spatialize) {
+        s.freq_low = Some(80.0);
+    }
+    layout
+}
+
+/// The virtual room's bands lift the speakers' bass limits, so they are
+/// headphone-only like a BRIR set's: on a switch to the speakers, until the
+/// speaker layout's own bands are installed, the speaker path is silent
+/// rather than sending bass below a speaker's `freq_low` to it. Then the
+/// speakers get their crossover back.
+#[test]
+fn the_speaker_path_is_silent_while_the_virtual_rooms_bands_are_installed() {
+    let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    r.prepare_speaker_stage().unwrap();
+    assert!(r.speaker_stage.virtual_room_bands_installed());
+    assert_eq!(
+        r.speaker_stage.render_bands.len(),
+        2,
+        "the speakers' edges in the virtual room"
+    );
+    assert!(
+        r.speaker_stage
+            .render_bands
+            .iter()
+            .all(|b| !b.speaker_indices.is_empty()),
+        "no coverage gap in the virtual room"
+    );
+
+    r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+    let pcm = vec![0.5f32; 40];
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(40),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([1.0, 0.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    let out = r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+    assert!(!out.samples.is_empty());
+    assert!(
+        r.speaker_stage.virtual_room_bands_installed(),
+        "the speaker bands are built on the worker, not on the render thread"
+    );
+    assert!(
+        out.samples.iter().all(|&s| s == 0.0),
+        "no virtual-room band reaches a physical speaker"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let first = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the speaker bands never landed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+        if !r.speaker_stage.virtual_room_bands_installed() {
+            break out.samples;
+        }
+        assert!(out.samples.iter().all(|&s| s == 0.0));
+    };
+    assert_eq!(
+        r.speaker_stage.render_bands.len(),
+        2,
+        "the speakers keep their crossover, gap included"
+    );
+    // The object's gain slewed in behind the silence: the speakers fade in
+    // from it rather than start at that level.
+    let speakers = r.speaker_stage.num_speakers;
+    let frame_energy = |frame: &[f32]| frame.iter().map(|s| s * s).sum::<f32>();
+    let opening = frame_energy(&first[..speakers]);
+    let closing = frame_energy(&first[first.len() - speakers..]);
+    assert!(closing > 0.0, "the speakers play once their bands are back");
+    assert!(
+        opening <= closing * 1e-3,
+        "the speakers start at full level: {opening} vs {closing} at the block's end"
+    );
+}
+
+/// Speakers → headphones on a layout with bass limits, with blocks shorter
+/// than the output-mode fade: the virtual room's bands wait for the fade to
+/// hand over to the headphones. Installed mid-fade they would hold the
+/// speaker path silent and cut its fade-out short (a click on every
+/// speaker); the speakers must ramp down on their own bands instead. Live
+/// (the worker answers within the fade) and offline (synchronous builds).
+#[test]
+fn the_virtual_rooms_bands_wait_for_the_speakers_fade_out() {
+    for synchronous in [false, true] {
+        let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+        r.set_synchronous_stage_builds(synchronous);
+        let speakers = r.speaker_stage.num_speakers;
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some([1.0, 0.0, 0.0]),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        // 300 Hz: above the speakers' 80 Hz, so they play it.
+        let mut phase = 0usize;
+        let mut block = || -> Vec<f32> {
+            (0..40)
+                .map(|_| {
+                    phase += 1;
+                    (2.0 * std::f32::consts::PI * 300.0 * phase as f32 / 48_000.0).sin() * 0.5
+                })
+                .collect()
+        };
+        for i in 0..30 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            r.render_frame(&block(), 1, ev, Vec::new(), false).unwrap();
+        }
+        let answered = r.speaker_stage.worker_answered();
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+        }
+        let mut fade_frames = 0;
+        loop {
+            let out = r.render_frame(&block(), 1, &[], Vec::new(), false).unwrap();
+            if out.samples.len() != 40 * speakers {
+                break;
+            }
+            fade_frames += 1;
+            assert!(
+                out.samples.iter().any(|&s| s != 0.0),
+                "speaker fade-out frame {fade_frames} cut to silence (synchronous: {synchronous})"
+            );
+            assert!(!r.speaker_stage.virtual_room_bands_installed());
+            if !synchronous && fade_frames == 1 {
+                // The virtual room's set is ready before the fade is over.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while r.speaker_stage.worker_answered() <= answered {
+                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(fade_frames < 100, "the fade never ended");
+        }
+        assert!(fade_frames >= 2, "blocks shorter than the fade");
+        assert!(
+            r.speaker_stage.virtual_room_bands_installed(),
+            "the headphones take the virtual room's bands as they take over \
+             (synchronous: {synchronous})"
+        );
+    }
+}
+
+/// Headphones → speakers on a layout with bass limits, FIR crossover, blocks
+/// shorter than the output-mode fade: the speakers' bands wait for the
+/// headphones' fade-out too, which would otherwise end on bands with the
+/// speakers' coverage gap. The speakers then start on their own bands, with
+/// nothing to hold silent, and on the bank the headphones ran: they play
+/// from their first frame. Live and offline.
+#[test]
+fn the_speakers_bands_wait_for_the_headphones_fade_out() {
+    for synchronous in [false, true] {
+        let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+        r.set_synchronous_stage_builds(synchronous);
+        let speakers = r.speaker_stage.num_speakers;
+        {
+            let mut live = r.control.live.write();
+            live.options.crossover_type = crate::live_params::CrossoverType::Fir;
+            live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+            live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+        }
+        r.prepare_speaker_stage().unwrap();
+        assert!(r.speaker_stage.virtual_room_bands_installed());
+        let event = vec![SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0, 0.0, 0.0]),
+            position: Some([-1.0, 1.0, 0.0]),
+            sample_pos: Some(0),
+            object_id: None,
+        }];
+        let mut phase = 0usize;
+        let mut block = || -> Vec<f32> {
+            (0..40)
+                .map(|_| {
+                    phase += 1;
+                    let t = phase as f32 / 48_000.0;
+                    let tau = 2.0 * std::f32::consts::PI;
+                    0.25 * ((tau * 50.0 * t).sin() + (tau * 300.0 * t).sin())
+                })
+                .collect()
+        };
+        // Past the virtual room's FIR latency (4868 samples).
+        for i in 0..150 {
+            let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
+            r.render_frame(&block(), 1, ev, Vec::new(), false).unwrap();
+        }
+        let answered = r.speaker_stage.worker_answered();
+        r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+        let mut fade_frames = 0;
+        let first_speaker_frame = loop {
+            let out = r.render_frame(&block(), 1, &[], Vec::new(), false).unwrap();
+            if out.samples.len() != 40 * 2 {
+                break out.samples;
+            }
+            fade_frames += 1;
+            assert!(
+                r.speaker_stage.virtual_room_bands_installed(),
+                "the speaker bands landed in headphone fade-out frame {fade_frames} \
+                 (synchronous: {synchronous})"
+            );
+            assert!(out.samples.iter().any(|&s| s != 0.0));
+            if !synchronous && fade_frames == 1 {
+                // The speakers' set is ready before the fade is over.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while r.speaker_stage.worker_answered() <= answered {
+                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            assert!(fade_frames < 100, "the fade never ended");
+        };
+        assert!(fade_frames >= 2, "blocks shorter than the fade");
+        assert_eq!(first_speaker_frame.len(), 40 * speakers);
+        assert!(
+            !r.speaker_stage.virtual_room_bands_installed(),
+            "the speakers start on their own bands (synchronous: {synchronous})"
+        );
+        assert_eq!(r.speaker_stage.render_bands.len(), 2);
+        // On the bank the headphones ran: its filter memory is full, so the
+        // speakers fade in on the programme from their first frame.
+        assert!(
+            first_speaker_frame.iter().any(|&s| s != 0.0),
+            "the speakers' first frame is silent (synchronous: {synchronous})"
+        );
+    }
+}
+
+/// The virtual room keeps the speakers' band edges, so its bands come with
+/// the same crossover: across a speaker → headphone → speaker round trip the
+/// installed bank and every channel's filter memory stay the same ones. A
+/// fresh FIR bank would output nothing reliable for its latency (about
+/// 100 ms here), then the programme at once.
+#[test]
+fn the_crossover_keeps_its_filter_memory_across_a_switch() {
+    let mut r = SpatialRenderer::new(test_support::spec(layout_from_80_hz())).unwrap();
+    r.control.live.write().options.crossover_type = crate::live_params::CrossoverType::Fir;
+    let event = vec![SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(40),
+        size: Some([0.0, 0.0, 0.0]),
+        position: Some([1.0, 0.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    }];
+    let pcm = vec![0.5f32; 40];
+    r.prepare_speaker_stage().unwrap();
+    r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
+    // The object's filter memory, by address: a fresh bank comes with fresh
+    // memory (the bank itself sits inline in the stage, so its own address
+    // says nothing).
+    let memory = |r: &SpatialRenderer| -> *const () {
+        match r.speaker_stage.crossover_filter_states[0].as_ref().unwrap() {
+            crate::crossover::CrossoverStates::Fir(state) => &**state as *const _ as *const (),
+            crate::crossover::CrossoverStates::Lr4(state) => state.as_ptr() as *const (),
+        }
+    };
+    let before = memory(&r);
+
+    let topology = r.control.active_topology();
+    let settle = |r: &mut SpatialRenderer, virtual_room: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while r.speaker_stage.virtual_room_bands_installed() != virtual_room {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the bands never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            r.speaker_stage
+                .refresh_for_topology(&r.control, &topology)
+                .unwrap();
+        }
+    };
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    // The stage alone: as if the output-mode fade had handed over already.
+    r.speaker_stage.hold_band_switch = false;
+    settle(&mut r, true);
+    assert_eq!(
+        memory(&r),
+        before,
+        "the virtual room's bands brought a fresh bank"
+    );
+    r.control.live.write().binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+    settle(&mut r, false);
+    assert_eq!(memory(&r), before, "the speaker bands brought a fresh bank");
+}
+
+/// A layout without bass limits renders the virtual room on the speaker
+/// bands, crossover included: a speaker↔headphone switch rebuilds nothing.
+#[test]
+fn a_layout_without_bass_limits_keeps_its_bands_across_a_switch() {
+    // A spatialized subwoofer up to 120 Hz under full-range mains: two
+    // bands, and no `freq_low` anywhere.
+    let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let lfe = layout.speakers.iter_mut().find(|s| !s.spatialize).unwrap();
+    lfe.spatialize = true;
+    lfe.freq_high = Some(120.0);
+    let mut r = SpatialRenderer::new(test_support::spec(layout)).unwrap();
+    r.set_synchronous_stage_builds(true);
+    r.prepare_speaker_stage().unwrap();
+    let builds = r.speaker_stage_builds;
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.mode = crate::live_params::BinauralMode::Cascaded;
+    }
+    r.render_frame(&[0.0; 40], 1, &[], Vec::new(), false)
+        .unwrap();
+    assert!(!r.speaker_stage.virtual_room_bands_installed());
+    assert_eq!(r.speaker_stage.render_bands.len(), 2);
+    assert_eq!(
+        r.speaker_stage_builds, builds,
+        "the switch rebuilt the bands"
     );
 }
 
@@ -4281,6 +4977,7 @@ fn circling_events(n_objects: usize, step: usize, ramp_length: u32) -> Vec<Spati
                 size: Some([0.0, 0.0, 0.0]),
                 position: Some([0.9 * az.sin(), 0.9 * az.cos(), (ch % 4) as f64 * 0.3]),
                 sample_pos: Some(0),
+                object_id: None,
             }
         })
         .collect()
@@ -4482,6 +5179,7 @@ fn source_bounds_mute_the_channels_outside_the_box_like_a_mute() {
             size: None,
             position: None,
             sample_pos: Some(0),
+            object_id: None,
         },
         // Channel 1: an object up at the front, inside the box below.
         SpatialChannelEvent {
@@ -4492,6 +5190,7 @@ fn source_bounds_mute_the_channels_outside_the_box_like_a_mute() {
             size: Some([0.0; 3]),
             position: Some([0.0, 1.0, 1.0]),
             sample_pos: Some(0),
+            object_id: None,
         },
         // Channel 2: an object at the back, on the floor.
         SpatialChannelEvent {
@@ -4502,6 +5201,7 @@ fn source_bounds_mute_the_channels_outside_the_box_like_a_mute() {
             size: Some([0.0; 3]),
             position: Some([0.0, -1.0, 0.0]),
             sample_pos: Some(0),
+            object_id: None,
         },
     ];
     let render = |mode: OutputMode, setup: &dyn Fn(&mut crate::live_params::LiveParams)| {
@@ -4609,6 +5309,7 @@ fn output_correction_filters_its_speaker_and_reports_its_latency() {
             size: None,
             position: None,
             sample_pos: Some(0),
+            object_id: None,
         }];
         let frame_len = 1_024;
         let mut pcm = vec![0.0f32; 8 * frame_len];
@@ -4786,6 +5487,7 @@ fn dated_move(position: [f64; 3], ramp_length: u32, offset: u64) -> SpatialChann
         size: Some([0.0, 0.0, 0.0]),
         position: Some(position),
         sample_pos: Some(offset),
+        object_id: None,
     }
 }
 
@@ -5140,5 +5842,1057 @@ fn restating_a_running_ramps_target_keeps_its_trajectory() {
                 case.0, case.1
             );
         }
+    }
+}
+
+/// An object event placing `channel_idx` at `position`, at its block's start.
+fn placed(channel_idx: usize, position: [f64; 3]) -> SpatialChannelEvent {
+    SpatialChannelEvent {
+        channel_idx,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: Some([0.0; 3]),
+        position: Some(position),
+        sample_pos: Some(0),
+        object_id: None,
+    }
+}
+
+/// "Mute static objects" leaves only what moves: everything else is muted
+/// exactly as its mute would, on the speaker path and on the headphone one —
+/// the bed routed to its speaker, a bed channel placed as an object, an
+/// object that stays put, and a moving object until its first move (being
+/// placed is not moving).
+#[test]
+fn mute_static_objects_leaves_only_what_moves_like_mutes_on_the_rest() {
+    use crate::live_params::{OutputMode, StaticObjectMute};
+    const CHANNELS: usize = 4;
+    const BLOCK: usize = 480;
+    const BLOCKS: usize = 12;
+    let pcm: Vec<f32> = (0..CHANNELS * BLOCK)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let events = |block: usize| {
+        let mut events = vec![
+            // Channel 1: a bed channel placed as an object, never moving.
+            placed(1, [1.0, 1.0, 0.0]),
+            // Channel 2: an object that stays where it is.
+            placed(2, [0.0, 1.0, 1.0]),
+            // Channel 3: an object placed on block 0, moving on every block
+            // after.
+            placed(3, [-1.0 + 0.1 * block as f64, 0.0, 0.0]),
+        ];
+        if block == 0 {
+            // Channel 0: the bed's L, routed to FL.
+            events.push(SpatialChannelEvent {
+                channel_idx: 0,
+                is_bed: true,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: None,
+                position: None,
+                sample_pos: Some(0),
+                object_id: None,
+            });
+        }
+        events
+    };
+    // `mutes`: on each block, the channels muted by their M.
+    let render = |mode: OutputMode, mute_static: bool, mutes: &dyn Fn(usize) -> Vec<usize>| {
+        let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+        r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::L)]);
+        {
+            let mut live = r.control.live.write();
+            live.binaural.output_mode = mode;
+            live.static_objects = StaticObjectMute::new(mute_static, 0.04);
+        }
+        let mut out = Vec::new();
+        for block in 0..BLOCKS {
+            {
+                let mut live = r.control.live.write();
+                live.objects.clear();
+                for channel in mutes(block) {
+                    live.objects.entry(channel).or_default().muted = true;
+                }
+            }
+            r.control.mark_object_params_dirty();
+            out.extend(
+                r.render_frame(&pcm, CHANNELS, &events(block), Vec::new(), false)
+                    .unwrap()
+                    .samples,
+            );
+        }
+        for channel in 0..3 {
+            assert_eq!(r.channel_muted_as_static(channel), mute_static, "{channel}");
+        }
+        assert!(!r.channel_muted_as_static(3), "it keeps moving");
+        out
+    };
+    for mode in [OutputMode::SpeakerArray, OutputMode::Binaural] {
+        let plain = render(mode, false, &|_| Vec::new());
+        let muted = render(mode, false, &|block| {
+            if block == 0 {
+                vec![0, 1, 2, 3]
+            } else {
+                vec![0, 1, 2]
+            }
+        });
+        let only_moving = render(mode, true, &|_| Vec::new());
+        assert!(
+            energy(&muted) > 1e-3 && energy(&muted) < energy(&plain),
+            "{mode:?}: the mutes cut something, not everything"
+        );
+        assert_eq!(
+            only_moving, muted,
+            "{mode:?}: all but the moving object is muted, as their mutes do"
+        );
+    }
+}
+
+/// An object is heard while it moves — along a move's ramp, then for the
+/// hold — and muted once it rests longer; a restatement of where it is, or
+/// float noise, is no move. A reset forgets its moves. Off, nothing is muted.
+#[test]
+fn an_object_is_heard_while_it_moves_and_for_the_hold() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 480;
+    let pcm: Vec<f32> = (0..BLOCK)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    // 40 ms: four blocks.
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    let here = || placed(0, [0.0, 1.0, 0.0]);
+    // The hold, then the gain slew down.
+    let rest = |r: &mut SpatialRenderer| {
+        for _ in 0..6 {
+            block(r, &[]);
+        }
+    };
+
+    assert_eq!(block(&mut r, &[here()]), 0.0, "placed is not moving");
+    assert_eq!(block(&mut r, &[here()]), 0.0);
+    assert_eq!(
+        block(&mut r, &[placed(0, [1e-5, 1.0, 0.0])]),
+        0.0,
+        "float noise"
+    );
+    assert!(r.channel_muted_as_static(0));
+
+    assert!(
+        block(&mut r, &[placed(0, [0.5, 1.0, 0.0])]) > 0.0,
+        "it moves"
+    );
+    assert!(!r.channel_muted_as_static(0));
+    for _ in 0..3 {
+        assert!(
+            block(&mut r, &[here_at(0.5)]) > 0.0,
+            "restated, within the hold"
+        );
+    }
+    assert!(!r.channel_muted_as_static(0), "the last block in the hold");
+    let _ = block(&mut r, &[]);
+    assert!(r.channel_muted_as_static(0), "past the hold");
+    rest(&mut r);
+    assert_eq!(block(&mut r, &[]), 0.0, "faded out");
+
+    let ramp = SpatialChannelEvent {
+        ramp_length: Some(10 * BLOCK as u32),
+        ..placed(0, [-0.5, 1.0, 0.0])
+    };
+    assert!(block(&mut r, &[ramp]) > 0.0);
+    for _ in 0..13 {
+        assert!(block(&mut r, &[]) > 0.0, "along its ramp, then the hold");
+    }
+    let _ = block(&mut r, &[]);
+    assert!(r.channel_muted_as_static(0));
+    rest(&mut r);
+
+    assert!(block(&mut r, &[placed(0, [0.0, 0.0, 0.0])]) > 0.0);
+    r.reset_runtime_state();
+    assert_eq!(
+        block(&mut r, &[here()]),
+        0.0,
+        "a reset forgets the move: placed anew, not moving"
+    );
+    assert!(r.channel_muted_as_static(0));
+
+    r.control.live.write().static_objects = StaticObjectMute::new(false, 0.04);
+    let _ = block(&mut r, &[]);
+    assert!(!r.channel_muted_as_static(0), "off");
+    assert!(block(&mut r, &[]) > 0.0, "nothing is muted");
+
+    /// An object event restating `[x, 1, 0]`.
+    fn here_at(x: f64) -> SpatialChannelEvent {
+        placed(0, [x, 1.0, 0.0])
+    }
+}
+
+/// A one-channel-loud block: `pcm` carries noise on `channel` alone, of
+/// `channels`.
+fn noise_on(channel: usize, channels: usize, block: usize) -> Vec<f32> {
+    (0..channels * block)
+        .map(|i| {
+            if i % channels == channel {
+                ((i * 7919) % 211) as f32 / 211.0 - 0.5
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// A fixed channel never moves: a virtualized bed channel the placement
+/// moves (surrounds from Side to Back) stays muted, as a direct one does,
+/// while an object past the fixed channels is heard when it moves.
+#[test]
+fn a_fixed_channel_placed_anew_stays_muted_as_static() {
+    use crate::live_params::StaticObjectMute;
+    const CHANNELS: usize = 3;
+    const BLOCK: usize = 480;
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    // L direct, Ls virtualized: the two fixed channels; channel 2 an object.
+    r.configure_channel_routing(&[
+        ChannelRoute::Direct(bridge_api::RChannelLabel::L),
+        ChannelRoute::Virtual,
+    ]);
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let surround = noise_on(1, CHANNELS, BLOCK);
+    for (block, position) in [
+        [-1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [-1.0, -1.0, 0.0],
+        [-1.0, -1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = r
+            .render_frame(
+                &surround,
+                CHANNELS,
+                &[placed(1, position)],
+                Vec::new(),
+                false,
+            )
+            .unwrap()
+            .samples;
+        assert_eq!(
+            energy(&out),
+            0.0,
+            "block {block}: a new placement is no move"
+        );
+        assert!(r.channel_muted_as_static(1));
+        assert!(r.channel_muted_as_static(0), "a direct fixed channel");
+    }
+
+    let object = noise_on(2, CHANNELS, BLOCK);
+    let _ = r.render_frame(
+        &object,
+        CHANNELS,
+        &[placed(2, [0.0, 1.0, 0.0])],
+        Vec::new(),
+        false,
+    );
+    let moved = r
+        .render_frame(
+            &object,
+            CHANNELS,
+            &[placed(2, [0.5, 1.0, 0.0])],
+            Vec::new(),
+            false,
+        )
+        .unwrap()
+        .samples;
+    assert!(energy(&moved) > 0.0, "an object past them moves");
+    assert!(!r.channel_muted_as_static(2));
+}
+
+/// A move dated ahead of its block counts from the block holding its own
+/// sample, as the move itself does: the object stays muted until then.
+#[test]
+fn a_move_dated_ahead_counts_from_its_own_block() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 480;
+    let pcm = noise_on(0, 1, BLOCK);
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let mut block = |ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    for _ in 0..3 {
+        assert_eq!(block(&[placed(0, [0.0, 1.0, 0.0])]), 0.0, "at rest");
+    }
+    // Due on the first sample of the second block after this one.
+    let ahead = SpatialChannelEvent {
+        sample_pos: Some(2 * BLOCK as u64),
+        ..placed(0, [0.5, 1.0, 0.0])
+    };
+    assert_eq!(block(&[ahead]), 0.0, "the block it arrives with");
+    assert_eq!(block(&[]), 0.0, "the block before its sample");
+    assert!(block(&[]) > 0.0, "the block holding its sample");
+}
+
+/// Motion belongs to the object, not to the channel: objects that trade
+/// channels without moving stay muted, and an object handed a channel
+/// inherits none of its previous occupant's hold.
+#[test]
+fn motion_follows_the_object_across_channel_remaps() {
+    use crate::live_params::StaticObjectMute;
+    const CHANNELS: usize = 2;
+    const BLOCK: usize = 480;
+    let pcm: Vec<f32> = (0..CHANNELS * BLOCK)
+        .map(|i| ((i * 7919) % 211) as f32 / 211.0 - 0.5)
+        .collect();
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let object = |id: u32, channel: usize, position: [f64; 3]| SpatialChannelEvent {
+        object_id: Some(id),
+        ..placed(channel, position)
+    };
+    let (a, b) = ([-0.5, 1.0, 0.0], [0.5, 1.0, 0.0]);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, CHANNELS, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    for _ in 0..3 {
+        assert_eq!(block(&mut r, &[object(20, 0, a), object(21, 1, b)]), 0.0);
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            block(&mut r, &[object(20, 1, a), object(21, 0, b)]),
+            0.0,
+            "swapped channels, neither moved"
+        );
+    }
+
+    // Object 20 moves on channel 1, then object 30 takes the channel over
+    // within its hold, placed: it is not moving.
+    assert!(block(&mut r, &[object(20, 1, [0.0, 0.0, 0.0])]) > 0.0);
+    let _ = block(&mut r, &[object(30, 1, [0.0, -1.0, 0.0])]);
+    assert!(r.channel_muted_as_static(1), "no hold inherited");
+    for _ in 0..8 {
+        let _ = block(&mut r, &[]);
+    }
+
+    // Object 20, back on channel 0 at rest, has a move dated two blocks
+    // ahead when channel 0 goes to object 40, at rest: the move was 20's.
+    let ahead = SpatialChannelEvent {
+        sample_pos: Some(2 * BLOCK as u64),
+        ..object(20, 0, [0.9, 1.0, 0.0])
+    };
+    let _ = block(&mut r, &[object(20, 0, a)]);
+    let _ = block(&mut r, &[ahead]);
+    for _ in 0..4 {
+        assert_eq!(
+            block(&mut r, &[object(40, 0, [0.0, 1.0, 1.0])]),
+            0.0,
+            "the previous owner's scheduled move is not the new one's"
+        );
+    }
+}
+
+/// What a client is told is the decision the rendered block took: with a
+/// block longer than the hold, a move heard in it is reported as moving.
+#[test]
+fn the_static_flag_is_the_rendered_blocks_decision() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 2048;
+    let pcm = noise_on(0, 1, BLOCK);
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    let _ = block(&mut r, &[placed(0, [0.0, 1.0, 0.0])]);
+    assert!(r.channel_muted_as_static(0));
+    assert!(block(&mut r, &[placed(0, [0.5, 1.0, 0.0])]) > 0.0, "heard");
+    assert!(!r.channel_muted_as_static(0), "and reported as moving");
+    let _ = block(&mut r, &[]);
+    assert!(r.channel_muted_as_static(0), "the next block rests");
+}
+
+/// A move that interrupts a longer ramp ends the object's motion: the
+/// cancelled ramp's end does not keep it heard.
+#[test]
+fn an_interrupting_move_ends_the_motion() {
+    use crate::live_params::StaticObjectMute;
+    const BLOCK: usize = 480;
+    let pcm = noise_on(0, 1, BLOCK);
+    let mut r = renderer_for_layout(SpeakerLayout::preset("7.1.4").unwrap());
+    // 40 ms: four blocks.
+    r.control.live.write().static_objects = StaticObjectMute::new(true, 0.04);
+    let block = |r: &mut SpatialRenderer, ev: &[SpatialChannelEvent]| {
+        energy(
+            &r.render_frame(&pcm, 1, ev, Vec::new(), false)
+                .unwrap()
+                .samples,
+        )
+    };
+    let _ = block(&mut r, &[placed(0, [0.0, 1.0, 0.0])]);
+    let long = SpatialChannelEvent {
+        ramp_length: Some(24_000),
+        ..placed(0, [-1.0, 1.0, 0.0])
+    };
+    assert!(block(&mut r, &[long]) > 0.0);
+    assert!(
+        block(&mut r, &[placed(0, [1.0, 1.0, 0.0])]) > 0.0,
+        "interrupted"
+    );
+    for _ in 0..4 {
+        let _ = block(&mut r, &[]);
+    }
+    assert!(
+        r.channel_muted_as_static(0),
+        "at rest once the hold after the interrupting move is over"
+    );
+}
+
+/// The hosts seed the config after the renderer exists, so construction
+/// builds the HRIR set on the defaults. Once the seed is done,
+/// `prepare_speaker_stage` builds the set it asks for: the first frames play
+/// the configured set, with no rebuild queued behind them. A sample rate
+/// change rebuilds the stage on the live value too.
+#[test]
+fn the_configured_hrir_set_is_built_before_the_first_frame() {
+    let default_eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+    let layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let mut r = SpatialRenderer::new(test_support::small_grid_spec(layout)).unwrap();
+    assert_eq!(r.binaural.grid_diffuse_field_eq(), default_eq);
+    {
+        // What a config holding the other value seeds.
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.diffuse_field_eq = !default_eq;
+    }
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(
+        r.binaural.grid_diffuse_field_eq(),
+        !default_eq,
+        "the first frame would play the default set"
+    );
+    assert!(!r.binaural.rebuild_pending());
+
+    r.set_sample_rate(44_100).unwrap();
+    assert_eq!(
+        r.binaural.grid_diffuse_field_eq(),
+        !default_eq,
+        "a rate change rebuilt the set on the default"
+    );
+
+    // Another source and head radius than the defaults.
+    r.control.live.write().binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
+    r.control.live.write().binaural.head_radius_m = 0.07;
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(
+        r.binaural.grid_source(),
+        &crate::binaural::HrirSource::Synthetic
+    );
+    assert!(!r.binaural.rebuild_pending());
+}
+
+/// Speaker output does not convolve HRIRs: preparing its stage builds no
+/// HRIR set, whatever the binaural options say.
+#[test]
+fn speaker_output_builds_no_hrir_set_when_prepared() {
+    let layout = SpeakerLayout::preset("7.1.4").unwrap();
+    let mut r = SpatialRenderer::new(test_support::small_grid_spec(layout)).unwrap();
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::SpeakerArray;
+        live.binaural.diffuse_field_eq = !crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        live.binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
+    }
+    let generation = r.binaural.grid_generation();
+    r.prepare_speaker_stage().unwrap();
+    assert_eq!(r.binaural.grid_generation(), generation);
+}
+
+/// Set a live option through the registry and land the rebuild it asks for
+/// the way the OSC dispatcher does: a topology change bumps the geometry
+/// generation, then the recompute builds and publishes the topology.
+fn set_option_and_rebuild(
+    control: &RendererControl,
+    key: &str,
+    value: crate::options::RawOptionValue<'_>,
+) {
+    let spec = crate::options::find(key).expect("declared option");
+    let batch = crate::options::apply_batch(control, &[(spec, value)]);
+    assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
+    match batch.rebuild {
+        crate::options::Rebuild::None => return,
+        crate::options::Rebuild::Topology => control.bump_geometry_generation(),
+        crate::options::Rebuild::Evaluation => {}
+    }
+    let topology = control
+        .prepare_topology_rebuild()
+        .expect("rebuild plan")
+        .build_topology_reusing(Some(&control.active_topology()))
+        .expect("rebuild");
+    control.publish_topology(topology);
+}
+
+/// A 7.1.4 renderer in a unit room for the distance tests, on `evaluation`,
+/// building its bands on the render thread; `spec` adjusts the rest.
+fn distance_test_renderer(
+    evaluation: LiveEvaluationMode,
+    spec: impl FnOnce(RendererSpec) -> RendererSpec,
+) -> SpatialRenderer {
+    let mut r = SpatialRenderer::new(spec(RendererSpec {
+        room_ratio: [1.0, 1.0, 1.0],
+        room_ratio_rear: 1.0,
+        room_ratio_lower: 1.0,
+        initial_evaluation_mode: evaluation,
+        ..test_support::spec(SpeakerLayout::preset("7.1.4").unwrap())
+    }))
+    .unwrap();
+    r.set_synchronous_stage_builds(true);
+    if evaluation == LiveEvaluationMode::Realtime {
+        // As a host does when its config asks for it.
+        let control = r.renderer_control();
+        control.live.write().set_evaluation_mode(evaluation);
+        let topology = control
+            .prepare_topology_rebuild()
+            .expect("rebuild plan")
+            .build_topology()
+            .unwrap();
+        control.publish_topology(topology);
+    }
+    r
+}
+
+/// The last block of a quarter of a second of a steady signal on channel 0,
+/// past the gain slew: `position`, when given, is sent on the first block,
+/// and the object holds still after it.
+fn steady_block(r: &mut SpatialRenderer, position: Option<[f64; 3]>) -> Vec<f32> {
+    const BLOCK: usize = 480;
+    let pcm = vec![0.5f32; BLOCK];
+    let event = position.map(|position| SpatialChannelEvent {
+        channel_idx: 0,
+        is_bed: false,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: Some([0.0; 3]),
+        position: Some(position),
+        sample_pos: Some(0),
+        object_id: None,
+    });
+    let mut last = Vec::new();
+    for block in 0..48_000 / 4 / BLOCK {
+        let events = match &event {
+            Some(event) if block == 0 => std::slice::from_ref(event),
+            _ => &[],
+        };
+        last = r
+            .render_frame(&pcm, 1, events, Vec::new(), false)
+            .unwrap()
+            .samples;
+    }
+    last
+}
+
+/// How close a level ratio must come to the one a model gives: a table
+/// interpolates between its nodes, the realtime path does not. What the
+/// tests below compare stands 0.025 apart or more.
+fn level_tolerance(evaluation: LiveEvaluationMode) -> f64 {
+    if evaluation == LiveEvaluationMode::Realtime {
+        1e-4
+    } else {
+        5e-3
+    }
+}
+
+/// A distance model changed live is the one the objects are attenuated by,
+/// in every evaluation mode: the realtime path took it from the renderer's
+/// construction and kept it (#1063), while the precomputed tables were
+/// re-sampled with the new one. The object holds still across the changes,
+/// so nothing but the published topology tells the renderer.
+#[test]
+fn a_live_distance_model_change_reaches_the_rendered_gains() {
+    use crate::options::RawOptionValue::Str;
+    use crate::spatial_vbap::calculate_distance_attenuation;
+    // Straight ahead at half the distance to the front wall: in a unit room
+    // the distance the models read is 0.5.
+    let position = [0.0, 0.5, 0.0];
+    let attenuation = |model| f64::from(calculate_distance_attenuation(0.5, model));
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        let mut r = distance_test_renderer(evaluation, |spec| RendererSpec {
+            distance_model: DistanceModel::Linear,
+            ..spec
+        });
+        let control = r.renderer_control();
+        // Every topology records the model, the one a renderer is built
+        // with included, though only the realtime path reads it.
+        assert_eq!(
+            control.active_topology().distance.model,
+            DistanceModel::Linear,
+            "{evaluation:?}"
+        );
+        let level = |r: &mut SpatialRenderer, position| energy(&steady_block(r, position)).sqrt();
+        let started = level(&mut r, Some(position));
+        set_option_and_rebuild(&control, "vbap_distance_model", Str("none"));
+        let unattenuated = level(&mut r, None);
+        assert!(unattenuated > 1.0, "{evaluation:?}: the object is heard");
+        let mut levels = vec![("linear at start-up", DistanceModel::Linear, started)];
+        for (name, model) in [
+            ("linear", DistanceModel::Linear),
+            ("quadratic", DistanceModel::Quadratic),
+            ("inverse-square", DistanceModel::InverseSquare),
+            ("none", DistanceModel::None),
+        ] {
+            set_option_and_rebuild(&control, "vbap_distance_model", Str(name));
+            levels.push((name, model, level(&mut r, None)));
+        }
+        for (name, model, level) in levels {
+            let ratio = level / unattenuated;
+            let expected = attenuation(model);
+            assert!(
+                (ratio - expected).abs() < level_tolerance(evaluation),
+                "{evaluation:?}, {name}: level ratio {ratio}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// The metric the distance model measures with, changed live, is the one
+/// the objects are attenuated by: it is baked into the gain model, which a
+/// topology change must rebuild rather than reuse.
+#[test]
+fn a_live_distance_metric_change_reaches_the_rendered_gains() {
+    use crate::options::RawOptionValue::Str;
+    // 0.559 away for the sphere, 0.5 for the cube. Off the diagonal, where
+    // the cube's distance has a kink a table would interpolate across.
+    let position = [0.5, 0.25, 0.0];
+    let linear = |distance: f64| 1.0 / (1.0 + distance);
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        let mut r = distance_test_renderer(evaluation, |spec| RendererSpec {
+            distance_model: DistanceModel::Linear,
+            ..spec
+        });
+        let control = r.renderer_control();
+        let level = |r: &mut SpatialRenderer, position| energy(&steady_block(r, position)).sqrt();
+        let spherical = level(&mut r, Some(position));
+        set_option_and_rebuild(&control, "distance_model_metric", Str("chebyshev"));
+        let chebyshev = level(&mut r, None);
+        set_option_and_rebuild(&control, "vbap_distance_model", Str("none"));
+        let unattenuated = level(&mut r, None);
+        for (name, level, expected) in [
+            ("spherical", spherical, linear(0.3125f64.sqrt())),
+            ("chebyshev", chebyshev, linear(0.5)),
+        ] {
+            let ratio = level / unattenuated;
+            assert!(
+                (ratio - expected).abs() < level_tolerance(evaluation),
+                "{evaluation:?}, {name}: level ratio {ratio}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// The distance diffuse set live renders as it does when the renderer is
+/// built with it: no part of it is kept from the construction.
+#[test]
+fn a_live_distance_diffuse_change_renders_as_if_configured_at_start_up() {
+    use crate::options::RawOptionValue::{Bool, Number};
+    // Inside the threshold, off the axes: the mirrored blend is heard.
+    let position = [0.2, 0.3, 0.0];
+    let (threshold, curve) = (0.8, 2.0);
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        let mut live = distance_test_renderer(evaluation, |spec| spec);
+        let control = live.renderer_control();
+        let dry = steady_block(&mut live, Some(position));
+        set_option_and_rebuild(&control, "distance_diffuse", Bool(true));
+        set_option_and_rebuild(&control, "distance_diffuse_threshold", Number(threshold));
+        set_option_and_rebuild(&control, "distance_diffuse_curve", Number(curve));
+        let changed = steady_block(&mut live, None);
+
+        let configured = |enabled: bool, threshold: f64, curve: f64| {
+            let mut r = distance_test_renderer(evaluation, |spec| RendererSpec {
+                distance_diffuse: enabled,
+                distance_diffuse_threshold: threshold as f32,
+                distance_diffuse_curve: curve as f32,
+                ..spec
+            });
+            steady_block(&mut r, Some(position))
+        };
+        let expected = configured(true, threshold, curve);
+
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        // Each setting is heard on its own, or the comparison would not
+        // tell whether it was taken.
+        let defaults = test_support::spec(SpeakerLayout::preset("7.1.4").unwrap());
+        for (setting, other) in [
+            ("enabled", dry),
+            (
+                "threshold",
+                configured(true, f64::from(defaults.distance_diffuse_threshold), curve),
+            ),
+            (
+                "curve",
+                configured(true, threshold, f64::from(defaults.distance_diffuse_curve)),
+            ),
+        ] {
+            assert!(
+                max_diff(&other, &expected) > 1e-3,
+                "{evaluation:?}: the diffuse {setting} must change the render"
+            );
+        }
+        assert!(
+            max_diff(&changed, &expected) < 1e-5,
+            "{evaluation:?}: set live, the diffuse renders as configured: max diff {}",
+            max_diff(&changed, &expected)
+        );
+    }
+}
+
+/// While the worker builds the bands of a change, the installed bands render
+/// on, and every request carries the distance settings they were built with:
+/// a change is heard whole once its bands land, never halfway. Halfway would
+/// be a distance model or a diffuse threshold applied with the old bands'
+/// metric (a corner object at unity gain once landed would drop to 0.58).
+/// The bands are built with their topology's settings, not with the
+/// live params as the worker finds them: a metric changed again meanwhile,
+/// and not yet published, waits for its own topology. Realtime; the
+/// precomputed tables ignore the request, so that pass is a regression guard
+/// for the pinned build only.
+#[test]
+fn a_distance_change_is_heard_whole_when_its_bands_are_installed() {
+    use crate::options::RawOptionValue::{Bool, Number, Str};
+    type Change = (&'static str, crate::options::RawOptionValue<'static>);
+    struct Scenario {
+        name: &'static str,
+        position: [f64; 3],
+        start: &'static [Change],
+        published: &'static [Change],
+        unpublished: &'static [Change],
+    }
+    let scenarios = [
+        Scenario {
+            name: "a distance model with its metric",
+            // 1 away for the cube, 1.73 for the sphere: unity gain once the
+            // change lands, 0.58 with the new model on the old metric.
+            position: [1.0, 1.0, 1.0],
+            start: &[],
+            published: &[
+                ("vbap_distance_model", Str("inverse-square")),
+                ("distance_model_metric", Str("chebyshev")),
+            ],
+            unpublished: &[("distance_model_metric", Str("spherical"))],
+        },
+        Scenario {
+            name: "a diffuse threshold with its metric",
+            // 0.5 away for the cube, 0.71 for the sphere: inside the new
+            // threshold for the one, outside it for the other.
+            position: [0.5, 0.5, 0.0],
+            start: &[("distance_diffuse", Bool(true))],
+            published: &[
+                ("distance_diffuse_threshold", Number(0.6)),
+                ("distance_diffuse_metric", Str("chebyshev")),
+            ],
+            unpublished: &[("distance_diffuse_metric", Str("spherical"))],
+        },
+    ];
+    let max_diff = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for evaluation in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ] {
+        for scenario in &scenarios {
+            let name = scenario.name;
+            let configured = |changes: &[&[Change]]| {
+                let r = distance_test_renderer(evaluation, |spec| spec);
+                let control = r.renderer_control();
+                for &(key, value) in changes.iter().copied().flatten() {
+                    set_option_and_rebuild(&control, key, value);
+                }
+                r
+            };
+            let mut r = configured(&[scenario.start]);
+            let control = r.renderer_control();
+            let before = steady_block(&mut r, Some(scenario.position));
+            // As a live host does: the worker builds, the audio renders on.
+            r.set_synchronous_stage_builds(false);
+            let builds = r.speaker_stage_builds();
+            for &(key, value) in scenario.published {
+                set_option_and_rebuild(&control, key, value);
+            }
+            for &(key, value) in scenario.unpublished {
+                let spec = crate::options::find(key).expect("declared option");
+                let batch = crate::options::apply_batch(&control, &[(spec, value)]);
+                assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
+            }
+            let pcm = vec![0.5f32; 480];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut pending = 0;
+            loop {
+                let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+                if r.speaker_stage_builds() > builds {
+                    break;
+                }
+                pending += 1;
+                assert!(
+                    max_diff(&out.samples, &before) < 1e-6,
+                    "{evaluation:?}, {name}: block {pending} on the old bands renders \
+                     their settings, max diff {}",
+                    max_diff(&out.samples, &before)
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{evaluation:?}, {name}: the bands never landed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let after = steady_block(&mut r, None);
+
+            let expected = steady_block(
+                &mut configured(&[scenario.start, scenario.published]),
+                Some(scenario.position),
+            );
+            assert!(
+                max_diff(&after, &expected) < 1e-5,
+                "{evaluation:?}, {name}: once landed, the published change renders as \
+                 configured: max diff {}",
+                max_diff(&after, &expected)
+            );
+            // The unpublished change must be heard once published, or a
+            // build that took it would go unseen.
+            let unpublished = steady_block(
+                &mut configured(&[scenario.start, scenario.published, scenario.unpublished]),
+                Some(scenario.position),
+            );
+            assert!(
+                max_diff(&unpublished, &expected) > 1e-3,
+                "{evaluation:?}, {name}: the unpublished change must change the render"
+            );
+        }
+    }
+}
+
+/// The Studio's band gain table shows what the published topology's bands
+/// render: with its distance settings, not with a change of the live params
+/// that is not published yet.
+#[test]
+fn the_band_gain_table_shows_the_published_distance_settings() {
+    use crate::options::RawOptionValue::Str;
+    let r = distance_test_renderer(LiveEvaluationMode::Realtime, |spec| RendererSpec {
+        distance_model: DistanceModel::Linear,
+        ..spec
+    });
+    let control = r.renderer_control();
+    let gains = |control: &RendererControl| -> Vec<f32> {
+        let table = control
+            .build_band_gaintable_full()
+            .expect("band gain table");
+        table
+            .bands
+            .into_iter()
+            .flat_map(|band| band.gains)
+            .collect()
+    };
+    let max_diff = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let published = gains(&control);
+    for (key, value) in [
+        // First, while the model attenuates: the metric is the bands'.
+        ("distance_model_metric", Str("chebyshev")),
+        ("vbap_distance_model", Str("none")),
+        (
+            "distance_diffuse",
+            crate::options::RawOptionValue::Bool(true),
+        ),
+    ] {
+        let spec = crate::options::find(key).expect("declared option");
+        let batch = crate::options::apply_batch(&control, &[(spec, value)]);
+        assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
+        assert!(
+            max_diff(&gains(&control), &published) < 1e-6,
+            "{key} is not published yet: the table keeps the published settings"
+        );
+    }
+    let topology = control
+        .prepare_topology_rebuild()
+        .expect("rebuild plan")
+        .build_topology()
+        .expect("rebuild");
+    control.publish_topology(topology);
+    assert!(
+        max_diff(&gains(&control), &published) > 1e-3,
+        "published, the change shows"
+    );
+}
+
+/// A band of one or two speakers has no triangle, but its engine renders it
+/// all the same, as `BandRenderer` builds it: with its distance attenuation
+/// and, with two speakers, the nearer one louder. The band gain table samples
+/// that engine as it does any other band's, so the Studio shows what the band
+/// renders, not a uniform fill. Realtime and precomputed alike.
+#[test]
+fn the_band_gain_table_samples_one_and_two_speaker_bands() {
+    use crate::options::RawOptionValue::Str;
+    for (evaluation, full_range) in [
+        LiveEvaluationMode::Realtime,
+        LiveEvaluationMode::PrecomputedCartesian,
+    ]
+    .into_iter()
+    .flat_map(|evaluation| {
+        [&["FL"][..], &["FL", "FR"][..]].map(|full_range| (evaluation, full_range))
+    }) {
+        let mut layout = SpeakerLayout::preset("7.1.4").unwrap();
+        for speaker in &mut layout.speakers {
+            if !full_range.contains(&speaker.name.as_str()) {
+                speaker.freq_low = Some(80.0);
+            }
+        }
+        let r = distance_test_renderer(evaluation, |spec| RendererSpec {
+            distance_model: DistanceModel::None,
+            speaker_layout: layout,
+            ..spec
+        });
+        let control = r.renderer_control();
+        // The lowest band's gains: the full-range speakers alone.
+        let low_band = |control: &RendererControl| -> Vec<f32> {
+            let table = control
+                .build_band_gaintable_full()
+                .expect("band gain table");
+            let band = table.bands.into_iter().next().expect("a band");
+            assert_eq!(
+                (band.low_hz, band.high_hz),
+                (0.0, 80.0),
+                "{evaluation:?} {full_range:?}: the band below every bass limit"
+            );
+            band.gains
+        };
+        let max_diff = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let without_model = low_band(&control);
+        if full_range.len() == 2 {
+            // The table's rows are cells of every speaker: a row that is
+            // not the first one differs where the two speakers trade.
+            let speakers = control.active_topology().speaker_layout.speakers.len();
+            let first = &without_model[..speakers];
+            assert!(
+                without_model
+                    .chunks_exact(speakers)
+                    .any(|cell| max_diff(cell, first) > 1e-3),
+                "{evaluation:?} {full_range:?}: the band pans between its two speakers"
+            );
+        }
+        let spec = crate::options::find("vbap_distance_model").expect("declared option");
+        let batch = crate::options::apply_batch(&control, &[(spec, Str("linear"))]);
+        assert!(batch.results[0].is_some(), "linear is accepted");
+        let topology = control
+            .prepare_topology_rebuild()
+            .expect("rebuild plan")
+            .build_topology()
+            .expect("rebuild");
+        control.publish_topology(topology);
+        assert!(
+            max_diff(&low_band(&control), &without_model) > 1e-3,
+            "{evaluation:?} {full_range:?}: the band's distance attenuation shows"
+        );
+    }
+}
+
+/// A topology reuses the decorated model of the one it replaces only when
+/// that model was built with the plan's metrics: they are baked into it, and
+/// the topology records the plan's as its own (`RenderTopology::distance`).
+/// A metric written to the live params before its geometry bump, which a
+/// rebuild prepared on another thread can read, gets a model of its own.
+#[test]
+fn a_model_with_other_metrics_is_not_reused() {
+    use crate::options::RawOptionValue::Str;
+    let r = distance_test_renderer(LiveEvaluationMode::Realtime, |spec| spec);
+    let control = r.renderer_control();
+    let current = control.active_topology();
+    let rebuild = || {
+        control
+            .prepare_topology_rebuild()
+            .expect("rebuild plan")
+            .build_topology_reusing(Some(&current))
+            .expect("rebuild")
+    };
+    let same = rebuild();
+    assert!(
+        Arc::ptr_eq(
+            &current.backend.decorated_model().unwrap(),
+            &same.backend.decorated_model().unwrap()
+        ),
+        "the same settings reuse the model"
+    );
+    // One at a time, each set back after: either alone refuses the model.
+    let set = |key: &str, value: &'static str| {
+        let spec = crate::options::find(key).expect("declared option");
+        let batch = crate::options::apply_batch(&control, &[(spec, Str(value))]);
+        assert!(batch.results[0].is_some(), "{key} = {value} is accepted");
+    };
+    for key in ["distance_model_metric", "distance_diffuse_metric"] {
+        set(key, "chebyshev");
+        let rebuilt = rebuild();
+        assert!(
+            !Arc::ptr_eq(
+                &current.backend.decorated_model().unwrap(),
+                &rebuilt.backend.decorated_model().unwrap()
+            ),
+            "{key} changed: the model is built again"
+        );
+        let distance = rebuilt.distance;
+        assert_eq!(
+            (distance.model_metric, distance.diffuse_metric),
+            (
+                control.live.read().distance_model_metric,
+                control.live.read().distance_diffuse_metric
+            )
+        );
+        set(key, "spherical");
     }
 }

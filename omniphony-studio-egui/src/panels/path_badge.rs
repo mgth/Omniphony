@@ -27,7 +27,7 @@ impl StudioSpike {
             path_badge(&live.app)
         };
         let left = layout.effective_width(crate::ui::layout::Side::Left) + SIDE_GAP;
-        let clicked = egui::Area::new(egui::Id::new("path-badge"))
+        let clicked = egui::Area::new(egui::Id::unique("path-badge"))
             .anchor(Align2::LEFT_BOTTOM, [left, super::scene_fx::BOTTOM_OFFSET])
             .order(egui::Order::Middle)
             .show(ctx, |ui| {

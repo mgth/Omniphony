@@ -7,11 +7,7 @@ use super::schedule::EventSchedule;
 use crate::crossover::FreqBand;
 use crate::live_params::{RenderTopology, RendererControl};
 use crate::ramp_strategy::ChannelRampState;
-use crate::render_backend::{
-    BandGains, CartesianEvaluationConfig, EvaluationBuildConfig, GainScratch,
-    PolarEvaluationConfig, PreparedRenderEngine, RenderRequest,
-};
-use crate::spatial_vbap::VbapTableMode;
+use crate::render_backend::{BandGains, GainScratch, PreparedRenderEngine};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -77,63 +73,6 @@ pub struct RenderedFrame {
     pub crossover_time_ms: f32,
 }
 
-pub(super) fn evaluation_build_config(
-    request_template: RenderRequest,
-    position_interpolation: bool,
-    table_mode: VbapTableMode,
-    azimuth_resolution: i32,
-    elevation_resolution: i32,
-    distance_step: f32,
-    distance_max: f32,
-    allow_negative_z: bool,
-) -> EvaluationBuildConfig {
-    let cartesian = match table_mode {
-        VbapTableMode::Cartesian {
-            x_size,
-            y_size,
-            z_size,
-            z_neg_size,
-        } => CartesianEvaluationConfig {
-            x_size,
-            y_size,
-            z_size,
-            z_neg_size,
-        },
-        VbapTableMode::Polar => CartesianEvaluationConfig {
-            x_size: 2,
-            y_size: 2,
-            z_size: 2,
-            z_neg_size: usize::from(allow_negative_z),
-        },
-    };
-    let azimuth_values = (360 / azimuth_resolution.max(1)).max(2) as usize;
-    let elevation_span = if allow_negative_z { 180 } else { 90 };
-    let elevation_values = (elevation_span / elevation_resolution.max(1)).max(2) as usize;
-    let distance_values =
-        ((distance_max.max(0.01) / distance_step.max(0.01)).round() as usize).max(1) + 1;
-    EvaluationBuildConfig {
-        request_template,
-        position_interpolation,
-        cartesian,
-        polar: PolarEvaluationConfig {
-            azimuth_values,
-            elevation_values,
-            distance_values,
-            distance_max,
-            allow_negative_z,
-        },
-        // Initial build uses default metrics; a configured non-default metric is
-        // applied to live params post-construction, which triggers a rebuild via
-        // evaluation_build_config_from_live.
-        distance_model_metric: crate::spatial_vbap::DistanceMetric::default(),
-        distance_diffuse_metric: crate::spatial_vbap::DistanceMetric::default(),
-        // Single table on the initial build; a configured interval count is
-        // applied via live params (evaluation_build_config_from_live) on rebuild.
-        object_size_intervals: 0,
-        object_size_mode: crate::render_backend::SizeToSpreadMode::default(),
-    }
-}
-
 /// Channels an event may address. Far above any stream format (the largest
 /// carry 128); it bounds the per-channel state an event from a broken or
 /// hostile bridge can make the render thread allocate — an index of a billion
@@ -191,6 +130,11 @@ pub struct SpatialChannelEvent {
     /// `schedule.rs`). An offset of a second or more is taken for a broken
     /// clock and applied at once.
     pub sample_pos: Option<u64>,
+    /// The stream object this event places, for an object of the stream
+    /// (`None` for a bed channel or an object the engine synthesizes). What
+    /// a channel's motion history belongs to: a declaration may hand a
+    /// channel to another object ("mute static objects").
+    pub object_id: Option<u32>,
 }
 
 /// Per-channel state for movement detection and gain ramping
@@ -228,6 +172,96 @@ pub(super) struct ChannelState {
     /// another mode steps the gains. Empty until the first block for this
     /// channel.
     pub(super) last_block_gains: BandGains,
+
+    /// Where the channel's object events last placed it, and when it last
+    /// moved: what "mute static objects" reads.
+    pub(super) motion: Motion,
+}
+
+/// How far an object event must move a channel, on one axis of the
+/// normalised cube, to count as motion: well below the finest step a stream
+/// codes a position in (1/127, IAMF's 8-bit cartesian coding), well above a
+/// restatement's float noise.
+pub(super) const MOTION_EPSILON: f64 = 1e-3;
+
+/// What the positions a channel's object events state say about its motion.
+/// A reset (a stream start, a seek) clears it with the rest of the state.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Motion {
+    /// The stream object whose motion this is: a channel a declaration hands
+    /// to another object starts over, so the new occupant's first placement
+    /// is no move and it inherits no hold. `None` for a channel no stream
+    /// object names (a synthesized object).
+    owner: Option<u32>,
+    /// The position the last event stated, in stream order; `None` until an
+    /// event places the channel (a bed channel routed to its speaker never
+    /// is). A restatement within [`MOTION_EPSILON`] of it is no move, and
+    /// neither is the first placement: being put somewhere is not moving.
+    position: Option<[f64; 3]>,
+    /// The sample, on the renderer's clock, the last move that has become due
+    /// ends on: its event's own sample plus its ramp. `None` until the
+    /// channel moves.
+    moved_until: Option<u64>,
+}
+
+impl Motion {
+    /// Take in the object an event names: another one than the channel's
+    /// owner takes the channel over with no history. Whether it did: the
+    /// moves the previous owner still has scheduled are then no longer the
+    /// channel's ([`EventSchedule::forget_moves`]).
+    ///
+    /// [`EventSchedule::forget_moves`]: super::schedule::EventSchedule::forget_moves
+    #[inline]
+    pub(super) fn claim(&mut self, owner: Option<u32>) -> bool {
+        let taken_over = owner.is_some() && owner != self.owner;
+        if taken_over {
+            *self = Self {
+                owner,
+                ..Self::default()
+            };
+        }
+        taken_over
+    }
+
+    /// The channel is no object's any more (a declaration dropped it): it
+    /// keeps no history, so an object placed on it later starts at rest.
+    #[inline]
+    pub(super) fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Take in a position an event states, in stream order: whether it moves
+    /// the channel. The move counts only once it is due ([`Self::moved`]).
+    #[inline]
+    pub(super) fn restate(&mut self, position: [f64; 3]) -> bool {
+        let Some(last) = self.position.replace(position) else {
+            return false;
+        };
+        let moves = (0..3).any(|axis| (position[axis] - last[axis]).abs() > MOTION_EPSILON);
+        if !moves {
+            // A restatement keeps the reference, so a drift below the
+            // threshold on every step never adds up to a move unseen.
+            self.position = Some(last);
+        }
+        moves
+    }
+
+    /// A move has become due: the channel moves until `until` (the sample its
+    /// ramp ends on). Moves come due in schedule order, and the latest one is
+    /// the object's motion: one that interrupts a longer ramp ends it.
+    #[inline]
+    pub(super) fn moved(&mut self, until: u64) {
+        self.moved_until = Some(until);
+    }
+
+    /// Moving on sample `now`: along a move's ramp, or less than `hold`
+    /// samples after the end of its last move — a movement coded in steps
+    /// rests between two of them.
+    #[inline]
+    pub(super) fn is_moving(self, now: u64, hold: u64) -> bool {
+        self.moved_until
+            .is_some_and(|until| now < until.saturating_add(hold))
+    }
 }
 
 impl ChannelState {
@@ -266,6 +300,7 @@ impl Default for ChannelState {
             ramp: ChannelRampState::default(),
             schedule: EventSchedule::default(),
             last_block_gains: BandGains::new(),
+            motion: Motion::default(),
         }
     }
 }
@@ -310,20 +345,21 @@ pub(super) struct BandRenderer {
 }
 
 impl BandRenderer {
-    /// The engine for `band` of `layout`. `geometry_generation` is the one of
-    /// the published topology `layout` comes from: the band's gain model is
-    /// recorded as built for that geometry, not for whatever generation the
-    /// control has reached by the time this runs. `room` is that topology's
-    /// too: the band's speakers are placed in the room its objects pan in.
+    /// The engine for `band` of `topology`'s layout, built from that
+    /// topology: its gain model is recorded as built for its geometry
+    /// generation, not for whatever generation the control has reached by
+    /// the time this runs; the band's speakers are placed in its room, the
+    /// one its objects pan in; and the band is built with its distance
+    /// settings, which every request on these bands carries, not with the
+    /// live params as they stand when the worker gets to it.
     pub(super) fn from_band(
         band: &FreqBand,
-        layout: &crate::speaker_layout::SpeakerLayout,
-        room: crate::live_params::RoomRatios,
-        geometry_generation: u64,
+        topology: &RenderTopology,
         num_speakers: usize,
         control: &Arc<RendererControl>,
         prev: Option<&BandRenderer>,
     ) -> Result<Self> {
+        let layout = &topology.speaker_layout;
         let speaker_indices = band.speaker_indices.clone();
         // Log which speakers fall into this crossover band and its frequency range.
         // A speaker is in band [lo, hi) when its usable range overlaps it, so the
@@ -364,14 +400,15 @@ impl BandRenderer {
                     .collect(),
             };
             let mut plan = control
-                .prepare_topology_rebuild_for_layout(band_layout, room)
+                .prepare_topology_rebuild_for_layout(band_layout, topology.room)
                 .ok_or_else(|| anyhow::anyhow!("failed to prepare band topology rebuild"))?;
             // The plan carries the control's generation as of now, which an
             // edit made since `layout` was published has already moved on:
             // a model of this layout recorded under it would be reused, at
             // the same generation, for the layout of that edit. Bands are
             // built on the stage's worker, so "since" can be a whole build.
-            plan.geometry_generation = geometry_generation;
+            plan.geometry_generation = topology.geometry_generation;
+            topology.distance.pin(&mut plan.evaluation_build_config);
             // Reuse the previous band's geometry when it covers the same speakers
             // and the geometry generation is unchanged: `build_topology_reusing`
             // then re-wraps the model (no re-triangulation).
@@ -394,7 +431,7 @@ impl BandRenderer {
         })
     }
 
-    /// The prepared engine for this band, when it has one (≥3 speakers).
+    /// The prepared engine for this band, when it has one (any speaker).
     pub(super) fn engine(&self) -> Option<&Arc<PreparedRenderEngine>> {
         self.topology.as_ref().map(|t| &t.backend)
     }

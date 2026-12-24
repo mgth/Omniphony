@@ -83,6 +83,23 @@ fn version_names_the_liborender_abi_and_the_bridge_api_series() {
     assert_eq!(short.lines().collect::<Vec<_>>(), [lines[0]], "{short}");
 }
 
+/// `--version` and the fingerprint published to clients (Studio's About,
+/// `orender_build_id()`) name one build: one stamp, two wordings.
+#[test]
+fn version_names_the_build_published_to_clients() {
+    let fingerprint = runtime_control::build_fingerprint();
+    let (describe, built) = fingerprint
+        .strip_suffix(')')
+        .and_then(|text| text.split_once(" (built "))
+        .unwrap_or_else(|| panic!("{fingerprint}"));
+
+    let short = stdout(&orender("version_build", &["-V"]));
+    assert_eq!(
+        short.trim_end(),
+        format!("omniphony-renderer {describe} Built: {built}")
+    );
+}
+
 #[test]
 fn check_bridges_reports_a_bridge_that_loads() {
     let bridge = reference_bridge_path();

@@ -27,7 +27,7 @@ impl StudioSpike {
             return;
         };
         let room = ctx.content_rect();
-        let modal = egui::Modal::new(egui::Id::new("info-modal-window"))
+        let modal = egui::Modal::new(egui::Id::unique("info-modal-window"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(body_width(room));

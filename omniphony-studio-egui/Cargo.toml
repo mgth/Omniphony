@@ -6,13 +6,13 @@ members = [".", "core", "scene"]
 
 [workspace.package]
 # Shared, so the core's `CARGO_PKG_VERSION` (the About box) is the app's.
-version = "0.7.0"
+version = "0.8.0"
 
 [package]
 name = "omniphony-studio-egui"
 version.workspace = true
 edition = "2024"
-# egui 0.36 requires 1.95; the repo's default toolchain may be older, see
+# egui 0.38 requires 1.95; the repo's default toolchain may be older, see
 # rust-toolchain.toml next to this file.
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -36,16 +36,17 @@ path = "src/main.rs"
 # `/usr/lib/omniphony-studio-egui/` in a deb or AppImage, `Contents/Resources/`
 # in the .app.
 #
-# Two inputs are not this crate's build and are staged into `target/release/`
-# first (release.yml does it): `orender[.exe]`, the renderer built from the
-# same commit, and `engine/`, the engine library (`liborender.so.<ABI major>`,
+# Three inputs are not this crate's build and are staged into `target/release/`
+# first (package.sh does it): `orender[.exe]`, the renderer built from the
+# same commit, `omniphony-tracker[.exe]`, the head-tracker helper the engine
+# starts and looks for next to orender, and `engine/`, the engine library (`liborender.so.<ABI major>`,
 # `liborender.dylib` or `orender.dll`) the Studio deploys for mpv on startup
 # (`core/src/host/engine_deploy.rs`).
 [package.metadata.packager]
 product-name = "Omniphony Studio (native)"
 identifier = "fr.omniphony.studio.native"
 description = "Control and 3D visualization UI for the orender spatial audio engine"
-long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
+long-description = "Omniphony Studio drives the orender spatial audio renderer: speaker layout, binaural output, placement and live object positions in a 3D view. This package ships the renderer (orender), the head-tracker helper it starts (omniphony-tracker) and its engine library, which the Studio installs for the Omniphony mpv player on first start."
 homepage = "https://github.com/mgth/Omniphony"
 authors = ["Mathieu Grenet <mathieu@mgth.fr>"]
 publisher = "Omniphony"
@@ -63,6 +64,8 @@ icons = [
 binaries = [
     { path = "omniphony-studio-egui", main = true },
     { path = "orender", main = false },
+    # The head-tracker helper the engine starts, found next to orender.
+    { path = "omniphony-tracker", main = false },
 ]
 resources = [
     { src = "../layouts/*.yaml", target = "layouts" },
@@ -74,9 +77,13 @@ resources = [
 [package.metadata.packager.deb]
 # What `orender` links (PipeWire) and what the Studio dlopens at runtime
 # (Vulkan through wgpu, Wayland or X11 through winit). PipeWire >= 0.3.65 is
-# pipewire-rs 0.9's floor; Ubuntu 22.04's own 0.3.48 is too old.
+# Omniphony's supported minimum; Ubuntu 22.04's own 0.3.48 is too old.
 depends = [
     "libpipewire-0.3-0 (>= 0.3.65)",
+    # D-Bus: the head-tracker helper's Bluetooth source (BlueZ), and the file
+    # dialogs, which rfd opens through the XDG desktop portal with a dlopened
+    # libdbus-1.so.3 (zenity is its fallback when that fails).
+    "libdbus-1-3",
     "libvulkan1",
     "libxkbcommon0",
     "libxkbcommon-x11-0",
@@ -108,6 +115,10 @@ excluded-libraries = [
     "libasound*",
     "libstdc++*",
     "libgcc_s*",
+    # The head-tracker helper's D-Bus client, which every desktop has. (The
+    # file dialogs dlopen libdbus-1.so.3 at runtime, so it is never bundled
+    # for them anyway.)
+    "libdbus-1*",
 ]
 
 [package.metadata.packager.nsis]
@@ -116,6 +127,10 @@ installer-mode = "both"
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+# Keys merged into the generated Info.plist: the Bluetooth usage text, without
+# which macOS kills the head-tracker helper the Studio's renderer starts. The
+# path is relative to this directory, where package.sh runs the packager.
+info-plist-path = "macos/Info.plist"
 
 [dependencies]
 # Protocol, state and behaviour. Everything below it is for drawing.
@@ -126,19 +141,26 @@ omniphony_geometry = { path = "../omniphony-renderer/omniphony_geometry" }
 
 # UI + windowing. wgpu is the only backend the spike supports: the whole point
 # is the wgpu paint callback that hosts the 3D viewport.
-eframe = { version = "0.36.2", default-features = false, features = [
+eframe = { version = "0.38.0", default-features = false, features = [
     "wgpu",
     "default_fonts",
     "x11",
     "wayland",
     "accesskit",
+    # Copy and paste. eframe enabled it itself up to 0.36; since 0.37 it is a
+    # feature, off with `default-features = false`.
+    "clipboard",
 ] }
-egui = "0.36.2"
-egui-wgpu = "0.36.2"
+egui = "0.38.0"
+egui-wgpu = "0.38.0"
+# The system's own font fallback (CJK and any script egui does not bundle),
+# installed by `ui::fonts` in the UI language. Not eframe's `system_fonts`
+# feature, which asks in the system locale.
+egui_system_font_provider = "0.38.0"
 # Must match egui-wgpu's wgpu major.
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.34", features = ["bytemuck"] }
 
 # OSC transport, same crate/version as the Tauri Studio.
 rosc = "0.11"
@@ -149,12 +171,7 @@ serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
 # Native file dialogs (layout import/export), same crate as the Tauri host.
-rfd = "0.16"
-# The UI's HTTP client, for the GitHub release check (the core has its own
-# for the SOFA catalogue). Same crate and major as
-# the Tauri host's; `rustls` rather than a system TLS stack so the three CI
-# targets build the same way.
-ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
+rfd = "0.18"
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
 
 [dev-dependencies]

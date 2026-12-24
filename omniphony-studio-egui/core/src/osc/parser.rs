@@ -1,6 +1,5 @@
 use omniphony_geometry::f64 as geometry;
 use rosc::OscType;
-use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinateFormat {
@@ -111,30 +110,22 @@ fn find_id_in_address(parts: &[&str]) -> Option<String> {
 
 // ── return types ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Position {
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    #[serde(rename = "coordMode")]
     pub coord_mode: String,
-    #[serde(rename = "azimuthDeg", skip_serializing_if = "Option::is_none")]
     pub azimuth_deg: Option<f64>,
-    #[serde(rename = "elevationDeg", skip_serializing_if = "Option::is_none")]
     pub elevation_deg: Option<f64>,
-    #[serde(rename = "distanceM", skip_serializing_if = "Option::is_none")]
     pub distance_m: Option<f64>,
-    #[serde(rename = "gainDb", skip_serializing_if = "Option::is_none")]
     pub gain_db: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
-    #[serde(rename = "directSpeakerIndex", skip_serializing_if = "Option::is_none")]
     pub direct_speaker_index: Option<u32>,
-    #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct LogEntry {
     pub seq: u64,
     pub level: String,
@@ -142,176 +133,135 @@ pub struct LogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum OscEvent {
-    #[serde(rename = "spatial:frame")]
     SpatialFrame {
-        #[serde(rename = "samplePos")]
         sample_pos: i64,
         generation: u64,
-        #[serde(rename = "objectCount")]
         object_count: u32,
-        #[serde(rename = "coordinateFormat")]
         coordinate_format: u8,
     },
 
-    #[serde(rename = "update")]
     Update {
         id: String,
         position: Position,
-        #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    #[serde(rename = "update:meta")]
     UpdateMeta {
         id: String,
         fixed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         /// `"height"`, `"phantom"`, or absent for an ordinary object.
-        #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The renderer holds it as static (`false` from a renderer that
+        /// predates the field).
+        still: bool,
     },
-    #[serde(rename = "update:size")]
     UpdateSize {
         id: String,
         size: [f32; 3],
-        #[serde(skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
     },
-    #[serde(rename = "remove")]
     Remove {
         id: String,
     },
 
-    #[serde(rename = "meter:object")]
     MeterObject {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
         /// Per-crossover-band RMS (extra args after peak/rms), band order
         /// matching the band gain table. Empty when no crossover is active.
-        #[serde(rename = "bandRmsDbfs", skip_serializing_if = "Vec::is_empty")]
         band_rms_dbfs: Vec<f64>,
     },
 
-    #[serde(rename = "meter:object:gains")]
     MeterObjectGains {
         id: String,
         gains: Vec<f64>,
     },
 
-    #[serde(rename = "meter:object:band_gains")]
     MeterObjectBandGains {
         id: String,
         band: usize,
         gains: Vec<f64>,
     },
 
-    #[serde(rename = "meter:speaker")]
     MeterSpeaker {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:ear")]
     MeterEar {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:master")]
     MeterMaster {
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:drc_gain")]
     MeterDrcGain {
         value: f64,
     },
 
-    #[serde(rename = "state:speaker:gain")]
     StateSpeakerGain {
         id: String,
         gain: f64,
     },
-    #[serde(rename = "state:speaker:delay")]
     StateSpeakerDelay {
         id: String,
         delay_ms: f64,
     },
-    #[serde(rename = "state:object:mute")]
     StateObjectMute {
         id: String,
         muted: bool,
     },
-    #[serde(rename = "state:object:source_tag")]
     StateObjectSourceTag {
         id: String,
         source_tag: String,
     },
-    #[serde(rename = "state:speaker:mute")]
     StateSpeakerMute {
         id: String,
         muted: bool,
     },
-    #[serde(rename = "state:speaker:spatialize")]
     StateSpeakerSpatialize {
         id: String,
         spatialize: bool,
     },
-    #[serde(rename = "state:speaker:name")]
     StateSpeakerName {
         id: String,
         name: String,
     },
-    #[serde(rename = "state:speaker:freq_low")]
     StateSpeakerFreqLow {
         id: String,
         freq_low: Option<f32>,
     },
-    #[serde(rename = "state:speaker:freq_high")]
     StateSpeakerFreqHigh {
         id: String,
         freq_high: Option<f32>,
     },
 
-    #[serde(rename = "state:capabilities")]
     StateCapabilities {
         value: String,
     },
-    #[serde(rename = "state:renderer")]
     StateRenderer {
         value: String,
     },
-    #[serde(rename = "state:head_pose")]
     StateHeadPose {
         w: f32,
         x: f32,
         y: f32,
         z: f32,
     },
-    #[serde(rename = "state:clip")]
     StateClip {
         speaker: i32,
     },
     /// The output a measurement companion plays level noise on (`-1`: none)
     /// and whether that noise skips the output's gain.
-    #[serde(rename = "state:measurement_noise")]
     StateMeasurementNoise {
         output: i32,
         gain_bypassed: bool,
@@ -321,60 +271,46 @@ pub enum OscEvent {
     StateOverlay {
         json: String,
     },
-    #[serde(rename = "state:audio")]
     StateAudio {
         value: String,
     },
-    #[serde(rename = "state:layout")]
     StateLayout {
         value: String,
     },
-    #[serde(rename = "state:speakers")]
     StateSpeakers {
         value: String,
     },
-    #[serde(rename = "state:input")]
     StateInput {
         value: String,
     },
-    #[serde(rename = "state:loudness")]
     StateLoudness {
         value: String,
     },
-    #[serde(rename = "state:monitoring")]
     StateMonitoring {
         value: String,
     },
-    #[serde(rename = "state:profiles")]
     StateProfiles {
         value: String,
     },
-    #[serde(rename = "state:session")]
     StateSession {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:meta")]
     StateDebugSpeakerGaintableMeta {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:chunk")]
     StateDebugSpeakerGaintableChunk {
         bytes: Vec<u8>,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:unavailable")]
     StateDebugSpeakerGaintableUnavailable {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:uptodate")]
     StateDebugSpeakerGaintableUptodate {
         version: i32,
     },
-    #[serde(rename = "state:snapshot_complete")]
     StateSnapshotComplete,
     /// `/state/generation`: where the state the engine sent stands; `full`
     /// in each datagram of a snapshot, with that datagram's index and the
     /// snapshot's count (osc-contract `STATE_GENERATION`).
-    #[serde(rename = "state:generation")]
     StateGeneration {
         generation: i32,
         full: bool,
@@ -382,77 +318,68 @@ pub enum OscEvent {
         parts: u32,
     },
     /// `/state/control_error`: a control this client sent was not applied.
-    #[serde(rename = "state:control_error")]
     StateControlError {
         address: String,
         code: String,
         message: String,
     },
-    #[serde(rename = "state:realtime:master_gain")]
     StateRealtimeMasterGain {
         value: f64,
         seq: i32,
     },
-    #[serde(rename = "state:realtime:speaker_gain")]
     StateRealtimeSpeakerGain {
         id: String,
         value: f64,
         seq: i32,
     },
-    #[serde(rename = "state:latency")]
     StateLatency {
         value: f64,
     },
-    #[serde(rename = "state:latency:instant")]
     StateLatencyInstant {
         value: f64,
     },
-    #[serde(rename = "state:latency:target")]
     StateLatencyTarget {
         value: f64,
     },
-    #[serde(rename = "state:latency:target_requested")]
     StateLatencyTargetRequested {
         value: f64,
     },
-    #[serde(rename = "state:diag:schema")]
     StateDiagSchema {
         value: String,
     },
-    #[serde(rename = "state:diag:values")]
     StateDiagValues {
         value: String,
     },
-    #[serde(rename = "state:object_generators")]
     StateObjectGenerators {
         value: String,
     },
-    #[serde(rename = "state:phantom")]
     StatePhantom {
         value: String,
     },
-    #[serde(rename = "state:options_schema")]
     StateOptionsSchema {
         value: String,
     },
-    #[serde(rename = "state:host_options")]
     StateHostOptions {
         value: String,
     },
-    #[serde(rename = "state:decode_time_ms")]
     StateDecodeTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:render_time_ms")]
     StateRenderTimeMs {
         value: f64,
     },
     /// The box sources must sit in to be heard, as the renderer clamped it.
-    #[serde(rename = "state:source_bounds")]
     StateSourceBounds {
         enabled: bool,
         min: [f32; 3],
         max: [f32; 3],
+    },
+    /// Whether the renderer mutes everything that is not moving, and how long
+    /// an object still moves after its last move (absent from a renderer that
+    /// predates the hold).
+    StateMuteStaticObjects {
+        on: bool,
+        hold_ms: Option<f32>,
     },
     /// Where the object test's source is right now, orbit and clamp applied.
     /// Published by the renderer because it owns the orbit phase — an interface
@@ -464,164 +391,140 @@ pub enum OscEvent {
         peak_dbfs: f64,
         rms_dbfs: f64,
     },
-    #[serde(rename = "state:crossover_time_ms")]
     StateCrossoverTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:write_time_ms")]
     StateWriteTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:frame_duration_ms")]
     StateFrameDurationMs {
         value: f64,
     },
-    #[serde(rename = "state:resample_ratio")]
     StateResampleRatio {
         value: f64,
     },
-    #[serde(rename = "state:render:bridge_path")]
     StateRenderBridgePath {
         value: String,
     },
-    #[serde(rename = "state:render:config_path")]
     StateRenderConfigPath {
         value: String,
     },
-    #[serde(rename = "state:render:config_status")]
     StateRenderConfigStatus {
         value: String,
     },
-    #[serde(rename = "state:render:version")]
     StateRenderVersion {
         value: String,
     },
     StateRenderExecutable {
         value: String,
     },
-    #[serde(rename = "state:render:abi")]
     StateRenderAbi {
         value: String,
     },
-    #[serde(rename = "state:render:bridge_api")]
     StateRenderBridgeApi {
         value: String,
     },
-    #[serde(rename = "state:render:bridge_error")]
     StateRenderBridgeError {
         value: String,
     },
     /// JSON: the bridges asked for, then each one loaded or failed.
-    #[serde(rename = "state:render:bridges")]
     StateRenderBridges {
         value: String,
     },
-    #[serde(rename = "state:input_pipe")]
     StateInputPipe {
         value: String,
     },
     /// JSON describing the object test's clip, or its refusal. Passed straight
     /// through: the shape belongs to the renderer, and re-modelling it here
     /// would be one more place to update when a field is added.
-    #[serde(rename = "state:object_test:clip")]
     StateObjectTestClip {
         value: String,
     },
-    #[serde(rename = "state:osc:metering")]
     StateOscMetering {
         enabled: bool,
     },
-    #[serde(rename = "state:osc:diag")]
     StateOscDiag {
         enabled: bool,
     },
-    #[serde(rename = "state:render_evaluation:object_size_intervals")]
     StateRenderEvaluationObjectSizeIntervals {
         value: u32,
     },
-    #[serde(rename = "state:log_level")]
     StateLogLevel {
         value: String,
     },
-    #[serde(rename = "log")]
     Log {
         entry: LogEntry,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:x_size")]
     StateRenderEvaluationCartesianXSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:y_size")]
     StateRenderEvaluationCartesianYSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:z_size")]
     StateRenderEvaluationCartesianZSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:z_neg_size")]
     StateRenderEvaluationCartesianZNegSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:azimuth_resolution")]
     StateRenderEvaluationPolarAzimuthResolution {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:elevation_resolution")]
     StateRenderEvaluationPolarElevationResolution {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:distance_res")]
     StateRenderEvaluationPolarDistanceRes {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:distance_max")]
     StateRenderEvaluationPolarDistanceMax {
         value: f64,
     },
-    #[serde(rename = "state:render_evaluation:position_interpolation")]
     StateRenderEvaluationPositionInterpolation {
         enabled: bool,
     },
-    #[serde(rename = "state:vbap:allow_negative_z")]
     StateVbapAllowNegativeZ {
         enabled: bool,
     },
-    #[serde(rename = "state:speakers:recomputing")]
     StateSpeakersRecomputing {
         enabled: bool,
     },
-    #[serde(rename = "state:speakers:recompute_error")]
     StateSpeakersRecomputeError {
         message: String,
     },
-    #[serde(rename = "state:backend:file:content")]
     StateBackendFileContent {
         backend: String,
         key: String,
         name: String,
         content: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    #[serde(rename = "state:backend:file:list")]
     StateBackendFileList {
         backend: String,
         json: String,
     },
-    #[serde(rename = "state:backend:file:error")]
+    /// The files of one of the engine's stores (`hrtf`, `filters`, `clips`).
+    StateFileList {
+        store: String,
+        json: String,
+    },
+    /// How an upload into a store ended: `status` is `stored` or `error`.
+    StateFileUpload {
+        store: String,
+        name: String,
+        status: String,
+        message: String,
+        /// The id the uploader gave it at `begin`, echoed (empty if none).
+        id: String,
+    },
     StateBackendFileError {
         backend: String,
         key: String,
         message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    #[serde(rename = "state:config:save_error")]
     StateConfigSaveError {
         message: String,
     },
-    #[serde(rename = "state:config:saved")]
     StateConfigSaved {
         saved: bool,
     },
@@ -765,8 +668,9 @@ fn parse_omniphony_object_size(
 }
 
 /// `/omniphony/object/{id}/meta` — fixed-channel flag + canonical label
-/// ([Int fixed, String label, Long generation]). Additive companion of the
-/// positional message (`docs/channel-object-contract.md`, phase 4).
+/// ([Int fixed, String label, Long generation, String kind, Int still]).
+/// Additive companion of the positional message
+/// (`docs/channel-object-contract.md`, phase 4).
 fn parse_omniphony_object_meta(
     parts: &[&str],
     args: &[f64],
@@ -794,12 +698,19 @@ fn parse_omniphony_object_meta(
         .map(|k| k.trim().to_ascii_lowercase())
         .filter(|k| matches!(k.as_str(), "height" | "phantom"))
         .or_else(|| infer_object_kind(label.as_deref()));
+    // Appended after `kind`: 1 while the renderer holds the object as static.
+    let still = args
+        .get(4)
+        .copied()
+        .and_then(to_number)
+        .is_some_and(|v| v != 0.0);
     Some(OscEvent::UpdateMeta {
         id,
         fixed,
         label,
         generation,
         kind,
+        still,
     })
 }
 
@@ -924,6 +835,10 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             x: to_number(args[1])? as f32,
             y: to_number(args[2])? as f32,
             z: to_number(args[3])? as f32,
+        }),
+        (3, "mute_static_objects") => Some(OscEvent::StateMuteStaticObjects {
+            on: to_number(*args.first()?)? != 0.0,
+            hold_ms: args.get(1).copied().and_then(to_number).map(|v| v as f32),
         }),
         (3, "source_bounds") => {
             let side = |i: usize| Some(to_number(*args.get(i)?)? as f32);
@@ -1089,6 +1004,19 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
         (4, "config") if parts[3] == "save_error" => Some(OscEvent::StateConfigSaveError {
             message: raw_args.first().and_then(unwrap_string).unwrap_or_default(),
         }),
+        // [store, json array of {name, bytes}]
+        (4, "file") if parts[3] == "list" => Some(OscEvent::StateFileList {
+            store: raw_args.first().and_then(unwrap_string)?,
+            json: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+        }),
+        // [store, name, status, message, id?]
+        (4, "file") if parts[3] == "upload" => Some(OscEvent::StateFileUpload {
+            store: raw_args.first().and_then(unwrap_string)?,
+            name: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+            status: raw_args.get(2).and_then(unwrap_string).unwrap_or_default(),
+            message: raw_args.get(3).and_then(unwrap_string).unwrap_or_default(),
+            id: raw_args.get(4).and_then(unwrap_string).unwrap_or_default(),
+        }),
         (5, "backend") if parts[3] == "file" => match parts[4] {
             // [backend_id, key, name, content]
             "content" => Some(OscEvent::StateBackendFileContent {
@@ -1224,6 +1152,13 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
     }
 }
 
+/// The most crossover bands a meter message may name. The renderer splits a
+/// speaker into a handful; the bound is what keeps a datagram from sizing
+/// the per-object band list (`apply` resizes it to the band named), which
+/// an address naming band 2^64 - 1 turned into an allocation failure, and a
+/// crash of the listener while it held the live state's lock.
+pub const MAX_METER_BANDS: usize = 64;
+
 fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     let meter_idx = parts.iter().position(|&p| p == "meter")?;
     let after = &parts[meter_idx..];
@@ -1231,7 +1166,7 @@ fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     // band gains: meter / object / {id} / band / {b} / gains
     if after.len() >= 6 && after[1] == "object" && after[3] == "band" && after[5] == "gains" {
         let id = after[2].to_string();
-        let band: usize = after[4].parse().ok()?;
+        let band: usize = after[4].parse().ok().filter(|&b| b < MAX_METER_BANDS)?;
         let gains: Vec<f64> = args.iter().map(|&v| v.max(0.0)).collect();
         return Some(OscEvent::MeterObjectBandGains { id, band, gains });
     }
@@ -1442,6 +1377,25 @@ mod tests {
         ));
     }
 
+    /// A band index past the bound is dropped, not handed on to size a list.
+    #[test]
+    fn a_band_index_past_the_bound_is_dropped() {
+        let gains = |band: &str| {
+            parse_osc_message(
+                &format!("/omniphony/meter/object/1/band/{band}/gains"),
+                &[OscType::Float(0.5)],
+                CoordinateFormat::Cartesian,
+            )
+        };
+        assert!(matches!(
+            gains("3"),
+            Some(OscEvent::MeterObjectBandGains { band: 3, .. })
+        ));
+        for refused in ["64", "4294967296", "18446744073709551615", "-1"] {
+            assert!(gains(refused).is_none(), "band {refused}");
+        }
+    }
+
     #[test]
     fn object_meter_without_band_args_keeps_an_empty_band_list() {
         let parsed = parse_osc_message(
@@ -1487,6 +1441,37 @@ mod tests {
                 id,
                 freq_high: Some(value)
             }) if id == "3" && (value - 12000.0).abs() < f32::EPSILON
+        ));
+    }
+
+    /// The fifth `/meta` argument says the renderer holds the object as
+    /// static; a renderer that predates it sends four, read as not static.
+    #[test]
+    fn parses_the_still_flag_of_an_object_meta() {
+        let meta = |args: &[OscType]| match parse_osc_message(
+            "/omniphony/object/12/meta",
+            args,
+            CoordinateFormat::Cartesian,
+        ) {
+            Some(OscEvent::UpdateMeta { still, .. }) => Some(still),
+            _ => None,
+        };
+        let head = [
+            OscType::Int(0),
+            OscType::String(String::new()),
+            OscType::Long(3),
+            OscType::String(String::new()),
+        ];
+        assert_eq!(meta(&[&head[..], &[OscType::Int(1)]].concat()), Some(true));
+        assert_eq!(meta(&[&head[..], &[OscType::Int(0)]].concat()), Some(false));
+        assert_eq!(meta(&head), Some(false));
+        assert!(matches!(
+            parse_osc_message(
+                osc_contract::STATE_MUTE_STATIC_OBJECTS,
+                &[OscType::Int(1), OscType::Float(250.0)],
+                CoordinateFormat::Cartesian,
+            ),
+            Some(OscEvent::StateMuteStaticObjects { on: true, hold_ms: Some(h) }) if h == 250.0
         ));
     }
 

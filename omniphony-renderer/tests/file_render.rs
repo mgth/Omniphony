@@ -74,6 +74,12 @@ fn render_demo(name: &str, config: Option<&str>) -> Vec<u8> {
 
 /// [`render_demo`] through the layout file `layout`.
 fn render_demo_on(name: &str, config: Option<&str>, layout: &Path) -> Vec<u8> {
+    run_demo(name, config, layout, &[]).0
+}
+
+/// [`render_demo_on`] with `flags` added to the command line; returns the
+/// output and what the run logged (warnings and errors).
+fn run_demo(name: &str, config: Option<&str>, layout: &Path, flags: &[&str]) -> (Vec<u8>, String) {
     let input = manifest_dir().join("assets/demo/spatial-demo.wav");
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&work);
@@ -97,6 +103,7 @@ fn render_demo_on(name: &str, config: Option<&str>, layout: &Path) -> Vec<u8> {
         .arg(&output)
         .args(["--output-file-format", "raw-f32"])
         .args(["--no-osc", "--loglevel", "warn"])
+        .args(flags)
         .env("OMNIPHONY_CONFIG_DIR", &config_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -125,7 +132,10 @@ fn render_demo_on(name: &str, config: Option<&str>, layout: &Path) -> Vec<u8> {
         "orender exited with {status}\n{}",
         std::fs::read_to_string(&log).unwrap_or_default()
     );
-    std::fs::read(&output).unwrap()
+    (
+        std::fs::read(&output).unwrap(),
+        std::fs::read_to_string(&log).unwrap(),
+    )
 }
 
 /// A non-continuous file render ends by itself once the input is exhausted,
@@ -249,4 +259,38 @@ fn a_correction_filter_in_the_layout_filters_its_speaker() {
             );
         }
     }
+}
+
+/// The command line reads the section into a scratch state of its own before
+/// the renderer is seeded from it: a value the option does not take is logged
+/// once all the same, with the value the run uses; not at all when a flag
+/// replaces it, or when the section says nothing.
+#[test]
+fn a_config_value_out_of_range_is_logged_once() {
+    let layout = manifest_dir().join("../layouts/7.1.4.yaml");
+    let logged = |name: &str, config: &str, flags: &[&str]| -> Vec<String> {
+        let (_, log) = run_demo(name, Some(config), &layout, flags);
+        log.lines()
+            .filter_map(|line| line.find("config: ").map(|at| line[at..].to_owned()))
+            .collect()
+    };
+    let hostile = "render:\n  drc_weight: -.inf\n  hybrid_curve_smoothing: 2\n";
+    let smoothing = "config: hybrid_curve_smoothing = 2 is outside what the option accepts; \
+                     using 1.0";
+    let weight = "config: drc_weight = -inf is outside what the option accepts; using 1.0";
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut lines = logged("log_hostile", hostile, &[]);
+            lines.sort();
+            assert_eq!(lines, [weight, smoothing]);
+        });
+        scope.spawn(|| {
+            let lines = logged("log_overridden", hostile, &["--drc-weight", "0.5"]);
+            assert_eq!(lines, [smoothing]);
+        });
+        scope.spawn(|| {
+            let empty = logged("log_empty", "render: {}\n", &[]);
+            assert_eq!(empty, Vec::<String>::new());
+        });
+    });
 }

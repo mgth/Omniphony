@@ -39,8 +39,6 @@ cargo build --release -p orender_ffi         # liborender, the engine library mp
 workspace.) Nothing needs a feature flag: the platform's realtime output
 backend (PipeWire on Linux, ASIO on Windows with a WASAPI fallback, CoreAudio on macOS) and the
 native VBAP backend (pure Rust, no external library) are in the default build.
-The `pipewire` and `asio` features Cargo still accepts are empty aliases kept
-for old scripts.
 
 ### Linux
 
@@ -51,10 +49,10 @@ sudo apt install build-essential pkg-config clang libclang-dev libpipewire-0.3-d
 sudo pacman -S base-devel clang pipewire
 ```
 
-PipeWire 0.3.65 or newer is needed at build time (`pipewire-rs` 0.9); Ubuntu
-24.04's own package is fine (the arm64 CI job uses it). Ubuntu 22.04 ships
-0.3.48: add the `pipewire-debian/pipewire-upstream` PPA, as the x64 CI job does
-(`.github/workflows/ci.yml`).
+PipeWire 0.3.65 or newer is needed at build time (Omniphony's supported
+minimum); Ubuntu 24.04's own package is fine (the CI jobs use it). Ubuntu 22.04
+ships 0.3.48: add the `pipewire-debian/pipewire-upstream` PPA, as the release
+build does (`.github/workflows/release.yml`).
 
 ### Windows
 
@@ -78,6 +76,19 @@ CI pins the SDK commit in `.github/actions/setup-asio-sdk/action.yml`.
 The Xcode command line tools (`xcode-select --install`) are all the build
 needs; the CoreAudio backend uses the system frameworks. Apple Silicon is the
 platform CI builds and tests (`macos-15`).
+
+### Smaller builds
+
+`orender` and `liborender` are built with two default features: `sofa` (reading
+SOFA files) and `script-backend` (render backends written in Lua, which compiles
+a vendored Lua). `--no-default-features` leaves both out; name the one to keep:
+
+```bash
+cargo build --release --no-default-features --features sofa    # no Lua
+```
+
+In a build without Lua, a config that names the `script` backend runs on the
+default one, with a warning in the log, and a save keeps the setting.
 
 ### Optional: SAF-backed VBAP
 

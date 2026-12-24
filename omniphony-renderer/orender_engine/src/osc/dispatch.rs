@@ -17,12 +17,15 @@ use runtime_control::osc::{
 };
 use runtime_control::osc::{
     parse_bool_arg, parse_f32_arg, parse_nonnegative_u32_arg, parse_positive_u32_arg,
+    parse_string_arg,
 };
 use runtime_control::osc_contract;
+use runtime_control::remote_policy::Role;
 
 use super::client_registry::OscClientRegistry;
 use super::export::{broadcast_live_state, export_current_layout, save_live_config};
 use super::gaintable::GaintableCache;
+use super::hrtf_upload::{self, Begin, End, HrtfUpload};
 use super::peer::Peer;
 use super::recompute::trigger_layout_recompute;
 use super::transport::{
@@ -30,6 +33,7 @@ use super::transport::{
     broadcast_string, resolve_register_addr, send_diag_state, send_message_to_client,
     send_metering_state, send_update_to_client,
 };
+use runtime_control::file_upload::{self, FileUpload};
 
 /// What became of a control message, for its sender
 /// ([`osc_contract::STATE_CONTROL_ERROR`]).
@@ -40,6 +44,9 @@ pub(crate) enum ControlOutcome {
     Handled,
     /// Its handler refused it, for this reason.
     Invalid(String),
+    /// Well formed, but its handler could not apply it now, for this reason
+    /// ([`osc_contract::CONTROL_ERROR_NOT_APPLIED`]).
+    NotApplied(String),
     /// No handler took it.
     Unhandled,
     /// Refused because of who sent it, for this reason
@@ -67,6 +74,8 @@ pub(crate) struct Dispatch<'a> {
     control: &'a Arc<RendererControl>,
     host: Option<&'a Arc<dyn HostControlHandler>>,
     realtime_seq: &'a mut RealtimeSeqState,
+    hrtf_upload: &'a mut HrtfUpload<Peer>,
+    store_upload: &'a mut FileUpload<Peer>,
     socket: &'a Arc<UdpSocket>,
     clients: &'a Arc<OscClientRegistry>,
     gaintable_cache: &'a Arc<GaintableCache>,
@@ -134,6 +143,22 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
     Command::exact(osc_contract::CONTROL_BACKEND_FILE_LIST, backend_file_list),
     Command::exact(osc_contract::CONTROL_BACKEND_FILE_PUT, backend_file_put),
     Command::exact(osc_contract::CONTROL_LAYOUT_EXPORT, layout_export),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_BEGIN,
+        hrtf_upload_begin,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_CHUNK,
+        hrtf_upload_chunk,
+    ),
+    Command::exact(
+        osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+        hrtf_upload_end,
+    ),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_BEGIN, file_upload_begin),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_CHUNK, file_upload_chunk),
+    Command::exact(osc_contract::CONTROL_FILE_UPLOAD_END, file_upload_end),
+    Command::exact(osc_contract::CONTROL_FILE_LIST, file_list),
     Command::any(
         &[
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -144,6 +169,522 @@ pub(crate) static ENGINE_COMMANDS: &[Command<EngineHandler>] = &[
         profile,
     ),
 ];
+
+/// SOFA upload, for a Studio that does not share a filesystem with the
+/// renderer: see [`super::hrtf_upload`] for the transfer, whose it is and how
+/// it ends. Every refusal is answered to its sender; giving a transfer up is
+/// not one.
+fn hrtf_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let name = parse_string_arg(d.msg.args.first()).unwrap_or_default();
+    let total = match d.msg.args.get(1) {
+        Some(OscType::Int(total)) => i64::from(*total),
+        _ => 0,
+    };
+    match d.hrtf_upload.begin(d.src.clone(), &name, total) {
+        Begin::Started {
+            name,
+            total,
+            replaced,
+        } => {
+            if let Some(replaced) = replaced {
+                log::warn!(
+                    "hrtf upload of {} dropped: replaced by a new upload from {}",
+                    replaced.name,
+                    if replaced.own {
+                        "its client"
+                    } else {
+                        "another client"
+                    }
+                );
+            }
+            log::info!("hrtf upload started: {name} ({total} bytes) from {}", d.src);
+            ControlOutcome::Handled
+        }
+        // A fixed reason: the name is the sender's, of any length, and a
+        // reply that carried it could outgrow what the transport takes.
+        Begin::BadName { .. } => ControlOutcome::invalid(format!(
+            "not a .sofa file name of at most {} bytes",
+            hrtf_upload::MAX_NAME_BYTES
+        )),
+        Begin::BadSize { .. } => ControlOutcome::invalid(format!(
+            "not a file size from 1 to {} bytes: {total}",
+            hrtf_upload::MAX_BYTES
+        )),
+    }
+}
+
+/// What a sender is told of a chunk or an `end` when the open transfer is
+/// another client's.
+const UPLOAD_NOT_OWNER: &str = "another client's upload is in progress: it is not this sender's";
+const UPLOAD_NONE: &str = "no upload in progress";
+
+fn hrtf_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    let (Some(OscType::Int(seq)), Some(OscType::Blob(data))) =
+        (d.msg.args.first(), d.msg.args.get(1))
+    else {
+        return ControlOutcome::invalid("expected a sequence number and a blob");
+    };
+    let Ok(seq) = u32::try_from(*seq) else {
+        return ControlOutcome::invalid(format!("not a sequence number: {seq}"));
+    };
+    match d.hrtf_upload.chunk(d.src, seq, data) {
+        hrtf_upload::Chunk::Accepted => ControlOutcome::Handled,
+        hrtf_upload::Chunk::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        hrtf_upload::Chunk::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        hrtf_upload::Chunk::Aborted => {
+            log::info!("hrtf upload aborted: chunk {seq} out of sequence or oversize");
+            ControlOutcome::invalid(format!(
+                "chunk {seq} is out of sequence or past the announced size: upload dropped"
+            ))
+        }
+    }
+}
+
+fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    // A negative count gives the transfer up: nothing received matches it.
+    // Three outcomes: the owner's upload is dropped (handled); nothing is in
+    // progress, so nothing is done (handled); another sender's upload is in
+    // progress, and it is not this one's to give up (not allowed).
+    let chunks = match d.msg.args.first() {
+        Some(OscType::Int(chunks)) => u32::try_from(*chunks).ok(),
+        _ => return ControlOutcome::invalid("expected a chunk count"),
+    };
+    let mut effects = ControlEffects::default();
+    match d.hrtf_upload.end(d.src, chunks) {
+        End::Complete { name, segments } => {
+            // The active config's directory, as for the stores.
+            let config_dir = stores_config_dir(d.control);
+            let dir = config_dir
+                .as_deref()
+                .map(|dir| {
+                    renderer::managed_files::store_dir(dir, renderer::managed_files::Store::Hrtf)
+                })
+                .unwrap_or_else(|| PathBuf::from("hrtf"));
+            match write_hrtf_file(&dir, &name, &segments) {
+                Ok(file) => {
+                    // The copy in memory goes before the engine loads the file.
+                    drop(segments);
+                    // The source it selects may be the one live already (the
+                    // same name uploaded again): read anew, as from a store
+                    // upload.
+                    reload_replaced_file(
+                        d.control,
+                        config_dir.as_deref(),
+                        renderer::managed_files::Store::Hrtf,
+                        &file,
+                    );
+                    let path = file.to_string_lossy().into_owned();
+                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
+                    let mut live = d.control.live.write();
+                    renderer::options::remember_hrir_file(&mut live.binaural, &source);
+                    live.binaural.hrir_source = source;
+                    drop(live);
+                    effects.mark_dirty = true;
+                    effects.log_message = Some(format!("hrtf upload complete, activated: {path}"));
+                }
+                Err(e) => {
+                    log::warn!("hrtf upload write failed: {e}");
+                    return ControlOutcome::invalid(format!(
+                        "upload received but not written, nothing selected: {e}"
+                    ));
+                }
+            }
+        }
+        End::Incomplete {
+            received,
+            total,
+            chunks,
+            expected_chunks: None,
+        } => {
+            log::info!(
+                "hrtf upload given up by its client, dropped: {received}/{total} bytes, \
+                 {chunks} chunks"
+            );
+            return ControlOutcome::Handled;
+        }
+        End::Incomplete {
+            received,
+            total,
+            chunks,
+            expected_chunks: Some(expected),
+        } => {
+            let reason = format!(
+                "upload incomplete, dropped: {received}/{total} bytes, {chunks}/{expected} chunks"
+            );
+            log::info!("hrtf {reason}");
+            return ControlOutcome::invalid(reason);
+        }
+        End::NotOwner => return ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        // Giving up what is no longer there is done.
+        End::NoTransfer if chunks.is_none() => return ControlOutcome::Handled,
+        End::NoTransfer => return ControlOutcome::invalid(UPLOAD_NONE),
+    }
+    apply_control_effects(
+        effects,
+        d.control,
+        d.host,
+        d.socket,
+        d.clients,
+        d.gaintable_cache,
+    )
+}
+
+/// Write a received upload, in order, as `dir/name`: to a file of its own
+/// first, which takes the name only once it is whole. A failed write leaves
+/// the file of that name as it was, and two listeners writing the same name
+/// (a second engine on this machine) never mix their bytes: the file is one
+/// upload's, whole. The name is taken by a rename, so what was there is
+/// replaced, not rewritten (a link is not written through).
+///
+/// A rename asks nothing of the file it replaces, only of the directory, so
+/// what rewriting a file in place would have respected is asked here: a file
+/// already there that the engine may not write is not replaced, and the one
+/// that takes its place has its access permissions, from before the first
+/// byte is written to it — less those of its owner or its group when the new
+/// file's is not the same (a file made by another user, or for another
+/// group: the same bits would then open it to other people).
+fn write_hrtf_file(dir: &Path, name: &str, segments: &[Vec<u8>]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let replaced = replaceable(&path)?;
+    let (partial, mut file) = create_partial(dir, replaced.as_ref())?;
+    let written = (|| {
+        for segment in segments {
+            file.write_all(segment)?;
+        }
+        drop(file);
+        std::fs::rename(&partial, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// The regular file at `path`, which an upload is about to replace; `None`
+/// when nothing is there, or something that is not a regular file (a link, a
+/// directory: the rename then decides). An error when the file is there and
+/// the engine may not write it — asked by opening it for writing, which
+/// changes nothing of it.
+fn replaceable(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(existing) if existing.is_file() => existing,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    std::fs::OpenOptions::new().write(true).open(path)?;
+    Ok(Some(existing))
+}
+
+/// The access bits of the file that replaces one of mode `replaced`: the
+/// same, except that bits granted to an owner or a group that are not the
+/// new file's are not handed to the new file's. Its owner can always read
+/// and write it.
+#[cfg(unix)]
+fn access_kept(replaced: u32, same_owner: bool, same_group: bool) -> u32 {
+    // The access bits only: not what makes a file run as its owner.
+    let mut access = replaced & 0o777;
+    if !same_owner {
+        access = (access & 0o077) | 0o600;
+    }
+    if !same_group {
+        access &= !0o070;
+    }
+    access
+}
+
+/// A file of this call's own in `dir`, for an upload to be written to before
+/// it takes its name: never one that is already there (what a killed engine
+/// of the same process id left, another engine's in progress), so the next
+/// free name is taken instead. Short, whatever the upload's name, and not a
+/// `.sofa`: never listed, never loaded.
+///
+/// With `replaced`, the file it will replace, it is created readable by its
+/// owner alone and given that file's access permissions ([`access_kept`])
+/// before anything is written to it: at no time is it open to anyone the
+/// replaced file is closed to.
+fn create_partial(
+    dir: &Path,
+    replaced: Option<&std::fs::Metadata>,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    let (partial, file) = loop {
+        let partial = dir.join(format!(
+            ".upload-{}-{}.part",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if replaced.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        match options.open(&partial) {
+            Ok(file) => break (partial, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    #[cfg(unix)]
+    if let Some(replaced) = replaced {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let given = file.metadata().and_then(|mine| {
+            let access = access_kept(
+                replaced.mode(),
+                mine.uid() == replaced.uid(),
+                mine.gid() == replaced.gid(),
+            );
+            file.set_permissions(std::fs::Permissions::from_mode(access))
+        });
+        if let Err(e) = given {
+            drop(file);
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = replaced;
+    Ok((partial, file))
+}
+
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the upload it waited [`hrtf_upload::IDLE_TIMEOUT`] for in all. Told
+/// of every wait, so other clients' traffic does not keep a dead upload
+/// alive (short of a listener so loaded that it never waits at all).
+pub(crate) fn hrtf_upload_waited(upload: &mut HrtfUpload<Peer>, wait: std::time::Duration) {
+    log_expired_upload(upload.waited(wait));
+}
+
+/// A stream connection closed, and everything it sent has been dispatched
+/// (its reader queues this behind the last packet it read): drop its upload.
+pub(crate) fn hrtf_upload_peer_closed(upload: &mut HrtfUpload<Peer>, peer: &Peer) {
+    log_expired_upload(upload.closed(peer));
+}
+
+fn log_expired_upload(expired: Option<hrtf_upload::Expired>) {
+    if let Some(expired) = expired {
+        let why = match expired.why {
+            hrtf_upload::Expiry::Idle => "nothing received for too long",
+            hrtf_upload::Expiry::OwnerGone => "its client disconnected",
+        };
+        log::warn!(
+            "hrtf upload of {} dropped at {}/{} bytes: {why}",
+            expired.name,
+            expired.received,
+            expired.total
+        );
+    }
+}
+
+/// Upload into one of the engine's stores (`runtime_control::file_upload`,
+/// which says whose a transfer is and how it ends). The outcome of a
+/// transfer is published to every client on `/state/file/upload`; a chunk
+/// or an `end` that is not for the sender's own transfer is refused to it,
+/// and changes nothing.
+fn file_upload_begin(d: &mut Dispatch) -> ControlOutcome {
+    let effects = d.store_upload.begin(
+        d.src.clone(),
+        d.msg,
+        stores_config_dir(d.control).as_deref(),
+    );
+    d.apply(effects)
+}
+
+/// The directory the stores are under: next to this engine's config
+/// (`RendererControl::stores`), which is also where its stages look a
+/// selected name up. Never another engine's of the same process.
+fn stores_config_dir(control: &RendererControl) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STORES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(dir);
+    }
+    control.stores().dir()
+}
+
+/// Where the listeners started by a test that holds the tests' serial lock
+/// keep their stores, instead of the user's configuration.
+#[cfg(test)]
+pub(crate) static TEST_STORES_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn file_upload_chunk(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.chunk(d.src, d.msg) {
+        Ok(effects) => d.apply(effects),
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+fn file_upload_end(d: &mut Dispatch) -> ControlOutcome {
+    match d.store_upload.end(d.src, d.msg) {
+        Ok(ended) => {
+            if let Some(stored) = &ended.stored {
+                // Names resolved as the stages resolve them now: against
+                // this engine's stores where they are now.
+                let dir = stores_config_dir(d.control);
+                reload_replaced_file(d.control, dir.as_deref(), stored.store, &stored.file);
+            }
+            d.apply(ended.effects)
+        }
+        Err(refusal) => file_upload_refused(refusal),
+    }
+}
+
+/// A file was stored under a name it may already have had: what reads it,
+/// under that name, a path to it or a link of the store to it
+/// ([`managed_files::opens`]), reads it again. The correction filters are
+/// reloaded whole under a new generation; the binaural stage that reads it
+/// sees its file generation move (`RendererControl::hrir_file_generation`,
+/// `brir_file_generation`): each keys on that, not on the unchanged names.
+/// The names are resolved here, off the audio thread, with no lock held;
+/// the loads stay on the stages' workers.
+///
+/// [`managed_files::opens`]: renderer::managed_files::opens
+fn reload_replaced_file(
+    control: &RendererControl,
+    config_dir: Option<&Path>,
+    store: renderer::managed_files::Store,
+    file: &Path,
+) {
+    use renderer::managed_files::{Store, opens};
+    let reads = |name: &str| opens(config_dir, store, name, file);
+    match store {
+        Store::Filters => loop {
+            let filters = control.live.read().output_filters.clone();
+            let Some(reloaded) = filters.reloaded(reads) else {
+                return;
+            };
+            let mut live = control.live.write();
+            // Edited meanwhile: look again at what is live now.
+            if live.output_filters.generation != filters.generation {
+                continue;
+            }
+            live.output_filters = reloaded;
+            log::info!(
+                "correction filters reloaded: {} was replaced",
+                file.display()
+            );
+            return;
+        },
+        Store::Hrtf => {
+            // What reads the file, by stage, now or when it runs again: the
+            // HRIR stage a `Sofa` source's, and the one its grid was last
+            // built for (it keeps that until the source changes); the BRIR
+            // stage a `Brir` source's, the one it last loaded (its status),
+            // and the one a bare `brir` selector reopens (`last_brir_path`).
+            // A stage that is not running keeps its key too: what it would
+            // reload on coming back is checked as well.
+            use renderer::binaural::HrirSource;
+            let (sofa, brir) = {
+                let live = control.live.read();
+                let b = &live.binaural;
+                let built = control.binaural_hrir_status();
+                let mut sofa = Vec::new();
+                let mut brir = vec![
+                    b.last_brir_path.clone(),
+                    control.binaural_brir_status().path.clone(),
+                ];
+                for source in [&b.hrir_source, &built.requested] {
+                    match source {
+                        HrirSource::Sofa(path) => sofa.push(path.clone()),
+                        HrirSource::Brir(path) => brir.push(path.clone()),
+                        _ => {}
+                    }
+                }
+                (sofa, brir)
+            };
+            let bump = |names: &[String], generation: &std::sync::atomic::AtomicU64| {
+                let read = names.iter().any(|name| reads(name));
+                if read {
+                    // Release: the stage that sees the move sees the new file.
+                    generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                read
+            };
+            let hrir = bump(&sofa, &control.hrir_file_generation);
+            let brir = bump(&brir, &control.brir_file_generation);
+            if hrir || brir {
+                log::info!("binaural set reloaded: {} was replaced", file.display());
+            }
+        }
+        Store::Clips => {}
+    }
+}
+
+fn file_upload_refused(refusal: file_upload::Refusal) -> ControlOutcome {
+    match refusal {
+        file_upload::Refusal::NoTransfer => ControlOutcome::invalid(UPLOAD_NONE),
+        file_upload::Refusal::NotOwner => ControlOutcome::NotAllowed(UPLOAD_NOT_OWNER.into()),
+        file_upload::Refusal::Malformed(reason) => ControlOutcome::invalid(reason),
+    }
+}
+
+fn file_list(d: &mut Dispatch) -> ControlOutcome {
+    let effects = file_upload::list(d.msg, stores_config_dir(d.control).as_deref());
+    d.apply(effects)
+}
+
+impl Dispatch<'_> {
+    fn apply(&self, effects: ControlEffects) -> ControlOutcome {
+        apply_control_effects(
+            effects,
+            self.control,
+            self.host,
+            self.socket,
+            self.clients,
+            self.gaintable_cache,
+        )
+    }
+}
+
+/// The listener waited `wait` for a packet, which it has not dispatched yet:
+/// drop the store upload it waited the idle time for in all, and say so.
+pub(crate) fn store_upload_waited(
+    upload: &mut FileUpload<Peer>,
+    wait: std::time::Duration,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.waited(wait), socket, clients);
+}
+
+/// A stream connection closed, and everything it sent has been dispatched:
+/// drop its store upload, and say so.
+pub(crate) fn store_upload_peer_closed(
+    upload: &mut FileUpload<Peer>,
+    peer: &Peer,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    publish_expired_upload(upload.closed(peer), socket, clients);
+}
+
+/// An expired upload's effects are its outcome and a log line, nothing that
+/// needs the renderer.
+fn publish_expired_upload(
+    effects: Option<ControlEffects>,
+    socket: &Arc<UdpSocket>,
+    clients: &Arc<OscClientRegistry>,
+) {
+    let Some(effects) = effects else { return };
+    for update in effects.broadcasts {
+        if let BroadcastValue::Args(args) = update.value {
+            broadcast_args(socket, clients, &update.addr, args);
+        }
+    }
+    if let Some(message) = effects.log_message {
+        log::warn!("{message}");
+    }
+}
 
 /// Named config profiles: switch / create / delete / rename
 /// (docs/config-profiles.md). In the engine's table, so the profile
@@ -166,11 +707,26 @@ pub(crate) fn handle_control_message(
     control: &Arc<RendererControl>,
     host: Option<&Arc<dyn HostControlHandler>>,
     realtime_seq: &mut RealtimeSeqState,
+    hrtf_upload: &mut HrtfUpload<Peer>,
+    store_upload: &mut FileUpload<Peer>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) -> ControlOutcome {
     let addr = msg.addr.as_str();
+
+    // What the sender's role may not send (`runtime_control::remote_policy`):
+    // a client on another machine never reaches the controls that touch
+    // files by path or native code, and an unauthenticated one (the port
+    // opened with `render.osc_bind`) none that save or reach the process
+    // either — quit, yield and resume included (#680). Asked before any
+    // handler.
+    if let Some(reason) =
+        runtime_control::remote_policy::refusal(msg, src.role(), control, host.map(|h| h.as_ref()))
+    {
+        return ControlOutcome::NotAllowed(reason);
+    }
+
     let runtime_ctx = RuntimeControlContext::new(Arc::clone(control));
 
     // Pure live-state writes (declared live options, monitoring cadences,
@@ -191,6 +747,8 @@ pub(crate) fn handle_control_message(
             control,
             host,
             realtime_seq,
+            hrtf_upload,
+            store_upload,
             socket,
             clients,
             gaintable_cache,
@@ -198,24 +756,14 @@ pub(crate) fn handle_control_message(
     }
 
     if let Some(command) = parse_process_command(msg) {
-        // The OSC/UDP socket listens on the network (head tracking from a
-        // phone, a remote Studio); stopping the engine or taking its port is
-        // for a client on this machine only (#680).
-        if matches!(
-            command,
-            RuntimeCommand::Quit | RuntimeCommand::YieldPort | RuntimeCommand::Resume
-        ) && !src.is_loopback()
-        {
-            return ControlOutcome::NotAllowed(
-                "only a client on this machine may stop the engine or take its port".into(),
-            );
-        }
+        // Save, reload, restart, quit, yield and resume from another machine
+        // were refused above (`remote_policy`); the log level is open.
         match command {
             RuntimeCommand::SaveConfig => save_live_config(control, host, socket, clients),
             RuntimeCommand::ReloadConfig => {
                 log::info!("OSC reload_config requested");
                 if sys::shutdown::is_restartable() {
-                    super::guard::request_restart_from_config(control);
+                    sys::shutdown::request_restart_from_config();
                 } else {
                     super::profiles::reload_config_in_place(
                         control,
@@ -352,8 +900,10 @@ fn apply_control_effects(
 ) -> ControlOutcome {
     // Persist before notifying, so a client reacting to the notification by
     // reading the config finds the change already there.
-    runtime_control::persist::persist_ops(control, &effects.persist);
-    if effects.mark_dirty {
+    let persisted = runtime_control::persist::persist_ops(control, &effects.persist);
+    // A view write the file has no running profile for waits for the Save:
+    // it is unsaved like any other change until then.
+    if effects.mark_dirty || !persisted {
         notify_changed(control, host, socket, clients, effects.notify);
     } else if effects.publish_only {
         publish_changed(control, host, socket, clients, effects.notify);
@@ -388,9 +938,10 @@ fn apply_control_effects(
         }
         trigger_layout_recompute(control, socket, clients, gaintable_cache);
     }
-    match effects.rejected {
-        Some(reason) => ControlOutcome::Invalid(reason),
-        None => ControlOutcome::Handled,
+    match (effects.rejected, effects.not_applied) {
+        (Some(reason), _) => ControlOutcome::Invalid(reason),
+        (None, Some(reason)) => ControlOutcome::NotApplied(reason),
+        (None, None) => ControlOutcome::Handled,
     }
 }
 
@@ -477,7 +1028,7 @@ fn handle_backend_file_get(
             .unwrap_or_default(),
     };
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &handle, allow_absolute)
     else {
@@ -491,7 +1042,9 @@ fn handle_backend_file_get(
         );
         return;
     };
-    match std::fs::read_to_string(&path) {
+    // A regular file no larger than the store takes (a local client may name
+    // any path, `/dev/zero` included).
+    match renderer::bounded_read::read_to_string(&path, BACKEND_FILE_MAX_BYTES as u64) {
         Ok(content) => send_message_to_client(
             socket,
             src,
@@ -576,7 +1129,7 @@ fn handle_backend_file_put(
         return;
     }
     let config_dir = backend_file_config_dir(control);
-    let allow_absolute = src.is_loopback();
+    let allow_absolute = src.role() == Role::Local;
     let Some(path) =
         backend_files::resolve(config_dir.as_deref(), &backend_id, &name, allow_absolute)
     else {
@@ -710,1210 +1263,6 @@ fn push_gaintable_subscribe(
                 ),
             },
         ),
-    }
-}
-
-#[cfg(test)]
-mod command_table_tests {
-    use super::*;
-
-    #[test]
-    fn the_engine_table_is_declared_in_the_contract_and_claimed_once() {
-        let core = runtime_control::command_table::core_addresses;
-        let found = runtime_control::command_table::problems(ENGINE_COMMANDS, &[&core]);
-        assert!(found.is_empty(), "{found:#?}");
-    }
-}
-
-#[cfg(test)]
-mod backend_file_request_tests {
-    use super::*;
-    #[test]
-    fn request_ids_are_optional_bounded_and_echoed_on_error() {
-        let msg = OscMessage {
-            addr: String::new(),
-            args: vec![OscType::String("id-a".into())],
-        };
-        assert_eq!(backend_file_request_id(&msg, 0).as_deref(), Some("id-a"));
-        assert!(backend_file_request_id(&msg, 1).is_none());
-        let too_long = OscMessage {
-            addr: String::new(),
-            args: vec![OscType::String("x".repeat(65))],
-        };
-        assert!(backend_file_request_id(&too_long, 0).is_none());
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        for id in [None, Some("id-a")] {
-            send_backend_file_error(
-                &socket,
-                &Peer::Udp(receiver.local_addr().unwrap()),
-                "script",
-                "file",
-                id,
-                "test failure",
-            );
-            let mut bytes = [0; 1024];
-            let count = receiver.recv(&mut bytes).unwrap();
-            let (_, rosc::OscPacket::Message(reply)) =
-                rosc::decoder::decode_udp(&bytes[..count]).unwrap()
-            else {
-                panic!("expected message");
-            };
-            assert_eq!(reply.addr, osc_contract::STATE_BACKEND_FILE_ERROR);
-            assert_eq!(reply.args.len(), if id.is_some() { 4 } else { 3 });
-            if let Some(id) = id {
-                assert_eq!(reply.args[3], OscType::String(id.into()));
-            }
-        }
-        let content = vec![
-            OscType::String("script".into()),
-            OscType::String("file".into()),
-            OscType::String("file.lua".into()),
-            OscType::String("return 1".into()),
-        ];
-        assert_eq!(backend_file_reply(content.clone(), None), content);
-        assert_eq!(
-            backend_file_reply(content, Some("id-b"))[4],
-            OscType::String("id-b".into())
-        );
-    }
-}
-
-/// Process-lifecycle controls from another machine (#680, step 4).
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::*;
-    use renderer::test_support::fixture_control;
-
-    fn outcome(addr: &str, from: &Peer) -> ControlOutcome {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-        handle_control_message(
-            &OscMessage {
-                addr: addr.to_string(),
-                args: Vec::new(),
-            },
-            from,
-            &fixture_control(),
-            None,
-            &mut RealtimeSeqState::default(),
-            &socket,
-            &Arc::new(OscClientRegistry::new(std::time::Duration::from_secs(60))),
-            &Arc::new(GaintableCache::new()),
-        )
-    }
-
-    /// Refused from another machine, before anything happens: the request
-    /// flags (process-wide) are left as they were. The local path is the
-    /// engine's existing behaviour and would stop the test process.
-    #[test]
-    fn lifecycle_controls_from_another_machine_are_not_allowed() {
-        let remote = Peer::Udp("192.0.2.10:9000".parse().unwrap());
-        let standby_before = sys::shutdown::is_standby_requested();
-        for addr in [
-            osc_contract::CONTROL_QUIT,
-            osc_contract::CONTROL_YIELD_PORT,
-            osc_contract::CONTROL_RESUME,
-        ] {
-            assert!(
-                matches!(outcome(addr, &remote), ControlOutcome::NotAllowed(_)),
-                "{addr} from another machine"
-            );
-        }
-        assert_eq!(sys::shutdown::is_standby_requested(), standby_before);
-    }
-
-    /// Everything else stays open to the network: a remote control reaches
-    /// its handler, which here refuses the missing value, not the sender.
-    #[test]
-    fn other_controls_from_another_machine_are_taken() {
-        let remote = Peer::Udp("192.0.2.10:9000".parse().unwrap());
-        assert!(matches!(
-            outcome(osc_contract::CONTROL_GAIN, &remote),
-            ControlOutcome::Invalid(_)
-        ));
-    }
-}
-
-#[cfg(test)]
-mod notify_tests {
-    use super::*;
-    use renderer::test_support::fixture_control;
-    use std::time::Duration;
-
-    /// The engine socket, a registry with two clients (the one that writes
-    /// and a bystander), and the bystander's socket.
-    struct Wire {
-        engine: Arc<UdpSocket>,
-        clients: Arc<OscClientRegistry>,
-        writer: std::net::SocketAddr,
-        bystander: UdpSocket,
-        gaintable_cache: Arc<GaintableCache>,
-    }
-
-    fn wire() -> Wire {
-        let engine = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // As OscSender's socket: without it macOS refuses the live-state
-        // bundle (EMSGSIZE above net.inet.udp.maxdgram) and nothing arrives.
-        crate::osc::transport::ensure_send_buffer(&engine);
-        let engine = Arc::new(engine);
-        let writer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let bystander = UdpSocket::bind("127.0.0.1:0").unwrap();
-        bystander
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(60)));
-        clients.register(&Peer::Udp(writer.local_addr().unwrap()));
-        clients.register(&Peer::Udp(bystander.local_addr().unwrap()));
-        Wire {
-            engine,
-            clients,
-            writer: writer.local_addr().unwrap(),
-            bystander,
-            gaintable_cache: Arc::new(GaintableCache::new()),
-        }
-    }
-
-    fn send(
-        wire: &Wire,
-        control: &Arc<RendererControl>,
-        addr: &str,
-        args: Vec<OscType>,
-    ) -> ControlOutcome {
-        handle_control_message(
-            &OscMessage {
-                addr: addr.to_string(),
-                args,
-            },
-            &Peer::Udp(wire.writer),
-            control,
-            None,
-            &mut RealtimeSeqState::default(),
-            &wire.engine,
-            &wire.clients,
-            &wire.gaintable_cache,
-        )
-    }
-
-    /// A maximum-size `backend/file/put`, sent through the control listener's
-    /// real UDP socket, is received whole, written and acknowledged: the
-    /// datagram is well over the 4 KiB the listener used to read.
-    #[test]
-    fn a_maximum_size_backend_file_put_crosses_the_socket() {
-        use crate::osc::test_support::{SERIAL, listening_sender};
-        // The listener registers in the process-wide port registry and its
-        // drop consumes the resume target, like the yield tests.
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("orender-osc-big-put-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let control = fixture_control();
-        control.set_config_path(dir.join("config.yaml"));
-        let (sender, port) = listening_sender(&control);
-
-        let content = "x".repeat(BACKEND_FILE_MAX_BYTES);
-        let put = rosc::encoder::encode(&rosc::OscPacket::Message(OscMessage {
-            addr: osc_contract::CONTROL_BACKEND_FILE_PUT.to_string(),
-            args: vec![
-                OscType::String("test".into()),
-                OscType::String("script".into()),
-                OscType::String("big.lua".into()),
-                OscType::String(content.clone()),
-            ],
-        }))
-        .unwrap();
-        assert!(put.len() > BACKEND_FILE_MAX_BYTES);
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // A client has the same send limit to lift as the engine.
-        crate::osc::transport::ensure_send_buffer(&client);
-        client.send_to(&put, ("127.0.0.1", port)).unwrap();
-
-        let ack = awaited(&client, osc_contract::STATE_BACKEND_FILE_CONTENT)
-            .expect("the put is acknowledged");
-        assert_eq!(ack.args.get(3), Some(&OscType::String(content.clone())));
-        let path = backend_files::resolve(Some(&dir), "test", "big.lua", false).unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
-
-        drop(sender);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The first message on `addr` the socket receives. A reply produced on
-    /// the listener thread arrives when that thread gets to it, so this waits
-    /// for it rather than for the socket to go quiet like [`received`].
-    fn awaited(socket: &UdpSocket, addr: &str) -> Option<OscMessage> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut buf = vec![0u8; 70_000];
-        socket
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        while std::time::Instant::now() < deadline {
-            let Ok(len) = socket.recv(&mut buf) else {
-                continue;
-            };
-            if let Ok((_, rosc::OscPacket::Message(msg))) = rosc::decoder::decode_udp(&buf[..len])
-                && msg.addr == addr
-            {
-                return Some(msg);
-            }
-        }
-        None
-    }
-
-    /// Every message the bystander receives until the socket goes quiet.
-    fn received(socket: &UdpSocket) -> Vec<OscMessage> {
-        fn flatten(packet: rosc::OscPacket, out: &mut Vec<OscMessage>) {
-            match packet {
-                rosc::OscPacket::Message(msg) => out.push(msg),
-                rosc::OscPacket::Bundle(bundle) => {
-                    for inner in bundle.content {
-                        flatten(inner, out);
-                    }
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 70_000];
-        socket
-            .set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
-        while let Ok(len) = socket.recv(&mut buf) {
-            let (_, packet) = rosc::decoder::decode_udp(&buf[..len]).expect("valid OSC");
-            flatten(packet, &mut out);
-        }
-        out
-    }
-
-    fn state_json(messages: &[OscMessage], addr: &str) -> Option<serde_json::Value> {
-        messages.iter().rev().find(|m| m.addr == addr).map(|m| {
-            let Some(OscType::String(json)) = m.args.first() else {
-                panic!("{addr} carries no JSON");
-            };
-            serde_json::from_str(json).expect("valid JSON")
-        })
-    }
-
-    fn saw_dirty(messages: &[OscMessage]) -> bool {
-        messages
-            .iter()
-            .any(|m| m.addr == osc_contract::STATE_CONFIG_SAVED && m.args == [OscType::Int(0)])
-    }
-
-    #[test]
-    fn a_generator_param_write_reaches_the_other_clients() {
-        let control = fixture_control();
-        control.live.write().options.object_generator_id = "pad".to_string();
-        let wire = wire();
-        let generation = control.live_state_generation();
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_OBJECT_GENERATOR_PARAM,
-            vec![OscType::String("strength".into()), OscType::Float(0.25)],
-        );
-        // The Save button lights on every client right away …
-        assert!(saw_dirty(&received(&wire.bystander)));
-        // … and the value is queued for the OSC loop's next live-state
-        // bundle, which is what the loop broadcasts on a generation change.
-        assert_ne!(control.live_state_generation(), generation);
-        broadcast_live_state(&control, None, &wire.engine, &wire.clients);
-        let renderer = state_json(&received(&wire.bystander), osc_contract::STATE_RENDERER)
-            .expect("bundle carries /state/renderer");
-        assert_eq!(
-            renderer["objectGeneratorParamValuesById"]["pad"]["strength"],
-            0.25
-        );
-    }
-
-    #[test]
-    fn a_monitoring_rate_write_broadcasts_the_bundle_to_the_other_clients() {
-        let control = fixture_control();
-        let wire = wire();
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_METERING_RATE_HZ,
-            vec![OscType::Float(12.0)],
-        );
-        let messages = received(&wire.bystander);
-        // A cadence is view state: it never lights the Save button.
-        assert!(!saw_dirty(&messages));
-        assert!(
-            !control
-                .config_dirty
-                .load(std::sync::atomic::Ordering::Relaxed)
-        );
-        let monitoring = state_json(&messages, osc_contract::STATE_MONITORING)
-            .expect("the bundle went out with the write");
-        assert_eq!(monitoring["meterRateHz"], 12.0);
-    }
-
-    #[test]
-    fn a_registry_option_write_waits_for_save_and_reaches_the_other_clients() {
-        let control = fixture_control();
-        let wire = wire();
-        let dir = std::env::temp_dir().join(format!(
-            "orender-dispatch-option-persist-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
-        std::fs::write(&path, "render:\n  some_future_key: 42\n").unwrap();
-        control.set_config_path(path.clone());
-
-        // The legacy dedicated address is an alias of `/control/option`.
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_SURROUND_PLACEMENT,
-            vec![OscType::String("back".into())],
-        );
-        let messages = received(&wire.bystander);
-        assert!(saw_dirty(&messages));
-        let renderer = state_json(&messages, osc_contract::STATE_RENDERER)
-            .expect("the bundle went out with the write");
-        assert_eq!(renderer["options"]["surround_placement"], "back");
-        // An option changes what is heard: it waits for the Save button.
-        let written = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(written, "render:\n  some_future_key: 42\n");
-
-        // The same value again changes nothing, so it lights nothing.
-        control.mark_clean();
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_SURROUND_PLACEMENT,
-            vec![OscType::String("back".into())],
-        );
-        assert!(!saw_dirty(&received(&wire.bystander)));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn both_master_gain_addresses_share_one_validation() {
-        let control = fixture_control();
-        let wire = wire();
-        control.live.write().master_gain = 0.5;
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_REALTIME_MASTER_GAIN,
-            vec![OscType::Float(f32::NAN), OscType::Int(1)],
-        );
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_GAIN,
-            vec![OscType::Float(-1.0)],
-        );
-        assert_eq!(control.live.read().master_gain, 0.5);
-        assert!(!saw_dirty(&received(&wire.bystander)));
-
-        let generation = control.live_state_generation();
-        send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_REALTIME_MASTER_GAIN,
-            vec![OscType::Float(0.75), OscType::Int(2)],
-        );
-        assert_eq!(control.live.read().master_gain, 0.75);
-        let messages = received(&wire.bystander);
-        assert!(saw_dirty(&messages));
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.addr == osc_contract::STATE_REALTIME_MASTER_GAIN)
-        );
-        assert_ne!(control.live_state_generation(), generation);
-    }
-
-    /// Datagrams nested thousands of levels deep, in bundles and in arrays,
-    /// are dropped and the listener goes on answering. Decoded, either one
-    /// overflows the listener thread's stack, which aborts the whole process;
-    /// only the larger receive buffer lets a datagram hold that many levels.
-    #[test]
-    fn a_deeply_nested_datagram_does_not_take_the_listener_down() {
-        use crate::osc::test_support::{SERIAL, listening_sender};
-        use osc_contract::nesting::{nested_arrays, nested_bundles};
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let control = fixture_control();
-        let (sender, port) = listening_sender(&control);
-
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        crate::osc::transport::ensure_send_buffer(&client);
-        for nested in [nested_bundles(3_000), nested_arrays(30_000)] {
-            assert_eq!(nested.len(), 60_008);
-            client.send_to(&nested, ("127.0.0.1", port)).unwrap();
-        }
-
-        let heartbeat = rosc::encoder::encode(&rosc::OscPacket::Message(OscMessage {
-            addr: osc_contract::HEARTBEAT.to_string(),
-            args: vec![],
-        }))
-        .unwrap();
-        client.send_to(&heartbeat, ("127.0.0.1", port)).unwrap();
-        assert!(
-            awaited(&client, osc_contract::HEARTBEAT_UNKNOWN).is_some(),
-            "the listener still answers"
-        );
-
-        drop(sender);
-    }
-
-    /// Argument lists: a few a control plausibly accepts, so that changes are
-    /// applied, and the ways a sender gets them wrong — none at all, too few,
-    /// the wrong type, a non-finite number, out of range, and many.
-    fn argument_lists() -> Vec<Vec<OscType>> {
-        vec![
-            vec![OscType::Int(0)],
-            vec![OscType::Float(0.5)],
-            vec![OscType::String("1".into())],
-            vec![],
-            vec![OscType::Int(1)],
-            vec![OscType::Int(-1)],
-            vec![OscType::Int(i32::MAX)],
-            vec![OscType::Float(f32::NAN)],
-            vec![OscType::Float(f32::INFINITY)],
-            vec![OscType::Double(-1e300)],
-            vec![OscType::String(String::new())],
-            vec![OscType::String("x".into())],
-            vec![OscType::Nil],
-            vec![OscType::Blob(vec![0; 3])],
-            (0..32).map(OscType::Int).collect(),
-            (0..32).map(|i| OscType::String(i.to_string())).collect(),
-        ]
-    }
-
-    /// Process lifecycle commands act on the whole test process (shutdown,
-    /// restart and standby flags) and read no argument but the log level's.
-    const PROCESS_COMMANDS: &[&str] = &[
-        osc_contract::CONTROL_RELOAD_CONFIG,
-        osc_contract::CONTROL_RESTART,
-        osc_contract::CONTROL_QUIT,
-        osc_contract::CONTROL_YIELD_PORT,
-        osc_contract::CONTROL_RESUME,
-    ];
-
-    /// Every control address a sender can reach: the contract's, minus the
-    /// process lifecycle commands, plus each prefixed family's real fields —
-    /// the registry's prefixed rows and the hand-wired ones — and a few
-    /// malformed instances of each family. The contract lists the families by
-    /// prefix only, so without the real fields their handlers go unswept.
-    fn control_addresses() -> Vec<String> {
-        let mut addresses: Vec<String> = osc_contract::ALL_CONTROL
-            .iter()
-            .filter(|address| !PROCESS_COMMANDS.contains(address))
-            .map(|address| address.to_string())
-            .collect();
-        let registry_fields = renderer::options::LIVE_OPTIONS
-            .iter()
-            .filter_map(|spec| match spec.legacy_control_addr {
-                renderer::options::LegacyAddr::Prefixed { prefix, tail } => {
-                    Some(format!("{prefix}{tail}"))
-                }
-                _ => None,
-            });
-        addresses.extend(registry_fields);
-        // Hand-wired fields, outside the registry.
-        for (prefix, tail) in [
-            (osc_contract::CONTROL_HYBRID_PREFIX, "curve"),
-            (osc_contract::CONTROL_HYBRID_PREFIX, "external_backend"),
-            (osc_contract::CONTROL_HYBRID_PREFIX, "internal_backend"),
-            (osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX, "threshold"),
-            (osc_contract::CONTROL_OBJECT_PREFIX, "1/mute"),
-            (osc_contract::CONTROL_OBJECT_PREFIX, "0/mute"),
-            (osc_contract::CONTROL_OBJECT_PREFIX, "-1/mute"),
-            (osc_contract::CONTROL_OBJECT_PREFIX, "4294967296/mute"),
-        ] {
-            addresses.push(format!("{prefix}{tail}"));
-        }
-        // And what a sender gets wrong under each family.
-        for prefix in [
-            osc_contract::CONTROL_OBJECT_PREFIX,
-            osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            osc_contract::CONTROL_HYBRID_PREFIX,
-            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-        ] {
-            for suffix in ["", "1", "x", "x/y/z", "x/mute"] {
-                addresses.push(format!("{prefix}{suffix}"));
-            }
-        }
-        addresses.sort();
-        addresses.dedup();
-        addresses
-    }
-
-    /// The address list reaches the prefixed families' real fields, not only
-    /// the contract's exact addresses: one per registry row with a prefixed
-    /// address, and the hand-wired hybrid curve.
-    #[test]
-    fn the_sweeps_reach_every_prefixed_field() {
-        let addresses = control_addresses();
-        let prefixed = renderer::options::LIVE_OPTIONS
-            .iter()
-            .filter(|spec| {
-                matches!(
-                    spec.legacy_control_addr,
-                    renderer::options::LegacyAddr::Prefixed { .. }
-                )
-            })
-            .count();
-        assert!(
-            prefixed > 5,
-            "the registry declares prefixed fields: {prefixed}"
-        );
-        let in_families = |prefix: &str| {
-            addresses
-                .iter()
-                .filter(|a| a.starts_with(prefix) && a.len() > prefix.len() + 1)
-                .count()
-        };
-        assert!(in_families(osc_contract::CONTROL_HYBRID_PREFIX) > 3);
-        assert!(addresses.contains(&format!("{}curve", osc_contract::CONTROL_HYBRID_PREFIX)));
-        assert!(in_families(osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX) >= 4);
-    }
-
-    /// A control datagram is untrusted: whatever its arguments, the handler
-    /// ignores or applies it and never panics, which would end the control
-    /// listener thread and leave the engine deaf to every client.
-    #[test]
-    fn no_control_address_panics_on_malformed_arguments() {
-        // The sweep drives the process-global overlay and port registry too.
-        let _overlay = crate::overlay::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _serial = crate::osc::test_support::SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile_dir("control-sweep");
-        let control = fixture_control();
-        // Save, profiles and backend files write beside the config: here.
-        control.set_config_path(dir.join("config.yaml"));
-        let wire = wire();
-
-        let addresses = control_addresses();
-
-        let mut sent = 0;
-        for address in &addresses {
-            for args in argument_lists() {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    send(&wire, &control, address, args.clone())
-                }));
-                assert!(
-                    outcome.is_ok(),
-                    "{address} with {args:?} panicked the control handler"
-                );
-                sent += 1;
-            }
-        }
-        assert!(sent > 1000, "too few cases to mean anything: {sent}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// What may write `config.yaml` without the Save button
-    /// (docs/persistence-policy.md): the Save itself, the profile operations,
-    /// and the view-state exceptions — head-tracker recenter and calibration,
-    /// and the monitoring cadences.
-    const WRITES_CONFIG: &[&str] = &[
-        osc_contract::CONTROL_SAVE_CONFIG,
-        osc_contract::CONTROL_PROFILE_SWITCH,
-        osc_contract::CONTROL_PROFILE_CREATE,
-        osc_contract::CONTROL_PROFILE_DELETE,
-        osc_contract::CONTROL_PROFILE_RENAME,
-        osc_contract::CONTROL_HEAD_RECENTER,
-        osc_contract::CONTROL_HEAD_CALIBRATE,
-        osc_contract::CONTROL_METERING_RATE_HZ,
-        osc_contract::CONTROL_DIAG_RATE_HZ,
-    ];
-
-    /// The persistence policy, checked where it is enforced: no control
-    /// message but the ones it names changes `config.yaml`, whatever its
-    /// arguments. A render or engine change marks the config dirty and waits
-    /// for the Save. The source tripwire (runtime_control's
-    /// persistence_policy.rs) lists the writers; this watches the file.
-    #[test]
-    fn only_save_profiles_and_view_state_change_the_config_file() {
-        let _overlay = crate::overlay::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _serial = crate::osc::test_support::SERIAL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile_dir("persistence-net");
-        let config = dir.join("config.yaml");
-        let original = "render:\n  ramp_mode: sample\n";
-        std::fs::write(&config, original).unwrap();
-        let control = fixture_control();
-        control.set_config_path(config.clone());
-        let wire = wire();
-
-        let addresses = control_addresses();
-        let mut writers_seen = Vec::new();
-        let mut violations = Vec::new();
-        for address in &addresses {
-            let address = address.as_str();
-            for args in argument_lists() {
-                let _ = send(&wire, &control, address, args.clone());
-                let now = std::fs::read_to_string(&config).unwrap_or_default();
-                if now != original {
-                    if WRITES_CONFIG.contains(&address) {
-                        writers_seen.push(address);
-                    } else {
-                        violations.push(format!("{address} {args:?}"));
-                    }
-                    std::fs::write(&config, original).unwrap();
-                }
-                // A profile operation may move the control to another file.
-                control.set_config_path(config.clone());
-            }
-        }
-        assert!(
-            violations.is_empty(),
-            "these controls wrote config.yaml without the Save button; mark the config \
-             dirty instead, or name the write in docs/persistence-policy.md's \
-             exceptions with its reason:\n{}",
-            violations.join("\n")
-        );
-        // The net must see a write when one happens, or it proves nothing.
-        assert!(
-            writers_seen.contains(&osc_contract::CONTROL_SAVE_CONFIG),
-            "Save never changed the file: the check is not watching the right file"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn tempfile_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("orender-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// What a control came to, as its sender is told: taken, refused with a
-    /// reason, or taken by nobody.
-    #[test]
-    fn every_control_comes_back_with_an_outcome() {
-        let control = fixture_control();
-        let wire = wire();
-        assert_eq!(
-            send(&wire, &control, osc_contract::CONTROL_UNKNOWN, vec![]),
-            ControlOutcome::Unhandled
-        );
-        assert!(matches!(
-            send(
-                &wire,
-                &control,
-                osc_contract::CONTROL_OVERLAY_ENABLED,
-                vec![OscType::String("yes".into())],
-            ),
-            ControlOutcome::Invalid(_)
-        ));
-        let ControlOutcome::Invalid(reason) = send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_OPTION,
-            vec![OscType::String("no_such_option".into()), OscType::Int(1)],
-        ) else {
-            panic!("an unknown option key is refused");
-        };
-        assert!(reason.contains("no_such_option"), "got: {reason}");
-        assert_eq!(
-            send(
-                &wire,
-                &control,
-                osc_contract::CONTROL_OVERLAY_ENABLED,
-                vec![OscType::Int(1)],
-            ),
-            ControlOutcome::Handled
-        );
-    }
-
-    /// A grouped option write applies the pairs it can and reports the ones
-    /// it dropped, rather than one silently masking the other.
-    #[test]
-    fn a_grouped_option_write_reports_the_pair_it_refused() {
-        let control = fixture_control();
-        let wire = wire();
-        let ControlOutcome::Invalid(reason) = send(
-            &wire,
-            &control,
-            osc_contract::CONTROL_OPTIONS,
-            vec![
-                OscType::String("ramp_mode".into()),
-                OscType::String("frame".into()),
-                OscType::String("ramp_mode".into()),
-                OscType::String("no_such_mode".into()),
-            ],
-        ) else {
-            panic!("the invalid pair is reported");
-        };
-        assert!(reason.contains("ramp_mode"), "got: {reason}");
-    }
-
-    /// Single state updates go out with the next generation, `full = 0`; a
-    /// broadcast snapshot closes on the one after, `full = 1`; a snapshot sent
-    /// to one client reports the current one and moves nothing.
-    #[test]
-    fn state_updates_and_snapshots_carry_the_generation_in_sequence() {
-        let control = fixture_control();
-        let wire = wire();
-        let generations = |messages: &[OscMessage]| -> Vec<(i32, i32, i32, i32)> {
-            messages
-                .iter()
-                .filter(|m| m.addr == osc_contract::STATE_GENERATION)
-                .map(|m| match m.args[..] {
-                    [
-                        OscType::Int(g),
-                        OscType::Int(full),
-                        OscType::Int(part),
-                        OscType::Int(parts),
-                    ] => (g, full, part, parts),
-                    _ => panic!("malformed generation: {:?}", m.args),
-                })
-                .collect()
-        };
-        let start = wire.clients.state_generation() as i32;
-        broadcast_int(
-            &wire.engine,
-            &wire.clients,
-            osc_contract::STATE_CONFIG_SAVED,
-            0,
-        );
-        broadcast_string(
-            &wire.engine,
-            &wire.clients,
-            osc_contract::STATE_LOG_LEVEL,
-            "info",
-        );
-        broadcast_live_state(&control, None, &wire.engine, &wire.clients);
-        assert_eq!(
-            generations(&received(&wire.bystander)),
-            [
-                (start + 1, 0, 0, 1),
-                (start + 2, 0, 0, 1),
-                (start + 3, 1, 0, 1)
-            ]
-        );
-
-        crate::osc::export::send_live_state_to(
-            &control,
-            None,
-            &wire.engine,
-            &wire.clients,
-            &Peer::Udp(wire.bystander.local_addr().unwrap()),
-        );
-        let messages = received(&wire.bystander);
-        assert_eq!(generations(&messages), [(start + 3, 1, 0, 1)]);
-        assert_eq!(
-            messages.last().map(|m| m.addr.as_str()),
-            Some(osc_contract::STATE_SNAPSHOT_COMPLETE),
-            "the snapshot still ends on its marker"
-        );
-    }
-
-    /// Through the real listener: a refused control is answered to its sender
-    /// with the address and a code, the heartbeat ack carries the generation,
-    /// and a refresh brings the snapshot back.
-    #[test]
-    fn the_listener_answers_refusals_acks_with_the_generation_and_refreshes() {
-        use crate::osc::test_support::{SERIAL, listening_sender};
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let control = fixture_control();
-        let (sender, port) = listening_sender(&control);
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let send_to_engine = |addr: &str, args: Vec<OscType>| {
-            let bytes = rosc::encoder::encode(&rosc::OscPacket::Message(OscMessage {
-                addr: addr.to_string(),
-                args,
-            }))
-            .unwrap();
-            client.send_to(&bytes, ("127.0.0.1", port)).unwrap();
-        };
-        let error = |code: &str| {
-            let reply = awaited(&client, osc_contract::STATE_CONTROL_ERROR)
-                .expect("a refused control is answered");
-            assert_eq!(reply.args.get(1), Some(&OscType::String(code.to_string())));
-            assert_conforms(&reply);
-            reply
-        };
-
-        send_to_engine(osc_contract::CONTROL_UNKNOWN, vec![]);
-        let reply = error(osc_contract::CONTROL_ERROR_UNKNOWN_ADDRESS);
-        assert_eq!(
-            reply.args.first(),
-            Some(&OscType::String(osc_contract::CONTROL_UNKNOWN.into()))
-        );
-        send_to_engine(
-            osc_contract::CONTROL_OVERLAY_ENABLED,
-            vec![OscType::String("yes".into())],
-        );
-        error(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
-        // Catalogued, but only a host with audio output takes it.
-        send_to_engine(
-            osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE,
-            vec![OscType::String("hw:0".into())],
-        );
-        error(osc_contract::CONTROL_ERROR_NOT_APPLIED);
-
-        let local_port = i32::from(client.local_addr().unwrap().port());
-        send_to_engine(osc_contract::REGISTER, vec![OscType::Int(local_port)]);
-        send_to_engine(osc_contract::HEARTBEAT, vec![OscType::Int(local_port)]);
-        let ack = awaited(&client, osc_contract::HEARTBEAT_ACK).expect("the heartbeat is acked");
-        assert!(
-            matches!(ack.args[..], [OscType::Int(_), OscType::Int(_)]),
-            "epoch and generation: {:?}",
-            ack.args
-        );
-
-        // Whatever the registration sent is read; the refresh is what follows.
-        let _ = received(&client);
-        send_to_engine(
-            osc_contract::CONTROL_STATE_REFRESH,
-            vec![OscType::Int(local_port)],
-        );
-        let messages = received(&client);
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.addr == osc_contract::STATE_SNAPSHOT_COMPLETE),
-            "the refresh brings the snapshot back"
-        );
-        assert!(
-            !messages.iter().any(|m| m.addr == osc_contract::LOG),
-            "and nothing else"
-        );
-
-        drop(sender);
-    }
-
-    /// Through the real listener: a guarded bundle is applied whole, in
-    /// order, while the engine instance and profile generation it names are
-    /// current; once either moved (another profile operation, another
-    /// instance) none of it is, and its sender alone is told why. A
-    /// malformed one is refused whole, and a guard alone guards nothing.
-    #[test]
-    fn a_guarded_bundle_is_applied_whole_or_not_at_all() {
-        use crate::osc::test_support::{SERIAL, listening_sender};
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let control = fixture_control();
-        let (sender, port) = listening_sender(&control);
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let send = |packet: rosc::OscPacket| {
-            let bytes = rosc::encoder::encode(&packet).unwrap();
-            client.send_to(&bytes, ("127.0.0.1", port)).unwrap();
-        };
-        let message = |addr: &str, args: Vec<OscType>| {
-            rosc::OscPacket::Message(OscMessage {
-                addr: addr.to_string(),
-                args,
-            })
-        };
-        let guarded = |epoch: i32, generation: i32, content: Vec<rosc::OscPacket>| {
-            let mut all = vec![message(
-                osc_contract::CONTROL_GUARD,
-                vec![OscType::Int(epoch), OscType::Int(generation)],
-            )];
-            all.extend(content);
-            rosc::OscPacket::Bundle(rosc::OscBundle {
-                timetag: rosc::OscTime {
-                    seconds: 0,
-                    fractional: 1,
-                },
-                content: all,
-            })
-        };
-        let rear = |value: f32| {
-            message(
-                osc_contract::CONTROL_ROOM_RATIO_REAR,
-                vec![OscType::Float(value)],
-            )
-        };
-        let applied = || control.live.read().room_ratio_rear;
-        // Everything sent before it has been dispatched once its ack is in.
-        let barrier = |token: i32| {
-            send(message(osc_contract::SYNC, vec![OscType::Int(token)]));
-            awaited(&client, osc_contract::SYNC_ACK).expect("the sync is acked");
-        };
-        let refused = |code: &str| {
-            let reply = awaited(&client, osc_contract::STATE_CONTROL_ERROR)
-                .expect("a refused bundle is answered");
-            assert_eq!(
-                reply.args.first(),
-                Some(&OscType::String(osc_contract::CONTROL_GUARD.into()))
-            );
-            assert_eq!(reply.args.get(1), Some(&OscType::String(code.to_string())));
-            assert_conforms(&reply);
-        };
-
-        let local_port = i32::from(client.local_addr().unwrap().port());
-        send(message(
-            osc_contract::REGISTER,
-            vec![OscType::Int(local_port)],
-        ));
-        send(message(
-            osc_contract::HEARTBEAT,
-            vec![OscType::Int(local_port)],
-        ));
-        let ack = awaited(&client, osc_contract::HEARTBEAT_ACK).expect("the heartbeat is acked");
-        let OscType::Int(epoch) = ack.args[0] else {
-            panic!("an epoch: {:?}", ack.args);
-        };
-        let generation = control.profile_generation() as i32;
-        // Published with the profiles, which is where a client reads it.
-        let profiles: serde_json::Value =
-            serde_json::from_str(&runtime_control::snapshot::profiles_state_json(&control))
-                .unwrap();
-        assert_eq!(profiles["generation"], serde_json::json!(generation as u32));
-        // With the instance it belongs to: the pair a guard carries.
-        assert_eq!(profiles["instance_epoch"], serde_json::json!(epoch));
-
-        // Current: every control, in order.
-        send(guarded(epoch, generation, vec![rear(2.5), rear(3.0)]));
-        barrier(1);
-        assert_eq!(applied(), 3.0);
-
-        // A profile operation carried out since (by anyone), or another
-        // instance: none of it.
-        control.set_profiles_info(control.profiles_info());
-        assert_ne!(control.profile_generation() as i32, generation);
-        send(guarded(epoch, generation, vec![rear(4.0), rear(5.0)]));
-        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
-        let generation = control.profile_generation() as i32;
-        send(guarded(epoch.wrapping_add(1), generation, vec![rear(4.0)]));
-        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
-        barrier(2);
-        assert_eq!(applied(), 3.0);
-
-        // Malformed: refused whole, the valid control in it included.
-        send(guarded(
-            epoch,
-            generation,
-            vec![rear(6.0), message(osc_contract::REGISTER, vec![])],
-        ));
-        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
-        // A guard alone guards nothing.
-        send(message(
-            osc_contract::CONTROL_GUARD,
-            vec![OscType::Int(epoch), OscType::Int(generation)],
-        ));
-        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
-        barrier(3);
-        assert_eq!(applied(), 3.0);
-
-        // Validated again against the current generation: applied.
-        send(guarded(epoch, generation, vec![rear(7.0)]));
-        barrier(4);
-        assert_eq!(applied(), 7.0);
-
-        // A guard that does not open its bundle: refused, and the controls
-        // before it, head tracking's included, are not applied.
-        send(rosc::OscPacket::Bundle(rosc::OscBundle {
-            timetag: rosc::OscTime {
-                seconds: 0,
-                fractional: 1,
-            },
-            content: vec![
-                rear(8.0),
-                message(
-                    osc_contract::CONTROL_GUARD,
-                    vec![OscType::Int(epoch), OscType::Int(generation)],
-                ),
-            ],
-        }));
-        refused(osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
-        barrier(5);
-        assert_eq!(applied(), 7.0);
-
-        // Cut short in its last control: none of it, the first included.
-        let whole =
-            rosc::encoder::encode(&guarded(epoch, generation, vec![rear(8.0), rear(9.0)])).unwrap();
-        for cut in [4, 8, 12] {
-            client
-                .send_to(&whole[..whole.len() - cut], ("127.0.0.1", port))
-                .unwrap();
-            barrier(6 + cut as i32);
-            assert_eq!(applied(), 7.0, "cut by {cut}");
-        }
-        // An element whose frame holds bytes it leaves unread, the bundle
-        // reporting nothing left over: none of it either.
-        let mut slack = b"#bundle\0".to_vec();
-        slack.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
-        let guard = rosc::encoder::encode(&message(
-            osc_contract::CONTROL_GUARD,
-            vec![OscType::Int(epoch), OscType::Int(generation)],
-        ))
-        .unwrap();
-        let mut edit = rosc::encoder::encode(&rear(8.0)).unwrap();
-        edit.extend_from_slice(&[0, 0, 0, 0]);
-        for element in [guard, edit] {
-            slack.extend_from_slice(&(element.len() as u32).to_be_bytes());
-            slack.extend_from_slice(&element);
-        }
-        client.send_to(&slack, ("127.0.0.1", port)).unwrap();
-        barrier(20);
-        assert_eq!(applied(), 7.0, "slack in a framed element");
-
-        // A standby's handoff or the sender's teardown has begun capturing
-        // the live state (the host loop took the standby request, or no flag
-        // is up at all): a bundle validated for what is current is refused.
-        sender.guard_gate.close();
-        send(guarded(epoch, generation, vec![rear(9.5)]));
-        refused(osc_contract::CONTROL_ERROR_STALE_DESTINATION);
-        barrier(30);
-        assert_eq!(applied(), 7.0, "closed for the capture");
-
-        drop(sender);
-    }
-
-    /// `msg` carries the arguments the contract's shape table gives its
-    /// address: the types in order, and a JSON argument that parses.
-    fn assert_conforms(msg: &OscMessage) {
-        use osc_contract::shapes::Arg;
-        let shape = osc_contract::shapes::state(&msg.addr)
-            .unwrap_or_else(|| panic!("{} has no shape in the contract", msg.addr));
-        assert!(
-            msg.args.len() >= shape.len(),
-            "{}: {:?} is shorter than {shape:?}",
-            msg.addr,
-            msg.args
-        );
-        for (arg, kind) in msg.args.iter().zip(shape) {
-            let conforms = match (kind, arg) {
-                (Arg::Int, OscType::Int(_))
-                | (Arg::Float, OscType::Float(_))
-                | (Arg::String, OscType::String(_))
-                | (Arg::Blob, OscType::Blob(_)) => true,
-                (Arg::Json, OscType::String(json)) => {
-                    serde_json::from_str::<serde_json::Value>(json).is_ok()
-                }
-                _ => false,
-            };
-            assert!(conforms, "{}: {arg:?} is not {kind:?}", msg.addr);
-        }
-    }
-
-    /// What the engine sends is what the contract says it sends, so the
-    /// shapes Studio's conformance test feeds its parser are the real ones.
-    #[test]
-    fn the_snapshot_and_state_updates_match_the_contract_shapes() {
-        let control = fixture_control();
-        let wire = wire();
-        broadcast_live_state(&control, None, &wire.engine, &wire.clients);
-        broadcast_int(
-            &wire.engine,
-            &wire.clients,
-            osc_contract::STATE_CONFIG_SAVED,
-            1,
-        );
-        let messages = received(&wire.bystander);
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.addr == osc_contract::STATE_SNAPSHOT_COMPLETE)
-        );
-        for msg in &messages {
-            // Per-object mutes are a family, not a catalogued address.
-            if msg.addr.starts_with("/omniphony/state/object/") {
-                continue;
-            }
-            assert_conforms(msg);
-        }
-    }
-
-    /// The interleaving the publication lock is for: a snapshot asked for
-    /// while another publication is under way is captured when its turn
-    /// comes, not when it was asked for. Captured early, it would carry the
-    /// state from before a change made meanwhile under a count higher than
-    /// the change's own, and a client would take the older state for current.
-    #[test]
-    fn a_snapshot_captures_the_state_of_its_turn_under_the_lock() {
-        use std::sync::mpsc;
-        let control = fixture_control();
-        control.live.write().master_gain = 1.0;
-        let wire = wire();
-        let (entered_tx, entered) = mpsc::channel();
-        let (release, release_rx) = mpsc::channel::<()>();
-        std::thread::scope(|scope| {
-            // A publication in progress, holding the lock.
-            let clients = &wire.clients;
-            let held = scope.spawn(move || {
-                clients.publish(|generation| {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    generation.advance()
-                })
-            });
-            entered.recv().unwrap();
-            // A snapshot asked for now has to wait its turn …
-            let snapshot =
-                scope.spawn(|| broadcast_live_state(&control, None, &wire.engine, &wire.clients));
-            std::thread::sleep(Duration::from_millis(100));
-            // … so the change made while it waits is in it.
-            control.live.write().master_gain = 0.5;
-            release.send(()).unwrap();
-            let held_generation = held.join().unwrap();
-            snapshot.join().unwrap();
-            assert_eq!(wire.clients.state_generation(), held_generation + 1);
-        });
-        let messages = received(&wire.bystander);
-        let renderer = state_json(&messages, osc_contract::STATE_RENDERER).expect("a snapshot");
-        assert_eq!(renderer["masterGain"], 0.5);
-    }
-
-    /// Several values captured together go out one datagram each, numbered
-    /// in sequence: together, a recompute's renderer, layout and speakers
-    /// could outgrow a datagram.
-    #[test]
-    fn values_published_together_go_out_one_numbered_datagram_each() {
-        let wire = wire();
-        let start = wire.clients.state_generation() as i32;
-        crate::osc::transport::publish_state(&wire.engine, &wire.clients, || {
-            [osc_contract::STATE_RENDERER, osc_contract::STATE_LAYOUT]
-                .into_iter()
-                .map(|addr| OscMessage {
-                    addr: addr.to_string(),
-                    args: vec![OscType::String("{}".into())],
-                })
-                .collect()
-        });
-        let mut buf = vec![0u8; 70_000];
-        let mut numbered = Vec::new();
-        while let Ok(len) = wire.bystander.recv(&mut buf) {
-            let (_, rosc::OscPacket::Bundle(bundle)) =
-                rosc::decoder::decode_udp(&buf[..len]).unwrap()
-            else {
-                panic!("a state update is a bundle");
-            };
-            let [
-                rosc::OscPacket::Message(value),
-                rosc::OscPacket::Message(generation),
-            ] = &bundle.content[..]
-            else {
-                panic!("one value and its generation per datagram");
-            };
-            assert_conforms(generation);
-            numbered.push((value.addr.clone(), generation.args[0].clone()));
-            if numbered.len() == 2 {
-                break;
-            }
-        }
-        assert_eq!(
-            numbered,
-            [
-                (
-                    osc_contract::STATE_RENDERER.to_string(),
-                    OscType::Int(start + 1)
-                ),
-                (
-                    osc_contract::STATE_LAYOUT.to_string(),
-                    OscType::Int(start + 2)
-                ),
-            ]
-        );
     }
 }
 
@@ -2075,8 +1424,14 @@ fn debug_speaker_gaintable_subscribe(d: &mut Dispatch) -> ControlOutcome {
     };
     let client = &resolve_register_addr(src, &[]);
     // Ensure the client exists in the registry (refreshes liveness) so the
-    // subscribe flag sticks and the 5 s heartbeat keeps it alive.
-    clients.register(client);
+    // subscribe flag sticks and the 5 s heartbeat keeps it alive. A client
+    // the full registry does not take is not served a table either.
+    if clients.register(client).is_none() {
+        return ControlOutcome::NotAllowed(format!(
+            "{} clients already: not served",
+            super::client_registry::MAX_CLIENTS
+        ));
+    }
     clients.set_gaintable(client, true);
     // Additive: a client showing several heatmaps subscribes once per
     // target, and each must keep receiving pushes.
@@ -2208,7 +1563,10 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     // Same setter as `/control/gain`: one validation, one field.
     let Some(value) = runtime_control::osc::set_master_gain(control, value) else {
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
     };
     realtime_seq.master_gain = Some(seq);
     // The realtime echo below is for the sender's own sequencing; the
@@ -2223,6 +1581,11 @@ fn realtime_master_gain(d: &mut Dispatch) -> ControlOutcome {
     }
     ControlOutcome::Handled
 }
+
+/// Speaker indices a realtime gain may name: far past any layout (the engine
+/// is tested to 128 speakers), a bound on the per-speaker entries a client
+/// can make.
+const MAX_SPEAKER_INDEX: usize = 4096;
 
 fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     let msg = d.msg;
@@ -2259,12 +1622,48 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     {
         return ControlOutcome::Handled;
     }
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || !(0.0..=runtime_control::osc::MAX_LINEAR_GAIN).contains(&value) {
         log::warn!("OSC speaker gain: rejected value {value}");
-        return ControlOutcome::invalid("the gain must be finite and non-negative");
+        return ControlOutcome::invalid(format!(
+            "the gain must be finite, non-negative and at most {}",
+            runtime_control::osc::MAX_LINEAR_GAIN
+        ));
+    }
+    // Each index makes an entry: one past the layout (a stale slider after
+    // the layout shrank) is refused, and neither its gain nor its sequence
+    // number is stored.
+    let (speakers, seed) = control.with_editable_layout(|layout| {
+        (
+            layout.speakers.len(),
+            layout
+                .speakers
+                .get(idx)
+                .map(renderer::live_params::speaker_live_seed),
+        )
+    });
+    if idx >= speakers.min(MAX_SPEAKER_INDEX) {
+        return ControlOutcome::invalid(format!(
+            "speaker index {idx} out of range ({speakers} speakers)"
+        ));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
-    control.live.write().speakers.entry(idx).or_default().gain = value;
+    let trimmed = {
+        // Compared with the gain the snapshot shows for the speaker and a
+        // Save writes: its live one, else its layout's (a speaker without a
+        // live entry of its own).
+        let mut live = control.live.write();
+        let params = live
+            .speakers
+            .entry(idx)
+            .or_insert_with(|| seed.unwrap_or_default());
+        let trimmed = params.gain != value;
+        params.gain = value;
+        trimmed
+    };
+    // A trim of a speaker of a stand-in layout makes it the user's own.
+    if trimmed {
+        control.adopt_layout_in_use();
+    }
     control.mark_speaker_params_dirty();
     notify_changed(control, host, socket, clients, Notify::CoalescedSnapshot);
     if let Ok(bytes) = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
@@ -2420,3 +1819,14 @@ fn layout_export(d: &mut Dispatch) -> ControlOutcome {
     export_current_layout(control, requested_name);
     ControlOutcome::Handled
 }
+
+#[cfg(test)]
+mod backend_file_request_tests;
+#[cfg(test)]
+mod command_table_tests;
+#[cfg(test)]
+mod hrtf_upload_tests;
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod notify_tests;

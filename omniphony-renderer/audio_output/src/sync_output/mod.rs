@@ -1,5 +1,5 @@
 //! The output stage: a device held at a latency target
-//! (`docs/latency-regulation.md`, `docs/resampling-rework-plan.md`).
+//! (`docs/latency-regulation.md`).
 //!
 //! - [`core`]: the callback body shared by every backend;
 //! - [`clock`]: the reference clock all timestamps are taken on;
@@ -25,7 +25,7 @@ pub use self::core::{DeviceTiming, OutputCore, OutputCoreConfig};
 pub use clock::reference_now_s;
 pub use device::{
     ChannelMap, Negotiated, SyncOutput, SyncOutputConfig, list_output_devices, negotiate,
-    output_host_label,
+    output_device_for, output_host_label,
 };
 #[cfg(target_os = "linux")]
 pub use pipewire::{PipewireSyncOutput, PipewireSyncOutputConfig};

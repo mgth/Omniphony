@@ -12,7 +12,7 @@ use log::LevelFilter;
 use orender_engine::Engine;
 use orender_engine::bridge_loader::LoadedBridge;
 use orender_engine::decode_step::LogLevelSync;
-use orender_engine::renderer_build::{SpatialRendererParams, build_spatial_renderer};
+use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use renderer::speaker_layout::SpeakerLayout;
 
 /// A bridge that decodes nothing and records each `configure` call.
@@ -89,7 +89,7 @@ fn engine(configured: &Arc<Mutex<Vec<String>>>) -> Engine {
         TD_Opaque,
     );
     let renderer = build_spatial_renderer(
-        &SpatialRendererParams::from_render_config(None),
+        &HostBuildOptions::default(),
         SpeakerLayout::preset_stereo().unwrap(),
         48_000,
         bridge.vbap_cartesian_defaults(),

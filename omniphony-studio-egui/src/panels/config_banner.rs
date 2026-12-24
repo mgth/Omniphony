@@ -78,10 +78,10 @@ impl StudioSpike {
         let between = screen.width() - left - right;
         let width = between.clamp(220.0, MAX_WIDTH);
         let top = ctx
-            .memory(|m| m.area_rect(Id::new("log-overlay")))
+            .memory(|m| m.area_rect(Id::unique("log-overlay")))
             .map(|log| log.bottom() + GAP)
             .unwrap_or(TOP_FALLBACK);
-        egui::Area::new(Id::new("config-banner"))
+        egui::Area::new(Id::unique("config-banner"))
             .pivot(Align2::CENTER_TOP)
             .fixed_pos([screen.left() + left + between / 2.0, top])
             .order(egui::Order::Middle)

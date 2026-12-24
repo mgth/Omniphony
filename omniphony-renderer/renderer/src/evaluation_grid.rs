@@ -285,6 +285,25 @@ pub fn settle_config(render: &mut RenderConfig, hint: EvaluationGrid) -> ConfigG
     render.evaluation_grid = Some(resolved.source.as_str().to_string());
     match (resolved.source, resolved.grid) {
         (EvaluationGridSource::Custom, Some(grid)) => {
+            // The settled config no longer says it, for the seed to report.
+            for (key, stored) in [
+                (
+                    "evaluation_cartesian_x_size",
+                    render.evaluation_cartesian_x_size,
+                ),
+                (
+                    "evaluation_cartesian_y_size",
+                    render.evaluation_cartesian_y_size,
+                ),
+                (
+                    "evaluation_cartesian_z_size",
+                    render.evaluation_cartesian_z_size,
+                ),
+            ] {
+                if stored == Some(0) {
+                    log::warn!("config: {key} = 0 is outside what the option accepts; using 1");
+                }
+            }
             render.render_evaluation_mode = Some(grid.mode.as_str().to_string());
             render.evaluation_cartesian_x_size = Some(grid.cartesian.x_size);
             render.evaluation_cartesian_y_size = Some(grid.cartesian.y_size);
@@ -381,7 +400,7 @@ pub struct GridRequests {
     /// [`Self::hints_offered`] as of the last hint taken.
     hints_taken: AtomicU64,
     /// The grid of the band set the speaker stage installed last.
-    installed: Mutex<Option<EvaluationGrid>>,
+    pub(crate) installed: Mutex<Option<EvaluationGrid>>,
     /// No bridge hint settled the grid ([`RendererControl::keep_grid_as_loaded`]).
     unsettled: std::sync::atomic::AtomicBool,
 }

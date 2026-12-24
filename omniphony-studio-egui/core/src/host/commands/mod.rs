@@ -11,13 +11,16 @@ pub mod binaural;
 pub mod bridges;
 pub mod diag;
 pub mod engine;
+pub mod engine_files;
 pub mod gain;
 pub mod input;
 pub mod layout_io;
 pub mod mpv_config;
 pub mod mpv_overlay;
 pub mod orender;
+pub mod pairing_desk;
 pub mod profiles;
+pub mod remote;
 pub mod render;
 pub mod resampling;
 pub mod sofa;
@@ -58,9 +61,12 @@ pub enum OscControlMsg {
         address: String,
         args: Vec<OscType>,
     },
-    /// A chunk of a large transfer, `bytes` of it reserved in the listener's
-    /// send window (see `crate::osc::SendWindow`).
-    SendArgsCounted {
+    /// One message of the chunked upload `transfer`, its `begin` the `first`
+    /// (see `crate::osc::Control::SendUpload`); `bytes` of it reserved in
+    /// the listener's send window (see `crate::osc::SendWindow`).
+    SendUpload {
+        transfer: u64,
+        first: bool,
         address: String,
         args: Vec<OscType>,
         bytes: usize,
@@ -146,6 +152,9 @@ pub struct SharedState {
     pub(crate) stats: Arc<crate::osc::OscStats>,
     /// How core work says it has something to show.
     pub(crate) waker: crate::osc::Waker,
+    /// Pairing another machine with the engine on this one: what the engine
+    /// last answered, and the code it gave while it lasts (never saved).
+    pub(crate) pairing_desk: pairing_desk::SharedDesk,
 }
 
 /// The model, readable and nothing more.
@@ -176,7 +185,8 @@ impl SharedState {
         stats: Arc<crate::osc::OscStats>,
         waker: crate::osc::Waker,
     ) -> Self {
-        Self {
+        remote::restore(&config_dir, &stats.remote);
+        let state = Self {
             jobs: Default::default(),
             config: crate::host::config::RuntimeConfig::new(&config_dir, waker.clone()),
             inner,
@@ -190,7 +200,12 @@ impl SharedState {
             paths,
             stats,
             waker,
-        }
+            pairing_desk: Default::default(),
+        };
+        // Before the listener sends anything: an engine that was paired is
+        // never reached in the clear, whatever the registry held.
+        remote::hold_paired(&state);
+        state
     }
 
     /// Refuse new jobs and finish every accepted operation before tearing down the host.
@@ -265,11 +280,15 @@ pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
             args: vec![OscType::Float(a), OscType::Float(b), OscType::Float(c)],
         },
         OscControlMsg::SendArgs { address, args } => Control::Send { address, args },
-        OscControlMsg::SendArgsCounted {
+        OscControlMsg::SendUpload {
+            transfer,
+            first,
             address,
             args,
             bytes,
-        } => Control::SendCounted {
+        } => Control::SendUpload {
+            transfer,
+            first,
             address,
             args,
             bytes,
@@ -369,6 +388,7 @@ pub(crate) mod tests {
             paths: HostPaths::default(),
             stats: crate::osc::OscStats::new(),
             waker,
+            pairing_desk: Default::default(),
         };
         (state, rx)
     }
