@@ -34,3 +34,4 @@ pub mod speaker_test;
 pub mod stage_worker;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod wav;
