@@ -109,6 +109,8 @@ pub(super) struct BandSet {
     /// The topology's speakers as the headphones' virtual ones.
     virtual_speakers: VirtualSpeakers,
     unified_table: Option<MultiBandTable>,
+    /// Each object channel's cell cache for that table, at its size.
+    table_caches: Vec<CornerCache>,
     speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
     /// The cutoffs of `crossover_filter_bank` (empty without one).
     bank_cutoffs: Vec<f32>,
@@ -1637,6 +1639,7 @@ impl SpeakerRenderStage {
                             input_channel_idx,
                         );
                         band_sq.clear();
+                        band_sq.reserve(BandGains::ROOM_FOR_BANDS);
                         band_sq.extend((0..band_gains.n_bands()).map(|b| {
                             crossover_band_scratch
                                 .get(b)
@@ -1663,6 +1666,11 @@ impl SpeakerRenderStage {
         meters.object_gains.truncate(gains_filled);
         meters.object_band_gains.truncate(band_gains_filled);
         meters.object_band_sq.truncate(band_sq_filled);
+        // Made with the other lists, for the first block of a crossover.
+        let pooled = &mut self.meter_buffers.object_band_sq;
+        while !profile_crossover && pooled.len() < band_gains_filled {
+            pooled.push((0, Vec::with_capacity(BandGains::ROOM_FOR_BANDS)));
+        }
         SpeakerStageDiagnostics {
             object_gains: meters.object_gains,
             object_band_gains: meters.object_band_gains,
@@ -2048,6 +2056,7 @@ impl SpeakerRenderStage {
             swap(&mut self.bank_cutoffs, &mut set.bank_cutoffs);
         }
         swap(&mut self.unified_table, &mut set.unified_table);
+        swap(&mut self.table_caches, &mut set.table_caches);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
         swap(&mut self.virtual_speakers, &mut set.virtual_speakers);
         swap(
@@ -2175,6 +2184,15 @@ impl SpeakerRenderStage {
         let lanes = LaneScratch::for_bank(crossover_filter_bank.as_ref(), mixed.block);
         let virtual_speakers = VirtualSpeakers::of_topology(&topology, num_speakers);
         let unified_table = Self::build_unified_table(&render_bands, num_speakers);
+        // A first read sizes a cache; installing the set empties it.
+        let mut table_caches = Vec::new();
+        table_caches.resize_with(mixed.objects.end, CornerCache::default);
+        if let Some(table) = &unified_table {
+            let mut gains = BandGains::new();
+            for cache in &mut table_caches[mixed.objects.clone()] {
+                table.sample_cached(cache, [0.0; 3], &mut gains);
+            }
+        }
         let band_scratches = render_bands.iter().map(BandRenderer::new_scratch).collect();
         let speaker_freq_ranges = layout
             .speakers
@@ -2205,6 +2223,7 @@ impl SpeakerRenderStage {
             lanes,
             virtual_speakers,
             unified_table,
+            table_caches,
             speaker_freq_ranges,
             bank_cutoffs,
         })

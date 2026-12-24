@@ -945,6 +945,61 @@ fn a_room_taken_and_left_keeps_the_render_thread_off_the_heap() {
     }
 }
 
+/// The first bass limit of a session, then more of them than ever before:
+/// the crossover they bring, its bands and what is metered of each touch the
+/// heap on no block, in any ramp mode.
+#[test]
+fn a_first_crossover_and_a_larger_one_stay_off_the_heap() {
+    for (engine, evaluation) in [
+        (CrossoverType::Lr4, LiveEvaluationMode::PrecomputedCartesian),
+        (CrossoverType::Lr4, LiveEvaluationMode::Realtime),
+        (CrossoverType::Fir, LiveEvaluationMode::PrecomputedCartesian),
+    ] {
+        for ramp in [
+            RampMode::Off,
+            RampMode::Frame,
+            RampMode::Sample,
+            RampMode::Interp,
+        ] {
+            let mut r = renderer_of(SpeakerLayout::preset("7.1.4").unwrap());
+            let control = r.renderer_control();
+            {
+                let mut live = control.live.write();
+                live.options.crossover_type = engine;
+                live.options.ramp_mode = ramp;
+                live.evaluation.mode = evaluation;
+            }
+            let mut host = Host::new();
+            host.render_until(&mut r, 400, "warm-up", &|r| {
+                !r.speaker_stage_rebuild_pending()
+            });
+            for cutoffs in [&[80.0][..], &[80.0, 200.0, 500.0], &[], &[80.0, 200.0]] {
+                control.with_editable_layout(|layout| {
+                    for (i, speaker) in layout.speakers.iter_mut().take(3).enumerate() {
+                        speaker.freq_low = cutoffs.get(i).copied();
+                    }
+                });
+                control.bump_geometry_generation();
+                let topology = control
+                    .prepare_topology_rebuild()
+                    .expect("plan")
+                    .build_topology_reusing(Some(&control.active_topology()))
+                    .expect("topology");
+                let builds = r.speaker_stage_builds();
+                control.publish_topology(topology);
+                let mut heap = host.render_until(&mut r, 1, "the bands", &|r| {
+                    r.speaker_stage_builds() != builds
+                });
+                heap += host.render_until(&mut r, 100, "their first blocks", &|_| true);
+                assert_eq!(
+                    heap, 0,
+                    "{engine:?}, {evaluation:?}, {ramp:?}, bass limits {cutoffs:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn measurement_burst_does_not_allocate_in_the_audio_path() {
     use renderer::live_params::RendererControl;
