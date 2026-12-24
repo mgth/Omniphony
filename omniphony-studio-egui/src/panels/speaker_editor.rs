@@ -443,11 +443,23 @@ impl StudioSpike {
             self.set_option("output_correction", serde_json::json!(enabled));
         }
         match action {
-            Some(0) => self.pick_files(
-                ui.ctx(),
-                crate::ui::file_dialogs::Purpose::CorrectionFilter { speaker: index },
-                &["wav".to_owned()],
-            ),
+            Some(0) => {
+                let rows = self
+                    .host
+                    .read()
+                    .selected_speakers()
+                    .iter()
+                    .map(|speaker| speaker.id.clone())
+                    .collect();
+                self.pick_files(
+                    ui.ctx(),
+                    crate::ui::file_dialogs::Purpose::CorrectionFilter {
+                        speaker: index,
+                        rows,
+                    },
+                    &["wav".to_owned()],
+                )
+            }
             Some(1) => crate::host::commands::speakers::clear_speaker_correction_filter(
                 &self.host,
                 index as i32,
