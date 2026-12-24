@@ -96,12 +96,14 @@ pub(super) struct BandSet {
     /// The facts about that bank, published on the control when the set is
     /// installed: a set that is dropped instead must not be advertised.
     crossover_info: Option<CrossoverInfo>,
-    /// Fresh alignment delays for the direct channels preceding the
-    /// filtered range. New routes still get their delay on first use.
+    /// Fresh alignment delays, one place per channel of the [`MixShape`] the
+    /// set was asked for with: `Some` for those routed straight to a speaker,
+    /// wherever they come, if the bank has a latency to match. New routes
+    /// still get their delay on first use.
     bed_delays: Vec<Option<IntegerDelay>>,
-    /// Fresh filter memory for that bank, for the object channels of the last
-    /// block mixed when the set was asked for: allocated with the set, so the
-    /// first block mixed on it does not (the FIR engine's is large).
+    /// Fresh filter memory for that bank, one place per channel of that
+    /// [`MixShape`]: `Some` for each object channel. Allocated with the set,
+    /// so the first block mixed on it does not (the FIR engine's is large).
     crossover_filter_states: Vec<Option<CrossoverStates>>,
     /// Block buffers for that bank, or for one full band without it.
     crossover_band_scratch: [Vec<f32>; 8],

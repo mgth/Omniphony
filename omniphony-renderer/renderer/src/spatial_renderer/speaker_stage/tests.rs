@@ -1459,7 +1459,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
 }
 
 /// A set built by the worker comes with the crossover filter memory of the
-/// channels being filtered when it was asked for, made for its own bank: the
+/// object channels rendered before it was asked for, made for its own bank: the
 /// first block mixed on it allocates none (the FIR engine's is large), and
 /// the memory of the bank it replaces is not freed by the render thread.
 #[test]
