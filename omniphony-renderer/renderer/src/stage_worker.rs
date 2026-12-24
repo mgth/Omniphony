@@ -26,8 +26,8 @@
 //!
 //! - **Requests** ([`REQUEST_CAPACITY`]): [`StageWorker::request`] makes and
 //!   sends nothing and returns `false`; the stage asks again on its next
-//!   frame. The worker only builds the latest request it finds, so nothing
-//!   is lost.
+//!   frame. The worker only builds the latest request it finds (or what
+//!   [`StageBuilder::coalesce`] makes of them), so nothing is lost.
 //! - **Retirements** ([`RETIRE_CAPACITY`]): a stage takes a new build only
 //!   while [`StageWorker::has_room`] holds, which keeps [`RETIRE_RESERVE`]
 //!   slots for what adopting it retires. With the reclaimer behind, the stage
@@ -95,6 +95,22 @@ pub trait StageBuilder: Send + Sync + 'static {
         stores: &StoreRoot,
         sink: &StatusSink<Self::Status>,
     ) -> Option<Self::Output>;
+
+    /// What to build of two requests queued one after the other: the newer
+    /// one, unless the stage says otherwise. Looked up in the stores set when
+    /// the newer one was made.
+    fn coalesce(older: Self::Request, newer: Self::Request) -> Self::Request {
+        drop(older);
+        newer
+    }
+
+    /// What to leave for the stage when it has not taken `waiting` yet and
+    /// `newer` has been built: the newer one, unless the stage says
+    /// otherwise. What this drops is freed on the thread that builds.
+    fn merge(waiting: Self::Output, newer: Self::Output) -> Self::Output {
+        drop(waiting);
+        newer
+    }
 }
 
 /// A request with the stores set when it was made.
@@ -208,7 +224,7 @@ impl<B: StageBuilder> StageWorker<B> {
     pub fn request(&mut self, request: impl FnOnce() -> B::Request) -> bool {
         if self.synchronous_builds {
             if let Some(built) = self.builder.build(request(), &self.stores, &self.sink) {
-                drop(self.built_here.put(Box::new(built)));
+                Self::hand_over(&self.built_here, built);
             }
             return true;
         }
@@ -228,6 +244,12 @@ impl<B: StageBuilder> StageWorker<B> {
     /// everything else.
     pub fn take(&self) -> Option<Box<B::Output>> {
         self.built_here.take().or_else(|| self.ready.take())
+    }
+
+    /// Report `status` as a build would.
+    #[cfg(test)]
+    pub(crate) fn report(&self, status: B::Status) {
+        (self.sink)(status);
     }
 
     /// Whether the worker has left an outcome to take.
@@ -261,6 +283,16 @@ impl<B: StageBuilder> StageWorker<B> {
         self.leaked.load(Ordering::Relaxed)
     }
 
+    /// Leave `built` in `slot`, merged with what waits there. The only one
+    /// to fill `slot`: nothing lands between the two steps.
+    fn hand_over(slot: &Slot<B::Output>, built: B::Output) {
+        let built = match slot.take() {
+            Some(waiting) => B::merge(*waiting, built),
+            None => built,
+        };
+        drop(slot.put(Box::new(built)));
+    }
+
     /// The worker: builds the latest request there is, over and over.
     fn run(
         mut rx: Receiver<Job<B::Request>>,
@@ -270,13 +302,15 @@ impl<B: StageBuilder> StageWorker<B> {
     ) {
         while let Some(mut latest) = rx.recv() {
             while let Some(newer) = rx.try_recv() {
-                latest = newer;
+                latest = Job {
+                    request: B::coalesce(latest.request, newer.request),
+                    stores: newer.stores,
+                };
             }
             let Job { request, stores } = latest;
-            // An outcome still waiting is superseded: it drops here.
             let built = catch_unwind(AssertUnwindSafe(|| {
                 if let Some(built) = builder.build(request, &stores, sink) {
-                    drop(ready.put(Box::new(built)));
+                    Self::hand_over(ready, built);
                 }
             }));
             if let Err(panic) = built {

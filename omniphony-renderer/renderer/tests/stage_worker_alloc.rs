@@ -406,6 +406,67 @@ fn a_late_worker_build_does_not_replace_a_synchronous_one() {
     assert!(worker.take().is_none());
 }
 
+/// A stage may join requests queued together, and an outcome nobody has
+/// taken with the next one: each is handed the older first, on the worker as
+/// for synchronous builds.
+#[test]
+fn a_stage_may_join_queued_requests_and_waiting_outcomes() {
+    struct Joins(Arc<Seen>);
+    fn join(mut older: Vec<usize>, newer: Vec<usize>) -> Vec<usize> {
+        older.extend(newer);
+        older
+    }
+    impl StageBuilder for Joins {
+        const WORKER_NAME: &'static str = "test-join-worker";
+        const RECLAIMER_NAME: &'static str = "test-join-reclaim";
+        type Request = Vec<usize>;
+        type Status = ();
+        type Output = Vec<usize>;
+        type Retired = ();
+        fn build(
+            &self,
+            mut request: Vec<usize>,
+            _: &StoreRoot,
+            _: &StatusSink<()>,
+        ) -> Option<Vec<usize>> {
+            self.0.building.pass();
+            // Marks what was built in one go.
+            request.push(100);
+            Some(request)
+        }
+        fn coalesce(older: Vec<usize>, newer: Vec<usize>) -> Vec<usize> {
+            join(older, newer)
+        }
+        fn merge(waiting: Vec<usize>, newer: Vec<usize>) -> Vec<usize> {
+            join(waiting, newer)
+        }
+    }
+    let seen = Arc::new(Seen::default());
+    let mut worker = StageWorker::with_status_sink(Joins(Arc::clone(&seen)), Arc::new(|_| {}));
+    seen.building.set_shut(true);
+    assert!(worker.request(|| vec![0]));
+    wait_for("the first build", || seen.building.arrivals() == 1);
+    for id in 1..4 {
+        assert!(worker.request(|| vec![id]));
+    }
+    seen.building.set_shut(false);
+    wait_for("the second build", || seen.building.arrivals() == 2);
+    // A third one starts once the second has been handed over.
+    assert!(worker.request(|| vec![4]));
+    wait_for("the third build", || seen.building.arrivals() == 3);
+    let taken = worker.take().expect("two outcomes, joined");
+    assert!(
+        taken.starts_with(&[0, 100, 1, 2, 3, 100]),
+        "older first: {taken:?}"
+    );
+
+    let mut worker = StageWorker::with_status_sink(Joins(seen), Arc::new(|_| {}));
+    worker.set_synchronous_builds(true);
+    assert!(worker.request(|| vec![5]));
+    assert!(worker.request(|| vec![6]));
+    assert_eq!(*worker.take().expect("built here"), [5, 100, 6, 100]);
+}
+
 /// Both threads stay in the idle scheduling class.
 #[cfg(target_os = "linux")]
 #[test]

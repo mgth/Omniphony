@@ -566,6 +566,141 @@ fn hrir_grid_swaps_do_not_touch_the_heap_of_the_render_thread() {
     }
 }
 
+#[cfg(feature = "sofa")]
+fn sofa_fixture(name: &str) -> std::sync::Arc<str> {
+    format!("{}/tests/sofa/{name}", env!("CARGO_MANIFEST_DIR")).into()
+}
+
+/// The BRIR stage under a turning head and changing files, its worker
+/// building as a live host has it: every orientation bank and every set that
+/// lands, a file that cannot be read, the same file read again and a cleared
+/// history. The render thread asks, takes and hands back without a heap
+/// event.
+#[cfg(feature = "sofa")]
+#[test]
+fn brir_bank_and_set_swaps_do_not_touch_the_heap_of_the_render_thread() {
+    use renderer::binaural::brir::BrirLoadOptions;
+    use renderer::binaural::{BrirStage, ChannelFeed, HeadPose};
+    const FRAME: usize = 40;
+    let positions = [[-0.5, 1.0, 0.0], [0.5, 1.0, 0.0], [0.0, 1.0, 0.0]];
+    let feed = [
+        ChannelFeed::Spatialized,
+        ChannelFeed::Spatialized,
+        ChannelFeed::Lfe,
+    ];
+    let pcm: Vec<f32> = (0..FRAME * 3)
+        .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65535.0 - 0.5)
+        .collect();
+    let opts = BrirLoadOptions::default();
+    let mut out = vec![0.0f32; 2 * FRAME];
+    // Frames until `done`, and `min_frames` at least; the heap events.
+    let mut render_until = |stage: &mut BrirStage,
+                            file: (&std::sync::Arc<str>, u64),
+                            yaw: f32,
+                            min_frames: usize,
+                            what: &'static str,
+                            done: &dyn Fn(&BrirStage) -> bool| {
+        let guard = HangGuard::new(what);
+        let head = HeadPose::from_euler_deg(yaw, 0.0, 0.0);
+        let mut heap = 0;
+        for frame in 1.. {
+            let ((), allocs, frees) = count_heap_events(|| {
+                stage.ensure_loaded(file.0, &opts, file.1, positions.len());
+                stage.configure_buses(&positions, &feed, 1);
+                stage.render_frame(&pcm, positions.len(), FRAME, head, &mut out);
+            });
+            heap += allocs + frees;
+            if frame >= min_frames && done(stage) {
+                break;
+            }
+            if frame % 20 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                guard.check();
+            }
+        }
+        heap
+    };
+
+    let turning = sofa_fixture("rows_multispeaker_brir.sofa");
+    let still = sofa_fixture("chunked_multispeaker_brir.sofa");
+    let missing: std::sync::Arc<str> = "/nonexistent/room.sofa".into();
+    let mut stage = BrirStage::new(48_000);
+    let heap = render_until(&mut stage, (&turning, 0), 0.0, 1, "first set", &|s| {
+        s.is_ready()
+    });
+    assert_eq!(heap, 0, "the first set landing");
+
+    let orientations = stage.set().expect("resident").orientations().to_vec();
+    assert_eq!(orientations.len(), 7);
+    // Enough swaps to cross a queue segment of the old path, one more period
+    // of the tail segments between some of them.
+    for turn in 0..45 {
+        let wanted = (turn * 3 + 1) % orientations.len();
+        let (yaw, _) = orientations[wanted];
+        let before = stage.bank_orientation();
+        if turn > 0 {
+            assert_ne!(before, Some(wanted), "turn {turn} moves the head");
+        }
+        let frames = if turn % 5 == 0 { 40 } else { 1 };
+        let heap = render_until(&mut stage, (&turning, 0), yaw, frames, "a bank", &|s| {
+            s.bank_orientation() == Some(wanted)
+        });
+        assert_eq!(heap, 0, "turn {turn}");
+        if turn % 10 == 0 {
+            let ((), allocs, frees) = count_heap_events(|| stage.clear_history());
+            assert_eq!((allocs, frees), (0, 0), "clearing during a swap");
+        }
+    }
+
+    for round in 1..=12 {
+        for file in [(&still, round), (&turning, round)] {
+            let generation = stage.set_generation();
+            // A file that cannot be read in between leaves the set playing.
+            let heap = render_until(&mut stage, (&missing, round), 20.0, 5, "frames", &|_| true);
+            assert_eq!(heap, 0, "round {round}: a missing file");
+            assert_eq!(stage.set_generation(), generation);
+            let heap = render_until(&mut stage, file, 20.0, 1, "a set", &|s| {
+                s.set_generation() != generation
+            });
+            assert_eq!(heap, 0, "round {round}: a set landing");
+        }
+    }
+}
+
+/// The same under the whole renderer, the head turning on every block: the
+/// virtual speakers feed the room response, and nothing on the way touches
+/// the heap.
+#[cfg(feature = "sofa")]
+#[test]
+fn a_tracked_room_response_render_does_not_touch_the_heap() {
+    use renderer::binaural::{HeadPose, HrirSource};
+    let mut r = renderer();
+    let control = r.renderer_control();
+    {
+        let mut live = control.live.write();
+        live.binaural.output_mode = OutputMode::Binaural;
+        live.binaural.hrir_source = HrirSource::Brir(sofa_fixture("rows_multispeaker_brir.sofa"));
+        live.binaural.brir.head_tracking = Some(true);
+    }
+    let mut host = Host::new();
+    // Until the set is resident and its loudspeakers are the layout.
+    host.render_until(&mut r, 1, "the set and its layout", &|r| {
+        control.active_topology().brir_layout && !r.speaker_stage_rebuild_pending()
+    });
+    host.render_until(&mut r, 400, "warm-up", &|_| true);
+    let mut heap = 0;
+    for block in 0..600 {
+        let yaw = 30.0 * (block as f32 * 0.05).sin();
+        control.live.write().binaural.head_pose = HeadPose::from_euler_deg(yaw, 0.0, 0.0);
+        heap += host.render_until(&mut r, 1, "a block", &|_| true);
+        if block % 10 == 0 {
+            // Time for the worker to deliver a bank now and then.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert_eq!(heap, 0);
+}
+
 #[test]
 fn measurement_burst_does_not_allocate_in_the_audio_path() {
     use renderer::live_params::RendererControl;
