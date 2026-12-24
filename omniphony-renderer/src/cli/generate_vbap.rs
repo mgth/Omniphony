@@ -3,9 +3,9 @@
 //! Obsolete: precomputed evaluation tables are no longer serialized to / loaded
 //! from `.vbap` files. The gain backend is geometry-only (it computes gains at a
 //! position) and every precomputed table is built at runtime in the evaluation
-//! layer; the from-file loader was removed (see `orender_engine::renderer_build`,
-//! which bails on `--vbap-table`). This command is kept only so the CLI surface
-//! stays stable, and reports the removal.
+//! layer; the from-file loader was removed (`orender render` refuses
+//! `--vbap-table`, see `decode::session_run`). This command is kept only so the
+//! CLI surface stays stable, and reports the removal.
 
 use anyhow::{Result, bail};
 
