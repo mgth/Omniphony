@@ -54,6 +54,8 @@ pub use tracking::{
     HeadTrackingFormat, HeadTrackingSource, HelperSpec, HelperState,
 };
 
+use std::sync::Arc;
+
 use itd_delay::ItdDelay;
 
 /// Gain of a dry direct feed into each ear: constant power, the binaural
@@ -97,6 +99,8 @@ impl ChannelFeed {
 }
 
 use crate::live_params::{BinauralReflections, BinauralReverb};
+use crate::managed_files::StoreRoot;
+use crate::stage_worker::{StageBuilder, StageWorker};
 use convolver::EarConvolver;
 use hrir::{DirectionKey, HRIR_LEN, HrirPair, HrirSet, ParametricPinnaHrir};
 use measured::MeasuredHrirData;
@@ -138,6 +142,9 @@ impl PinnaPreset {
 }
 
 /// Which HRIR data set the binaural stage convolves with.
+///
+/// The files are shared strings: the audio thread copies the source with
+/// every build it asks for, without touching the heap.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HrirSource {
     /// Built-in analytic head-shadow model (no measured data, lightest).
@@ -146,13 +153,13 @@ pub enum HrirSource {
     #[default]
     SafKemar,
     /// A SOFA file loaded from disk (requires the `sofa` build feature).
-    Sofa(String),
+    Sofa(Arc<str>),
     /// A binaural room impulse response set from a SOFA file
     /// (`MultiSpeakerBRIR`, or a per-direction set carrying room-length
     /// responses). Rendered by the cascaded virtual-speaker path
     /// ([`brir_stage`]); the direct path has no use for a room response, so
     /// its grid is the embedded KEMAR set while this source is selected.
-    Brir(String),
+    Brir(Arc<str>),
     /// Parametric structural model: analytic head shadow + the Brown-Duda pinna
     /// echo train (exact Table I coefficients). `preset` picks a published `D_n`
     /// column (the only per-listener parameter), `d_scale_pct` fine-tunes it,
@@ -197,10 +204,10 @@ impl HrirSource {
     pub fn from_str(s: &str) -> Option<Self> {
         let s = s.trim();
         if let Some(path) = s.strip_prefix("sofa:") {
-            return Some(Self::Sofa(path.to_string()));
+            return Some(Self::Sofa(path.into()));
         }
         if let Some(path) = s.strip_prefix("brir:") {
-            return Some(Self::Brir(path.to_string()));
+            return Some(Self::Brir(path.into()));
         }
         let lower = s.to_ascii_lowercase();
         // "pinna" | "pinna:<preset>:<dscale>:<depth>" (preset = pbnh|rd,
@@ -241,8 +248,8 @@ impl HrirSource {
         match lower.as_str() {
             "synthetic" | "synth" => Some(Self::Synthetic),
             "saf" | "kemar" | "saf_kemar" => Some(Self::SafKemar),
-            "sofa" => Some(Self::Sofa(String::new())),
-            "brir" => Some(Self::Brir(String::new())),
+            "sofa" => Some(Self::Sofa("".into())),
+            "brir" => Some(Self::Brir("".into())),
             "pinna" | "parametric" => Some(Self::Pinna {
                 preset: PinnaPreset::PbNh,
                 d_scale_pct: 100,
@@ -555,14 +562,12 @@ struct HrirRequest {
     head_radius_m: f32,
     diffuse_field_eq: bool,
     file_generation: u64,
-    /// Where a bare SOFA name is looked up: this engine's HRTF store.
-    stores: crate::managed_files::StoreRoot,
 }
 
 /// Receives each build's [`HrirStatus`]; the renderer's owner wires it to the
 /// state broadcast. Called on the rebuild worker (or, for the initial grid,
 /// on the constructing thread), never on the audio thread.
-pub type HrirStatusSink = std::sync::Arc<dyn Fn(HrirStatus) + Send + Sync>;
+pub type HrirStatusSink = crate::stage_worker::StatusSink<HrirStatus>;
 
 /// An HRIR grid together with the source it was built from.
 ///
@@ -599,11 +604,65 @@ impl Grid {
     }
 }
 
+/// What the audio thread hands back to be freed on the reclaimer's thread.
+/// The fields are never read: they are carried only to be dropped.
+///
+/// One [`BinauralRenderer::ensure_source`] retires three at most, within
+/// [`crate::stage_worker::RETIRE_RESERVE`]: a grid it finds in the slot, or
+/// the one that replaces; the source a change replaces, whose file name may
+/// have no other holder left; and the same again for a grid that is there
+/// once the change is asked for, as a synchronous build's is.
+#[allow(dead_code)]
+enum Retired {
+    Grid(Box<Grid>),
+    Source(HrirSource),
+}
+
+/// Builds the grids ([`BinauralRenderer::ensure_source`]).
+struct GridBuilder {
+    sample_rate: u32,
+}
+
+impl GridBuilder {
+    /// The grid `request` asks for, its status reported to `sink` before it
+    /// is handed over, so the status is never behind what is convolved.
+    fn grid(&self, request: HrirRequest, stores: &StoreRoot, sink: &HrirStatusSink) -> Grid {
+        let mut grid = BinauralRenderer::build_grid(
+            request.source,
+            request.head_radius_m,
+            request.diffuse_field_eq,
+            self.sample_rate,
+            stores,
+        );
+        grid.file_generation = request.file_generation;
+        sink(grid.status());
+        grid
+    }
+}
+
+impl StageBuilder for GridBuilder {
+    const WORKER_NAME: &'static str = "binaural-hrir-rebuild";
+    const RECLAIMER_NAME: &'static str = "binaural-hrir-reclaim";
+    type Request = HrirRequest;
+    type Status = HrirStatus;
+    type Output = Grid;
+    type Retired = Retired;
+
+    fn build(
+        &self,
+        request: HrirRequest,
+        stores: &StoreRoot,
+        sink: &HrirStatusSink,
+    ) -> Option<Grid> {
+        Some(self.grid(request, stores, sink))
+    }
+}
+
 /// Owns the per-channel binaural DSP state and the HRIR set; renders all input
 /// channels of a frame to interleaved stereo.
 pub struct BinauralRenderer {
     sample_rate: u32,
-    hrir: std::sync::Arc<Grid>,
+    hrir: Box<Grid>,
     /// HRIR source last *requested* (the active grid may briefly lag it while
     /// the worker builds — see [`Self::ensure_source`]).
     source: HrirSource,
@@ -616,23 +675,14 @@ pub struct BinauralRenderer {
     ///
     /// [`RendererControl::hrir_file_generation`]: crate::live_params::RendererControl::hrir_file_generation
     file_generation: u64,
-    /// Finished grids from the rebuild worker, awaiting the audio-thread swap.
-    incoming: std::sync::Arc<arc_swap::ArcSwapOption<Grid>>,
-    /// Requests to the long-lived rebuild worker. Dropping the renderer drops
-    /// the sender, which terminates the worker.
-    rebuild_tx: std::sync::mpsc::Sender<HrirRequest>,
-    /// Where a bare SOFA name is looked up: this engine's HRTF store
-    /// ([`Self::set_stores`]); the default config directory until then.
-    stores: crate::managed_files::StoreRoot,
-    /// Grids the audio thread has swapped out, handed to the worker to be
-    /// freed there: the last reference to a grid must not drop on the audio
-    /// thread (half a megabyte and up).
-    retire_tx: std::sync::mpsc::Sender<std::sync::Arc<Grid>>,
-    /// Where build statuses go; the synchronous path reports through it too.
-    status_sink: HrirStatusSink,
-    /// Build grids on the calling thread instead of the worker — see
-    /// [`Self::set_synchronous_builds`].
-    synchronous_builds: bool,
+    /// The request for the source above has not reached the worker yet: its
+    /// queue was full. Sent again on the next frame.
+    request_due: bool,
+    /// A change is waiting for room in the reclaimer's queue: none of the
+    /// fields above has taken it up yet.
+    held_back: bool,
+    /// Builds the grids off the audio thread, and frees the replaced ones.
+    worker: StageWorker<GridBuilder>,
     /// Per-input-channel DSP state, indexed directly by channel. The first
     /// [`PREALLOC_CHANNELS`] slots are built at construction; a wider stream
     /// grows the vector and fills the extra slots on first use.
@@ -689,70 +739,50 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         sink: HrirStatusSink,
     ) -> Self {
+        Self::on_worker(
+            sample_rate,
+            diffuse_field_eq,
+            sink,
+            StageWorker::with_status_sink,
+        )
+    }
+
+    /// [`Self::with_status_sink`] on the worker `start` makes of the builder
+    /// and the sink.
+    fn on_worker(
+        sample_rate: u32,
+        diffuse_field_eq: bool,
+        sink: HrirStatusSink,
+        start: impl FnOnce(GridBuilder, HrirStatusSink) -> StageWorker<GridBuilder>,
+    ) -> Self {
         let source = HrirSource::default();
-        let incoming: std::sync::Arc<arc_swap::ArcSwapOption<Grid>> =
-            std::sync::Arc::new(arc_swap::ArcSwapOption::empty());
-        // Long-lived rebuild worker: grid builds (allocations, provider
-        // renders, SOFA file I/O) must never run on the audio thread. The
-        // worker drains request bursts to the latest one, builds, and
-        // publishes into `incoming` for the audio thread to swap in.
-        let (rebuild_tx, rebuild_rx) = std::sync::mpsc::channel::<HrirRequest>();
-        let (retire_tx, retire_rx) = std::sync::mpsc::channel::<std::sync::Arc<Grid>>();
-        {
-            let slot = std::sync::Arc::clone(&incoming);
-            let sink = std::sync::Arc::clone(&sink);
-            std::thread::Builder::new()
-                .name("binaural-hrir-rebuild".into())
-                .spawn(move || {
-                    crate::background_pool::enter_background();
-                    while let Ok(mut req) = rebuild_rx.recv() {
-                        while let Ok(newer) = rebuild_rx.try_recv() {
-                            req = newer;
-                        }
-                        // Free whatever the audio thread has retired, here
-                        // rather than there.
-                        while retire_rx.try_recv().is_ok() {}
-                        let mut grid = Self::build_grid(
-                            req.source,
-                            req.head_radius_m,
-                            req.diffuse_field_eq,
-                            sample_rate,
-                            &req.stores,
-                        );
-                        grid.file_generation = req.file_generation;
-                        // Reported before the grid is handed over, so the
-                        // status is never behind what is being convolved.
-                        sink(grid.status());
-                        slot.store(Some(std::sync::Arc::new(grid)));
-                    }
-                })
-                .expect("spawn binaural HRIR rebuild worker");
-        }
         // The initial (default) grid is built synchronously: `new` runs on
         // a control thread, and the renderer must be usable immediately.
+        // Later builds (allocations, provider renders, SOFA file I/O) must
+        // never run on the audio thread: they are the worker's.
         let head_radius_m = itd::DEFAULT_HEAD_RADIUS_M;
-        // The default source reads no file.
-        let initial = Self::build_grid(
-            source.clone(),
-            head_radius_m,
-            diffuse_field_eq,
-            sample_rate,
-            &crate::managed_files::StoreRoot::default(),
-        );
-        sink(initial.status());
+        let builder = GridBuilder { sample_rate };
+        let initial = Box::new(builder.grid(
+            HrirRequest {
+                source: source.clone(),
+                head_radius_m,
+                diffuse_field_eq,
+                file_generation: 0,
+            },
+            // The default source reads no file.
+            &StoreRoot::default(),
+            &sink,
+        ));
         Self {
             sample_rate,
-            hrir: std::sync::Arc::new(initial),
+            hrir: initial,
             source,
             head_radius_mm: head_radius_key(head_radius_m),
             diffuse_field_eq,
             file_generation: 0,
-            incoming,
-            rebuild_tx,
-            stores: crate::managed_files::StoreRoot::default(),
-            retire_tx,
-            status_sink: sink,
-            synchronous_builds: false,
+            request_due: false,
+            held_back: false,
+            worker: start(builder, sink),
             // Every state a stream up to PREALLOC_CHANNELS wide can need,
             // built here on the control thread.
             channels: (0..PREALLOC_CHANNELS)
@@ -800,7 +830,7 @@ impl BinauralRenderer {
     /// steady-state per-frame cost is the same either way. Set it before the
     /// first frame: a build already handed to the worker still lands late.
     pub fn set_synchronous_builds(&mut self, on: bool) {
-        self.synchronous_builds = on;
+        self.worker.set_synchronous_builds(on);
     }
 
     /// Silence every history in place: each channel's ITD lines, convolver
@@ -840,12 +870,12 @@ impl BinauralRenderer {
     /// Identity of the active HRIR grid (tests observe the async swap with it).
     #[cfg(test)]
     fn hrir_grid_id(&self) -> usize {
-        std::sync::Arc::as_ptr(&self.hrir) as usize
+        &raw const *self.hrir as usize
     }
 
     /// Look bare SOFA names up in `stores`: the engine's own HRTF store.
-    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
-        self.stores = stores;
+    pub fn set_stores(&mut self, stores: StoreRoot) {
+        self.worker.set_stores(stores);
     }
 
     /// Whether a requested source change has not been swapped in yet, i.e. the
@@ -856,7 +886,7 @@ impl BinauralRenderer {
     /// and "live" are genuinely different questions. Anything that must
     /// attribute its output to a specific HRIR set has to wait on this.
     pub fn rebuild_pending(&self) -> bool {
-        !self.is_requested(&self.hrir)
+        self.held_back || !self.is_requested(&self.hrir)
     }
 
     /// Whether `grid` is the one last requested.
@@ -876,7 +906,7 @@ impl BinauralRenderer {
         head_radius_m: f32,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &crate::managed_files::StoreRoot,
+        stores: &StoreRoot,
     ) -> Grid {
         let (set, effective, error) = match &requested {
             HrirSource::Sofa(path) => {
@@ -974,7 +1004,7 @@ impl BinauralRenderer {
         path: &str,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &crate::managed_files::StoreRoot,
+        stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         if path.trim().is_empty() {
             return Err("no SOFA file selected".to_string());
@@ -987,7 +1017,7 @@ impl BinauralRenderer {
         path: &str,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &crate::managed_files::StoreRoot,
+        stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         measured::hrir_set_from_sofa(path, stores, sample_rate, diffuse_field_eq)
             .map_err(|e| e.to_string())
@@ -998,18 +1028,23 @@ impl BinauralRenderer {
         _path: &str,
         _diffuse_field_eq: bool,
         _sample_rate: u32,
-        _stores: &crate::managed_files::StoreRoot,
+        _stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
     }
 
     /// Track the requested HRIR source and head radius. Called once per frame from the audio
-    /// thread; the steady-state cost is one compare plus one atomic swap. On
+    /// thread; the steady-state cost is one compare plus a few atomic loads. On
     /// an actual change it only pushes a request to the rebuild worker — the
     /// grid build (allocations, provider renders, SOFA file I/O) never runs
     /// here (issue #153). Frames keep rendering with the previous grid until
     /// the worker's result lands — unless [`Self::set_synchronous_builds`] is
     /// on, in which case the grid is built here and live on this frame.
+    ///
+    /// Nothing here allocates or frees (synchronous builds aside): what is
+    /// replaced goes to the reclaimer, and while that thread is behind the
+    /// renderer keeps the grid it has and holds the change back, rather than
+    /// run out of room for what it replaces.
     pub fn ensure_source(
         &mut self,
         source: &HrirSource,
@@ -1017,17 +1052,6 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         file_generation: u64,
     ) {
-        if let Some(grid) = self.incoming.swap(None) {
-            // A worker result for a request since superseded by a grid
-            // built here (synchronous builds) would otherwise replace it,
-            // and nothing would ask for the right one again.
-            if self.is_requested(&grid) {
-                self.install_grid(grid);
-            } else {
-                // Freed on the worker, never here.
-                let _ = self.retire_tx.send(grid);
-            }
-        }
         // The head radius only matters to the parametric sources: a measured
         // set was measured on its own head, and a live radius tweak must not
         // rebuild it for nothing.
@@ -1038,51 +1062,58 @@ impl BinauralRenderer {
         // its direct path is the embedded set).
         let file_replaced =
             file_generation != self.file_generation && matches!(source, HrirSource::Sofa(_));
+        let source_moved = &self.source != source;
+        let changed = source_moved || radius_moved || eq_moved || file_replaced;
+        // An offline render's output must not depend on the reclaimer.
+        if !self.worker.has_room() && !self.worker.builds_synchronously() {
+            self.held_back = changed;
+            return;
+        }
+        self.held_back = false;
+        // Before the change is taken up: a grid landing on the frame of the
+        // next change plays until that one's lands.
+        self.take_grid();
         self.file_generation = file_generation;
-        if &self.source != source || radius_moved || eq_moved || file_replaced {
-            self.source = source.clone();
-            self.head_radius_mm = radius_mm;
-            self.diffuse_field_eq = diffuse_field_eq;
-            if self.synchronous_builds {
-                let mut grid = Self::build_grid(
-                    source.clone(),
-                    head_radius_m,
-                    diffuse_field_eq,
-                    self.sample_rate,
-                    &self.stores,
-                );
-                grid.file_generation = file_generation;
-                (self.status_sink)(grid.status());
-                self.install_grid(std::sync::Arc::new(grid));
-                return;
-            }
-            // `send` allocates one queue node — rare (a user-initiated source,
-            // radius or equalisation change), unlike the megabytes+I/O of the
-            // build it replaces.
-            let _ = self.rebuild_tx.send(HrirRequest {
+        // A measured source remembers the radius too, so a later switch to a
+        // parametric one builds with the current head, not a stale one.
+        self.head_radius_mm = radius_mm;
+        self.diffuse_field_eq = diffuse_field_eq;
+        if source_moved {
+            let replaced = std::mem::replace(&mut self.source, source.clone());
+            self.worker.retire(Retired::Source(replaced));
+        }
+        self.request_due |= changed;
+        if self.request_due {
+            // Refused while the worker's queue is full: asked again on the
+            // next frame.
+            self.request_due = !self.worker.request(|| HrirRequest {
                 source: source.clone(),
                 head_radius_m,
                 diffuse_field_eq,
                 file_generation,
-                stores: self.stores.clone(),
             });
-        } else if radius_mm != self.head_radius_mm {
-            // Measured source: remember the radius so a later switch to a
-            // parametric one builds with the current head, not a stale one.
-            self.head_radius_mm = radius_mm;
+            // A synchronous build is there already.
+            self.take_grid();
         }
     }
 
-    /// Make `grid` the one convolved from this frame on.
-    fn install_grid(&mut self, grid: std::sync::Arc<Grid>) {
-        let retired = std::mem::replace(&mut self.hrir, grid);
-        // The old grid goes back to the worker to be freed; dropping it
-        // here would free its megabytes on the audio thread. (`send`
-        // allocates one queue node, as a rebuild request does — rare.)
-        let _ = self.retire_tx.send(retired);
-        // Invalidates every channel's cached lattice direction at once —
-        // the new grid answers differently for the same key.
-        self.hrir_generation = self.hrir_generation.wrapping_add(1);
+    /// Install the grid the worker has finished, if there is one and it is
+    /// still the one wanted: a result for a request since superseded by a
+    /// synchronous build would otherwise replace that build's, and nothing
+    /// would ask for the right one again.
+    fn take_grid(&mut self) {
+        let Some(grid) = self.worker.take() else {
+            return;
+        };
+        let replaced = if self.is_requested(&grid) {
+            // Invalidates every channel's cached lattice direction at once —
+            // the new grid answers differently for the same key.
+            self.hrir_generation = self.hrir_generation.wrapping_add(1);
+            std::mem::replace(&mut self.hrir, grid)
+        } else {
+            grid
+        };
+        self.worker.retire(Retired::Grid(replaced));
     }
 
     /// Render one frame to interleaved stereo.
@@ -2278,7 +2309,7 @@ mod tests {
             Some(HrirStatus::default()),
             "the initial build must report the default set"
         );
-        let missing = HrirSource::Sofa("/nonexistent/listener.sofa".to_string());
+        let missing = HrirSource::Sofa("/nonexistent/listener.sofa".into());
         r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while r.rebuild_pending() {
@@ -2298,9 +2329,21 @@ mod tests {
     /// nothing would ask for the right grid again.
     #[test]
     fn a_superseded_worker_grid_is_not_installed() {
-        let mut r = BinauralRenderer::new(48_000);
+        // Holds the worker's builds, not those made here.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let sink: HrirStatusSink = {
+            let gate = Arc::clone(&gate);
+            let here = std::thread::current().id();
+            Arc::new(move |_| {
+                if std::thread::current().id() != here {
+                    drop(gate.lock().unwrap());
+                }
+            })
+        };
         let radius = itd::DEFAULT_HEAD_RADIUS_M;
         let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
+        let held = gate.lock().unwrap();
         // Request A on the worker.
         r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         assert!(r.rebuild_pending());
@@ -2309,8 +2352,9 @@ mod tests {
         r.ensure_source(&HrirSource::default(), radius, !eq, 0);
         r.set_synchronous_builds(false);
         let built = r.hrir_grid_id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while r.incoming.load().is_none() {
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while !r.worker.has_landed() {
             assert!(std::time::Instant::now() < deadline, "A never landed");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -2318,6 +2362,112 @@ mod tests {
         assert_eq!(r.hrir_grid_id(), built, "A replaced B");
         assert!(!r.rebuild_pending());
         assert_eq!(r.grid_source(), &HrirSource::default());
+    }
+
+    /// The reclaimer stalled: the renderer keeps its grid and holds a change
+    /// back, still saying it is pending, while what it retires may not fit,
+    /// and takes it up once there is room. The most one call retires - a
+    /// grid that landed, installed and then replaced by a synchronous build -
+    /// is what [`Retired`] says, and none of it leaks. An offline render does
+    /// not wait for room: what the queue cannot take is freed on the spot.
+    #[test]
+    fn a_stalled_reclaimer_holds_the_grid_until_there_is_room() {
+        use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
+        let radius = itd::DEFAULT_HEAD_RADIUS_M;
+        let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut queue = None;
+        let mut r = BinauralRenderer::on_worker(48_000, eq, Arc::new(|_| {}), |builder, sink| {
+            StageWorker::with_reclaimer(builder, sink, |rx| {
+                queue = Some(rx);
+                std::thread::current()
+            })
+        });
+        let mut queue = queue.expect("the queue");
+        // A grid of the worker's, not taken yet.
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while !r.worker.has_landed() {
+            assert!(std::time::Instant::now() < deadline, "never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while queue.try_recv().is_some() {}
+        while r.worker.has_room() {
+            r.worker.retire(Retired::Source(HrirSource::SafKemar));
+        }
+        let file = HrirSource::Sofa("/nonexistent/listener.sofa".into());
+        let (generation, grid) = (r.hrir_generation, r.hrir_grid_id());
+        for _ in 0..200 {
+            r.ensure_source(&file, radius, eq, 0);
+        }
+        assert_eq!((r.hrir_generation, r.hrir_grid_id()), (generation, grid));
+        assert!(r.rebuild_pending());
+        // Back to what the renderer plays: only what it had asked for before
+        // the change is still on its way.
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        assert!(!r.held_back);
+        r.set_synchronous_builds(true);
+        // Exactly the reserve is free.
+        drop(queue.try_recv());
+        assert!(r.worker.has_room());
+        r.ensure_source(&file, radius, eq, 0);
+        assert_eq!(r.hrir_generation, generation.wrapping_add(2));
+        assert_eq!(r.grid_source(), &file);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.worker.leaked(), 0);
+        let queued = std::iter::from_fn(|| queue.try_recv()).count();
+        assert_eq!(queued - (RETIRE_CAPACITY - RETIRE_RESERVE), 3);
+
+        for _ in 0..RETIRE_CAPACITY {
+            r.worker.retire(Retired::Source(HrirSource::SafKemar));
+        }
+        r.ensure_source(&HrirSource::SafKemar, radius, eq, 0);
+        assert_eq!(r.grid_source(), &HrirSource::SafKemar);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.worker.leaked(), 0);
+
+        // Nothing on its way, the queue still full: a change held back is
+        // pending all the same, and no longer is once taken back.
+        r.set_synchronous_builds(false);
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        assert!(r.rebuild_pending());
+        r.ensure_source(&HrirSource::SafKemar, radius, eq, 0);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.grid_source(), &HrirSource::SafKemar);
+    }
+
+    /// More changes than the worker's queue holds while it is busy: the one
+    /// it refuses stays pending, is asked again on the following calls, and
+    /// is the one that ends up live.
+    #[test]
+    fn a_change_the_full_request_queue_refuses_is_asked_again() {
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let sink: HrirStatusSink = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move |_| drop(gate.lock().unwrap()))
+        };
+        let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
+        // The worker cannot finish a build while the gate is held.
+        let held = gate.lock().unwrap();
+        let mut radius = 0.07;
+        let mut changes = 0;
+        while !r.request_due {
+            assert!(changes < 20, "the queue never filled");
+            changes += 1;
+            radius += 0.001;
+            r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        }
+        assert!(changes > crate::stage_worker::REQUEST_CAPACITY);
+        assert!(r.rebuild_pending());
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while r.rebuild_pending() {
+            assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        }
+        assert!(!r.request_due);
+        assert_eq!(r.hrir.head_radius_mm, head_radius_key(radius));
     }
 
     /// With synchronous builds (offline renders) the requested grid is built

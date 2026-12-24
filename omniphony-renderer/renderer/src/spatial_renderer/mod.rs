@@ -1359,8 +1359,7 @@ impl SpatialRenderer {
         if binaural_active {
             let (binaural_params, ears, reads_on_sphere) = {
                 let g = self.control.live.read();
-                // Compare against the live source in place: no per-frame clone
-                // (the `Sofa` variant carries a heap path), and any rebuild is
+                // Compare against the live source in place; any rebuild is
                 // pushed to the worker inside `ensure_source`.
                 self.binaural.ensure_source(
                     &g.binaural.hrir_source,

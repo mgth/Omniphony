@@ -517,6 +517,55 @@ fn a_warmed_up_binaural_render_does_not_allocate() {
     }
 }
 
+/// The HRIR grid changed on a running headphone render, its worker building
+/// as a live host has it: a parametric set, files that cannot be read (the
+/// fallback to the embedded set), the same file read again, and bursts of a
+/// change per block, whose requests are superseded or refused when the
+/// worker is slower than that. The render thread copies each source, takes the grids and
+/// lets go of what they replace without a heap event.
+#[test]
+fn hrir_grid_swaps_do_not_touch_the_heap_of_the_render_thread() {
+    use renderer::binaural::HrirSource;
+    use std::sync::atomic::Ordering;
+    let mut r = renderer();
+    let control = r.renderer_control();
+    control.live.write().binaural.output_mode = OutputMode::Binaural;
+    let mut host = Host::new();
+    host.render_until(&mut r, 400, "warm-up", &|_| true);
+    let select = |source: HrirSource| control.live.write().binaural.hrir_source = source;
+    let file = |name: String| HrirSource::Sofa(name.into());
+    for round in 0..2 {
+        let steps = [
+            HrirSource::Synthetic,
+            file(format!("/nonexistent/{round}.sofa")),
+            HrirSource::SafKemar,
+        ];
+        for source in steps {
+            select(source.clone());
+            let events =
+                host.render_until(&mut r, 1, "HRIR swap", &|r| !r.binaural_rebuild_pending());
+            assert_eq!(events, 0, "heap events on the way to {source:?}");
+            assert_eq!(control.binaural_hrir_status().requested, source);
+        }
+        // The worker drops a superseded request, and the live parameters
+        // have moved on: the render thread may then be the last to hold the
+        // file it replaces.
+        for change in 0..12 {
+            select(file(format!("/nonexistent/{round}-{change}.sofa")));
+            let events = host.render_until(&mut r, 1, "one block", &|_| true);
+            assert_eq!(events, 0, "heap events on change {change} of a burst");
+            if change % 2 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        control.hrir_file_generation.fetch_add(1, Ordering::Release);
+        let events = host.render_until(&mut r, 1, "the last of a burst", &|r| {
+            !r.binaural_rebuild_pending()
+        });
+        assert_eq!(events, 0, "heap events at the end of a burst");
+    }
+}
+
 #[test]
 fn measurement_burst_does_not_allocate_in_the_audio_path() {
     use renderer::live_params::RendererControl;

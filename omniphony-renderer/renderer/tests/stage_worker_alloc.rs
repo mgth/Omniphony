@@ -383,6 +383,29 @@ fn synchronous_builds_land_at_once_and_stores_reach_both_paths() {
     }
 }
 
+/// A build of the worker's that lands between a synchronous one and its
+/// taking does not replace it: the stage takes the one made here first, then
+/// the late one, which it can tell is not the one it wants.
+#[test]
+fn a_late_worker_build_does_not_replace_a_synchronous_one() {
+    let (mut worker, seen) = worker();
+    seen.building.set_shut(true);
+    assert!(worker.request(|| Request::Build(1)));
+    wait_for("the worker's build", || seen.building.arrivals() == 1);
+    seen.building.set_shut(false);
+    worker.set_synchronous_builds(true);
+    assert!(worker.request(|| Request::Build(2)));
+    worker.set_synchronous_builds(false);
+    // Built after the first one: that one is in the slot by then.
+    assert!(worker.request(|| Request::Fail));
+    wait_for("the worker", || {
+        seen.built.lock().unwrap().contains(&Request::Fail)
+    });
+    assert_eq!(worker.take().expect("built here").id, 2);
+    assert_eq!(worker.take().expect("the worker's").id, 1);
+    assert!(worker.take().is_none());
+}
+
 /// Both threads stay in the idle scheduling class.
 #[cfg(target_os = "linux")]
 #[test]
