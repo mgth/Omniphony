@@ -40,7 +40,7 @@ use super::{GAIN_SLEW_SECS, SpatialRenderer};
 use crate::ramp_strategy::RampProgress;
 
 mod band_worker;
-use band_worker::{BandWorker, FailedBuild, Finished};
+use band_worker::{BandOutcome, BandRequest, BandWorker, FailedBuild, Retired};
 
 /// What a band set is built for: the published topology and the crossover
 /// options that are live rather than part of it. Two sets with the same key
@@ -141,18 +141,20 @@ pub(super) struct SpeakerRenderStage {
     built_topology: Option<Arc<RenderTopology>>,
     /// The set last asked of the worker and not answered yet.
     requested: Option<BandSetKey>,
+    /// The worker's last outcome, taken from its slot and not dealt with yet:
+    /// kept over a frame only while the set wanted cannot be installed (see
+    /// [`Self::hold_band_switch`] and
+    /// [`RendererControl::try_band_publication`]).
+    landed: Option<Box<BandOutcome>>,
     /// The key the worker last failed to build a set for, while it is still
     /// the one wanted: not asked again until the key has moved off it.
     failed: Option<FailedBuild>,
     /// Builds band sets off the render thread, and frees the retired ones.
     worker: BandWorker,
-    /// Build band sets on the render thread, on the frame that needs them —
-    /// see [`SpatialRenderer::set_synchronous_stage_builds`].
-    pub(super) synchronous_builds: bool,
     /// An output-mode cross-fade is under way (the requested mode is not the
     /// active one yet): a set that switches between the headphones' virtual
     /// room and the speakers' bands ([`BandSetKey::virtual_room`]) waits — in
-    /// the worker's slot, or unbuilt with synchronous builds — until the
+    /// [`Self::landed`], or unbuilt with synchronous builds — until the
     /// fade-out has handed over, and is installed on the first frame of the
     /// incoming mode. Installed mid-fade, the virtual room's set would
     /// silence the speakers' fade-out (their path is held silent on it), and
@@ -1634,10 +1636,10 @@ impl SpeakerRenderStage {
             built: None,
             built_topology: None,
             requested: None,
+            landed: None,
             failed: None,
-            worker: BandWorker::spawn(Arc::clone(control), num_speakers, sample_rate),
+            worker: band_worker::spawn(Arc::clone(control), num_speakers, sample_rate),
             hold_band_switch: false,
-            synchronous_builds: false,
             unified_table: None,
             table_caches: Vec::new(),
             crossover_filter_bank: None,
@@ -1701,6 +1703,16 @@ impl SpeakerRenderStage {
         stage
     }
 
+    /// Build band sets on the render thread, on the frame that needs them —
+    /// see [`SpatialRenderer::set_synchronous_stage_builds`].
+    pub(super) fn set_synchronous_builds(&mut self, on: bool) {
+        self.worker.set_synchronous_builds(on);
+    }
+
+    pub(super) fn builds_synchronously(&self) -> bool {
+        self.worker.builds_synchronously()
+    }
+
     /// Keep the band engines in step with the published topology and the
     /// live crossover options. Returns whether it installed a new set.
     ///
@@ -1712,6 +1724,16 @@ impl SpeakerRenderStage {
     /// set samples a gain table per band, which must not stall the audio. A
     /// set the worker could not build is not asked again while the key stays
     /// on it; the installed one renders on.
+    ///
+    /// The stage makes its synchronous builds itself rather than through
+    /// [`BandWorker::request`]: the first set is one whatever the mode, each
+    /// starts from the installed bands, and a failure is the caller's error,
+    /// not one reported to the clients.
+    ///
+    /// Retired between two looks at the reclaimer's queue
+    /// ([`crate::stage_worker::RETIRE_RESERVE`]): the outcome kept from an
+    /// earlier frame, the one taken, and the failures remembered before and
+    /// because of it.
     ///
     /// Deliberately does NOT clear the delay lines: those keep their memory
     /// across topology refreshes. So do the crossover filter states when the
@@ -1729,7 +1751,7 @@ impl SpeakerRenderStage {
         // published, or this one is taken as its answer.
         let current = control.topology_grid_is_current(topology);
         let mut installed = false;
-        let synchronous = self.built.is_none() || self.synchronous_builds;
+        let synchronous = self.built.is_none() || self.builds_synchronously();
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
         // The set of the incoming mode, while the outgoing one fades out.
@@ -1737,21 +1759,22 @@ impl SpeakerRenderStage {
             && self
                 .built
                 .is_some_and(|built| built.virtual_room != wanted.virtual_room);
-        let finished = if let Some(mut slot) = self.worker.try_finished() {
-            if held
-                && needed
-                && let Some(Finished::Set(set)) = slot.as_ref()
-                && set.key == wanted
-            {
-                // Left in the slot: taken on the first frame of the incoming
-                // mode, or retired if the key moves on before.
+        if (synchronous || self.worker.has_room())
+            && let Some(newer) = self.worker.take()
+            && let Some(older) = self.landed.replace(newer)
+        {
+            self.worker.retire(Retired::Outcome(older));
+        }
+        if let Some(Ok(set)) = self.landed.as_deref()
+            && set.key == wanted
+            && needed
+        {
+            if held {
+                // Kept: installed on the first frame of the incoming mode, or
+                // retired if the key moves on before.
                 return Ok(false);
             }
-            if let Some(Finished::Set(set)) = slot.as_ref()
-                && set.key == wanted
-                && needed
-                && !synchronous
-            {
+            if !synchronous {
                 let Some(ready) = control.try_band_publication(set.topology.grid) else {
                     // Render on the installed set for another block. Recheck
                     // the key on retry, as the request can be overtaken.
@@ -1759,39 +1782,38 @@ impl SpeakerRenderStage {
                 };
                 publish = Some(ready);
             }
-            slot.take()
-        } else {
-            None
-        };
-        match finished {
-            Some(Finished::Set(set)) => {
+        }
+        if let Some(mut outcome) = self.landed.take() {
+            // That request is answered, whether there is a set or not, and
+            // whether it is still wanted or not.
+            let key = match &*outcome {
+                Ok(set) => set.key,
+                Err(failed) => failed.key,
+            };
+            if self.requested == Some(key) {
+                self.requested = None;
+            }
+            match &mut *outcome {
                 // A set the topology or the options moved on from is dropped;
                 // so is a duplicate of the installed one, and the set of a
                 // topology a later grid request overtook while it was built.
-                if self.requested == Some(set.key) {
-                    // That request is answered, whether the set is still
-                    // wanted or not.
-                    self.requested = None;
+                Ok(set) => {
+                    if let Some(publish) = publish {
+                        self.install(set, publish);
+                        installed = true;
+                    } else if synchronous && needed && set.key == wanted {
+                        self.install_synchronously(control, set);
+                        installed = true;
+                    }
                 }
-                if let Some(publish) = publish {
-                    self.install(set, publish);
-                    installed = true;
-                } else if synchronous && needed && set.key == wanted {
-                    self.install_synchronously(control, set);
-                    installed = true;
-                } else {
-                    self.worker.retire(set);
+                Err(failed) => {
+                    self.forget_failure();
+                    self.failed = Some(failed.clone());
                 }
             }
-            Some(Finished::Failed(failed)) => {
-                // Answered too: there will be no set for that key.
-                if self.requested == Some(failed.key) {
-                    self.requested = None;
-                }
-                self.forget_failure();
-                self.failed = Some(failed);
-            }
-            None => {}
+            // The box makes the return trip, with the buffers an installed
+            // set replaced.
+            self.worker.retire(Retired::Outcome(outcome));
         }
         // A failure only holds while the key stays on it, and its set is
         // still missing: the build is asked again if the key comes back.
@@ -1813,7 +1835,7 @@ impl SpeakerRenderStage {
             return Ok(installed);
         }
         if synchronous {
-            let set = Self::build_band_set(
+            let mut set = Self::build_band_set(
                 control,
                 Arc::clone(topology),
                 wanted,
@@ -1826,8 +1848,10 @@ impl SpeakerRenderStage {
                 self.filtered_channels(),
             )?;
             self.worker
+                .builder()
                 .seed(Arc::clone(topology), set.render_bands.clone());
-            self.install_synchronously(control, Box::new(set));
+            self.install_synchronously(control, &mut set);
+            self.worker.retire(Retired::Outcome(Box::new(Ok(set))));
             self.requested = None;
             return Ok(true);
         }
@@ -1835,23 +1859,14 @@ impl SpeakerRenderStage {
             return Ok(installed);
         }
         if self.requested != Some(wanted) && self.failed.is_none() {
-            if self
-                .worker
-                .request(Arc::clone(topology), wanted, self.filtered_channels())
-            {
+            let filtered_channels = self.filtered_channels();
+            // Refused with the queue full: asked again on the next frame.
+            if self.worker.request(|| BandRequest {
+                topology: Arc::clone(topology),
+                key: wanted,
+                filtered_channels,
+            }) {
                 self.requested = Some(wanted);
-            } else {
-                // The worker is gone, which only a panic outside a build can
-                // do: nothing will answer, so this is a failed build too.
-                self.failed = Some(FailedBuild {
-                    key: wanted,
-                    topology: Arc::clone(topology),
-                });
-                control.report_band_build_error(
-                    "Speaker stage: the band worker is gone, band engines not rebuilt; \
-                     the previous ones keep rendering"
-                        .to_string(),
-                );
             }
         }
         Ok(installed)
@@ -1874,7 +1889,14 @@ impl SpeakerRenderStage {
     /// Band sets the worker has answered so far, for tests to wait on.
     #[cfg(test)]
     pub(super) fn worker_answered(&self) -> usize {
-        self.worker.answered()
+        self.worker.landed()
+    }
+
+    /// Whether an outcome waits to be dealt with, in the worker's slot or
+    /// here.
+    #[cfg(test)]
+    fn outcome_waiting(&self) -> bool {
+        self.landed.is_some() || self.worker.has_landed()
     }
 
     /// Whether a band set has been asked of the worker and not answered yet:
@@ -1911,11 +1933,11 @@ impl SpeakerRenderStage {
     /// Drop the remembered failure, its topology freed by the worker.
     fn forget_failure(&mut self) {
         if let Some(failed) = self.failed.take() {
-            self.worker.retire_failure(failed);
+            self.worker.retire(Retired::Failure(failed));
         }
     }
 
-    fn install_synchronously(&mut self, control: &RendererControl, set: Box<BandSet>) {
+    fn install_synchronously(&mut self, control: &RendererControl, set: &mut BandSet) {
         let grid = set.topology.grid;
         self.install(set, |info| {
             control.exchange_crossover_info(info);
@@ -1923,10 +1945,9 @@ impl SpeakerRenderStage {
         });
     }
 
-    /// The worker's box makes the return trip carrying the replaced buffers.
-    /// This also keeps frees of the old or duplicate crossover facts off the
-    /// render thread.
-    fn install(&mut self, mut set: Box<BandSet>, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
+    /// Install `set`, which is left with the buffers it replaced, the old or
+    /// duplicate crossover facts included: the caller retires it.
+    fn install(&mut self, set: &mut BandSet, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
         use std::mem::swap;
         publish(&mut set.crossover_info);
         self.forget_failure();
@@ -1936,8 +1957,8 @@ impl SpeakerRenderStage {
         // moves no cutoff — keeps the installed bank and its filter memory:
         // a fresh one starts empty, and an FIR bank outputs nothing reliable
         // for its latency (about 100 ms at an 80 Hz cutoff) before the
-        // programme comes out of it at once. Its own fresh memory goes back
-        // to the worker with the box.
+        // programme comes out of it at once. Its own fresh memory stays
+        // in `set`.
         let same_bank = self.crossover_filter_bank.is_some()
             && set.crossover_filter_bank.is_some()
             && self.built.is_some_and(|key| {
@@ -1966,7 +1987,6 @@ impl SpeakerRenderStage {
         swap(&mut self.unified_table, &mut set.unified_table);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
         self.built = Some(set.key);
-        self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
         self.drop_gain_carries();
         // The table identity already rules a stale cell out; emptying the

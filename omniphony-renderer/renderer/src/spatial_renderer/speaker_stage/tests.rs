@@ -621,7 +621,7 @@ fn mix_is_bit_identical_to_the_sample_major_mix_with_the_fir_crossover() {
     let mut r = build_table_renderer(true, true);
     r.control.live.write().options.crossover_type = CrossoverType::Fir;
     let topology = r.control.active_topology();
-    r.speaker_stage.synchronous_builds = true;
+    r.speaker_stage.set_synchronous_builds(true);
     r.speaker_stage
         .refresh_for_topology(&r.control, &topology)
         .unwrap();
@@ -1347,7 +1347,7 @@ fn stride_stays_close_to_a_lookup_per_sample_on_moving_objects() {
 /// would hang whenever the worker beat the test to it.
 fn wait_for_answer(stage: &SpeakerRenderStage, n: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while stage.worker.answered() < n {
+    while stage.worker.landed() < n {
         assert!(
             std::time::Instant::now() < deadline,
             "the worker never delivered"
@@ -1392,7 +1392,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
     };
     let built = r.speaker_stage.built;
     let engines = band_engines(&r.speaker_stage);
-    let answered = r.speaker_stage.worker.answered();
+    let answered = r.speaker_stage.worker.landed();
 
     // Ask for the other engine, then go back before it is installed.
     r.control.live.write().options.crossover_type = other;
@@ -1419,7 +1419,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
             .unwrap()
     );
     assert_eq!(r.speaker_stage.built, built);
-    assert!(!r.speaker_stage.worker.has_finished());
+    assert!(!r.speaker_stage.outcome_waiting());
     assert_eq!(
         r.control.crossover_info().expect("crossover info").engine,
         first,
@@ -1488,7 +1488,7 @@ fn a_band_set_comes_with_the_filter_memory_of_the_channels_in_use() {
 
     // The other engine, built by the worker.
     let topology = r.control.active_topology();
-    let answered = r.speaker_stage.worker.answered();
+    let answered = r.speaker_stage.worker.landed();
     r.control.live.write().options.crossover_type = CrossoverType::Fir;
     assert!(
         !r.speaker_stage
@@ -1578,7 +1578,7 @@ fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
                 .unwrap();
         }
         let stage = &mut r.speaker_stage;
-        let answered = stage.worker.answered();
+        let answered = stage.worker.landed();
         r.control.live.write().options.crossover_type = CrossoverType::Fir;
         assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
         wait_for_answer(stage, answered + 1);
@@ -1604,7 +1604,7 @@ fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
                     .render_frame(&input, 1, &[], Vec::new(), false)
                     .unwrap();
                 assert_eq!(bits(&actual.samples), bits(&expected.samples));
-                assert!(r.speaker_stage.worker.has_finished());
+                assert!(r.speaker_stage.outcome_waiting());
                 assert_eq!(r.speaker_stage.built, original);
             }
             release.send(()).unwrap();
@@ -1618,9 +1618,9 @@ fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
             stage.refresh_for_topology(&r.control, &topology).unwrap(),
             !cancel
         );
-        assert!(!stage.worker.has_finished());
+        assert!(!stage.outcome_waiting());
         assert!(!stage.rebuild_pending());
-        assert_eq!(stage.worker.answered(), answered + 1);
+        assert_eq!(stage.worker.landed(), answered + 1);
         let engine = if cancel {
             first.engine
         } else {
@@ -1629,6 +1629,110 @@ fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
         assert_eq!(r.control.crossover_info().unwrap().engine, engine);
         assert_eq!(stage.built.unwrap().crossover_type, engine);
     }
+}
+
+/// `r`'s stage on a worker without a reclaimer, and the queue one would
+/// drain: the test alone does.
+fn unreclaimed(r: &mut SpatialRenderer) -> crate::stage_worker::Receiver<Retired> {
+    let stage = &mut r.speaker_stage;
+    let builder = band_worker::BandBuilder::new(
+        Arc::clone(&r.control),
+        stage.num_speakers,
+        stage.sample_rate,
+    );
+    let mut queue = None;
+    stage.worker = BandWorker::with_reclaimer(builder, Arc::new(|()| {}), |rx| {
+        queue = Some(rx);
+        std::thread::current()
+    });
+    queue.expect("the worker starts its reclaimer")
+}
+
+/// A set that waits for the control to be free gives way to a newer one of
+/// the worker's, and is retired.
+#[test]
+fn a_newer_outcome_replaces_the_one_waiting() {
+    let mut r = build_table_renderer(true, true);
+    let mut queue = unreclaimed(&mut r);
+    let topology = r.control.active_topology();
+    r.control.live.write().options.crossover_type = CrossoverType::Fir;
+    let stage = &mut r.speaker_stage;
+    assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+    wait_for_answer(stage, 1);
+
+    let busy = r.control.try_band_publication(None).unwrap();
+    assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+    let address = |stage: &SpeakerRenderStage| {
+        stage
+            .landed
+            .as_deref()
+            .map(|o| std::ptr::from_ref(o) as usize)
+    };
+    let waiting = address(stage).expect("kept");
+    let key = stage.requested.expect("not answered yet");
+    assert!(stage.worker.request(|| BandRequest {
+        topology: Arc::clone(&topology),
+        key,
+        filtered_channels: 0..0,
+    }));
+    wait_for_answer(stage, 2);
+    assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+    let newer = address(stage).expect("one waits still");
+    let Some(Retired::Outcome(older)) = queue.try_recv() else {
+        panic!("the older one is retired");
+    };
+    assert_eq!(std::ptr::from_ref(&*older) as usize, waiting);
+    assert_ne!(newer, waiting);
+    assert!(queue.try_recv().is_none());
+
+    drop(busy);
+    assert!(stage.refresh_for_topology(&r.control, &topology).unwrap());
+    assert!(!stage.outcome_waiting() && !stage.rebuild_pending());
+    assert_eq!(stage.built, Some(key));
+}
+
+/// With the reclaimer behind, the stage renders on the bands it has and
+/// leaves the worker's outcome where it is until there is room. Taken on the
+/// reserve, what it retires fits.
+#[test]
+fn a_set_waits_for_room_to_retire_the_one_it_replaces() {
+    use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
+    let mut r = build_table_renderer(true, true);
+    let mut queue = unreclaimed(&mut r);
+    let topology = r.control.active_topology();
+    let stage = &mut r.speaker_stage;
+    let built = stage.built;
+    let failure = || FailedBuild {
+        key: built.unwrap(),
+        topology: Arc::clone(&topology),
+    };
+    while stage.worker.has_room() {
+        stage.worker.retire(Retired::Failure(failure()));
+    }
+    r.control.live.write().options.crossover_type = CrossoverType::Fir;
+    for _ in 0..3 {
+        assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+        wait_for_answer(stage, 1);
+    }
+    assert_eq!(stage.built, built);
+    assert!(stage.rebuild_pending() && stage.worker.has_landed());
+
+    drop(queue.try_recv());
+    assert!(stage.worker.has_room(), "exactly the reserve is free");
+    assert!(stage.refresh_for_topology(&r.control, &topology).unwrap());
+    assert_eq!(stage.built.unwrap().crossover_type, CrossoverType::Fir);
+    let queued = std::iter::from_fn(|| queue.try_recv()).count();
+    assert_eq!(queued, RETIRE_CAPACITY - RETIRE_RESERVE + 1);
+
+    // A synchronous build does not wait: its output cannot depend on how
+    // fast the reclaimer is.
+    while stage.worker.has_room() {
+        stage.worker.retire(Retired::Failure(failure()));
+    }
+    stage.set_synchronous_builds(true);
+    r.control.live.write().options.crossover_type = CrossoverType::Lr4;
+    assert!(stage.refresh_for_topology(&r.control, &topology).unwrap());
+    assert_eq!(stage.worker.leaked(), 0);
 }
 
 #[test]

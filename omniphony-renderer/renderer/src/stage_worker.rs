@@ -255,6 +255,18 @@ impl<B: StageBuilder> StageWorker<B> {
         (self.sink)(status);
     }
 
+    /// The builder, for a stage that makes its synchronous builds itself.
+    pub(crate) fn builder(&self) -> &B {
+        &self.builder
+    }
+
+    /// How many outcomes the worker has left so far, taken or not: for the
+    /// tests that wait on it.
+    #[cfg(test)]
+    pub(crate) fn landed(&self) -> usize {
+        self.ready.puts.load(Ordering::Acquire)
+    }
+
     /// Whether the worker has left an outcome to take.
     #[cfg(test)]
     pub(crate) fn has_landed(&self) -> bool {
@@ -423,6 +435,9 @@ impl<T> Receiver<T> {
 /// pointer: neither end ever waits for the other.
 struct Slot<T> {
     ptr: AtomicPtr<T>,
+    /// Values left so far, counted once they are in the slot.
+    #[cfg(test)]
+    puts: std::sync::atomic::AtomicUsize,
     /// Owns a `T` and hands it from thread to thread without sharing it: the
     /// auto traits of a `Mutex<Box<T>>` (`Sync` for a `T` that is `Send`).
     _owns: PhantomData<std::sync::Mutex<Box<T>>>,
@@ -432,13 +447,18 @@ impl<T> Slot<T> {
     fn empty() -> Self {
         Self {
             ptr: AtomicPtr::new(std::ptr::null_mut()),
+            #[cfg(test)]
+            puts: Default::default(),
             _owns: PhantomData,
         }
     }
 
     /// Leave `value` in the slot; returns the one it replaces.
     fn put(&self, value: Box<T>) -> Option<Box<T>> {
-        self.exchange(Box::into_raw(value))
+        let replaced = self.exchange(Box::into_raw(value));
+        #[cfg(test)]
+        self.puts.fetch_add(1, Ordering::Release);
+        replaced
     }
 
     /// Take what the slot holds: one load while it is empty.
