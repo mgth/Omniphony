@@ -90,7 +90,7 @@ jobs:
       # ── Toolchains ────────────────────────────────────────────────────────
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
       - name: Cache Cargo registry
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         # Caching is an optimization, not a correctness step: a crash of the
@@ -107,65 +107,25 @@ jobs:
 
       # ── Platform dependencies ─────────────────────────────────────────────
 
+      # The PPA: ubuntu-22.04 ships PipeWire 0.3.48, below Omniphony's
+      # supported minimum (0.3.65); it provides a compatible 0.3.85+ build.
+      # What the renderer links (PipeWire, ALSA through cpal) and the
+      # head-tracker helper's Bluetooth source (D-Bus), as in ci.yml's
+      # build-and-test. The Studio links nothing that needs a -dev package
+      # (it dlopens Wayland and xkbcommon).
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
-        run: |
-          # PPA required: ubuntu-22.04 ships PipeWire 0.3.48, below Omniphony's
-          # supported minimum (0.3.65). This PPA provides a compatible 0.3.85+ build.
-          # The PPA is added by hand, not with add-apt-repository: that tool
-          # fetches the archive's signing key through Launchpad's API, which
-          # answers 500 (GPGKeyTemporarilyNotFoundError) whenever Launchpad
-          # is unwell — as it was on 2026-09-21, for hours. The key is
-          # vendored instead (.github/keys/pipewire-upstream-ppa.asc,
-          # fingerprint FC43B7352BCC0EC8AF2EEB8B25088A0359807596, the one the
-          # API reports for the PPA and the one its InRelease is signed
-          # with), so only the archive host itself is needed.
-          sudo install -d -m 755 /etc/apt/keyrings
-          gpg --dearmor < .github/keys/pipewire-upstream-ppa.asc \
-            | sudo tee /etc/apt/keyrings/pipewire-upstream-ppa.gpg > /dev/null
-          suite="$(. /etc/os-release && echo "$VERSION_CODENAME")"
-          echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $suite main" \
-            | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list > /dev/null
-          # `apt-get update` exits 0 when the PPA answers 503 (it only warns
-          # and keeps the stock index), and the install then picks Ubuntu's
-          # 0.3.48, which libspa refuses long after this step passed. Launchpad
-          # does answer 503 intermittently, so the update is retried until the
-          # candidate version actually comes from the PPA (same as ci.yml).
-          pipewire_candidate() {
-            apt-cache policy libpipewire-0.3-dev | awk '/Candidate:/ { print $2 }'
-          }
-          for attempt in 1 2 3 4 5 6 7 8; do
-            if sudo apt-get update; then
-              candidate="$(pipewire_candidate)"
-              if [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 0.3.65; then
-                echo "PipeWire candidate from the PPA: $candidate"
-                break
-              fi
-              echo "PipeWire candidate is '$candidate' (the PPA index was not fetched); retrying" >&2
-            fi
-            if [ "$attempt" -eq 8 ]; then
-              echo "apt-get update never fetched the PipeWire PPA after $attempt attempts" >&2
-              exit 1
-            fi
-            sleep 20
-          done
-          # What the renderer links (PipeWire, ALSA through cpal) and the
-          # head-tracker helper's Bluetooth source (D-Bus), as in ci.yml's
-          # build-and-test. The Studio links nothing that
-          # needs a -dev package (it dlopens Wayland and xkbcommon).
-          sudo apt-get install -y \
-            libpipewire-0.3-dev \
-            libasound2-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libdbus-1-dev \
+        uses: ./.github/actions/install-linux-deps
+        with:
+          mode: ppa-vendored-key
+          pipewire: require
+          packages: |
+            libpipewire-0.3-dev
+            libasound2-dev
+            libxkbcommon-dev
+            libwayland-dev
+            libdbus-1-dev
             pkg-config
-          installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
-          if ! dpkg --compare-versions "$installed" ge 0.3.65; then
-            echo "libpipewire-0.3-dev $installed installed; Omniphony supports >= 0.3.65" >&2
-            exit 1
-          fi
-          echo "libpipewire-0.3-dev $installed"
 
       # Required to compile cpal with ASIO support on Windows. Licensing rationale
       # and the pinned SDK commit both live in the action.
