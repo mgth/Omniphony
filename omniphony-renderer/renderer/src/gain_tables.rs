@@ -31,7 +31,15 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, Crc, read::ZlibDecoder, write::ZlibEncoder};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+use crate::backend_registry::TopologyBuildPlan;
+use crate::render_backend::PreparedRenderEngine;
+
+mod settings;
+
+pub use settings::NoSettings;
 
 const MAGIC: &[u8; 4] = b"OEVL";
 /// Version 1 held a single band and never had a reader.
@@ -49,8 +57,9 @@ const MAX_HEADER_BYTES: usize = 4 << 20;
 const MAX_TABLES: usize = 256;
 
 /// The revision of what the built-in gain models compute. Raise it with any
-/// change that alters a gain for unchanged settings: a file written before
-/// the change is then refused as stale instead of playing the old gains.
+/// change that alters a gain for unchanged settings (`pinned_gains` fails
+/// then): a file written before the change is refused as stale instead of
+/// playing the old gains.
 pub const GAIN_MODEL_REVISION: u32 = 1;
 
 /// How far apart two coordinates, within -1 to 1, that a layout's angles were
@@ -464,6 +473,36 @@ impl GainTables {
     }
 }
 
+/// Keeps the tables a renderer samples, for a file. Set on its control
+/// ([`crate::live_params::RendererControl::set_table_recorder`]), every band
+/// built from then on puts its table there.
+#[derive(Default)]
+pub struct TableRecorder(Mutex<GainTables>);
+
+impl TableRecorder {
+    /// Take the tables `plan` sampled into `engine`. An error when they could
+    /// not be told apart in a file, which fails the band's build with it.
+    pub(crate) fn record(
+        &self,
+        plan: &TopologyBuildPlan,
+        engine: &PreparedRenderEngine,
+    ) -> Result<()> {
+        let settings = settings::of_plan(plan)
+            .map_err(|why| anyhow::anyhow!("no gain table can be kept in a file: {why}"))?;
+        self.0.lock().add(&settings, &engine.sampled_tables())
+    }
+
+    /// The tables recorded so far, which leave the recorder.
+    pub fn finish(&self) -> Result<GainTables> {
+        let tables = std::mem::take(&mut *self.0.lock());
+        ensure!(
+            !tables.is_empty(),
+            "no gain table was sampled: the layout has no speaker to place an object on"
+        );
+        Ok(tables)
+    }
+}
+
 fn read_gains(from: &mut impl Read, count: usize) -> Result<Vec<f32>> {
     let mut gains = Vec::with_capacity(count);
     let mut buffer = [0u8; 4096];
@@ -494,5 +533,8 @@ fn crc(bytes: &[u8]) -> u32 {
     crc.sum()
 }
 
+// The gains of the native panner.
+#[cfg(all(test, not(feature = "saf_vbap")))]
+mod pinned_gains;
 #[cfg(test)]
 mod tests;
