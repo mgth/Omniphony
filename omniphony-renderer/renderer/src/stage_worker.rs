@@ -1,0 +1,402 @@
+//! The background half of a render stage: a thread that builds what the
+//! stage plays, a slot the audio thread takes it from, and a thread that
+//! frees what the audio thread replaces.
+//!
+//! A stage that convolves with data taking milliseconds to seconds to
+//! prepare (files read, filters partitioned) describes the work as a
+//! [`StageBuilder`] and holds a [`StageWorker`]. On the audio thread it then:
+//!
+//! 1. asks for a build when what it wants changes ([`StageWorker::request`]);
+//! 2. takes the outcome when there is one ([`StageWorker::take`]) and checks
+//!    it is still the one wanted;
+//! 3. hands back everything it replaces ([`StageWorker::retire`]).
+//!
+//! # What the audio thread may rely on
+//!
+//! None of those calls allocates, frees, takes a lock or waits, whatever the
+//! two threads are doing. The queues are single-producer rings whose slots
+//! exist from the start, the slot is one atomic pointer, and waking a thread
+//! is an unpark. (A bounded `std::sync::mpsc` channel does not allocate
+//! either, but it takes a mutex to wake its receiver, which here is a thread
+//! of the idle scheduling class: preempted while it holds that mutex, it
+//! would hold the audio thread up.) Synchronous builds are the exception, by
+//! design: see [`StageWorker::set_synchronous_builds`].
+//!
+//! # When a queue is full
+//!
+//! - **Requests** ([`REQUEST_CAPACITY`]): [`StageWorker::request`] makes and
+//!   sends nothing and returns `false`; the stage asks again on its next
+//!   frame. The worker only builds the latest request it finds, so nothing
+//!   is lost.
+//! - **Retirements** ([`RETIRE_CAPACITY`]): a stage takes a new build only
+//!   while [`StageWorker::has_room`] holds, which keeps [`RETIRE_RESERVE`]
+//!   slots for what adopting it retires. With the reclaimer behind, the stage
+//!   keeps playing what it has. Should a stage retire more than the reserve
+//!   all the same, what does not fit is leaked rather than freed on the audio
+//!   thread, and counted ([`StageWorker::leaked`]); the reclaimer logs it.
+//!
+//! # Failures and the end
+//!
+//! A build that fails returns `None`; one that panics is caught and logged.
+//! Either way nothing reaches the slot, the stage keeps what it plays, and
+//! the worker serves the next request. Dropping the [`StageWorker`] waits for
+//! neither thread: the worker ends after the build it is on and the latest
+//! request still queued, the reclaimer once it has freed what was retired.
+
+use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::thread::Thread;
+
+use crate::managed_files::StoreRoot;
+
+/// Requests queued for the worker.
+pub const REQUEST_CAPACITY: usize = 4;
+
+/// Retirements queued for the reclaimer.
+pub const RETIRE_CAPACITY: usize = 128;
+
+/// Slots [`StageWorker::has_room`] keeps free in the reclaimer's queue: more
+/// than a stage retires between taking a build and having left the path with
+/// nothing taken in between (each stage says what that adds up to).
+pub const RETIRE_RESERVE: usize = 16;
+
+/// Where a stage reports the outcome of its builds: called on the worker, or
+/// on the calling thread for a synchronous build.
+pub type StatusSink<S> = Arc<dyn Fn(S) + Send + Sync>;
+
+/// What a stage has built in the background.
+pub trait StageBuilder: Send + Sync + 'static {
+    /// Name of the thread that builds.
+    const WORKER_NAME: &'static str;
+    /// Name of the thread that frees.
+    const RECLAIMER_NAME: &'static str;
+
+    /// What to build. The audio thread makes it: it must be cheap to make
+    /// and own nothing the audio thread would have to allocate.
+    type Request: Send + 'static;
+    /// What a build reports to the [`StatusSink`].
+    type Status: 'static;
+    /// What a build hands over.
+    type Output: Send + 'static;
+    /// What the audio thread hands back to be freed.
+    type Retired: Send + 'static;
+
+    /// Build what `request` asks for, looking bare file names up in `stores`,
+    /// and report the outcome to `sink`. `None` when there is nothing to hand
+    /// over: the stage keeps what it plays.
+    fn build(
+        &self,
+        request: Self::Request,
+        stores: &StoreRoot,
+        sink: &StatusSink<Self::Status>,
+    ) -> Option<Self::Output>;
+}
+
+/// A request with the stores set when it was made.
+struct Job<R> {
+    request: R,
+    stores: StoreRoot,
+}
+
+/// See the module doc.
+pub struct StageWorker<B: StageBuilder> {
+    builder: Arc<B>,
+    sink: StatusSink<B::Status>,
+    stores: StoreRoot,
+    synchronous_builds: bool,
+    ready: Arc<Slot<B::Output>>,
+    requests: Sender<Job<B::Request>>,
+    retired: Sender<B::Retired>,
+    /// Read by the reclaimer too, which logs what the audio thread cannot.
+    leaked: Arc<AtomicU64>,
+}
+
+impl<B: StageBuilder> StageWorker<B> {
+    /// Start `builder`'s threads, its builds reported to `sink`.
+    pub fn with_status_sink(builder: B, sink: StatusSink<B::Status>) -> Self {
+        let leaked = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&leaked);
+        let mut worker = Self::with_reclaimer(builder, sink, |mut retired| {
+            spawn(B::RECLAIMER_NAME, move || {
+                let mut logged = 0;
+                while let Some(retired) = retired.recv() {
+                    // A panic in a destructor must not end the thread.
+                    let _ = catch_unwind(AssertUnwindSafe(|| drop(retired)));
+                    let leaked = seen.load(Ordering::Relaxed);
+                    if leaked != logged {
+                        logged = leaked;
+                        log::error!(
+                            "{}: {leaked} value(s) leaked, the queue was full",
+                            B::RECLAIMER_NAME
+                        );
+                    }
+                }
+            })
+        });
+        worker.leaked = leaked;
+        worker
+    }
+
+    /// [`Self::with_status_sink`] with the reclaimer `start` makes of the
+    /// queue it is to drain (the tests stall it).
+    pub(crate) fn with_reclaimer(
+        builder: B,
+        sink: StatusSink<B::Status>,
+        start: impl FnOnce(Receiver<B::Retired>) -> Thread,
+    ) -> Self {
+        let builder = Arc::new(builder);
+        let ready = Arc::new(Slot::empty());
+        let requests = {
+            let builder = Arc::clone(&builder);
+            let sink = Arc::clone(&sink);
+            let ready = Arc::clone(&ready);
+            Sender::new(REQUEST_CAPACITY, |rx| {
+                spawn(B::WORKER_NAME, move || {
+                    Self::run(rx, &*builder, &sink, &ready)
+                })
+            })
+        };
+        Self {
+            builder,
+            sink,
+            stores: StoreRoot::default(),
+            synchronous_builds: false,
+            ready,
+            requests,
+            retired: Sender::new(RETIRE_CAPACITY, start),
+            leaked: Arc::default(),
+        }
+    }
+
+    /// Look bare file names up in `stores` from the next request on.
+    pub fn set_stores(&mut self, stores: StoreRoot) {
+        self.stores = stores;
+    }
+
+    /// Build on the calling thread, inside [`Self::request`], so the outcome
+    /// is there to take on the frame that asks for it. For offline renders,
+    /// whose output must not depend on how fast the worker is; a live host
+    /// leaves it off, as builds allocate and may read files. A build that
+    /// panics then panics in the caller. Set it before the first request: a
+    /// build already with the worker lands whenever it ends, and may replace
+    /// one made here and not taken yet.
+    pub fn set_synchronous_builds(&mut self, on: bool) {
+        self.synchronous_builds = on;
+    }
+
+    /// Ask for what `request` returns, in place of whatever was asked before
+    /// and not started yet. `false` when the queue is full: `request` was not
+    /// called, and the stage asks again on its next frame.
+    #[must_use]
+    pub fn request(&mut self, request: impl FnOnce() -> B::Request) -> bool {
+        if self.synchronous_builds {
+            if let Some(built) = self.builder.build(request(), &self.stores, &self.sink) {
+                // Through the worker's slot, so the stage takes it the same way.
+                drop(self.ready.put(Box::new(built)));
+            }
+            return true;
+        }
+        if self.requests.slots() == 0 {
+            return false;
+        }
+        let job = Job {
+            request: request(),
+            stores: self.stores.clone(),
+        };
+        // The only sender: the slot seen free still is.
+        self.requests.send(job).is_ok()
+    }
+
+    /// The last outcome, if it was not taken yet. The box goes back through
+    /// [`Self::retire`], like everything else.
+    pub fn take(&self) -> Option<Box<B::Output>> {
+        self.ready.take()
+    }
+
+    /// Whether the stage may take a new build: what adopting it retires, and
+    /// leaving the path after it, fits in the reclaimer's queue.
+    pub fn has_room(&self) -> bool {
+        self.retired.slots() >= RETIRE_RESERVE
+    }
+
+    /// Hand `retired` to the reclaimer.
+    pub fn retire(&mut self, retired: B::Retired) {
+        if let Err(retired) = self.retired.send(retired) {
+            // Out of reach of a stage that keeps to `has_room`.
+            std::mem::forget(retired);
+            self.leaked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Retirements leaked for want of room in the reclaimer's queue: 0 for a
+    /// stage that keeps to [`Self::has_room`].
+    pub fn leaked(&self) -> u64 {
+        self.leaked.load(Ordering::Relaxed)
+    }
+
+    /// The worker: builds the latest request there is, over and over.
+    fn run(
+        mut rx: Receiver<Job<B::Request>>,
+        builder: &B,
+        sink: &StatusSink<B::Status>,
+        ready: &Slot<B::Output>,
+    ) {
+        while let Some(mut latest) = rx.recv() {
+            while let Some(newer) = rx.try_recv() {
+                latest = newer;
+            }
+            let Job { request, stores } = latest;
+            // An outcome still waiting is superseded: it drops here.
+            let built = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(built) = builder.build(request, &stores, sink) {
+                    drop(ready.put(Box::new(built)));
+                }
+            }));
+            if let Err(panic) = built {
+                log::error!(
+                    "{}: a build panicked ({}); the stage keeps what it plays",
+                    B::WORKER_NAME,
+                    panic_message(&*panic)
+                );
+            }
+        }
+    }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
+}
+
+/// A thread at background priority, detached: it ends with its queue.
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Thread {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            crate::background_pool::enter_background();
+            work()
+        })
+        .unwrap_or_else(|e| panic!("spawn {name}: {e}"))
+        .thread()
+        .clone()
+}
+
+/// The audio thread's end of a queue: a send never allocates, locks or
+/// waits.
+struct Sender<T> {
+    /// `None` only while dropping.
+    tx: Option<rtrb::Producer<T>>,
+    /// The thread draining the queue.
+    thread: Thread,
+}
+
+impl<T> Sender<T> {
+    /// A queue of `capacity` slots, drained by the thread `start` returns.
+    fn new(capacity: usize, start: impl FnOnce(Receiver<T>) -> Thread) -> Self {
+        let (tx, rx) = rtrb::RingBuffer::new(capacity);
+        Self {
+            tx: Some(tx),
+            thread: start(Receiver(rx)),
+        }
+    }
+
+    /// Free slots; only this end takes any.
+    fn slots(&self) -> usize {
+        self.tx.as_ref().map_or(0, rtrb::Producer::slots)
+    }
+
+    /// Queue `value`, or give it back when the queue is full.
+    fn send(&mut self, value: T) -> Result<(), T> {
+        let Some(tx) = &mut self.tx else {
+            return Err(value);
+        };
+        tx.push(value)
+            .map_err(|rtrb::PushError::Full(value)| value)?;
+        self.thread.unpark();
+        Ok(())
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        // Closed first, so that the thread woken sees it.
+        self.tx = None;
+        self.thread.unpark();
+    }
+}
+
+/// The background thread's end of a queue.
+pub(crate) struct Receiver<T>(rtrb::Consumer<T>);
+
+impl<T> Receiver<T> {
+    pub(crate) fn try_recv(&mut self) -> Option<T> {
+        self.0.pop().ok()
+    }
+
+    /// The next value, waiting for it on the thread the [`Sender`] wakes.
+    /// `None` once the sender is gone and the queue empty.
+    fn recv(&mut self) -> Option<T> {
+        loop {
+            // Read before the queue: a sender seen gone has sent everything.
+            let closed = self.0.is_abandoned();
+            if let Some(value) = self.try_recv() {
+                return Some(value);
+            }
+            if closed {
+                return None;
+            }
+            // A send or a close since the checks above left its token: this
+            // returns at once.
+            std::thread::park();
+        }
+    }
+}
+
+/// One boxed value on its way between two threads, held as an atomic
+/// pointer: neither end ever waits for the other.
+struct Slot<T> {
+    ptr: AtomicPtr<T>,
+    /// Owns a `T` and hands it from thread to thread without sharing it: the
+    /// auto traits of a `Mutex<Box<T>>` (`Sync` for a `T` that is `Send`).
+    _owns: PhantomData<std::sync::Mutex<Box<T>>>,
+}
+
+impl<T> Slot<T> {
+    fn empty() -> Self {
+        Self {
+            ptr: AtomicPtr::new(std::ptr::null_mut()),
+            _owns: PhantomData,
+        }
+    }
+
+    /// Leave `value` in the slot; returns the one it replaces.
+    fn put(&self, value: Box<T>) -> Option<Box<T>> {
+        self.exchange(Box::into_raw(value))
+    }
+
+    /// Take what the slot holds: one load while it is empty.
+    fn take(&self) -> Option<Box<T>> {
+        if self.ptr.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        self.exchange(std::ptr::null_mut())
+    }
+
+    fn exchange(&self, new: *mut T) -> Option<Box<T>> {
+        let old = self.ptr.swap(new, Ordering::AcqRel);
+        // SAFETY: a non-null pointer in the slot came from `Box::into_raw` in
+        // `put`, and the swap that takes it out makes this its only owner.
+        (!old.is_null()).then(|| unsafe { Box::from_raw(old) })
+    }
+}
+
+impl<T> Drop for Slot<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}

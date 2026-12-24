@@ -782,6 +782,80 @@ fn output_correction_with_a_stalled_worker_keeps_off_the_heap() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Set after set taken by the audio thread: a short filter, one long enough
+/// to need new streams, a short one again on those streams, and in between a
+/// build that panics (here in the status sink), after which the stage plays
+/// on and the worker still serves the next change. Neither the swaps nor the
+/// panic make the audio thread allocate or free.
+#[test]
+fn output_correction_set_swaps_and_a_panicking_build_keep_off_the_heap() {
+    use renderer::output_correction::{
+        FilterSamples, FilterSource, OutputCorrectionStage, OutputFilters, settled_key,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let inline = |taps: Vec<f32>| {
+        let samples = FilterSamples::new(48_000, taps, 48_000).unwrap();
+        OutputFilters::new(vec![Some(FilterSource::Samples(Arc::new(samples)))])
+    };
+    let panicking = Arc::new(AtomicBool::new(false));
+    let panicked = Arc::new(AtomicU64::new(0));
+    let (sink_panicking, sink_panicked) = (Arc::clone(&panicking), Arc::clone(&panicked));
+    let mut stage = OutputCorrectionStage::with_status_sink(
+        48_000,
+        Arc::new(move |status| {
+            if sink_panicking.load(Ordering::Acquire) {
+                sink_panicked.store(status.generation, Ordering::Release);
+                panic!("a build that panics, on purpose");
+            }
+        }),
+    );
+    let settled = Arc::new(AtomicU64::new(0));
+    stage.set_settled_flag(Arc::clone(&settled));
+    let mut buf = vec![0.1f32; 256];
+    // Heap events until `done`, with `filters` asked for on every block.
+    let mut run = |filters: &OutputFilters, what: &'static str, done: &dyn Fn() -> bool| {
+        let guard = HangGuard::new(what);
+        let mut heap = 0;
+        while !done() {
+            for _ in 0..64 {
+                let ((), allocs, frees) = count_heap_events(|| {
+                    stage.ensure(filters, true, 1);
+                    stage.process(&mut buf, 1);
+                });
+                heap += allocs + frees;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            guard.check();
+        }
+        heap
+    };
+    let mut resident = 0;
+    for round in 0..4 {
+        for (what, taps) in [
+            ("short filter", vec![0.5, 0.25]),
+            ("long filter", vec![0.01; 2_000 << round]),
+            ("short filter again", vec![0.25, 0.5]),
+        ] {
+            let filters = inline(taps);
+            resident = settled_key(filters.generation, true);
+            let landed = || settled.load(Ordering::Acquire) == resident;
+            assert_eq!(run(&filters, what, &landed), 0, "{what}, round {round}");
+        }
+        let broken = inline(vec![0.125]);
+        panicking.store(true, Ordering::Release);
+        let failed = || panicked.load(Ordering::Acquire) == broken.generation;
+        assert_eq!(run(&broken, "panicking build", &failed), 0, "round {round}");
+        panicking.store(false, Ordering::Release);
+        assert_eq!(
+            settled.load(Ordering::Acquire),
+            resident,
+            "the set before the failed one plays on"
+        );
+    }
+    assert_ne!(resident, 0);
+}
+
 /// A measurement session holds an inline filter (a client's upload) off and
 /// gives it back, at the end of the session and when its lease runs out:
 /// each switch reaches the longest tail segment without the render thread
