@@ -16,7 +16,9 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, RichText, TextFormat, Ui};
 
 use crate::app::StudioSpike;
-use crate::i18n::t;
+use crate::host::commands::SharedState;
+use crate::host::commands::layout_io::SessionToken;
+use crate::i18n::{t, tf};
 use crate::ui::{theme, widgets};
 
 /// What the editor is editing: the param whose file it is, and what the
@@ -27,6 +29,12 @@ pub struct ScriptEditor {
     pub navigation: std::sync::Arc<()>,
     pub backend: String,
     pub key: String,
+    /// The renderer session and profile the buffer was opened from: a save
+    /// anywhere else is asked about first.
+    owner: Option<SessionToken>,
+    /// A read whose content was not adopted (it failed, or the buffer was
+    /// edited meanwhile): the name shown then, and the file asked for.
+    unread: Option<(String, Option<String>)>,
     pub language: Option<String>,
     pub extensions: Vec<String>,
     /// The name field: what a save writes under.
@@ -43,8 +51,15 @@ pub struct ScriptEditor {
 
 #[derive(Clone, Debug)]
 enum Pending {
-    Load { text: String },
-    Save { text: String, name: String },
+    Load {
+        text: String,
+        /// Whom the content was asked of.
+        owner: Option<SessionToken>,
+    },
+    Save {
+        text: String,
+        name: String,
+    },
 }
 
 impl ScriptEditor {
@@ -74,9 +89,77 @@ impl ScriptEditor {
         self.status = Some((t("backend.file.editor.waitCancelled").to_owned(), false));
     }
 
+    /// Ask the renderer for content: a name previews a managed file, none
+    /// reads the param's current handle. The name and the owner shown stay
+    /// those of the buffer until the content is there: a read that fails must
+    /// not leave one file's text under another's name.
+    fn request(&mut self, host: &SharedState, name: Option<String>, owner: SessionToken) {
+        self.status = Some((t("backend.file.editor.loading").to_owned(), false));
+        self.unread = Some((self.name.clone(), name.clone()));
+        self.pending = Some(Pending::Load {
+            text: self.text.clone(),
+            owner: Some(owner),
+        });
+        let (backend, key) = (self.backend.clone(), self.key.clone());
+        crate::host::commands::render::backend_file_get(host, backend, key, name);
+    }
+
+    /// What Reload asks for: the file named, or the one whose read did not
+    /// make it into the buffer, until another name is typed.
+    fn reload_name(&self) -> Option<String> {
+        match &self.unread {
+            Some((shown, asked)) if *shown == self.name => asked.clone(),
+            _ => Some(self.name.trim().to_owned()).filter(|name| !name.is_empty()),
+        }
+    }
+
+    /// Save where the buffer was opened from. A save writes the file, and
+    /// makes it the one the current profile uses: once the session or the
+    /// profile changed, that is the user's to confirm, and `here` is where
+    /// they did.
+    fn save(&mut self, host: &SharedState, here: Option<SessionToken>) {
+        let name = self.name.trim().to_owned();
+        if name.is_empty() {
+            self.status = Some((t("backend.file.editor.nameRequired").to_owned(), true));
+            return;
+        }
+        let put = || {
+            crate::host::commands::render::backend_file_put(
+                host,
+                self.backend.clone(),
+                self.key.clone(),
+                name.clone(),
+                self.text.clone(),
+            );
+        };
+        let taken = [here, self.owner.clone()]
+            .into_iter()
+            .flatten()
+            .find(|owner| owner.with_current(host, put).is_some());
+        if taken.is_some() {
+            self.owner = taken;
+            self.unread = None;
+            self.status = Some((t("backend.file.editor.saving").to_owned(), false));
+            self.pending = Some(Pending::Save {
+                text: self.text.clone(),
+                name,
+            });
+            return;
+        }
+        let here = SessionToken::new(host);
+        if here.is_current(host) {
+            self.confirm = Some(Action::SaveHere(here));
+        } else {
+            // Between two renderers: there is no "here" to ask about.
+            self.status = Some((t("backend.file.editor.connectionChanged").to_owned(), true));
+        }
+    }
+
     fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) {
         match self.pending.take() {
-            Some(Pending::Load { text }) if text == self.text => {
+            Some(Pending::Load { text, owner }) if text == self.text => {
+                self.owner = owner;
+                self.unread = None;
                 self.text = file.content;
                 self.name = file.name;
                 self.saved_text.clone_from(&self.text);
@@ -323,6 +406,7 @@ impl StudioSpike {
         self.script_editor = Some(ScriptEditor {
             backend: backend.to_owned(),
             key: key.to_owned(),
+            owner: Some(SessionToken::new(&self.host)),
             language,
             extensions,
             ..Default::default()
@@ -331,18 +415,11 @@ impl StudioSpike {
         self.request_backend_file(None);
     }
 
-    /// Ask the renderer for content: a name previews a managed file, none
-    /// reads the param's current handle.
     fn request_backend_file(&mut self, name: Option<String>) {
-        let Some(editor) = &mut self.script_editor else {
-            return;
-        };
-        editor.status = Some((t("backend.file.editor.loading").to_owned(), false));
-        editor.pending = Some(Pending::Load {
-            text: editor.text.clone(),
-        });
-        let (backend, key) = (editor.backend.clone(), editor.key.clone());
-        crate::host::commands::render::backend_file_get(&self.host, backend, key, name);
+        let owner = SessionToken::new(&self.host);
+        if let Some(editor) = &mut self.script_editor {
+            editor.request(&self.host, name, owner);
+        }
     }
 
     pub(crate) fn script_editor_modal(&mut self, ctx: &egui::Context) {
@@ -357,7 +434,15 @@ impl StudioSpike {
                 ui.set_width((content.width() * 0.92).min(840.0));
                 self.script_editor_body(ui, (content.height() * 0.88).min(660.0));
             });
-        if modal.should_close() {
+        if !modal.should_close() {
+            return;
+        }
+        if let Some(editor) = &mut self.script_editor
+            && matches!(editor.confirm, Some(Action::SaveHere(_)))
+        {
+            // Escape answers the question asked, and closes nothing.
+            editor.confirm = None;
+        } else {
             self.request_script_action(Action::Close, ctx);
         }
     }
@@ -409,14 +494,27 @@ impl StudioSpike {
         }
         let mut confirmed = None;
         if let Some(editor) = &mut self.script_editor
-            && editor.confirm.is_some()
+            && let Some(asked) = &editor.confirm
         {
-            ui.colored_label(theme::WARN, t("backend.file.editor.discardPrompt"));
+            let (prompt, go) = match asked {
+                Action::SaveHere(_) => (
+                    tf(
+                        "backend.file.editor.saveHerePrompt",
+                        &[("name", editor.name.trim())],
+                    ),
+                    "backend.file.editor.saveHere",
+                ),
+                _ => (
+                    t("backend.file.editor.discardPrompt").to_owned(),
+                    "backend.file.editor.discard",
+                ),
+            };
+            ui.colored_label(theme::WARN, prompt);
             ui.horizontal(|ui| {
                 if ui.button(t("backend.file.editor.keepEditing")).clicked() {
                     editor.confirm = None;
                 }
-                if ui.button(t("backend.file.editor.discard")).clicked() {
+                if ui.button(t(go)).clicked() {
                     confirmed = editor.confirm.take();
                 }
             });
@@ -568,9 +666,8 @@ impl StudioSpike {
                     .with_local_target(&host, || {
                         if let Some(editor) = &mut self.script_editor {
                             editor.navigation = std::sync::Arc::new(());
-                            editor.name = path.clone();
+                            editor.request(&host, Some(path), (*session).clone());
                         }
-                        self.request_backend_file(Some(path));
                     })
                     .is_none()
                 {
@@ -589,12 +686,7 @@ impl StudioSpike {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
-            Action::Open(name) => {
-                if let Some(editor) = &mut self.script_editor {
-                    editor.name = name.clone();
-                }
-                self.request_backend_file(Some(name));
-            }
+            Action::Open(name) => self.request_backend_file(Some(name)),
             Action::Browse => {
                 if let Some(editor) = &self.script_editor {
                     let purpose = crate::ui::file_dialogs::Purpose::Script {
@@ -616,6 +708,8 @@ impl StudioSpike {
                         .unwrap_or("txt".to_owned());
                     editor.name = format!("untitled.{ext}");
                     editor.text.clear();
+                    editor.owner = Some(SessionToken::new(&self.host));
+                    editor.unread = None;
                     editor.pending = None;
                     editor.status = Some((t("backend.file.editor.new").to_owned(), false));
                 }
@@ -624,34 +718,20 @@ impl StudioSpike {
                 let name = self
                     .script_editor
                     .as_ref()
-                    .map(|e| e.name.trim().to_owned())
-                    .filter(|n| !n.is_empty());
+                    .and_then(ScriptEditor::reload_name);
                 self.request_backend_file(name);
             }
-            Action::Save => self.save_backend_file(),
+            Action::Save => {
+                if let Some(editor) = &mut self.script_editor {
+                    editor.save(&self.host, None);
+                }
+            }
+            Action::SaveHere(here) => {
+                if let Some(editor) = &mut self.script_editor {
+                    editor.save(&self.host, Some(here));
+                }
+            }
         }
-    }
-
-    fn save_backend_file(&mut self) {
-        let Some(editor) = &mut self.script_editor else {
-            return;
-        };
-        let name = editor.name.trim().to_owned();
-        if name.is_empty() {
-            editor.status = Some((t("backend.file.editor.nameRequired").to_owned(), true));
-            return;
-        }
-        editor.status = Some((t("backend.file.editor.saving").to_owned(), false));
-        editor.pending = Some(Pending::Save {
-            text: editor.text.clone(),
-            name: name.clone(),
-        });
-        let (backend, key, content) = (
-            editor.backend.clone(),
-            editor.key.clone(),
-            editor.text.clone(),
-        );
-        crate::host::commands::render::backend_file_put(&self.host, backend, key, name, content);
     }
 
     /// Adopt a content message addressed to the open editor. Taking it rather
@@ -706,6 +786,9 @@ enum Action {
     New,
     Reload,
     Save,
+    /// Save although the buffer was opened elsewhere: the session and profile
+    /// the user was asked about, checked again when it is sent.
+    SaveHere(SessionToken),
 }
 
 #[cfg(test)]
@@ -776,6 +859,7 @@ mod tests {
             text: "typed".into(),
             pending: Some(Pending::Load {
                 text: String::new(),
+                owner: None,
             }),
             ..Default::default()
         };
@@ -789,6 +873,7 @@ mod tests {
         let mut editor = ScriptEditor {
             pending: Some(Pending::Load {
                 text: String::new(),
+                owner: None,
             }),
             ..Default::default()
         };
@@ -832,6 +917,125 @@ mod tests {
         editor.text.push_str(" newer");
         editor.accept_content(reply());
         assert!(editor.dirty());
+    }
+
+    fn test_host() -> (
+        SharedState,
+        crate::osc::SharedLive,
+        std::sync::mpsc::Receiver<crate::osc::Control>,
+    ) {
+        use std::sync::{Arc, Mutex};
+        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+            crate::model::app_state::AppState::new(Vec::new()),
+        )));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = SharedState::new(
+            live.clone(),
+            tx,
+            "/nonexistent/omniphony-studio-test".into(),
+            0,
+            crate::host::commands::HostPaths::default(),
+            crate::osc::OscStats::new(),
+            Arc::new(|| {}),
+        );
+        (host, live, rx)
+    }
+
+    /// The buffer of a script opened in profile A, edited.
+    fn opened_in_a(host: &SharedState, live: &crate::osc::SharedLive) -> ScriptEditor {
+        live.lock().unwrap().app.active_profile = Some("A".into());
+        let mut editor = ScriptEditor {
+            backend: "script".into(),
+            key: "file".into(),
+            ..Default::default()
+        };
+        editor.request(host, None, SessionToken::new(host));
+        editor.accept_content(reply());
+        editor.text.push_str(" edited");
+        editor
+    }
+
+    /// Saving makes the file the one the current profile uses.
+    #[test]
+    fn a_script_opened_in_one_profile_is_saved_in_another_only_when_confirmed() {
+        let (host, live, rx) = test_host();
+        let mut editor = opened_in_a(&host, &live);
+        rx.try_iter().count();
+        editor.save(&host, None);
+        assert_eq!(rx.try_iter().count(), 1, "its own profile takes it");
+        editor.accept_content(reply());
+
+        live.lock().unwrap().app.active_profile = Some("B".into());
+        editor.save(&host, None);
+        assert_eq!(rx.try_iter().count(), 0, "another one does not");
+        assert!(editor.pending.is_none());
+        assert_eq!(editor.text, "remote edited", "and nothing is lost");
+        let Some(Action::SaveHere(here)) = editor.confirm.take() else {
+            panic!("the user is asked");
+        };
+
+        // The answer is about B: a third profile is asked about again.
+        live.lock().unwrap().app.active_profile = Some("C".into());
+        editor.save(&host, Some(here));
+        assert_eq!(rx.try_iter().count(), 0);
+        let Some(Action::SaveHere(here)) = editor.confirm.take() else {
+            panic!("the user is asked again");
+        };
+        editor.save(&host, Some(here));
+        assert_eq!(rx.try_iter().count(), 1, "confirmed, it is saved");
+        editor.accept_content(reply());
+        editor.save(&host, None);
+        assert_eq!(rx.try_iter().count(), 1, "and it belongs there now");
+    }
+
+    /// The content is the owner's only once it is there.
+    #[test]
+    fn a_read_that_fails_leaves_the_buffer_its_name_and_its_owner() {
+        let (host, live, rx) = test_host();
+        let mut editor = opened_in_a(&host, &live);
+        live.lock().unwrap().app.active_profile = Some("B".into());
+        editor.request(&host, Some("other.lua".into()), SessionToken::new(&host));
+        editor.cancel_wait();
+        assert_eq!(editor.name, "saved.lua");
+        rx.try_iter().count();
+        editor.save(&host, None);
+        assert_eq!(rx.try_iter().count(), 0, "still A's text");
+    }
+
+    /// B is asked about, and A is back before the answer: the buffer is A's.
+    #[test]
+    fn an_answer_about_a_profile_that_is_gone_does_not_move_the_buffer() {
+        let (host, live, rx) = test_host();
+        let mut editor = opened_in_a(&host, &live);
+        live.lock().unwrap().app.active_profile = Some("B".into());
+        editor.save(&host, None);
+        let Some(Action::SaveHere(here)) = editor.confirm.take() else {
+            panic!("the user is asked");
+        };
+        live.lock().unwrap().app.active_profile = Some("A".into());
+        rx.try_iter().count();
+        editor.save(&host, Some(here));
+        assert_eq!(rx.try_iter().count(), 1, "A's own text goes to A");
+        editor.accept_content(reply());
+        live.lock().unwrap().app.active_profile = Some("B".into());
+        editor.save(&host, None);
+        assert_eq!(rx.try_iter().count(), 0, "and B is still asked about");
+    }
+
+    /// The buffer was edited while another file loaded: the message says to
+    /// reload, and that is the file it means.
+    #[test]
+    fn reload_asks_again_for_the_file_that_was_not_taken() {
+        let (host, live, _rx) = test_host();
+        let mut editor = opened_in_a(&host, &live);
+        assert_eq!(editor.reload_name().as_deref(), Some("saved.lua"));
+        editor.request(&host, Some("other.lua".into()), SessionToken::new(&host));
+        editor.text.push('!');
+        editor.accept_content(reply());
+        assert_eq!(editor.name, "saved.lua");
+        assert_eq!(editor.reload_name().as_deref(), Some("other.lua"));
+        editor.name = "typed.lua".into();
+        assert_eq!(editor.reload_name().as_deref(), Some("typed.lua"));
     }
 
     #[test]
