@@ -41,8 +41,6 @@
 //! loudspeaker, and the mode is implied by the source — a room response only
 //! knows its loudspeakers, so it is the virtual room whatever `mode` says.
 
-use std::sync::Arc;
-
 use crate::binaural::brir::{BrirLoadOptions, OrientationSelection};
 use crate::live_params::{BinauralLiveParams, RenderTopology};
 
@@ -53,8 +51,9 @@ use super::speaker_stage::{SpeakerRenderStage, SpeakerStageDiagnostics, SpeakerS
 /// the speaker layout the main stage's bands were built for. Cheap to rebuild
 /// (no engines — the mode reuses the main [`SpeakerRenderStage`]).
 pub(super) struct CascadeStage {
-    /// Identity of the topology this geometry was derived from.
-    pub(super) topology_identity: usize,
+    /// Which topology this geometry was derived from
+    /// ([`SpeakerRenderStage::layout_serial`]).
+    layout_serial: usize,
     /// One entry per speaker of the app layout. Non-spatialized entries are
     /// fed direct: both ears, no HRTF (issue #156). The speaker the LFE
     /// labels map to is low-passed and at the LFE level (#891, see
@@ -84,11 +83,7 @@ impl CascadeStage {
     /// than the width it was opened with (a BRIR set's loudspeakers, an
     /// edited layout) leaves the last ones silent. They are direct buses,
     /// so no convolver is spent on them.
-    pub(super) fn from_topology(
-        topology: &RenderTopology,
-        topology_identity: usize,
-        width: usize,
-    ) -> Self {
+    fn from_topology(topology: &RenderTopology, layout_serial: usize, width: usize) -> Self {
         let speakers = &topology.speaker_layout.speakers;
         let total = width.max(speakers.len());
         // Where the stage pans onto each speaker, so the binaural stages
@@ -128,7 +123,7 @@ impl CascadeStage {
         bin_pos.resize(total, [0.0, 1.0, 0.0]);
         bin_direct.resize(total, crate::binaural::ChannelFeed::Dry);
         Self {
-            topology_identity,
+            layout_serial,
             bin_pos,
             // Per-channel level shaping happens in the virtual mix (including
             // the per-speaker rows); the binaural stage sees unity buses.
@@ -141,19 +136,19 @@ impl CascadeStage {
 }
 
 impl CascadeStage {
-    /// Keep the cascade geometry in `slot` in step with `topology`: the one
-    /// the main stage's installed bands were built for
+    /// Keep the cascade geometry in `slot` in step with the topology the main
+    /// `stage`'s installed bands were built for
     /// ([`SpeakerRenderStage::installed_topology`]), which the published one
     /// only becomes once the stage's worker has built its bands. Called from
     /// `render_frame` *before* the live snapshot is taken. Infallible and
     /// cheap — just position/flag vectors off the layout.
-    pub(super) fn follow(slot: &mut Option<Self>, topology: &Arc<RenderTopology>, width: usize) {
-        let topology_identity = Arc::as_ptr(topology) as usize;
-        let up_to_date = slot
-            .as_ref()
-            .is_some_and(|c| c.topology_identity == topology_identity);
-        if !up_to_date {
-            *slot = Some(Self::from_topology(topology, topology_identity, width));
+    pub(super) fn follow(slot: &mut Option<Self>, stage: &SpeakerRenderStage) {
+        let Some(topology) = stage.installed_topology() else {
+            return;
+        };
+        let serial = stage.layout_serial();
+        if slot.as_ref().is_none_or(|c| c.layout_serial != serial) {
+            *slot = Some(Self::from_topology(topology, serial, stage.num_speakers));
         }
     }
 }
@@ -259,11 +254,7 @@ pub(super) fn render_cascade_frame(
         // The buses are the BRIR stage's input: one measured pair per
         // virtual speaker, the head following the set's orientations.
         Some(brir) => {
-            brir.configure_buses(
-                &cascade.bin_pos,
-                &cascade.bin_direct,
-                cascade.topology_identity,
-            );
+            brir.configure_buses(&cascade.bin_pos, &cascade.bin_direct, cascade.layout_serial);
             brir.render_frame(
                 &cascade.bus,
                 total,

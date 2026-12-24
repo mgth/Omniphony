@@ -1086,15 +1086,8 @@ impl SpatialRenderer {
         // the set could not be built. Kept in sync only while the mode is
         // active. Must run before the live snapshot below, which borrows
         // `self` fields for the rest of the frame.
-        if binaural_active
-            && cascade_active
-            && let Some(installed) = self.speaker_stage.installed_topology()
-        {
-            cascade::CascadeStage::follow(
-                &mut self.cascade,
-                installed,
-                self.speaker_stage.num_speakers,
-            );
+        if binaural_active && cascade_active {
+            cascade::CascadeStage::follow(&mut self.cascade, &self.speaker_stage);
         }
 
         // Bands built for a BRIR set's virtual loudspeakers, or for the
