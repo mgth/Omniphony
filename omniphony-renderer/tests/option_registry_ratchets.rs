@@ -38,7 +38,10 @@
 //! right is a behaviour decision, not this test's. A bound is a literal only
 //! when it is the whole operand of `..=`. The exceptions it
 //! allows are counted like the rest, against this file (`known-drift`,
-//! `unchecked-ui-row`, `extra-ui-site`), so that they only shrink.
+//! `unchecked-ui-row`, `extra-ui-site`), so that they only shrink. The same
+//! widgets' steps and defaults are held to the schema in
+//! [`steps_and_defaults`], with exceptions of their own (`known-step-drift`,
+//! `known-default-drift`, `unchecked-ui-step`).
 //!
 //! The scans are lexical, not a parse: comments and test-only items
 //! (`#[cfg(test)]` or `#[cfg(all(…, test, …))]` items, fields and variants,
@@ -62,6 +65,9 @@ use std::path::{Path, PathBuf};
 
 use renderer::options::{LIVE_OPTIONS, LegacyAddr};
 
+#[path = "option_registry_ratchets/steps_and_defaults.rs"]
+mod steps_and_defaults;
+
 const BASELINE: &str = "tests/option-registry-baseline.txt";
 const UPDATE_VAR: &str = "UPDATE_OPTION_REGISTRY_BASELINE";
 
@@ -73,8 +79,13 @@ const DEDICATED_ADDRESS: &str = "dedicated-address";
 const KNOWN_DRIFT_RULE: &str = "known-drift";
 const UNCHECKED_UI_ROW: &str = "unchecked-ui-row";
 const EXTRA_UI_SITE: &str = "extra-ui-site";
+/// The exceptions [`steps_and_defaults`] allows, written in [`STEPS_FILE`].
+const KNOWN_STEP_DRIFT_RULE: &str = "known-step-drift";
+const KNOWN_DEFAULT_DRIFT_RULE: &str = "known-default-drift";
+const UNCHECKED_UI_STEP: &str = "unchecked-ui-step";
 /// Where those exceptions are written.
 const THIS_FILE: &str = "omniphony-renderer/tests/option_registry_ratchets.rs";
+const STEPS_FILE: &str = "omniphony-renderer/tests/option_registry_ratchets/steps_and_defaults.rs";
 
 /// Addresses that set a registry option without being its alias: the
 /// option's row cannot list them, because they take another shape. Each is
@@ -1363,6 +1374,9 @@ fn render_baseline(counts: &Counts) -> String {
         KNOWN_DRIFT_RULE,
         UNCHECKED_UI_ROW,
         EXTRA_UI_SITE,
+        KNOWN_STEP_DRIFT_RULE,
+        KNOWN_DEFAULT_DRIFT_RULE,
+        UNCHECKED_UI_STEP,
     ] {
         let total: usize = counts
             .iter()
@@ -1480,13 +1494,28 @@ fn option_registry_ratchet() {
         .filter(|row| matches!(row.bounds, Bounds::Unchecked(_)))
         .count();
     let extra_sites: usize = UI_SITES.iter().map(|(_, _, n)| n.saturating_sub(1)).sum();
-    for (rule, n) in [
-        (KNOWN_DRIFT_RULE, KNOWN_DRIFT.len()),
-        (UNCHECKED_UI_ROW, unchecked),
-        (EXTRA_UI_SITE, extra_sites),
+    for (rule, file, n) in [
+        (KNOWN_DRIFT_RULE, THIS_FILE, KNOWN_DRIFT.len()),
+        (UNCHECKED_UI_ROW, THIS_FILE, unchecked),
+        (EXTRA_UI_SITE, THIS_FILE, extra_sites),
+        (
+            KNOWN_STEP_DRIFT_RULE,
+            STEPS_FILE,
+            steps_and_defaults::KNOWN_STEP_DRIFT.len(),
+        ),
+        (
+            KNOWN_DEFAULT_DRIFT_RULE,
+            STEPS_FILE,
+            steps_and_defaults::KNOWN_DEFAULT_DRIFT.len(),
+        ),
+        (
+            UNCHECKED_UI_STEP,
+            STEPS_FILE,
+            steps_and_defaults::UNCHECKED_STEPS.len(),
+        ),
     ] {
         if n > 0 {
-            counts.insert((rule.to_owned(), THIS_FILE.to_owned()), n);
+            counts.insert((rule.to_owned(), file.to_owned()), n);
         }
     }
 
@@ -1534,6 +1563,8 @@ fn option_registry_ratchet() {
              dedicated address.\n\
              - {KNOWN_DRIFT_RULE}, {UNCHECKED_UI_ROW}, {EXTRA_UI_SITE}: give the Studio \
              widget the schema's range, and a row of its own, rather than another exception.\n\
+             - {KNOWN_STEP_DRIFT_RULE}, {KNOWN_DEFAULT_DRIFT_RULE}, {UNCHECKED_UI_STEP}: give \
+             it the schema's step and default, rather than another exception.\n\
              Do not raise the baseline to get a change through.",
             grew.join("\n")
         );
