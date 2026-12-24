@@ -2177,6 +2177,44 @@ mod tests {
         assert!(Arc::ptr_eq(stage.set().unwrap(), &b));
     }
 
+    /// A set that lands for a file, options or a reading of the file no
+    /// longer wanted is not adopted: the set that plays stays, and the one
+    /// wanted is adopted when it lands.
+    #[test]
+    fn a_set_no_longer_wanted_is_not_adopted() {
+        let a = synth_set(&[30.0, -30.0], &[0.0], 400);
+        let b = synth_set(&[30.0, -30.0], &[0.0], 300);
+        let mut stage = ready_stage(&a);
+        let path: Arc<str> = "/nonexistent.sofa".into();
+        let opts = BrirLoadOptions::default();
+        let wanted = |stage: &BrirStage| loaded_as(&stage.plan, &path, &b, 3);
+        // The load asked for here fails: nothing lands but what is put there.
+        stage.ensure_loaded(&path, &opts, 1, 3);
+        let generation = stage.set_generation();
+
+        let mut other_file = loaded_as(&stage.plan, "/other.sofa", &b, 3);
+        other_file.key.file_generation = 1;
+        let mut other_options = wanted(&stage);
+        other_options.key.file_generation = 1;
+        other_options.key.opts.max_length_s = opts.max_length_s + 1.0;
+        let other_reading = wanted(&stage);
+        assert_eq!(other_reading.key.file_generation, 0);
+        for stale in [other_file, other_options, other_reading] {
+            stage.landed.set = Some(stale);
+            stage.ensure_loaded(&path, &opts, 1, 3);
+            assert!(stage.landed.set.is_none(), "not left for later either");
+            assert_eq!(stage.set_generation(), generation);
+            assert!(Arc::ptr_eq(stage.set().unwrap(), &a));
+        }
+
+        let mut right = wanted(&stage);
+        right.key.file_generation = 1;
+        stage.landed.set = Some(right);
+        stage.ensure_loaded(&path, &opts, 1, 3);
+        assert_eq!(stage.set_generation(), generation + 1);
+        assert!(Arc::ptr_eq(stage.set().unwrap(), &b));
+    }
+
     /// Requests the full queue refuses, with the worker held up: the load
     /// and the orientation last wanted are asked again, and end up served.
     #[test]
