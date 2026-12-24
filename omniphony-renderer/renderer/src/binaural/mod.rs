@@ -2424,6 +2424,15 @@ mod tests {
         assert_eq!(r.grid_source(), &HrirSource::SafKemar);
         assert!(!r.rebuild_pending());
         assert_eq!(r.worker.leaked(), 0);
+
+        // Nothing on its way, the queue still full: a change held back is
+        // pending all the same, and no longer is once taken back.
+        r.set_synchronous_builds(false);
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        assert!(r.rebuild_pending());
+        r.ensure_source(&HrirSource::SafKemar, radius, eq, 0);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.grid_source(), &HrirSource::SafKemar);
     }
 
     /// More changes than the worker's queue holds while it is busy: the one
