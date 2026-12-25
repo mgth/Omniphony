@@ -219,7 +219,8 @@ fn announce_standby(resume_socket: &UdpSocket, holder: SocketAddrV4) {
 /// A standby's word ([`announce_standby`]) received on the control port:
 /// its resume port, when this engine is to send pairing requests there from
 /// now on. Only an engine with no pairing desk heeds it: its own listener
-/// could not open (the standby holds the port), or its config asks for none.
+/// could not open (the standby holds the port), its config asks for none, or
+/// remote control is the renderer service's.
 /// Only from the socket the word names, on `127.0.0.1` as every resume
 /// socket is: no client on another machine, relayed or not, and none on this
 /// one speaks for another socket.

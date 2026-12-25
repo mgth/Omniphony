@@ -211,9 +211,9 @@ arguments.
   and finds the `omniphony-renderer` service installed never opens an
   authenticated listener of its own. Opening one would make credentials
   that diverge from the service's. Its pairing answer and its log say
-  why, and what to do:
-  every reason starts "remote control on this machine is the renderer
-  service's (omniphony-renderer), and needs it running", then:
+  why, and what to do. Every reason starts "remote control on this machine
+  is the renderer service's (omniphony-renderer), and needs it running",
+  then:
   - service stopped: start it (from Studio, or `sc start
     omniphony-renderer`); it starts only by hand unless its start type is
     Automatic;
