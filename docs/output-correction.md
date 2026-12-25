@@ -25,6 +25,11 @@ client that needs the raw speaker begins its session with
 `bypass_output_filters` (protocol 8): the outputs then play through the
 identity, at the same latency, until the session ends.
 
+Where the sound breaks off (a seek, a stream lost or replaced), the filters
+start again from silence and play nothing they still held.
+Where the stream goes on in another format, they play out what they hold, as
+a filter that delays the sound would otherwise leave a gap as long.
+
 ## Files
 
 - Mono WAV, PCM (8/16/24/32-bit) or 32-bit float. A multichannel file is
