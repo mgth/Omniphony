@@ -179,7 +179,17 @@ enum HeadphoneStage {
     Brir,
 }
 
-/// Cross-fade covering a live output-mode change.
+/// How the headphones are rendered: through the virtual room or not, and by
+/// which stage. Each way is a chain of its own, so a change between two is
+/// faded like a change of output mode ([`OutputModeFade`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HeadphonePath {
+    cascaded: bool,
+    stage: HeadphoneStage,
+}
+
+/// Cross-fade covering a live output-mode change, or a change of
+/// [`HeadphonePath`].
 ///
 /// Switching between the binaural and speaker paths swaps two independent DSP
 /// chains mid-sample, which steps the waveform and clicks. The switch is
@@ -351,10 +361,14 @@ pub struct SpatialRenderer {
     /// output-mode flag can flip between a render and a host query).
     last_output_latency: usize,
 
-    /// The headphone stage the last frame went through, `None` on the speaker
-    /// path. A stage that is not in use is not called, so it keeps what it
+    /// The headphone path being rendered, `None` on the speaker path. It lags
+    /// the live choice across a cross-fade, as [`Self::active_output_mode`]
+    /// does. A stage that is not in use is not called, so it keeps what it
     /// held then: it is silenced on the frame that takes it up again.
-    headphone_stage: Option<HeadphoneStage>,
+    headphone_path: Option<HeadphonePath>,
+    /// The last frame ended at the bottom of a fade-out with the output mode
+    /// unchanged: the next one may take up another [`Self::headphone_path`].
+    headphone_path_released: bool,
 
     /// EMA of the crossover stage's duty cycle (see
     /// [`crate::metering::DutyEma`]): integrates across the FIR bank's
@@ -1085,11 +1099,142 @@ impl SpatialRenderer {
                 .checked_div(input_channel_count)
                 .unwrap_or(0),
         );
+        // BRIR source: track the file and options (one compare per frame;
+        // the load itself runs on the stage's worker) and find out whether a
+        // set is resident. Until it is — or if it failed — the cascade runs
+        // on the HRTF stage, so the listener hears the room-less fallback
+        // rather than silence, and the status says why.
+        let brir_ready = if binaural_active && brir_source {
+            let g = self.control.live.read();
+            if let crate::binaural::HrirSource::Brir(path) = &g.binaural.hrir_source {
+                let opts = cascade::brir_load_options(&g.binaural);
+                self.brir.ensure_loaded(
+                    path,
+                    &opts,
+                    self.control
+                        .brir_file_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    topology.speaker_layout.num_speakers(),
+                );
+            }
+            self.brir.is_ready()
+        } else {
+            false
+        };
+
+        // Neither does a change of headphone path: the old one renders on to
+        // the bottom of its own fade-out, on the bands it has, and the new
+        // one is taken up on the frame after. It starts from silence (the
+        // ends of what it played when it was last in use are not this
+        // programme's), so the ramp up waits for its latency.
+        let released = std::mem::take(&mut self.headphone_path_released);
+        let wanted_path = binaural_active.then_some(HeadphonePath {
+            cascaded: cascade_active,
+            stage: if brir_ready && cascade_active {
+                HeadphoneStage::Brir
+            } else {
+                HeadphoneStage::Hrtf
+            },
+        });
+        self.speaker_stage.hold_bands = false;
+        // The latency of the stage taken up, for the ramp up set once the
+        // bands it plays through are known; and whether those start afresh.
+        let mut taken_up = None;
+        let mut bus_restarts = false;
+        if wanted_path != self.headphone_path {
+            // A room given up has nothing left to fade out.
+            let can_hold = self.mode_fade_samples > 0
+                && self
+                    .headphone_path
+                    .is_some_and(|path| path.stage == HeadphoneStage::Hrtf || self.brir.is_ready());
+            if wanted_path.is_some() && can_hold && !released {
+                self.speaker_stage.hold_bands = true;
+                if self.mode_fade.is_none() {
+                    self.mode_fade = Some(OutputModeFade {
+                        remaining: self.mode_fade_samples,
+                        total: self.mode_fade_samples,
+                        fading_out: true,
+                    });
+                }
+            } else {
+                if let Some(path) = wanted_path {
+                    let silent = match path.stage {
+                        HeadphoneStage::Hrtf => {
+                            self.binaural.clear_history();
+                            self.binaural.latency_samples()
+                        }
+                        HeadphoneStage::Brir => {
+                            self.brir.clear_history();
+                            self.brir.latency_samples()
+                        }
+                    };
+                    if let Some(left) = self.headphone_path {
+                        // The direct path does without the speaker stage.
+                        if path.cascaded && !left.cascaded {
+                            self.speaker_stage.clear_history();
+                            bus_restarts = true;
+                        }
+                        // The speakers' own fade-out goes on.
+                        if self.mode_fade.as_ref().is_none_or(|f| !f.fading_out) {
+                            taken_up = Some(silent);
+                        }
+                    }
+                }
+                self.headphone_path = wanted_path;
+            }
+        }
+        let cascade_active = self.headphone_path.is_some_and(|path| path.cascaded);
+        let brir_in_use = self
+            .headphone_path
+            .is_some_and(|path| path.stage == HeadphoneStage::Brir);
+
+        let bank_serial = self.speaker_stage.bank_serial();
         if self
             .speaker_stage
             .refresh_for_topology(&self.control, &topology_guard)?
         {
             self.speaker_stage_builds += 1;
+        }
+        // The bands of the path fading out go with the layout they index.
+        let held_topology = self
+            .speaker_stage
+            .hold_bands
+            .then(|| self.speaker_stage.installed_topology().cloned())
+            .flatten();
+        let topology = held_topology.as_deref().unwrap_or(topology);
+
+        // The path taken up fades in where its sound starts: past its stage's
+        // latency, and past the crossover's if that starts afresh. Its bands
+        // may still land during the wait, which then starts again on theirs.
+        bus_restarts |= self.speaker_stage.bank_serial() != bank_serial;
+        if taken_up.is_none()
+            && cascade_active
+            && bus_restarts
+            && self
+                .mode_fade
+                .as_ref()
+                .is_some_and(|fade| !fade.fading_out && fade.remaining > fade.total)
+        {
+            taken_up = Some(if brir_in_use {
+                self.brir.latency_samples()
+            } else {
+                self.binaural.latency_samples()
+            });
+        }
+        if let Some(stage_latency) = taken_up {
+            let bus_latency = if cascade_active && bus_restarts {
+                self.speaker_stage
+                    .crossover_filter_bank
+                    .as_ref()
+                    .map_or(0, |bank| bank.latency_samples())
+            } else {
+                0
+            };
+            self.mode_fade = Some(OutputModeFade {
+                remaining: stage_latency + bus_latency + self.mode_fade_samples,
+                total: self.mode_fade_samples,
+                fading_out: false,
+            });
         }
         // The distance settings every request carries: those the installed
         // bands were built with, from the topology they were built for —
@@ -1129,29 +1274,6 @@ impl SpatialRenderer {
         }
         self.speaker_path_held = headphone_bands_installed && !binaural_active;
 
-        // BRIR source: track the file and options (one compare per frame;
-        // the load itself runs on the stage's worker) and find out whether a
-        // set is resident. Until it is — or if it failed — the cascade runs
-        // on the HRTF stage, so the listener hears the room-less fallback
-        // rather than silence, and the status says why.
-        let brir_in_use = if binaural_active && brir_source {
-            let g = self.control.live.read();
-            if let crate::binaural::HrirSource::Brir(path) = &g.binaural.hrir_source {
-                let opts = cascade::brir_load_options(&g.binaural);
-                self.brir.ensure_loaded(
-                    path,
-                    &opts,
-                    self.control
-                        .brir_file_generation
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    topology.speaker_layout.num_speakers(),
-                );
-            }
-            self.brir.is_ready()
-        } else {
-            false
-        };
-
         // Output correction follows the live filters on the speaker path; the
         // headphone paths leave it (its filters belong to the room's speakers).
         if binaural_active {
@@ -1170,24 +1292,6 @@ impl SpatialRenderer {
                 enabled,
                 self.speaker_stage.num_speakers,
             );
-        }
-
-        // A headphone stage taken up again starts from silence: the ends of
-        // what it played when it was last in use are not this programme's.
-        let headphone_stage = if !binaural_active {
-            None
-        } else if brir_in_use && cascade_active {
-            Some(HeadphoneStage::Brir)
-        } else {
-            Some(HeadphoneStage::Hrtf)
-        };
-        if headphone_stage != self.headphone_stage {
-            match headphone_stage {
-                Some(HeadphoneStage::Hrtf) => self.binaural.clear_history(),
-                Some(HeadphoneStage::Brir) => self.brir.clear_history(),
-                None => {}
-            }
-            self.headphone_stage = headphone_stage;
         }
 
         // Latency of the path this frame takes: the speaker path and the
@@ -1390,15 +1494,20 @@ impl SpatialRenderer {
             let (binaural_params, ears, reads_on_sphere) = {
                 let g = self.control.live.read();
                 // Compare against the live source in place; any rebuild is
-                // pushed to the worker inside `ensure_source`.
-                self.binaural.ensure_source(
-                    &g.binaural.hrir_source,
-                    g.binaural.head_radius_m,
-                    g.binaural.diffuse_field_eq,
-                    self.control
-                        .hrir_file_generation
-                        .load(std::sync::atomic::Ordering::Acquire),
-                );
+                // pushed to the worker inside `ensure_source`. A path fading
+                // out keeps the set it plays.
+                if !self.speaker_stage.hold_bands {
+                    self.binaural.ensure_source(
+                        &g.binaural.hrir_source,
+                        g.binaural.head_radius_m,
+                        g.binaural.diffuse_field_eq,
+                        self.control
+                            .hrir_file_generation
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
+                }
+                // As `reads_on_sphere()`, on the path being rendered.
+                let reads_on_sphere = g.binaural.sphere_coordinates && !cascade_active;
                 // The LFE's level over the mains, for both stages (the BRIR
                 // one renders in cascaded mode).
                 self.binaural
@@ -1413,14 +1522,14 @@ impl SpatialRenderer {
                         reverb: g.binaural.reverb.clone(),
                         air_absorption: g.binaural.air_absorption,
                         hrir_update_lattice: g.binaural.hrir_update_lattice,
-                        cue_distance: if g.binaural.reads_on_sphere() {
+                        cue_distance: if reads_on_sphere {
                             crate::binaural::CueDistance::Sphere
                         } else {
                             crate::binaural::CueDistance::Cube
                         },
                     },
                     g.binaural.ears,
-                    g.binaural.reads_on_sphere(),
+                    reads_on_sphere,
                 )
             };
             // Where the direct path hears a position: in the room cube as it
@@ -2063,14 +2172,7 @@ impl SpatialRenderer {
     /// measured room while the stereo output feeds the ear meters. `None`
     /// outside the cascade.
     pub fn virtual_bus(&self) -> Option<(&[f32], usize)> {
-        let active = {
-            let g = self.control.live.read();
-            matches!(
-                g.binaural.output_mode,
-                crate::live_params::OutputMode::Binaural
-            ) && g.binaural.cascade_active()
-        };
-        if !active {
+        if !self.headphone_path.is_some_and(|path| path.cascaded) {
             return None;
         }
         (!self.virtual_bus.is_empty())
@@ -2144,6 +2246,7 @@ impl SpatialRenderer {
             let live = self.control.live.read();
             let faded_out = self.active_output_mode;
             self.active_output_mode = live.binaural.output_mode;
+            self.headphone_path_released = self.active_output_mode == faded_out;
             // A headphone stage taken up first plays its latency, silent: the
             // ramp up starts at its sound. Flipped back to the mode that was
             // fading out, the stage never stopped and has sound at once.

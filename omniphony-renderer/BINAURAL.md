@@ -79,6 +79,11 @@ with the rest of the output latency. On the HRTF paths it comes after the
 HRTFs, so a head turn is heard 4 ms later too; a BRIR room waits ahead of its
 convolution, which follows the head without it.
 
+Changing how the headphones are rendered (`direct` or `cascaded`, a BRIR room
+or not) fades the old render out over 5 ms before the new one is taken up. The
+new one starts from silence, so its latency is heard as a short gap before it
+fades in.
+
 That is a level a hot LFE can clip at: a full-scale LFE comes out some 10 dB
 over full scale. The engine has no limiter; `auto_gain`
 (off by default) lowers the master gain on the first clip, and the master
