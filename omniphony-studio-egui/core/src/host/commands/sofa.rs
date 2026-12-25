@@ -1299,6 +1299,20 @@ mod tests {
         messages.iter().map(|m| m.addr.as_str()).collect()
     }
 
+    /// Upload messages with the number each carries (a chunk's sequence
+    /// number, the count an `end` announces), for a failure's log to say
+    /// which are missing: `begin, chunk 0, chunk 2, end 3`.
+    fn outline(messages: &[rosc::OscMessage]) -> String {
+        let one = |m: &rosc::OscMessage| {
+            let name = m.addr.rsplit('/').next().unwrap_or_default();
+            match m.args.first() {
+                Some(OscType::Int(n)) => format!("{name} {n}"),
+                _ => name.to_string(),
+            }
+        };
+        messages.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
     /// The real uploader and the real listener, against a renderer on this
     /// machine whose stream transport comes up while a transfer begun over
     /// datagrams waits for the send window. The listener moves to the
@@ -1383,11 +1397,11 @@ mod tests {
         let over_datagrams = renderer.upload_datagrams(Duration::from_secs(10), |seen| {
             received_file(seen).is_some()
         });
-        assert_eq!(
-            received_file(&over_datagrams),
-            Some(("set.sofa".to_string(), studio.data.clone())),
-            "the renderer holds the whole file, from one sender: {:?}",
-            addresses(&over_datagrams)
+        // Not `assert_eq!`: the file's bytes would bury the outline.
+        assert!(
+            received_file(&over_datagrams) == Some(("set.sofa".to_string(), studio.data.clone())),
+            "the renderer does not hold the whole file, from one sender: {}",
+            outline(&over_datagrams)
         );
         assert_eq!(
             over_datagrams[0].addr,

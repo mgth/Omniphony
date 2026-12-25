@@ -712,6 +712,9 @@ impl Engine {
             None => Config::load_status(path),
         });
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
+        if let Some(render) = render_cfg.as_mut() {
+            crate::table_file::take_file_config_or_own(render, &Default::default());
+        }
 
         // The host's own file, else the section's layout as a profile switch
         // reads it (`section_start_layout`), at the room's scale; a link
@@ -871,6 +874,15 @@ impl Engine {
             render_cfg
                 .as_ref()
                 .is_some_and(|render| render.room_scale().is_some()),
+        );
+
+        // The live state is what the config makes it: what a Save writes is
+        // told from it.
+        runtime_control::persist::record_file_config(
+            &control,
+            render_cfg.as_ref(),
+            live_restored,
+            speaker_layout_path.is_some(),
         );
 
         // Publish the bridge's supported DRC modes (so studio shows the DRC

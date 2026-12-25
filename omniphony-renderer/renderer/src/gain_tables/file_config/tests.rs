@@ -35,8 +35,31 @@ fn machine() -> RenderConfig {
     serde_yaml_ng::from_str(MACHINE).expect("a config")
 }
 
+fn device() -> RenderConfig {
+    serde_yaml_ng::from_str(
+        "
+speaker_layout: missing.yaml
+room_ratio: '1,2,1'
+render_backend: vbap
+osc_rx_port: 9000
+unheard_of: here
+backend_params: { script: { path: mine.rhai } }
+",
+    )
+    .expect("a config")
+}
+
 fn section() -> Value {
     to_value(&machine()).expect("a section")
+}
+
+fn over(section: &Value, render: &mut RenderConfig) -> Result<FileConfig> {
+    FileConfig::over(
+        section,
+        Path::new("room.vbap"),
+        render,
+        &TableKeys::default(),
+    )
 }
 
 /// A file can be given away: it says nothing of the machine it was made on.
@@ -73,6 +96,48 @@ fn a_file_carries_the_listed_settings_and_nothing_else() {
 }
 
 #[test]
+fn the_settings_of_a_file_replace_those_of_the_device() {
+    let mut render = device();
+    let config = over(&section(), &mut render).expect("a config");
+    assert_eq!(render.render_backend.as_deref(), Some("barycenter"));
+    assert_eq!(render.speaker_layout, None);
+    assert_eq!(render.current_layout.as_ref().unwrap().speakers.len(), 3);
+    // The room of the file is read as a load reads it.
+    assert_eq!(render.room_scale(), Some(2.0));
+    assert!(render.room_ratio.is_some_and(|ratio| ratio != "1,2,1"));
+    // The rest is the device's.
+    assert_eq!(render.osc_rx_port, Some(9000));
+    assert_eq!(render.extra.len(), 1);
+    assert_eq!(render.master_gain, None);
+    assert!(render.backend_params.contains_key("script"));
+    assert!(render.backend_params.contains_key("barycenter"));
+
+    let said = config.notes();
+    let backend = "render_backend is \"vbap\" here and \"barycenter\" in the file";
+    assert!(said.iter().any(|line| line.as_str() == backend), "{said:?}");
+    assert!(!said.iter().any(|line| line.contains("osc")), "{said:?}");
+}
+
+/// The correction filters are the device's, for the speakers of the same name.
+#[test]
+fn the_correction_filters_stay_the_device_s() {
+    let mut section = section();
+    section["current_layout"]["speakers"][1]["correction_filter"] = json!("/etc/shadow");
+    let mut render = machine();
+    render.speaker_layout = None;
+    over(&section, &mut render).expect("a config");
+    let filters: Vec<Option<&str>> = render
+        .current_layout
+        .as_ref()
+        .unwrap()
+        .speakers
+        .iter()
+        .map(|speaker| speaker.correction_filter.as_deref())
+        .collect();
+    assert_eq!(filters, [Some("/home/someone/fl.wav"), None, None]);
+}
+
+#[test]
 fn a_file_cannot_set_what_it_may_not_carry() {
     let mut section = section();
     for (key, value) in [
@@ -86,11 +151,12 @@ fn a_file_cannot_set_what_it_may_not_carry() {
         section[key] = value;
     }
     section["backend_params"]["script"] = json!({ "path": "evil.rhai" });
-    let (render, ignored) = from_value(&section).expect("a config");
-    let keys = |render: &RenderConfig| serde_json::to_value(render).expect("keys");
-    let (expected, _) = from_value(&self::section()).expect("a config");
+    let mut expected = device();
+    over(&self::section(), &mut expected).expect("a config");
+    let mut render = device();
+    over(&section, &mut render).expect("a config");
+    let keys = |render| serde_json::to_value::<&RenderConfig>(render).expect("keys");
     assert_eq!(keys(&render), keys(&expected));
-    assert_eq!(ignored.len(), 6, "{ignored:?}");
 }
 
 #[test]
@@ -139,8 +205,10 @@ fn a_config_that_cannot_be_used_is_refused_whole() {
             "out of range",
         ),
     ] {
-        let error = from_value(&section).expect_err(reason);
+        let mut render = device();
+        let error = over(&section, &mut render).expect_err(reason);
         assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!(render.render_backend.as_deref(), Some("vbap"), "{reason}");
     }
 }
 
@@ -158,6 +226,100 @@ fn crossed_over(count: usize) -> SpeakerLayout {
 fn over_the_budget(render: &RenderConfig, why: &str) {
     let error = to_value(render).expect_err(why);
     assert!(format!("{error:#}").contains("budget"), "{why}: {error:#}");
+}
+
+/// What a Save writes for `config` over the section `render`, the live state
+/// being `now`.
+fn saved(config: &FileConfig, now: &RenderConfig) -> RenderConfig {
+    saved_over(&device(), config, now)
+}
+
+fn own(config: &FileConfig) -> Vec<&'static str> {
+    config.own.iter().map(|group| group.name()).collect()
+}
+
+fn saved_over(own: &RenderConfig, config: &FileConfig, now: &RenderConfig) -> RenderConfig {
+    let mut render = own.clone();
+    for group in Group::ALL {
+        group.copy(now, &mut render);
+    }
+    config.keep_own(&mut render, now, own, false);
+    render
+}
+
+/// The changes are of the config they were made to, and kept until others are
+/// made.
+#[test]
+fn changes_apply_to_the_config_they_were_made_to() {
+    let mut render = device();
+    let config = over(&section(), &mut render).expect("a config");
+    config.set_baseline(Box::new(render.clone()), false);
+    let mut now = render.clone();
+    now.vbap_distance_model = Some("none".into());
+    let changed = saved(&config, &now);
+    assert_eq!(changed.vbap_distance_model, None);
+
+    let mut again = changed.clone();
+    let config = over(&section(), &mut again).expect("a config");
+    assert_eq!(own(&config), ["distance"]);
+    assert_eq!(again.vbap_distance_model.as_deref(), Some("none"));
+    assert_eq!(again.render_backend.as_deref(), Some("barycenter"));
+
+    let mut other = section();
+    other["vbap_distance_model"] = json!("quadratic");
+    let mut on_other = changed.clone();
+    let config = over(&other, &mut on_other).expect("a config");
+    assert_eq!(own(&config), [""; 0]);
+    assert_eq!(on_other.vbap_distance_model.as_deref(), Some("quadratic"));
+    config.set_baseline(Box::new(on_other.clone()), false);
+    let kept = saved_over(&changed, &config, &on_other).vbap_table_config_changes;
+    assert_eq!(kept.expect("kept").groups, ["distance"]);
+}
+
+/// A newer build may write what this one has no name for.
+#[test]
+fn changes_this_build_cannot_read_are_kept_unused() {
+    let mut render = device();
+    let config = over(&section(), &mut render).expect("a config");
+    config.set_baseline(Box::new(render.clone()), false);
+    let mut now = render.clone();
+    now.vbap_distance_model = Some("none".into());
+    let mut changed = saved(&config, &now);
+    let changes = changed.vbap_table_config_changes.as_mut().unwrap();
+    changes.groups.push("newer".into());
+    let known = changed.clone();
+    let changes = changed.vbap_table_config_changes.as_mut().unwrap();
+    changes
+        .settings
+        .extra
+        .insert("crossover_type".into(), "newer".into());
+    let config = over(&section(), &mut known.clone()).expect("a config");
+    assert_eq!(own(&config), ["distance"]);
+    let on_disk = changed.clone();
+    let mut render = changed;
+    let config = over(&section(), &mut render).expect("a config");
+    assert_eq!(own(&config), [""; 0]);
+    config.set_baseline(Box::new(render.clone()), false);
+    let kept = saved_over(&on_disk, &config, &render).vbap_table_config_changes;
+    assert_eq!(kept.expect("kept").groups, ["distance", "newer"]);
+}
+
+/// A parameter that was moved and put back is written, at its default.
+#[test]
+fn a_parameter_at_its_default_is_not_a_change() {
+    let mut render = device();
+    let config = over(&section(), &mut render).expect("a config");
+    config.set_baseline(Box::new(render.clone()), false);
+    let listings = BackendRegistry::builtin().listings();
+    let vbap = listings.iter().find(|l| l.id == "vbap").unwrap();
+    let spec = vbap.params.first().expect("a parameter");
+    let mut now = render.clone();
+    let params = now.backend_params.entry("vbap".into()).or_default();
+    params.insert(spec.key.into(), spec.default.clone());
+    assert!(saved(&config, &now).vbap_table_config_changes.is_none());
+    now.backend_params.get_mut("barycenter").unwrap().clear();
+    let changes = saved(&config, &now).vbap_table_config_changes;
+    assert_eq!(changes.expect("a change").groups, ["backend"]);
 }
 
 /// What `generate-vbap` can make tables for can be run on.
@@ -305,4 +467,19 @@ fn the_size_steps_are_those_of_the_model() {
         sized += usize::from(has);
     }
     assert!(sized >= 2, "{sized} backends with object sizes");
+}
+
+/// The notes tell what the file replaced from what the device changed.
+#[test]
+fn a_changed_setting_is_not_said_to_be_the_file_s() {
+    let mut render = device();
+    let config = over(&section(), &mut render).expect("a config");
+    config.set_baseline(Box::new(render.clone()), false);
+    let mut now = render.clone();
+    now.vbap_distance_model = Some("none".into());
+    let mut again = saved(&config, &now);
+    let config = over(&section(), &mut again).expect("a config");
+    let notes = config.notes().join("\n");
+    assert!(notes.contains("kept: distance"), "{notes}");
+    assert!(!notes.contains("vbap_distance_model"), "{notes}");
 }
