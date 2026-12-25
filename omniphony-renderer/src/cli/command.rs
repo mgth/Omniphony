@@ -139,8 +139,8 @@ pub enum Commands {
     #[command(name = "wrap-iec61937", hide = true)]
     WrapIec61937(WrapIec61937Args),
 
-    /// List the realtime output devices (Windows only): the ASIO ones, or the
-    /// WASAPI ones when no ASIO driver is installed
+    /// List the realtime output devices (Windows only): the ASIO drivers and
+    /// the WASAPI endpoints, each with the host it plays through
     #[cfg(target_os = "windows")]
     ListAsioDevices,
 

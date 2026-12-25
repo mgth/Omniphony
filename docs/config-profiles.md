@@ -199,7 +199,7 @@ Primitive operations, composed by Studio:
 | `/omniphony/control/profile/create`  | `s name`       | live state → `profiles[name]` (no switch; the active profile's file untouched) |
 | `/omniphony/control/profile/delete`  | `s name`       | remove; refused for the active profile (the one the engine runs, and the one the file has active) |
 | `/omniphony/control/profile/rename`  | `s old, s new` | rename key; follows `active_profile` if it was active |
-| `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […]}` |
+| `/omniphony/state/profiles`          | `s json`       | broadcast `{"active": …, "names": […], "generation": …, "instance_epoch": …}` (the last two: `/control/guard`, `docs/osc-control-contract.md`) |
 
 Names are trimmed, non-empty, unique and at most 64 bytes of UTF-8
 (`renderer::config::PROFILE_NAME_MAX_BYTES`; a longer name already in the file
