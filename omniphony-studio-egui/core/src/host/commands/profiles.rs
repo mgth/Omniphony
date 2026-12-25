@@ -4,95 +4,56 @@
 //! renderer answers with a fresh `/omniphony/state/profiles` broadcast (and,
 //! after a switch, the full state bundle plus a topology recompute).
 
+use rosc::OscType;
+
 use super::OscControlMsg;
 use super::{SharedState, send_control};
+use crate::host::services::profile_steps::{Pending, Step};
 use crate::osc_contract;
 
-/// Switch profiles. The renderer discards the outgoing profile's unsaved
-/// edits, unless `save_first`: then it saves them — the Save button — and
-/// switches only when the save succeeded (docs/persistence-policy.md).
-pub fn control_profile_switch(state: &SharedState, value: String, save_first: bool) {
-    let name = value.trim().to_string();
-    if name.is_empty() {
-        return;
-    }
-    let _session = state.connection_request.lock().unwrap();
+/// The connection critical section a profile operation is queued in
+/// ([`SharedState::connection_request`]): no reconnection gets in between.
+type Session<'a> = std::sync::MutexGuard<'a, u64>;
+
+/// Queue a profile operation. It ends the editing context, and whatever step
+/// an earlier action still had to come.
+fn send_operation(state: &SharedState, _session: &Session, address: &str, args: Vec<OscType>) {
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-        if save_first {
-            live.save_requested = true;
-        }
-    }
-    let mut args = vec![rosc::OscType::String(name)];
-    if save_first {
-        args.push(rosc::OscType::String("save".into()));
+        live.profile_step = None;
     }
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_PROFILE_SWITCH.to_string(),
+            address: address.to_string(),
             args,
         },
     );
 }
 
-pub fn control_profile_create(state: &SharedState, value: String) {
-    let name = value.trim().to_string();
-    if name.is_empty() {
-        return;
+/// Switch profiles. The renderer discards the outgoing profile's unsaved
+/// edits, unless `save_first`: then it saves them — the Save button — and
+/// switches only when the save succeeded (docs/persistence-policy.md).
+pub(crate) fn send_switch(state: &SharedState, session: &Session, name: String, save_first: bool) {
+    let mut args = vec![OscType::String(name)];
+    if save_first {
+        state.inner.lock().unwrap().save_requested = true;
+        args.push(OscType::String("save".into()));
     }
-    let _session = state.connection_request.lock().unwrap();
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_PROFILE_CREATE.to_string(),
-            value: name,
-        },
-    );
+    send_operation(state, session, osc_contract::CONTROL_PROFILE_SWITCH, args);
 }
 
-pub fn control_profile_delete(state: &SharedState, value: String) {
-    let name = value.trim().to_string();
-    if name.is_empty() {
-        return;
-    }
-    let _session = state.connection_request.lock().unwrap();
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_PROFILE_DELETE.to_string(),
-            value: name,
-        },
-    );
+pub(crate) fn send_delete(state: &SharedState, session: &Session, name: String) {
+    let args = vec![OscType::String(name)];
+    send_operation(state, session, osc_contract::CONTROL_PROFILE_DELETE, args);
 }
 
-pub fn control_profile_rename(state: &SharedState, old: String, new: String) {
-    let old = old.trim().to_string();
-    let new = new.trim().to_string();
-    if old.is_empty() || new.is_empty() {
-        return;
-    }
-    let _session = state.connection_request.lock().unwrap();
-    {
-        let mut live = state.inner.lock().unwrap();
-        live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
-    }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_PROFILE_RENAME.to_string(),
-            args: vec![rosc::OscType::String(old), rosc::OscType::String(new)],
-        },
-    );
+/// `step` goes once the renderer says what was just queued is done.
+fn then(state: &SharedState, _session: &Session, step: Step) {
+    state.inner.lock().unwrap().profile_step = Some(Pending::new(step));
+    // Its time limit is one the clock did not know of.
+    (state.waker)();
 }
 
 /// A small read model that lets any frontend draw profiles without the host.
@@ -202,29 +163,41 @@ fn resolve(action: Action, snapshot: &Snapshot) -> Option<Resolved> {
     }
 }
 
-/// Revalidate against the latest renderer echo, then send in the required
-/// order. Do not hold the model lock while sending, or optimistically mutate it.
+/// Revalidate against the latest renderer echo, then send. An action of two
+/// steps sends the first; the second follows the renderer's answer
+/// ([`crate::host::services::profile_steps`]). Do not hold the model lock
+/// while sending, or optimistically mutate it.
 pub fn apply(state: &SharedState, action: Action) {
     let answer = matches!(
         action,
         Action::SaveAndSwitch { .. } | Action::DiscardAndSwitch { .. } | Action::Delete(_)
     );
+    let session = state.connection_request.lock().unwrap();
     let resolved = resolve(action, &Snapshot::of(&state.read().app));
     match resolved {
-        Some(Resolved::Switch(name)) => control_profile_switch(state, name, false),
-        Some(Resolved::SaveAndSwitch(name)) => control_profile_switch(state, name, true),
+        Some(Resolved::Switch(name)) => send_switch(state, &session, name, false),
+        Some(Resolved::SaveAndSwitch(name)) => send_switch(state, &session, name, true),
         // The new profile is made from what the user hears, unsaved edits
-        // included, so switching to it discards nothing.
+        // included, so switching to it discards nothing but what is edited
+        // until the renderer has it.
         Some(Resolved::CreateAndSwitch(name)) => {
-            control_profile_create(state, name.clone());
-            control_profile_switch(state, name, false);
+            let args = vec![OscType::String(name.clone())];
+            send_operation(state, &session, osc_contract::CONTROL_PROFILE_CREATE, args);
+            then(state, &session, Step::SwitchTo(name));
         }
-        Some(Resolved::Rename(old, name)) => control_profile_rename(state, old, name),
+        Some(Resolved::Rename(old, name)) => {
+            let args = vec![OscType::String(old), OscType::String(name)];
+            send_operation(state, &session, osc_contract::CONTROL_PROFILE_RENAME, args);
+        }
         // The profile being deleted takes its unsaved edits with it; the
         // delete confirmation already asked.
         Some(Resolved::SwitchAndDelete { keep, delete }) => {
-            control_profile_switch(state, keep, false);
-            control_profile_delete(state, delete);
+            send_switch(state, &session, keep.clone(), false);
+            let step = Step::Delete {
+                name: delete,
+                running: keep,
+            };
+            then(state, &session, step);
         }
         None if answer => super::app::log_question_withdrawn(state),
         None => {}

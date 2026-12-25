@@ -137,6 +137,8 @@ pub struct Live {
     /// a change of profile from it.
     pub(crate) announced_profile: Option<String>,
     pub(crate) profile_changes: u64,
+    /// What a two-step profile action still has to send.
+    pub(crate) profile_step: Option<crate::host::services::profile_steps::Pending>,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -662,6 +664,7 @@ impl Live {
             layout_context_generation: 0,
             announced_profile: None,
             profile_changes: 0,
+            profile_step: None,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
