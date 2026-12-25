@@ -293,12 +293,19 @@ mod tests {
     }
 
     /// Two threads, odd chunk sizes, many wraps: every frame arrives once, in
-    /// order, with its channels in place.
+    /// order, with its channels in place. The consumer takes them out in each
+    /// of the three ways in turn, because each publishes its counter itself; a
+    /// miscounted discard shows in the frames read after it. The ring is about
+    /// as small as the largest push, so that it fills up although this consumer
+    /// is the faster side.
+    ///
+    /// CI also runs it under Miri (the `miri` job), which interprets it and so
+    /// moves far fewer frames.
     #[test]
     fn concurrent_transfer_is_lossless_and_ordered() {
         const CH: usize = 3;
-        const FRAMES: u64 = 200_000;
-        let (mut tx, mut rx) = frame_ring(CH, 1000);
+        const FRAMES: u64 = if cfg!(miri) { 2_000 } else { 200_000 };
+        let (mut tx, mut rx) = frame_ring(CH, 100);
         let producer = std::thread::spawn(move || {
             let mut next = 0u64;
             let mut chunk = Vec::new();
@@ -319,17 +326,26 @@ mod tests {
         });
         let mut expect = 0u64;
         let mut buf = vec![0.0f32; 64 * CH];
-        while expect < FRAMES {
+        for turn in 0u64.. {
+            if expect == FRAMES {
+                break;
+            }
             let n = (1 + (expect % 61) as usize).min(64);
             let n = n.min((FRAMES - expect) as usize);
-            if rx.read_exact(&mut buf[..n * CH]) {
-                for frame in buf[..n * CH].as_chunks::<CH>().0 {
-                    for (c, &v) in frame.iter().enumerate() {
-                        assert_eq!(v, (expect * 4 + c as u64) as f32);
-                    }
-                    expect += 1;
+            let out = &mut buf[..n * CH];
+            let (read, dropped) = match turn % 3 {
+                0 => (if rx.read_exact(out) { n } else { 0 }, 0),
+                1 => (rx.read_up_to(out), 0),
+                _ => (0, rx.discard(n)),
+            };
+            for frame in out[..read * CH].as_chunks::<CH>().0 {
+                for (c, &v) in frame.iter().enumerate() {
+                    assert_eq!(v, (expect * 4 + c as u64) as f32);
                 }
-            } else {
+                expect += 1;
+            }
+            expect += dropped as u64;
+            if read + dropped == 0 {
                 std::thread::yield_now();
             }
         }
