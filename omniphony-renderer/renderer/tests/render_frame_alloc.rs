@@ -834,12 +834,13 @@ fn brir_bank_and_set_swaps_do_not_touch_the_heap_of_the_render_thread() {
     for round in 1..=12 {
         for file in [(&still, round), (&turning, round)] {
             let generation = stage.set_generation();
-            // A file that cannot be read in between leaves the set playing.
+            // A file that cannot be read in between ends the set playing.
             let failures = failed.load(Ordering::Acquire);
-            let heap = render_until(&mut stage, (&missing, round), 20.0, 5, "no set", &|_| {
-                failed.load(Ordering::Acquire) > failures
+            let heap = render_until(&mut stage, (&missing, round), 20.0, 5, "no set", &|s| {
+                !s.is_ready()
             });
             assert_eq!(heap, 0, "round {round}: a missing file");
+            assert_eq!(failed.load(Ordering::Acquire), failures + 1);
             assert_eq!(stage.set_generation(), generation);
             let heap = render_until(&mut stage, file, 20.0, 1, "a set", &|s| {
                 s.set_generation() != generation
@@ -900,8 +901,9 @@ fn a_tracked_room_response_render_does_not_touch_the_heap() {
 /// A room response selected on a running headphone render and left again, or
 /// left first by a render that started in it: the layout panned onto changes
 /// each time, with its bands, its virtual speakers and the crossover (the
-/// room has none). On headphones already rendered through virtual speakers,
-/// none of it touches the heap from the selection on.
+/// room has none). So does a room file that cannot be read, chosen while in
+/// the room. On headphones already rendered through virtual speakers, none of
+/// it touches the heap from the selection on.
 #[cfg(feature = "sofa")]
 #[test]
 fn a_room_taken_and_left_keeps_the_render_thread_off_the_heap() {
@@ -953,6 +955,20 @@ fn a_room_taken_and_left_keeps_the_render_thread_off_the_heap() {
                 "{crossover:?}, started in the room {starts_in_room}, change {change}"
             );
         }
+        if !in_room {
+            select(true);
+            host.render_until(&mut r, 1, "the room again", &|r| {
+                r.brir_bank_orientation().is_some() && control.active_topology().brir_layout
+            });
+            host.render_until(&mut r, 100, "its first blocks", &settled);
+        }
+        control.live.write().binaural.hrir_source =
+            HrirSource::Brir("/nonexistent/room.sofa".into());
+        let mut heap = host.render_until(&mut r, 1, "the room given up", &|r| {
+            r.brir_bank_orientation().is_none() && !control.active_topology().brir_layout
+        });
+        heap += host.render_until(&mut r, 100, "its first blocks", &settled);
+        assert_eq!(heap, 0, "{crossover:?}: a room that cannot be read");
     }
 }
 
@@ -1461,8 +1477,9 @@ fn output_correction_with_a_stalled_worker_keeps_off_the_heap() {
 /// Set after set taken by the audio thread: a short filter, one long enough
 /// to need new streams, a short one again on those streams, and in between a
 /// build that panics (here in the status sink), after which the stage plays
-/// on and the worker still serves the next change. Neither the swaps nor the
-/// panic make the audio thread allocate or free.
+/// on and the worker still serves the next change. The history is cleared
+/// (a seek) all along. Neither the swaps, the panic nor the seeks make the
+/// audio thread allocate or free.
 #[test]
 fn output_correction_set_swaps_and_a_panicking_build_keep_off_the_heap() {
     use renderer::output_correction::{
@@ -1494,8 +1511,11 @@ fn output_correction_set_swaps_and_a_panicking_build_keep_off_the_heap() {
         let guard = HangGuard::new(what);
         let mut heap = 0;
         while !done() {
-            for _ in 0..64 {
+            for block in 0..64 {
                 let ((), allocs, frees) = count_heap_events(|| {
+                    if block == 40 {
+                        stage.clear_history();
+                    }
                     stage.ensure(filters, true, 1);
                     stage.process(&mut buf, 1);
                 });

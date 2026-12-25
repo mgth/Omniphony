@@ -161,6 +161,11 @@ impl std::fmt::Display for SpeakerName<'_> {
 /// (`docs/channel-object-contract.md`, phase 2b).
 pub const GAIN_SLEW_SECS: f32 = 0.02;
 
+/// Bits of [`SpatialRenderer::reset_requested`]: drop the per-stream state,
+const RESET: u8 = 1;
+/// and what the output correction still holds.
+const FLUSH: u8 = 2;
+
 /// Per-input-channel routing decision, in the layout-independent label
 /// language of `docs/channel-object-contract.md`: a `Direct` channel is
 /// one-hot routed to the speaker its label resolves to in the active topology
@@ -212,6 +217,9 @@ pub struct SpatialRenderer {
     /// installed bands are headphone-only: when they make way for the
     /// speaker layout's, the speakers fade in rather than start at full level.
     speaker_path_held: bool,
+    /// The last frame went through the HRTF stage: what that stage holds is
+    /// the sound going on, not an older one.
+    hrtf_stage_played: bool,
 
     /// Spread resolution for multi-table VBAP (0.0 = single table)
     spread_resolution: f32,
@@ -236,7 +244,10 @@ pub struct SpatialRenderer {
     /// `render_frame`. An atomic flag replaces the mutex that used to guard
     /// `channel_states`: the reset is the only cross-thread access, and making
     /// it a flag keeps the render path lock-free.
-    reset_requested: std::sync::atomic::AtomicBool,
+    ///
+    /// 0, or [`RESET`], with [`FLUSH`] when the sound breaks off there: one
+    /// word, so that a request is never read without the other's half.
+    reset_requested: std::sync::atomic::AtomicU8,
 
     /// The renderer's sample clock: samples rendered so far, which is where
     /// the next block starts. Scheduled object events wait on it
@@ -565,14 +576,17 @@ impl SpatialRenderer {
             {
                 let opts = cascade::brir_load_options(&g.binaural);
                 let buses = self.control.active_topology().speaker_layout.num_speakers();
-                self.brir.ensure_loaded(
+                if self.brir.ensure_loaded(
                     path,
                     &opts,
                     self.control
                         .brir_file_generation
                         .load(std::sync::atomic::Ordering::Acquire),
                     buses,
-                );
+                ) && !self.hrtf_stage_played
+                {
+                    self.binaural.clear_history();
+                }
             }
         }
         // A new stream's grid, settled here too (`crate::evaluation_grid`).
@@ -655,12 +669,12 @@ impl SpatialRenderer {
 
     pub fn set_ramp_strategy(&mut self, strategy: Arc<dyn RampStrategy>) {
         self.ramp_strategy_override = Some(strategy);
-        self.reset_runtime_state();
+        self.begin_segment();
     }
 
     pub fn clear_ramp_strategy(&mut self) {
         self.ramp_strategy_override = None;
-        self.reset_runtime_state();
+        self.begin_segment();
     }
 
     fn ramp_context(&self, live: &LiveSnapshot<'_>) -> RampContext {
@@ -727,9 +741,26 @@ impl SpatialRenderer {
         [x as f32, y as f32, z as f32]
     }
 
+    /// The sound breaks off here (a seek, a stream lost or replaced): from
+    /// the next frame on, nothing of the previous stream is left in the
+    /// channels' ramps, the rooms or the correction filters.
     pub fn reset_runtime_state(&self) {
+        self.request_reset(RESET | FLUSH);
+    }
+
+    /// The stream goes on in another format from here: as
+    /// [`Self::reset_runtime_state`], but the speakers still play what the
+    /// correction filters hold. A linear-phase filter delays the sound by
+    /// half its length, and dropping that would leave a gap as long.
+    pub fn begin_segment(&self) {
+        self.request_reset(RESET);
+    }
+
+    /// Added to what was requested since the last frame: a segment starting
+    /// right after a seek does not take its flush back.
+    fn request_reset(&self, what: u8) {
         self.reset_requested
-            .store(true, std::sync::atomic::Ordering::Release);
+            .fetch_or(what, std::sync::atomic::Ordering::Release);
         self.first_render
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -991,10 +1022,10 @@ impl SpatialRenderer {
         // restart). Clearing here rather than under a lock in
         // `reset_runtime_state` is what keeps the render path lock-free; the
         // capacity is retained so the regrowth costs no allocation.
-        if self
+        let reset = self
             .reset_requested
-            .swap(false, std::sync::atomic::Ordering::Acquire)
-        {
+            .swap(0, std::sync::atomic::Ordering::Acquire);
+        if reset != 0 {
             self.channel_states.clear();
             self.schedule_active = false;
             self.speaker_stage.drop_gain_carries();
@@ -1002,6 +1033,10 @@ impl SpatialRenderer {
             // previous stream would otherwise ring on into the next one.
             self.binaural.clear_history();
             self.brir.clear_history();
+            // And the correction filters, unless the sound goes on.
+            if reset & FLUSH != 0 {
+                self.output_correction.clear_history();
+            }
         }
 
         // Offline, a BRIR set's loudspeakers replace the layout on the frame
@@ -1125,19 +1160,25 @@ impl SpatialRenderer {
             let g = self.control.live.read();
             if let crate::binaural::HrirSource::Brir(path) = &g.binaural.hrir_source {
                 let opts = cascade::brir_load_options(&g.binaural);
-                self.brir.ensure_loaded(
+                if self.brir.ensure_loaded(
                     path,
                     &opts,
                     self.control
                         .brir_file_generation
                         .load(std::sync::atomic::Ordering::Acquire),
                     topology.speaker_layout.num_speakers(),
-                );
+                ) && !self.hrtf_stage_played
+                {
+                    // The HRTF stage takes over: what it holds dates from
+                    // before the room.
+                    self.binaural.clear_history();
+                }
             }
             self.brir.is_ready()
         } else {
             false
         };
+        self.hrtf_stage_played = binaural_active && !brir_in_use;
 
         // Output correction follows the live filters on the speaker path; the
         // headphone paths leave it (its filters belong to the room's speakers).
@@ -2212,6 +2253,9 @@ mod grid_request_tests;
 
 #[cfg(test)]
 mod golden_tests;
+
+#[cfg(test)]
+mod stale_audio_tests;
 
 #[cfg(all(test, feature = "perf-gate"))]
 mod perf_gate;
