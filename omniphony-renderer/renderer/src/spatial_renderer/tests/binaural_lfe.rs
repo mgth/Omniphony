@@ -43,19 +43,16 @@ fn binaural_lfe_bed_feeds_both_ears_equally_and_dry() {
         .samples;
 
     assert_eq!(out.len(), n * 2);
-    // Delayed by the HRTF stage's lookahead, like the spatialized channels
-    // it plays with — the latency `output_latency_samples` reports.
-    let at = r.output_latency_samples() * 2;
-    assert_eq!(at, crate::binaural::itd_delay::LOOKAHEAD * 2);
-    // The impulse's low-pass at the LFE level, both ears alike: anything
-    // else (an HRIR, an ITD) would show as a difference.
+    // The impulse's low-pass at the LFE level, both ears alike and at once
+    // (the other channels wait for it): anything else (an HRIR, an ITD)
+    // would show as a difference.
     let gain = r.binaural.lfe_ear_gain();
     let mut lp = crate::binaural::lfe::LfeFilter::new(48_000);
     let feed: Vec<f32> = (0..n)
         .map(|i| lp.process(if i == 0 { 0.8 } else { 0.0 }) * gain)
         .collect();
     for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
-        let want = t.checked_sub(at / 2).map_or(0.0, |k| feed[k]);
+        let want = feed[t];
         assert!(
             (f[0] - want).abs() < 1e-6 && f[0] == f[1],
             "sample {t}: {f:?}, the LFE feed {want} in both ears expected"
@@ -270,5 +267,95 @@ fn a_fixed_bed_speaker_plays_dry_not_as_the_lfe() {
                 "{render:?}, {ear} ear: the centre at {v}, want {want} (dry, constant power)"
             );
         }
+    }
+}
+
+/// The left ear of a headphone render of two channels, the LFE's bed and an
+/// object straight ahead, fed `pcm` (interleaved) after half a second of
+/// silence that lets their gains fade in; and the latency it reports.
+fn left_ear(render: &str, pcm: &[f32]) -> (Vec<f32>, usize) {
+    const BLOCK: usize = 480;
+    let event = |channel_idx: usize, is_bed: bool| SpatialChannelEvent {
+        channel_idx,
+        is_bed,
+        gain_db: Some(0.0),
+        ramp_length: Some(0),
+        size: (!is_bed).then_some([0.0, 0.0, 0.0]),
+        position: (!is_bed).then_some([0.0, 1.0, 0.0]),
+        sample_pos: Some(0),
+        object_id: None,
+    };
+    let mut r = headphone_renderer(render);
+    let mut fed = vec![0.0f32; 2 * 50 * BLOCK];
+    fed.extend_from_slice(pcm);
+    let mut left = Vec::new();
+    for (i, block) in fed.as_chunks::<{ 2 * BLOCK }>().0.iter().enumerate() {
+        let events = [event(0, true), event(1, false)];
+        let events = if i == 0 { &events[..] } else { &[] };
+        let out = r.render_frame(block, 2, events, Vec::new(), false).unwrap();
+        left.extend(out.samples.iter().step_by(2));
+    }
+    (left.split_off(50 * BLOCK), r.output_latency_samples())
+}
+
+/// In headphones the LFE keeps its place in the mix: a bass tone in the LFE
+/// comes out in step with the same tone in another channel, in every render,
+/// so bass that a film puts in both adds up. Before, the LFE's low-pass
+/// played it 4 ms late against everything else: 55 degrees at 40 Hz, 118 at
+/// 80 Hz, where two equal tones together are no louder than one.
+#[test]
+fn in_headphones_the_lfe_is_in_step_with_the_mains_bass() {
+    const TONES: [f64; 5] = [25.0, 40.0, 60.0, 80.0, 100.0];
+    let fs = 48_000.0f64;
+    let angle = |t: usize, hz: f64| std::f64::consts::TAU * hz * t as f64 / fs;
+    // All the tones at once, on one of the two channels: seven tenths of a
+    // second, of which the last four are measured (whole periods of each).
+    let tones_on = |channel: usize| -> Vec<f32> {
+        let mut pcm = vec![0.0f32; 2 * 33_600];
+        for (t, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            frame[channel] = TONES
+                .iter()
+                .map(|&hz| 0.1 * angle(t, hz).sin())
+                .sum::<f64>() as f32;
+        }
+        pcm
+    };
+    let phase = |out: &[f32], hz: f64| -> f64 {
+        let (mut s, mut c) = (0.0f64, 0.0f64);
+        for (t, &v) in out.iter().enumerate().skip(33_600 - 19_200) {
+            s += v as f64 * angle(t, hz).sin();
+            c += v as f64 * angle(t, hz).cos();
+        }
+        assert!(s.hypot(c) > 1.0, "no {hz} Hz in the output");
+        c.atan2(s).to_degrees()
+    };
+    let mut off = Vec::new();
+    for render in ["direct", "cascaded", "brir"] {
+        let (lfe, _) = left_ear(render, &tones_on(0));
+        let (main, _) = left_ear(render, &tones_on(1));
+        for hz in TONES {
+            let late = (phase(&main, hz) - phase(&lfe, hz) + 540.0).rem_euclid(360.0) - 180.0;
+            if late.abs() >= 8.0 {
+                off.push(format!("{render} {hz} Hz {late:+.0}"));
+            }
+        }
+    }
+    assert!(
+        off.is_empty(),
+        "degrees the LFE is behind the same tone in the main channel: {off:?}"
+    );
+}
+
+/// The latency reported for a headphone render, which a host takes off its
+/// timestamps, is where the mix comes out: an impulse on an object straight
+/// ahead lands on that very sample.
+#[test]
+fn the_headphone_latency_is_where_the_mix_lands() {
+    let mut impulse = vec![0.0f32; 2 * 1_920];
+    impulse[1] = 1.0;
+    for render in ["direct", "cascaded", "brir"] {
+        let (out, latency) = left_ear(render, &impulse);
+        let onset = out.iter().position(|v| v.abs() > 1e-5);
+        assert_eq!(onset, Some(latency), "{render}");
     }
 }

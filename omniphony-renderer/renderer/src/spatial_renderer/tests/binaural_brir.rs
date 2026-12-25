@@ -53,8 +53,8 @@ fn brir_source_forces_the_cascade_and_convolves_the_set() {
     );
     assert_eq!(
         r.output_latency_samples(),
-        BRIR_BLOCK - 1,
-        "the BRIR stage's block is reported as latency"
+        crate::binaural::lfe::delay_samples(48_000) + BRIR_BLOCK - 1,
+        "the wait for the LFE and the BRIR stage's block are reported as latency"
     );
     assert_eq!(
         r.brir.bus_emitters().iter().filter(|e| e.is_none()).count(),
@@ -120,27 +120,6 @@ fn brir_load_options_carry_the_live_load_choices() {
     assert_eq!(opts.max_length_s, 0.7);
     assert_eq!(opts.tail_floor_db, 45.0);
     assert_eq!(opts.room_level_db, -9.0);
-}
-
-/// A renderer on the 7.1.4 layout with a resident BRIR set of the 7.1
-/// horizontal loudspeakers (SOFA azimuths, left positive), selected as the
-/// headphone source and reported loaded the way a real load reports it.
-/// Synchronous builds when `synchronous` (an offline render).
-fn brir_layout_test_renderer(synchronous: bool) -> SpatialRenderer {
-    use crate::binaural::brir_stage::test_support::synth_set;
-
-    let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
-    r.set_synchronous_stage_builds(synchronous);
-    let path = "synthetic-7.1.sofa";
-    let opts = {
-        let mut live = r.control.live.write();
-        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
-        live.binaural.hrir_source = crate::binaural::HrirSource::Brir(path.into());
-        cascade::brir_load_options(&live.binaural)
-    };
-    let set = synth_set(&[0.0, 30.0, -30.0, 90.0, -90.0, 135.0, -135.0], &[0.0], 400);
-    r.brir.install_set_as(path, opts, set, 12);
-    r
 }
 
 /// A renderer like [`brir_layout_test_renderer`] whose resident set's

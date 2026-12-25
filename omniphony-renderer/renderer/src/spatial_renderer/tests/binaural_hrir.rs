@@ -49,10 +49,10 @@ fn binaural_object_ramp_advances_and_lateralizes() {
     // Let the ramp finish and the ITD delay lines / HRIR tails settle, then
     // measure ear energies over a few blocks.
     let (mut e_l, mut e_r) = (0.0f32, 0.0f32);
-    for i in 0..8 {
+    for i in 0..PAST_HEADPHONE_LATENCY + 4 {
         let pcm = noise_block();
         let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
-        if i >= 4 {
+        if i >= PAST_HEADPHONE_LATENCY {
             for s in out.samples.chunks_exact(2) {
                 e_l += s[0] * s[0];
                 e_r += s[1] * s[1];
@@ -110,7 +110,8 @@ fn render_binaural_object(
         object_id: None,
     }];
     let mut out = Vec::new();
-    for i in 0..6 {
+    // Six blocks of sound, after the three the headphone latency takes.
+    for i in 0..9 {
         let events: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
         let pcm = noise_block();
         out.extend(
@@ -289,7 +290,7 @@ fn binaural_output_follows_master_gain() {
             live.master_gain = master;
         }
         let mut out = Vec::new();
-        for i in 0..4 {
+        for i in 0..PAST_HEADPHONE_LATENCY {
             let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
             out = r
                 .render_frame(&pcm, 1, ev, Vec::new(), false)
@@ -336,7 +337,7 @@ fn binaural_ear_mute_uses_dedicated_ear_params() {
         object_id: None,
     }];
     let mut out = Vec::new();
-    for i in 0..4 {
+    for i in 0..PAST_HEADPHONE_LATENCY {
         let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
         out = r
             .render_frame(&pcm, 1, ev, Vec::new(), false)
@@ -390,7 +391,7 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
     };
     let render = |auto_gain: bool| -> SpatialRenderer {
         let mut r = hot(auto_gain);
-        frames(&mut r, 4);
+        frames(&mut r, PAST_HEADPHONE_LATENCY);
         r
     };
 
@@ -424,7 +425,7 @@ fn binaural_clipping_flags_ear_and_auto_gain_reduces_master() {
     let mut r = hot(true);
     let control = r.renderer_control();
     let held = control.live.write();
-    frames(&mut r, 4);
+    frames(&mut r, PAST_HEADPHONE_LATENCY);
     assert!(
         matches!(r.control.take_clip_pending(), Some(0) | Some(1)),
         "clip flag not raised while a write is held"
