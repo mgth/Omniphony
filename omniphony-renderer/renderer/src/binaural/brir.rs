@@ -1460,7 +1460,8 @@ pub(crate) fn iosr_22_2_emitters(metres: f32) -> Vec<[f32; 3]> {
 /// The buses a room's layout ([`measured_room_layout`]) takes: one per
 /// panned loudspeaker, and the LFE.
 pub fn measured_room_buses(emitters: &[[f32; 3]]) -> usize {
-    emitters.len() - lfe_emitters(emitters).iter().filter(|&&l| l).count() + 1
+    let lfe = system_h_lfe(emitters).map_or(0, |lfe| lfe.iter().filter(|&&l| l).count());
+    emitters.len() - lfe + 1
 }
 
 /// The layout a session renders a room on, as
@@ -1561,10 +1562,10 @@ fn system_h_fits(p: [f32; 3], ch: &SystemHChannel) -> bool {
 /// A seating of every loudspeaker in a System H channel of its own that it
 /// fits (`fits[e][ch]`), as the channel of each; `off_lfe` is kept off the
 /// LFE channels. Kuhn's augmenting paths, on 24 × 24.
-fn seat_in_system_h(fits: &[[bool; 24]], off_lfe: Option<usize>) -> Option<Vec<usize>> {
+fn seat_in_system_h(fits: &[[bool; 24]; 24], off_lfe: Option<usize>) -> Option<[usize; 24]> {
     fn seat(
         e: usize,
-        fits: &[[bool; 24]],
+        fits: &[[bool; 24]; 24],
         off_lfe: Option<usize>,
         owner: &mut [Option<usize>; 24],
         tried: &mut [bool; 24],
@@ -1587,7 +1588,7 @@ fn seat_in_system_h(fits: &[[bool; 24]], off_lfe: Option<usize>) -> Option<Vec<u
             return None;
         }
     }
-    let mut channel = vec![0; fits.len()];
+    let mut channel = [0; 24];
     for (ch, e) in owner.iter().enumerate() {
         if let Some(e) = *e {
             channel[e] = ch;
@@ -1604,24 +1605,19 @@ fn seat_in_system_h(fits: &[[bool; 24]], off_lfe: Option<usize>) -> Option<Vec<u
 /// in System H's channels makes it one; a room that can be seated either way
 /// has none.
 pub fn lfe_emitters(emitters: &[[f32; 3]]) -> Vec<bool> {
-    let none = vec![false; emitters.len()];
-    if emitters.len() != SYSTEM_H.len() {
-        return none;
-    }
-    let fits: Vec<[bool; 24]> = emitters
-        .iter()
-        .map(|&p| std::array::from_fn(|ch| system_h_fits(p, &SYSTEM_H[ch])))
-        .collect();
-    let Some(channel) = seat_in_system_h(&fits, None) else {
-        return none;
-    };
-    let lfe: Vec<bool> = channel.iter().map(|&ch| SYSTEM_H[ch].2).collect();
-    let certain = lfe
-        .iter()
-        .enumerate()
-        .filter(|&(_, &is)| is)
-        .all(|(e, _)| seat_in_system_h(&fits, Some(e)).is_none());
-    if certain { lfe } else { none }
+    system_h_lfe(emitters).map_or_else(|| vec![false; emitters.len()], Vec::from)
+}
+
+/// [`lfe_emitters`] of a room that has some, else `None`. Off the heap: the
+/// render thread counts them ([`measured_room_buses`]).
+fn system_h_lfe(emitters: &[[f32; 3]]) -> Option<[bool; 24]> {
+    let emitters: &[[f32; 3]; 24] = emitters.try_into().ok()?;
+    let fits = emitters.map(|p| std::array::from_fn(|ch| system_h_fits(p, &SYSTEM_H[ch])));
+    let lfe = seat_in_system_h(&fits, None)?.map(|ch| SYSTEM_H[ch].2);
+    let certain = (0..lfe.len())
+        .filter(|&e| lfe[e])
+        .all(|e| seat_in_system_h(&fits, Some(e)).is_none());
+    certain.then_some(lfe)
 }
 
 /// Indices (into the sorted orientation list) to keep under `sel`.
@@ -3154,6 +3150,13 @@ mod tests {
         let mut moved = room.clone();
         moved[0] = [0.0, -2.0, 0.0];
         assert!(!lfe_emitters(&moved).contains(&true));
+        // An LFE loudspeaker that could as well be the bottom front left one
+        // is not told from it: none is taken for an LFE.
+        let mut ambiguous = room.clone();
+        let (az, el) = (50f32.to_radians(), (-20f32).to_radians());
+        ambiguous[3] = [-az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+        assert!(!lfe_emitters(&ambiguous).contains(&true));
+        assert_eq!(measured_room_buses(&ambiguous), 25);
         // Every other room keeps its emitters' count and a layout bus each.
         assert_eq!(measured_room_buses(&room[..5]), 6);
     }

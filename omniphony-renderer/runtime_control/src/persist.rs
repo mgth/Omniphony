@@ -493,6 +493,13 @@ pub fn store_live_into_render(
     }
 }
 
+/// The live state as a Save writes it over an empty section.
+pub fn live_section(control: &Arc<RendererControl>) -> Box<RenderConfig> {
+    let mut section = Box::<RenderConfig>::default();
+    store_live_into_render(control, None, &mut section);
+    section
+}
+
 /// Write `config` to `path` as the new persistent config, then drop the
 /// live-handoff sidecar and overlay cache next to it.
 ///

@@ -1359,6 +1359,8 @@ fn reset_connection_model(model: &mut Live) {
     fresh.log = std::mem::take(&mut model.log);
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
+    fresh.announced_profile = model.announced_profile.take();
+    fresh.profile_changes = model.profile_changes;
     fresh.pending_connection_request = model.pending_connection_request;
     fresh.queued_connection_request = model.queued_connection_request;
     *model = fresh;

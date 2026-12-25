@@ -28,6 +28,8 @@ pub enum Purpose {
     /// A room correction filter (mono WAV) for the speaker at this index.
     CorrectionFilter {
         speaker: usize,
+        /// The names of all the speakers, as listed then.
+        rows: Vec<String>,
     },
 }
 pub struct PendingPicker {
@@ -116,8 +118,9 @@ impl StudioSpike {
                 let file_use = match purpose {
                     Purpose::ObjectClip => FileUse::ObjectClip,
                     Purpose::Brir => FileUse::Brir,
-                    Purpose::CorrectionFilter { speaker } => FileUse::CorrectionFilter {
+                    Purpose::CorrectionFilter { speaker, rows } => FileUse::CorrectionFilter {
                         speaker: speaker as i32,
+                        rows,
                     },
                     _ => unreachable!("matched above"),
                 };

@@ -10,6 +10,8 @@
   "backend.file.editor.discardPrompt": "Diese Änderungen verwerfen? Eine ausstehende Renderer-Anfrage kann noch abgeschlossen werden.",
   "backend.file.editor.keepEditing": "Weiter bearbeiten",
   "backend.file.editor.discard": "Verwerfen und fortfahren",
+  "backend.file.editor.saveHerePrompt": "{name} wurde in einer anderen Renderer-Sitzung oder einem anderen Profil geöffnet. Trotzdem hier speichern? Eine gleichnamige Datei wird hier ersetzt, und das aktuelle Profil verwendet sie dann.",
+  "backend.file.editor.saveHere": "Hier speichern",
   "common.valueRequired": "Ein Wert ist erforderlich.",
   "backend.file.editor.waitCancelled": "Warten abgebrochen; deine Änderungen wurden beibehalten. Der Renderer kann die Anfrage noch abschließen.",
   "backend.file.editor.cancelWait": "Warten abbrechen",
