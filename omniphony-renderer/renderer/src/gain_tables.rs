@@ -47,8 +47,8 @@ mod settings;
 pub use settings::NoSettings;
 
 const MAGIC: &[u8; 4] = b"OEVL";
-/// Version 1 is the single-band artifact of `render_backend::evaluation_artifact`,
-/// which this reader refuses: it does not say which band it is of.
+/// Version 1 held one table for the whole layout, from before the crossover
+/// bands: it does not say which band it is of, and is refused.
 const VERSION: u32 = 2;
 /// The magic, the version, the checksum and the header's length.
 const PREAMBLE_BYTES: usize = 16;

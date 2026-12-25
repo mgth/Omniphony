@@ -814,6 +814,9 @@ live_input:
             cli_control.bridge_paths(),
             [std::path::PathBuf::from(bridge)]
         );
+        // Two instances, each with its own epoch (`/state/profiles`), set here
+        // by the one that listens: only the rest is compared.
+        embedded_control.set_instance_epoch(cli_control.instance_epoch());
         let mut cli_state = published_state(&cli_control, true);
         let mut embedded_state = published_state(&embedded_control, false);
         // Both publish the embedded engine's own options (`decode_thread`):

@@ -103,7 +103,7 @@ the Windows config.
 | `%LOCALAPPDATA%\Programs\Omniphony\studio\` | the Studio archive's tree: `omniphony-studio-egui.exe`, `orender.exe`, `omniphony-tracker.exe`, `engine\`, `layouts\`, `assets\` (`core/src/host/bundle.rs` finds them next to the executable) |
 | `%LOCALAPPDATA%\omniphony\lib\` | `orender.dll` from the release's `liborender-v*` archive, and the bridge libraries (see *Decoder bridge*) |
 | `%ProgramData%\omniphony\` | created empty, Users granted Modify; no `config.yaml` |
-| Start menu | Studio, and the player started with `--ad=orender` |
+| Start menu | Studio; Studio opened on its *Pair a device* section (`--pair-device`); and the player started with `--ad=orender` |
 
 Player and Studio stay in separate folders so the player's DLLs and the
 Studio's binaries never shadow one another. The engine next to `mpv.exe`

@@ -233,6 +233,7 @@
   "pairing.revokeHover": "このデバイスを削除し、接続を終了します",
   "pairing.revokeConfirm": "取り消しを確定",
   "pairing.cancel": "キャンセル",
+  "pairing.notLocal": "Studio はこのマシン上のエンジンに接続していません。ペアリングはそのマシンで行います。このマシンでレンダラーを起動するか、Studio をそれに接続すると、このセクションでコードを発行できます。",
   "pairing.withdraw": "コードを取り下げる",
   "pairing.withdrawHover": "エンジンはこのコードを忘れます。誰もこのコードでペアリングできなくなります",
   "pairing.doneHover": "コードの表示をやめます。使用されるか期限が切れるまで有効なままです。",

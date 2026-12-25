@@ -84,9 +84,8 @@ than discarded.
 ## Session and reliability
 
 UDP loses datagrams and the engine answers nothing by default, so the session
-carries what a client needs to notice either. The contract crate's
-`CONTRACT_REVISION` (`osc-contract`) is the revision this section describes:
-**7**.
+carries what a client needs to notice either. Each entry names the revision
+of the contract (`CONTRACT_REVISION` in `osc-contract`) that introduced it.
 
 - **Stream transport** (revision 2) — the engine also listens on TCP, on
   loopback, on the OSC/UDP control port's number. A connection carries the
@@ -151,8 +150,10 @@ carries what a client needs to notice either. The contract crate's
   process-lifecycle control, `quit`, `yield_port` or `resume`, from another
   machine: the OSC/UDP socket listens on the network for head tracking and
   remote clients, but only a client on this machine may stop the engine or
-  take its port). `message` is for a person. A control
-  taken and found to change nothing is not answered.
+  take its port) and, from revision 17, `stale_destination` (a guarded
+  bundle validated for another engine instance or profile state: nothing in
+  it was applied; `address` is the guard's). `message` is for a person. A
+  control taken and found to change nothing is not answered.
 - **Sync** (revision 2) — `/omniphony/sync [args…]` is answered with
   `/omniphony/sync/ack [args…]` (the same arguments) once every packet the
   client sent before it has been dispatched. On a stream connection, whose
@@ -167,6 +168,52 @@ carries what a client needs to notice either. The contract crate's
   runs queues one follow-up build, which starts right after the first one's
   `0`: a `0` says that a build ended, not that every earlier change is built.
   Over UDP the ack only says the engine heard the sync.
+- **Guarded bundles** (revision 17) — a client validates an edit against what
+  it was shown: an engine instance and a profile. By the time the edit
+  arrives, another client may have switched profile, or another engine may
+  hold the port. A client that wants the edit refused then sends it in an OSC
+  bundle opened by `/omniphony/control/guard [instance_epoch,
+  profile_generation]`, the `instance_epoch` and `generation` of the
+  `/state/profiles` it validated against. The engine compares them in the
+  thread that also carries out profile operations, reloads and resumes:
+  - **Both current**: the bundle's other messages are dispatched in order,
+    each as if it had come alone. The guard gives no right: the sender's role
+    is checked for each control, and one refused is answered under its own
+    address and does not stop the others.
+  - **Either has moved**: nothing is applied, and the sender gets one
+    `control_error [/omniphony/control/guard, stale_destination, message]`.
+    The same while a restart from the config is pending (a `reload_config`, or
+    a `save_config` that changed the bridge, on an engine that restarts for
+    it): an edit would go with the live state it discards.
+  - **Malformed**: nothing is applied, and the sender gets the same with
+    `invalid_arguments`, whether the guard is current or not. A datagram that
+    is not OSC at all, or nests too deep, is `undecodable` like any other.
+
+  A guarded bundle is well formed when its timetag is the immediate one, it
+  is framed whole, its guard comes first with two ints, and the rest are
+  `/omniphony/control/…` messages, 64 at most: no nested bundle, other guard,
+  `state/refresh` or `measurement`. Each message's type tags start with `,`
+  and close every array they open, which a control sent alone is not held to.
+  One that ends what the guard validated, a
+  profile operation, `save_config`, `reload_config`, `restart`, `quit`,
+  `yield_port` or `resume`, may only be last. A guard sent alone, or anywhere
+  but first in a bundle, is malformed too.
+
+  To edit another profile, a client switches to it, waits for
+  `/state/profiles` to show it active, and guards the edits with that state's
+  pair: a switch can be refused, and edits sent with it would land on the
+  profile still running. The generation moves with every profile operation
+  carried out (not one refused, a switch to the running profile or a rename
+  to the same name), every reload and every resume from standby. It says
+  nothing of other edits: two clients editing one profile, or a layout
+  imported under an edit addressed by speaker index, are not told apart.
+  Like any control, a bundle that the engine never dispatched (it stopped
+  first) is not answered: a `sync` after it tells.
+
+  An engine before revision 17 applies no control from a bundle, and says
+  nothing: a client sends guarded bundles only to an engine whose
+  `contractRevision` is 17 or more. Bundles that hold no guard are what they
+  were, a head-tracking feed.
 - **Evaluation grid** (revision 5) — the grid the gain table is sampled on
   follows the active bridge or is forced (option `evaluation_grid`,
   `docs/multi-bridge.md`). `/state/renderer` carries `evaluationGrid`
@@ -334,10 +381,10 @@ same wire format; `null` unsets a nullable field.
 |---|---|---|
 | `/control/config/audio`, `/control/config/audio/apply` | json | Audio output config (device, rate, latency target) as one batch. The apply is an alias of `/control/options/apply audio_output`: the output applies its values as they arrive, so it only acknowledges. |
 | `/control/audio/output_device` | s | Select output device. Host option `output_device`. |
-| `/control/audio/output_backend` | s | Requested output backend (`pipewire`, `asio`, `file`, …; `""` = platform default). Takes effect on the next output (re)start. Host option `output_backend`. On Windows, `asio` falls back to WASAPI shared mode when ASIO has no output device or the requested device is a WASAPI one; the `outputHost` field of `/state/audio` names the host the open stream plays through (`ASIO`, `WASAPI (fallback: no ASIO driver)`, `CoreAudio`; `""` when none is open or the backend names none). |
+| `/control/audio/output_backend` | s | Requested output backend (`pipewire`, `asio`, `file`, …; `""` = platform default). Takes effect on the next output (re)start. Host option `output_backend`. On Windows, `asio` falls back to WASAPI shared mode when the ASIO host cannot be opened or has no output device, and a requested device that is a WASAPI endpoint plays in WASAPI shared mode; the `outputHost` field of `/state/audio` names the host the open stream plays through (`ASIO`, `WASAPI (fallback: ASIO unavailable)`, `WASAPI (fallback: no ASIO driver)`, `CoreAudio`, or `WASAPI (shared mode)` for a WASAPI endpoint asked for by name while ASIO has an output device; without one, the same endpoint reads as one of the two fallbacks, since ASIO could not have been used anyway; `""` when none is open or the backend names none). |
 | `/control/audio/output_file` | s | Destination for the `file` backend (`-`, a path or a FIFO; `""` = unset). Host option `output_file`. |
 | `/control/audio/output_file_format` | s | Container/format for the `file` backend (`""` = unset). Host option `output_file_format`. |
-| `/control/audio/output_devices/refresh` | — | Re-enumerate output devices. |
+| `/control/audio/output_devices/refresh` | — | Re-enumerate output devices. The `outputDevices` field of `/state/audio` lists every device an output can open, as `{value, label}`: on Windows the ASIO drivers and the WASAPI endpoints, each under the host an open of its name plays it on (a WASAPI endpoint named like an ASIO driver is left out, since that name opens the driver); when both hosts are listed, each label ends with its host (`JackRouter — ASIO`), and `value` stays the bare name. |
 | `/control/audio/sample_rate` | int | Rate the output is opened at (≤ 0 = each stream's own). Host option `output_sample_rate`. |
 | `/control/config/input`, `/control/config/input/apply`, `/control/input/apply` | json | Live-input config as one batch of staged values; the two applies are aliases of `/control/options/apply live_input`. An apply is an action: it publishes the new state and lights no Save (the staged writes already did). |
 | `/control/input/mode` | s | Input source mode. Host option `input_mode` (staged). |
@@ -623,7 +670,9 @@ option whose group asks for no rebuild is read where it is used, as with
 Named profiles (`docs/config-profiles.md`). Every mutation writes the profile
 list to `config.yaml` and re-broadcasts `/state/profiles` and the live-state
 snapshot, but none commits the user's unsaved edits
-(`docs/persistence-policy.md`).
+(`docs/persistence-policy.md`). Each one carried out moves the generation a
+guarded bundle is checked against (see
+[Session and reliability](#session-and-reliability)).
 
 | Address | Args | Meaning |
 |---|---|---|
@@ -786,6 +835,7 @@ and heatmap configuration.
 | `/control/quit` | — | Shut the engine down. |
 | `/control/yield_port` | — | Ask this instance to free the OSC RX port. Honoured only by instances started with `--osc-yield` (a Studio-launched standby renderer); ignored otherwise, so an embedded (mpv) renderer can never be evicted. Sent automatically by a starting instance that finds the port busy. The instance replies `/omniphony/yield/resume_port [port]` and stands by. |
 | `/control/resume` | — | Sent to a standing-by instance, on the resume port it advertised, to re-acquire the OSC port and audio. |
+| `/control/guard` | instance_epoch int, profile_generation int | Opens a guarded bundle, whose controls are applied only while both are current (revision 17, see [Session and reliability](#session-and-reliability)). Refused when sent alone. |
 | `/control/state/refresh` | int reply port (optional) | Resend the live-state snapshot to the sender, and nothing else: for a client whose state generation fell behind (see [Session and reliability](#session-and-reliability)). |
 
 `/control/unknown` is a sentinel for tests (an address no handler takes).
@@ -846,7 +896,10 @@ exhaustive machine-readable list.
 - **Schemas & profiles** — `options_schema`, `object_generators` (the height
   generators' plugin listings: id, label, `ParamSpec` params — the format of
   `availableBackends`), `phantom` (the phantom-extraction stage's listing),
-  `profiles` (`{"active", "names"}`). See `docs/plugin-contract.md`.
+  `profiles` (`{"active", "names", "generation", "instance_epoch"}`, the last
+  two, from revision 17, being the pair `/control/guard` takes; `generation`
+  is an unsigned 32-bit count, sent back as the int of the same bits). See
+  `docs/plugin-contract.md`.
 - **Overlay** — `overlay` (display preferences as JSON, republished whenever
   they change, including from mpv keybinds).
 - **Object test** — `object_test/position` (`x, y, z, peak dB, rms dB` of the
@@ -1122,7 +1175,7 @@ not catalogued: `/omniphony/control/object/{id}/mute`,
 `/omniphony/control/render_evaluation/polar/…` (see above), plus the
 per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id}`.
 
-<details><summary>Control (151)</summary>
+<details><summary>Control (152)</summary>
 
 - `/omniphony/control/audio/output_backend`
 - `/omniphony/control/audio/output_device`
@@ -1187,6 +1240,7 @@ per-object streams `/omniphony/object/{id}/…` and `/omniphony/meter/object/{id
 - `/omniphony/control/file/upload/chunk`
 - `/omniphony/control/file/upload/end`
 - `/omniphony/control/gain`
+- `/omniphony/control/guard`
 - `/omniphony/control/head/calibrate`
 - `/omniphony/control/head/orientation`
 - `/omniphony/control/head/quat`

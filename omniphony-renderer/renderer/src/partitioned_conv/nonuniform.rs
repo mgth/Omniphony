@@ -30,6 +30,7 @@
 //! they complete.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::{ConvolutionPlan, InputHistory, OutputScratch, PartitionedKernel};
 
@@ -451,6 +452,80 @@ impl TailStreams {
     }
 }
 
+/// The kernel banks one tail segment convolves, for a stage that swaps its
+/// bank while it streams. A segment's blocks are computed a period ahead and
+/// [`TailStreams::run`] wants the same kernels for a whole period, so each
+/// segment follows the stage's bank at its own period starts, and ramps from
+/// the bank it leaves over the first head block of that period's output.
+///
+/// The audio thread frees nothing here: a bank let go of is handed to
+/// `retire`.
+pub(crate) struct TailBanks<B> {
+    /// The bank the period in flight is computed with.
+    current: Arc<B>,
+    /// The bank that period ramps from, on the period a swap reaches the
+    /// segment.
+    outgoing: Option<Arc<B>>,
+}
+
+impl<B> TailBanks<B> {
+    /// One per tail segment of kernels cut into `levels`, all on `bank`
+    /// (allocating).
+    pub(crate) fn for_levels(levels: usize, bank: &Arc<B>) -> Vec<Self> {
+        (1..levels)
+            .map(|_| Self {
+                current: Arc::clone(bank),
+                outgoing: None,
+            })
+            .collect()
+    }
+
+    /// The segment starts a period ([`TailStreams::period_starts`]): compute
+    /// it with the stage's `bank`, ramping from the last period's if that was
+    /// another.
+    #[inline]
+    pub(crate) fn start_period(&mut self, bank: &Arc<B>, retire: impl FnOnce(Arc<B>)) {
+        if let Some(old) = self.outgoing.take() {
+            retire(old);
+        }
+        if !Arc::ptr_eq(&self.current, bank) {
+            self.outgoing = Some(std::mem::replace(&mut self.current, Arc::clone(bank)));
+        }
+    }
+
+    /// Follow `bank` at once, with no ramp: for streams just silenced.
+    pub(crate) fn restart_on(&mut self, bank: &Arc<B>, mut retire: impl FnMut(Arc<B>)) {
+        if let Some(old) = self.outgoing.take() {
+            retire(old);
+        }
+        if !Arc::ptr_eq(&self.current, bank) {
+            retire(std::mem::replace(&mut self.current, Arc::clone(bank)));
+        }
+    }
+
+    /// Whether the period in flight ramps from another bank: `blend` of
+    /// [`TailStreams::run`].
+    #[inline]
+    pub(crate) fn blends(&self) -> bool {
+        self.outgoing.is_some()
+    }
+
+    /// The bank of a `pass` of [`TailStreams::run`]: the outgoing one first
+    /// when the period blends.
+    #[inline]
+    pub(crate) fn of_pass(&self, pass: usize) -> &B {
+        match &self.outgoing {
+            Some(outgoing) if pass == 0 => outgoing,
+            _ => &self.current,
+        }
+    }
+
+    /// Whether the period in flight is computed with `bank` alone.
+    pub(crate) fn runs_alone(&self, bank: &Arc<B>) -> bool {
+        self.outgoing.is_none() && Arc::ptr_eq(&self.current, bank)
+    }
+}
+
 impl TailSegment {
     /// Lay out a period: one analysis per input, then per output and per
     /// pass one accumulation per input and run of partitions and one inverse
@@ -836,5 +911,43 @@ mod tests {
                 assert_eq!(seg.spent, seg.budget);
             }
         }
+    }
+
+    /// Each period start takes the stage's bank, blends from the one before
+    /// over that period alone, and hands each bank let go of back once.
+    #[test]
+    fn a_segment_follows_the_bank_at_its_period_starts() {
+        let [a, b, c] = ["a", "b", "c"].map(Arc::new);
+        let mut retired = Vec::new();
+        let all = TailBanks::for_levels(3, &a);
+        assert_eq!(all.len(), 2, "one per level past the head");
+        let mut banks = all.into_iter().next().unwrap();
+        assert!(banks.runs_alone(&a) && !banks.blends());
+
+        banks.start_period(&a, |old| retired.push(*old));
+        assert!(banks.runs_alone(&a), "the same bank is no swap");
+
+        banks.start_period(&b, |old| retired.push(*old));
+        assert!(banks.blends() && !banks.runs_alone(&b));
+        assert_eq!([*banks.of_pass(0), *banks.of_pass(1)], ["a", "b"]);
+        assert!(retired.is_empty(), "the outgoing bank still plays");
+
+        banks.start_period(&c, |old| retired.push(*old));
+        assert_eq!([*banks.of_pass(0), *banks.of_pass(1)], ["b", "c"]);
+        assert_eq!(retired, ["a"]);
+
+        banks.start_period(&c, |old| retired.push(*old));
+        assert!(banks.runs_alone(&c) && !banks.blends());
+        assert_eq!(*banks.of_pass(0), "c", "alone, it is the first pass");
+        assert_eq!(retired, ["a", "b"]);
+
+        // Restarted while it blends, both go and nothing ramps.
+        banks.start_period(&a, |old| retired.push(*old));
+        banks.restart_on(&b, |old| retired.push(*old));
+        assert!(banks.runs_alone(&b));
+        assert_eq!(retired, ["a", "b", "c", "a"]);
+        banks.restart_on(&b, |old| retired.push(*old));
+        assert_eq!(retired.len(), 4);
+        assert_eq!(Arc::strong_count(&a), 1, "nothing is kept behind");
     }
 }
