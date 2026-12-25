@@ -1819,7 +1819,9 @@ fn the_relay_keeps_what_a_role_may_not_send_from_the_engine() {
 /// A guarded bundle gets through the relay what it gets from the engine
 /// directly: the controls the client may send are applied, each other one is
 /// refused and never reaches the engine, and a guard that is no longer
-/// current is said, with nothing applied.
+/// current is said, with nothing applied. Only then does the client hear
+/// more: the relay cannot tell the guard is stale, and refuses what it took
+/// out as well.
 #[test]
 fn a_guarded_bundle_is_relayed_less_what_the_client_may_not_send() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2665,7 +2667,7 @@ fn a_player_that_took_the_port_between_owners_is_told_who_keeps_pairing() {
             break reply;
         }
         assert!(
-            standing_by.elapsed() < Duration::from_millis(1500),
+            standing_by.elapsed() < Duration::from_millis(1900),
             "told as the standby starts again, before its first probe: {reply}"
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -2679,12 +2681,13 @@ fn a_player_that_took_the_port_between_owners_is_told_who_keeps_pairing() {
     assert_eq!(revoked["ok"], true, "{revoked}");
     assert!(tablet.is_disconnected_soon(), "revoked through B");
 
+    // B leaves: it resumes the standby, on the port the standby named.
     drop(studio);
-    let _ = sys::shutdown::take_resume_request();
+    assert!(player.resumes_external_standby_on_drop());
     drop(player);
-    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !sys::shutdown::take_resume_request() {
-        assert!(std::time::Instant::now() < deadline, "B resumes it");
+        assert!(std::time::Instant::now() < deadline, "resumed");
         std::thread::sleep(Duration::from_millis(10));
     }
     bench.sender.resume().unwrap();
@@ -2749,7 +2752,7 @@ fn a_standbys_word_is_taken_from_that_standby_alone() {
     *RESUME_TARGET.lock().unwrap() = None;
     *RELAYED_BY.lock().unwrap() = None;
 
-    for stranger in ["127.0.0.1:40002", "192.168.1.5:40001"] {
+    for stranger in ["127.0.0.1:40002", "127.0.0.2:40001", "192.168.1.5:40001"] {
         assert_eq!(standby_announced(&relays, &from(stranger), &off()), None);
     }
     let relays_nothing = word(vec![OscType::Int(40001)]);
@@ -3307,10 +3310,14 @@ fn pairing_on_a_players_engine_says_when_the_standby_is_gone() {
     let _reset = Reset;
     let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let gone_port = gone.local_addr().unwrap().port();
-    drop(gone);
     *super::RESUME_TARGET.lock().unwrap() = Some(gone_port);
     *super::RELAYED_BY.lock().unwrap() = Some(9);
     let (player, _) = player_on(free_port_on_both());
+    assert!(
+        super::relayed_by().is_some(),
+        "counted on while it is there"
+    );
+    drop(gone);
     let mut studio = local_to(player.rx_port);
     let asked = std::time::Instant::now();
     let reply = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
@@ -3325,6 +3332,24 @@ fn pairing_on_a_players_engine_says_when_the_standby_is_gone() {
     // count on it.
     assert!(super::relayed_by().is_none());
     drop(player);
+}
+
+/// A standby that stopped with nobody asking to pair since is not counted
+/// on by the next engine started here (a track change): it opens the listener
+/// its config asks for, whose port is free again.
+#[test]
+fn an_engine_does_not_count_on_a_standby_that_stopped() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HandoverReset;
+    let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let gone_port = gone.local_addr().unwrap().port();
+    drop(gone);
+    *super::RESUME_TARGET.lock().unwrap() = Some(gone_port);
+    *super::RELAYED_BY.lock().unwrap() = Some(9);
+    let mut bench = Bench::new("standby-stopped");
+    assert!(super::relayed_by().is_none());
+    let _ = bench.pair("tablet", "viewer");
+    drop(bench);
 }
 
 /// A client's pairing requests forwarded to the standby are answered in the

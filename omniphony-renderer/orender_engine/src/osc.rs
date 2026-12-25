@@ -70,17 +70,18 @@ const YIELD_REBIND_POLL: Duration = Duration::from_millis(50);
 /// Dynamic resume port advertised by a standby instance we displaced. When this
 /// (port-taking) instance later releases the RX port — at `OscSender::Drop`,
 /// e.g. mpv quitting — we send `/omniphony/control/resume` here so the standby
-/// comes back. `None` until a `yield_port` reply carries it.
+/// comes back. `None` until a `yield_port` reply carries it, or the word of a
+/// standby this instance did not displace ([`standby_announced`]).
 static RESUME_TARGET: Mutex<Option<u16>> = Mutex::new(None);
 
-/// The authenticated port the standby we displaced keeps relaying on, when
-/// its yield reply named one: this machine's remote clients are then its,
+/// The authenticated port that standby keeps relaying on, when its reply or
+/// its word named one: this machine's remote clients are then its,
 /// relayed to this engine, and the pairing requests this engine is asked go
 /// to its resume port ([`RESUME_TARGET`]). Set and cleared with it.
 static RELAYED_BY: Mutex<Option<u16>> = Mutex::new(None);
 
-/// The standby's resume port and the port it relays on, when the engine
-/// this one took the control port from stands by and relays.
+/// The standby's resume port and the port it relays on, when an engine
+/// stands by and relays to this one.
 fn relayed_by() -> Option<(u16, u16)> {
     let standby = (*RESUME_TARGET.lock().unwrap())?;
     let relay = (*RELAYED_BY.lock().unwrap())?;
@@ -219,8 +220,9 @@ fn announce_standby(resume_socket: &UdpSocket, holder: SocketAddrV4) {
 /// its resume port, when this engine is to send pairing requests there from
 /// now on. Only an engine with no pairing desk heeds it: its own listener
 /// could not open (the standby holds the port), or its config asks for none.
-/// Only from the loopback socket the word names: no client on another
-/// machine, relayed or not, and none on this one speaks for another socket.
+/// Only from the socket the word names, on `127.0.0.1` as every resume
+/// socket is: no client on another machine, relayed or not, and none on this
+/// one speaks for another socket.
 /// Recorded as a yield reply is, unless this engine displaced another
 /// standby, which it still has to resume: the engines this process starts
 /// next forward there too, and the last one resumes the standby as it leaves.
@@ -232,7 +234,8 @@ fn standby_announced(msg: &OscMessage, from: &Peer, pairing: &Pairing) -> Option
         return None;
     };
     match from {
-        Peer::Udp(SocketAddr::V4(from)) if from.ip().is_loopback() && from.port() == resume => {}
+        Peer::Udp(SocketAddr::V4(from))
+            if *from.ip() == Ipv4Addr::LOCALHOST && from.port() == resume => {}
         _ => return None,
     }
     let mut target = RESUME_TARGET.lock().unwrap();
@@ -1142,6 +1145,11 @@ impl OscSender {
             .as_ref()
             .filter(|front| front.is_running())
             .map(Arc::clone);
+        // A standby an engine before this one was told of may have stopped
+        // since, unnoticed when nobody asked to pair.
+        if let Some((standby, _)) = relayed_by() {
+            forget_a_gone_standby(standby);
+        }
         let keeper = match running {
             Some(_) => keeper::Keeper::Itself,
             None => keeper::keeper(relayed_by(), self.remote_control.is_some()),
@@ -2662,11 +2670,12 @@ fn forward_in_line(src: &Peer, socket: &UdpSocket) {
     }
 }
 
-/// The standby at `standby` did not answer a forwarded request: when its
-/// resume port is free, it has stopped (a crash, or the renderer service
-/// stopped), and the engines this process starts from now on no longer
-/// count on it (`keeper::keeper` decides afresh). A standby that is merely
-/// slow still holds its port, and stays.
+/// Forget the standby at `standby` if it has stopped (a crash, or the
+/// renderer service stopped): its resume port is free, and the engines this
+/// process starts from now on no longer count on it (`keeper::keeper`
+/// decides afresh). A standby that is merely slow still holds its port, and
+/// stays. Asked when it did not answer a forwarded request, and by each
+/// engine about to count on it.
 fn forget_a_gone_standby(standby: u16) {
     if UdpSocket::bind((Ipv4Addr::LOCALHOST, standby)).is_err() {
         return;
@@ -2677,7 +2686,7 @@ fn forget_a_gone_standby(standby: u16) {
         *RELAYED_BY.lock().unwrap() = None;
         log::warn!(
             "remote control: the engine standing by on resume port {standby} has stopped; \
-             the next engine started here decides afresh who keeps remote control"
+             engines started here from now on decide afresh who keeps remote control"
         );
     }
 }

@@ -98,7 +98,8 @@ dispatcher routes it:
   control, as the engine dispatches it: the ones the role may not send are
   taken out and each refused, the others go on behind the guard, which only
   the player's engine can compare with its instance and profile. The guard
-  goes on even alone, so a stale one is still said; a bundle that is not
+  goes on even alone, so a stale one is still said (with the refusals of
+  what was taken out, which the engine alone would not add); a bundle that is not
   well formed is refused whole, as the engine refuses it. Any other bundle
   goes on only when all it holds may, and is dropped otherwise;
 - an undecodable packet is not forwarded: it is answered as the engine
@@ -184,7 +185,7 @@ arguments.
   each probe (2 s) and as soon as a resume has failed. An engine without a
   pairing desk takes that as the answer to a yield request of its own; one
   that has a desk, or forwards already, ignores it. It is taken only from
-  the loopback socket it names, so no remote client, and no program
+  the socket it names, on `127.0.0.1`, so no remote client, and no program
   speaking for another's socket, redirects pairing. An engine that displaced
   another standby still resumes that one.
 - Studio's pairing panel (#1075, which landed first and took contract
@@ -252,7 +253,7 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
-| Both engines at once: service started while a player holds the port | The service fails to start, as today (`starting the OSC server`); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
+| Both engines at once: service started while a player holds the port | The service runs without a control port, as today (its log says so); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
 | Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions, and the player's engine drops what they queued | PR 2 |
 | Pairing while relaying | Forwarded to the service's standby socket | PR 2 |
 | A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |

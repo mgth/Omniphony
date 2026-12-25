@@ -7,7 +7,7 @@
 # and commit this file with the change.
 #
 # toolchain: 1.99.0
-# total: 192
+# total: 187
 #
 # crate lint count
 audio_input clippy::too_many_arguments 1
