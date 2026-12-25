@@ -80,8 +80,16 @@ impl StudioSpike {
             if layout.right.collapsed {
                 layout.toggle_collapsed(Side::Right, ctx.content_rect().width());
             }
-            section::request_open(ctx, "listeningSection");
-            section::request_open(ctx, "rendererSection");
+            // Only the section this view draws: a request for the other
+            // would wait, and open and scroll to it at the next view switch.
+            section::request_open(
+                ctx,
+                if self.advanced {
+                    "rendererSection"
+                } else {
+                    "listeningSection"
+                },
+            );
             // On the speakers the section has no Binaural tab to turn to,
             // and the tab kept for the next room is left as it was chosen.
             if badge.path.is_binaural() {
