@@ -472,6 +472,25 @@ fn registration_epochs_ignore_repeated_acks_and_track_producer_swaps() {
     assert_eq!(stats.connection_state(), ConnectionState::Reconnecting);
 }
 
+/// The renderer that restarted was not asked the first step.
+#[test]
+fn a_profile_step_ends_with_the_renderer_it_was_for() {
+    use crate::host::services::profile_steps::{Pending, Step};
+    let stats = OscStats::new();
+    let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+    let ack = |epoch| OscMessage {
+        addr: "/omniphony/heartbeat/ack".into(),
+        args: vec![OscType::Int(epoch)],
+    };
+    handle_message(&ack(1), &mut live, &stats, &mut PacketOutcome::default());
+    live.profile_step = Some(Pending::new(Step::SwitchTo("C".into())));
+    handle_message(&ack(1), &mut live, &stats, &mut PacketOutcome::default());
+    assert!(live.profile_step.is_some());
+    handle_message(&ack(2), &mut live, &stats, &mut PacketOutcome::default());
+    assert!(live.profile_step.is_none());
+    assert_eq!(live.log.len(), 1, "and the log says so");
+}
+
 /// The review's loss case, through the real parser and dispatch: the
 /// first datagram of a two-part snapshot is lost and the last one arrives,
 /// `snapshot_complete` and all. The acknowledgement that follows reports
