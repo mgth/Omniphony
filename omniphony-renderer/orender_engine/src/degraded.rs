@@ -169,7 +169,10 @@ impl NoBridgeRuntime {
     /// would use, the channel-object catalogues, the host state
     /// ([`seed_host_state`]) and the bridge error. No OSC yet: a host attaches
     /// its own controls to [`control`](Self::control) first.
-    pub fn build(setup: NoBridgeSetup) -> Result<Self> {
+    pub fn build(mut setup: NoBridgeSetup) -> Result<Self> {
+        if let Some(render) = setup.config.as_mut().and_then(|c| c.render.as_mut()) {
+            crate::table_file::take_file_config_or_own(render, &Default::default());
+        }
         let render_cfg = setup.render_cfg();
         let mut resolved = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
         // At the room's scale, a stand-in included.
@@ -211,6 +214,12 @@ impl NoBridgeRuntime {
         }
         control.set_layout_substitute(resolved.substitute);
         control.record_stand_in_room(render_cfg.is_some_and(|r| r.room_scale().is_some()));
+        runtime_control::persist::record_file_config(
+            &control,
+            render_cfg,
+            setup.live_restored,
+            setup.speaker_layout_path.is_some(),
+        );
 
         Ok(Self {
             osc: None,

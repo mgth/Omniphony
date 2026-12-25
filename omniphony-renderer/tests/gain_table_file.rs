@@ -39,6 +39,20 @@ const LAYOUT: &str = "speakers:
   - { name: TFR, azimuth: 45, elevation: 45, freq_low: 200 }
 ";
 
+/// Another device's: nothing of it is what the file was made with.
+const DEVICE: &str = "render:
+  osc: false
+  render_backend: barycenter
+  room_ratio: \"1,1.7,0.6\"
+  evaluation_grid: custom
+  evaluation_cartesian_x_size: 5
+  current_layout:
+    speakers:
+      - { name: L, azimuth: -45, elevation: 0 }
+      - { name: R, azimuth: 45, elevation: 0 }
+      - { name: C, azimuth: 0, elevation: 0 }
+";
+
 const BANDS: usize = 3;
 const TAKEN: &str = ": taken from the file";
 const COMPUTED: &str = ": computed, as the file has none for it";
@@ -71,19 +85,28 @@ impl Room {
         std::fs::write(self.path("config.yaml"), config).unwrap();
     }
 
+    /// `orender` on the layout of the room.
     fn orender(&self, args: &[&str]) -> (ExitStatus, String) {
+        self.orender_alone(&[args, &["--speaker-layout", "room.yaml"]].concat())
+    }
+
+    fn orender_alone(&self, args: &[&str]) -> (ExitStatus, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_orender"));
         command
             .current_dir(&self.0)
             .args(["--config", "config.yaml"])
             .args(args)
-            .args(["--speaker-layout", "room.yaml", "--bridge-path"])
+            .arg("--bridge-path")
             .arg(reference_bridge_path());
         process::run(&mut command, &self.path("orender.log"))
     }
 
     /// The CLI rendering the demo to a file: a run that ends by itself.
     fn run(&self, args: &[&str]) -> (ExitStatus, String) {
+        self.run_alone(&[args, &["--speaker-layout", "room.yaml"]].concat())
+    }
+
+    fn run_alone(&self, args: &[&str]) -> (ExitStatus, String) {
         let demo = demo();
         let mut all = vec![
             "render",
@@ -93,12 +116,15 @@ impl Room {
         all.extend(["--output-backend", "file", "--output-file", "out.f32"]);
         all.extend(["--output-file-format", "raw-f32", "--loglevel", "info"]);
         all.extend(args);
-        self.orender(&all)
+        self.orender_alone(&all)
     }
 
     /// The demo rendered by the CLI, and what it logged.
     fn render(&self, args: &[&str]) -> (Vec<u8>, String) {
-        let (status, log) = self.run(args);
+        self.rendered(self.run(args))
+    }
+
+    fn rendered(&self, (status, log): (ExitStatus, String)) -> (Vec<u8>, String) {
         assert!(status.success(), "{log}");
         let samples = std::fs::read(self.path("out.f32")).unwrap();
         assert!(samples.iter().any(|byte| *byte != 0), "a silent render");
@@ -107,10 +133,15 @@ impl Room {
 
     /// The demo rendered by the embedded engine, and what it logged.
     fn render_embedded(&self) -> (Vec<u8>, String) {
+        self.render_embedded_on(Some("room.yaml"))
+    }
+
+    fn render_embedded_on(&self, layout: Option<&str>) -> (Vec<u8>, String) {
+        let layout = layout.map(|name| self.path(name));
         let last = live_log::records_since(0).last().map_or(0, |r| r.seq);
         let mut engine = Engine::from_paths(
             Some(&self.path("config.yaml")),
-            Some(&self.path("room.yaml")),
+            layout.as_deref(),
             &[reference_bridge_path()],
             None,
             48_000,
@@ -164,6 +195,103 @@ fn the_cli_renders_the_same_from_the_file() {
     assert!(other != computed, "the room changes nothing here");
 }
 
+/// On the config the file carries, another device renders what the one the file
+/// was made on does, on the tables of the file.
+#[test]
+fn the_cli_renders_on_the_config_of_the_file() {
+    let room = Room::new("cli_config");
+    let (computed, _) = room.render(&[]);
+    room.configure(DEVICE);
+    let (own, _) = room.rendered(room.run_alone(&["--vbap-table", "room.vbap"]));
+    assert!(own != computed, "the two configs are heard the same");
+
+    let forced = ["--vbap-table", "room.vbap", "--vbap-table-config"];
+    let (taken, log) = room.rendered(room.run_alone(&forced));
+    assert_eq!(count(&log, TAKEN), BANDS, "{log}");
+    assert!(
+        log.contains("render_backend is \"barycenter\" here and"),
+        "{log}"
+    );
+    assert!(taken == computed, "not what the file was made with");
+    // Said once: the engine is given a section the CLI has done this to.
+    assert_eq!(count(&log, "its config is used"), 1, "{log}");
+
+    // A flag still wins over the file.
+    let flag = ["--room-ratio", "1,1.7,0.6"];
+    let (_, log) = room.rendered(room.run_alone(&[&forced[..], &flag].concat()));
+    assert_eq!(count(&log, COMPUTED), BANDS, "{log}");
+    assert!(log.contains("room ratio is 1 1.7 0.6 here and"), "{log}");
+}
+
+/// `--save-config` writes the flags it is given, and nothing of the file.
+#[test]
+fn save_config_writes_nothing_of_the_file() {
+    let room = Room::new("save_config");
+    // Its layout is a link, which `--save-config` replaces with the layout.
+    let (keys, layout) = DEVICE.split_once("  current_layout:\n").unwrap();
+    std::fs::write(room.path("device.yaml"), layout).unwrap();
+    room.configure(&format!("{keys}  speaker_layout: device.yaml\n"));
+    let forced = ["--vbap-table", "room.vbap", "--vbap-table-config"];
+    let (status, log) = room.orender_alone(&[&["--save-config", "render"], &forced[..]].concat());
+    assert!(status.success(), "{log}");
+    // No flag gave a setting: the layout is the one of the link.
+    assert!(!log.contains("not those just saved"), "{log}");
+    let saved = renderer::config::Config::load(&room.path("config.yaml")).expect("a config");
+    let render = saved.render.expect("a section");
+    assert_eq!(render.vbap_table, Some("room.vbap".into()));
+    assert_eq!(render.vbap_table_config, Some(true));
+    assert_eq!(render.render_backend.as_deref(), Some("barycenter"));
+    assert_eq!(render.evaluation_cartesian_x_size, Some(5));
+    assert_eq!(render.current_layout.map(|l| l.speakers.len()), Some(3));
+
+    // A setting given beside them is saved, and said not to be what plays.
+    std::fs::remove_file(room.path("config.yaml")).unwrap();
+    let flag = ["--render-backend", "barycenter", "--loglevel", "info"];
+    let args = [&["--save-config", "render"], &forced[..], &flag].concat();
+    let (status, log) = room.orender_alone(&args);
+    assert!(status.success(), "{log}");
+    let warning = |log: &str| {
+        let line = log
+            .lines()
+            .find(|line| line.contains("not those just saved"));
+        line.unwrap_or_else(|| panic!("{log}")).to_string()
+    };
+    assert!(warning(&log).ends_with(": backend"), "{log}");
+
+    // The layout a flag puts in the place of a link, one that leads nowhere
+    // included.
+    for link in ["device.yaml", "gone.yaml"] {
+        room.configure(&format!("{keys}  speaker_layout: {link}\n"));
+        let (status, log) = room.orender(&[&["--save-config", "render"], &forced[..]].concat());
+        assert!(status.success(), "{log}");
+        assert!(warning(&log).ends_with(": layout"), "{log}");
+    }
+}
+
+#[test]
+fn the_cli_refuses_to_run_without_the_config_it_is_to_take() {
+    let room = Room::new("cli_config_refusal");
+    let config = std::fs::read_to_string(room.path("config.yaml")).unwrap();
+    let keyed = format!("{config}  vbap_table: missing.vbap\n");
+    for (config, args, reason) in [
+        (&config, &["--vbap-table-config"][..], "no gain table file"),
+        (&keyed, &["--vbap-table-config"], "missing.vbap"),
+        (
+            &format!("{keyed}  vbap_table_config: true\n"),
+            &[],
+            "missing.vbap",
+        ),
+    ] {
+        room.configure(config);
+        let (status, log) = room.run(args);
+        assert!(!status.success(), "{args:?}: rendered");
+        assert!(log.contains(reason), "{log}");
+    }
+    // For its tables alone, a file in the config is no reason to stop.
+    room.configure(&keyed);
+    room.render(&[]);
+}
+
 #[test]
 fn the_cli_refuses_a_flag_naming_a_file_it_cannot_use() {
     let room = Room::new("cli_refusal");
@@ -200,6 +328,35 @@ fn the_embedded_engine_renders_the_same_from_the_file() {
     assert_eq!(count(&log, TAKEN), BANDS, "{log}");
     assert_eq!(count(&log, COMPUTED), 0, "{log}");
     assert!(loaded == computed, "the file changes what is rendered");
+
+    // Another device, on the config of the file.
+    let on_the_file = |file: &str| {
+        let key = key(file).replace(CONFIG, DEVICE);
+        format!("{key}  vbap_table_config: true\n")
+    };
+    room.configure(&on_the_file("room.vbap"));
+    let (taken, log) = room.render_embedded_on(None);
+    assert_eq!(count(&log, TAKEN), BANDS, "{log}");
+    assert!(taken == computed, "not what the file was made with");
+    // Which its Save leaves out.
+    let engine = Engine::from_paths(
+        Some(&room.path("config.yaml")),
+        None,
+        &[reference_bridge_path()],
+        None,
+        48_000,
+    )
+    .expect("an engine");
+    runtime_control::persist::save_live_config(&engine.renderer_control(), None).expect("a save");
+    let saved = renderer::config::Config::load(&room.path("config.yaml")).expect("a config");
+    let render = saved.render.expect("a section");
+    assert_eq!(render.render_backend.as_deref(), Some("barycenter"));
+    assert_eq!(render.current_layout.map(|l| l.speakers.len()), Some(3));
+    assert!(render.vbap_table_config_changes.is_none());
+
+    room.configure(&on_the_file("missing.vbap"));
+    let (_, log) = room.render_embedded_on(None);
+    assert!(log.contains("the config of this device is used"), "{log}");
 
     // A player goes on without the file, and says so.
     room.configure(&key("missing.vbap"));

@@ -5,11 +5,13 @@
 
 use super::config_resolution::{
     apply_explicit_renderer_args, apply_osc_settings, apply_render_cfg_overrides,
-    effective_to_config, merge_render_config, resolve_osc_settings,
+    effective_to_config, merge_render_config, resolve_osc_settings, table_flags,
 };
 use crate::cli::command::{Cli, OutputBackend, RenderArgSources, RenderArgs};
 use anyhow::Result;
 use orender_engine::bridge_loader::{load_bridges, resolve_bridges};
+use renderer::gain_tables::file_config::differing_groups;
+use renderer::gain_tables::{ReadAhead, TableFile};
 
 /// Everything one render iteration resolves from the command line and the
 /// config file before it starts.
@@ -27,10 +29,12 @@ struct ResolvedRun {
     render_cfg: renderer::config::RenderConfig,
 }
 
+/// `table_read_ahead`: the gain table file [`check_table_file`] has read.
 fn resolve_effective_decode_args(
     args: &RenderArgs,
     cli: &Cli,
     arg_sources: &RenderArgSources<'_>,
+    table_read_ahead: Option<ReadAhead>,
 ) -> Result<ResolvedRun> {
     let config_path = cli
         .config
@@ -44,9 +48,16 @@ fn resolve_effective_decode_args(
         .map(renderer::config::Config::load_or_default_with_live)
         .unwrap_or_default();
 
+    let mut render_cfg = config.render.clone().unwrap_or_default();
+    render_cfg.table_read_ahead = table_read_ahead;
+    // The settings of the file are not this machine's to save.
+    if cli.save_config {
+        table_flags(args).put_over(&mut render_cfg);
+    } else {
+        orender_engine::table_file::take_file_config_or_own(&mut render_cfg, &table_flags(args));
+    }
     // The registered options given as flags go into the render section
     // first, through their rows; the args below are resolved from it.
-    let mut render_cfg = config.render.clone().unwrap_or_default();
     crate::cli::options::store_given_values(&mut render_cfg, &arg_sources.option_values())?;
 
     let mut effective = args.clone();
@@ -93,6 +104,30 @@ fn maybe_save_effective_config(
     let config = effective_to_config(&run.args, arg_sources, cli, Some(&run.config))?;
     config.save(&path)?;
     log::info!("Config written to: {}", path.display());
+    if let Some(saved) = &config.render
+        && saved.vbap_table_config == Some(true)
+    {
+        // Against the same section saved without a flag, which writes some
+        // settings in another form: a layout that is a link is embedded.
+        let before = run.config.render.clone().unwrap_or_default();
+        let no_flag = RenderArgSources::default();
+        let mut args = run.args.clone();
+        args.speaker_layout = None;
+        merge_render_config(&before, &mut args, &no_flag);
+        // (A link that a flag replaces may lead nowhere.)
+        let before = effective_to_config(&args, &no_flag, cli, Some(&run.config))
+            .ok()
+            .and_then(|config| config.render)
+            .unwrap_or(before);
+        let given = differing_groups(saved, &before);
+        if !given.is_empty() {
+            log::warn!(
+                "the next run takes these settings from the gain table file, not those just \
+                 saved, unless their flags are given again: {}",
+                given.join(", ")
+            );
+        }
+    }
     Ok(true)
 }
 
@@ -260,14 +295,31 @@ fn warn_of_retired_keys(render_cfg: &renderer::config::RenderConfig) {
     );
 }
 
-/// Refuse a gain table file given by `--vbap-table` that cannot be used: it was
-/// asked for by name. The config's `vbap_table` never stops a run, in this
-/// host or in liborender (`renderer_build::seed_table_file`).
-fn check_table_flag(args: &RenderArgs) -> Result<()> {
-    if let Some(path) = &args.vbap_table {
-        renderer::gain_tables::GainTables::read(path)?;
+/// Refuse a gain table file that cannot be used when `--vbap-table` names it,
+/// or when the run is to take its config from it, by the flag or by the key:
+/// it would render something else than asked. A file the config names for its
+/// tables alone never stops a run, in this host or in liborender
+/// (`renderer_build::seed_table_file`), which computes the same.
+///
+/// The section is the one the config file has: what a running instance hands
+/// over when it gives up its port is not known yet, and a run that has taken it
+/// goes on with a warning rather than lose it.
+///
+/// Returns the file, where it had to be read, for the run to use.
+fn check_table_file(args: &RenderArgs, cli: &Cli) -> Result<Option<ReadAhead>> {
+    let mut render = cli
+        .config
+        .clone()
+        .or_else(renderer::config::default_config_path)
+        .and_then(|path| renderer::config::Config::load_or_default(&path).render)
+        .unwrap_or_default();
+    orender_engine::table_file::try_file_config(&mut render, &table_flags(args))?;
+    if let Some(path) = &args.vbap_table
+        && render.table_read_ahead.is_none()
+    {
+        render.table_read_ahead = Some(ReadAhead::new(TableFile::read(path)?));
     }
-    Ok(())
+    Ok(render.table_read_ahead)
 }
 
 /// One `render` run. Returns the bridges it ended on, for a restart from the
@@ -325,13 +377,16 @@ pub fn cmd_render(args: &RenderArgs, cli: &Cli, arg_sources: &RenderArgSources<'
     let mut restart_bridge_path_override: Option<Vec<std::path::PathBuf>> = None;
     let mut session = crate::cli::sync_host::HostSession::default();
     // Once, before another instance is asked for its port and its unsaved
-    // state. A restart computes the tables if the file has gone since.
-    if !cli.save_config {
-        check_table_flag(args)?;
-    }
+    // state. A restart goes on without the file if it has gone since.
+    let mut table_read_ahead = if cli.save_config {
+        None
+    } else {
+        check_table_file(args, cli)?
+    };
     loop {
         negotiate_osc_port_if_enabled(args, cli, arg_sources);
-        let mut run = resolve_effective_decode_args(args, cli, arg_sources)?;
+        let read_ahead = table_read_ahead.take();
+        let mut run = resolve_effective_decode_args(args, cli, arg_sources, read_ahead)?;
         if let Some(bridge_path) = restart_bridge_path_override.take() {
             run.args.bridge_paths = bridge_path;
         }
@@ -726,7 +781,7 @@ live_input:
         let Commands::Render(args) = &parsed.cli.command else {
             unreachable!("render subcommand")
         };
-        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources(), None)
             .expect("resolved");
         let host_config = host_config(&run).expect("a run's config");
         let (runtime, _controls) = crate::cli::sync_host::no_bridge_runtime(&host_config, &error)
@@ -846,7 +901,7 @@ mod no_bridge_handoff_tests {
         let Commands::Render(args) = &parsed.cli.command else {
             unreachable!("render subcommand")
         };
-        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources(), None)
             .expect("resolved");
         assert!(run.live_restored, "the run read the handoff");
         // Gone from the process before the runtime is built: a Save or a
@@ -886,7 +941,7 @@ mod no_bridge_handoff_tests {
         let Commands::Render(args) = &parsed.cli.command else {
             unreachable!("render subcommand")
         };
-        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources())
+        let run = resolve_effective_decode_args(args, &parsed.cli, &parsed.render_sources(), None)
             .expect("resolved");
         let mut host_config = host_config(&run).expect("a run's config");
         host_config.resolved_config = None;
@@ -902,5 +957,49 @@ mod no_bridge_handoff_tests {
         let published = saved_gain_and_mark(&runtime.control());
         renderer::config::discard_live_sidecar(&config);
         assert_eq!(published, (Some(-9.0), true));
+    }
+
+    /// Checked before the run, taken for its config and built on: one read.
+    #[test]
+    fn a_run_reads_its_gain_table_file_once() {
+        let dir = renderer::test_support::TempDir::new("orender-cli-table-reads");
+        let studio = "render_backend: barycenter\nevaluation_grid: custom\n\
+                      render_evaluation_mode: precomputed_cartesian\n\
+                      evaluation_cartesian_x_size: 4\nevaluation_cartesian_y_size: 4\n\
+                      evaluation_cartesian_z_size: 3\n";
+        let tables = orender_engine::table_file::sample_tables(
+            serde_yaml_ng::from_str(studio).unwrap(),
+            None,
+            Err(anyhow::anyhow!("no bridge")),
+        )
+        .expect("tables");
+        let table = dir.join("room.vbap");
+        std::fs::write(&table, tables.to_bytes().unwrap()).unwrap();
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, format!("render:\n{GRID}")).unwrap();
+        for forced in [None, Some("--vbap-table-config")] {
+            let mut argv = vec!["orender", "--config", config.to_str().unwrap(), "render"];
+            argv.extend(["--output-backend", "file", NO_OSC, "in.thd"]);
+            argv.extend(["--vbap-table", table.to_str().unwrap()]);
+            argv.extend(forced);
+            let parsed = ParsedCli::parse_from(argv).expect("parse render args");
+            let Commands::Render(args) = &parsed.cli.command else {
+                unreachable!("render subcommand")
+            };
+            let read = renderer::gain_tables::files_read_by(|| {
+                let ahead = check_table_file(args, &parsed.cli).expect("a file to use");
+                let sources = parsed.render_sources();
+                let run = resolve_effective_decode_args(args, &parsed.cli, &sources, ahead)
+                    .expect("resolved");
+                let host_config = host_config(&run).expect("a run's config");
+                let (runtime, _controls) =
+                    crate::cli::sync_host::no_bridge_runtime(&host_config, "no bridge")
+                        .expect("CLI no-bridge runtime");
+                let control = runtime.control();
+                assert!(control.table_file().is_some());
+                assert_eq!(control.file_config().is_some(), forced.is_some());
+            });
+            assert_eq!(read, 1, "{forced:?}");
+        }
     }
 }
