@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use super::RX_DATAGRAM_MAX;
 use super::client_registry::OscClientRegistry;
 use super::peer::{Peer, StreamPeer};
+use super::relay;
 use super::remote_auth::{self, Credential, RemoteAuth};
 use super::tls;
 use rosc::{OscMessage, OscPacket, OscType};
@@ -66,7 +67,10 @@ pub(crate) enum Inbound {
 pub(crate) struct Feeds {
     udp: Option<JoinHandle<()>>,
     tcp: Option<JoinHandle<()>>,
-    remote: Option<JoinHandle<()>>,
+    /// The authenticated listener, which serves this listener's clients
+    /// while it runs. It ends with the feeds, unless the engine is standing
+    /// by: then it stays, and relays ([`RemoteFront`]).
+    remote: Option<Arc<RemoteFront>>,
     /// The datagram socket, held here as well as by its receiver, so it is
     /// released after the stream listener whichever thread ends first.
     udp_socket: Arc<UdpSocket>,
@@ -86,8 +90,10 @@ impl Feeds {
             #[cfg(test)]
             releases::record(port, releases::Release::Stream);
         }
-        if let Some(handle) = self.remote.take() {
-            let _ = handle.join();
+        if let Some(front) = self.remote.take()
+            && !front.is_standing_by()
+        {
+            front.stop_and_join();
         }
         if let Some(handle) = self.udp.take() {
             let _ = handle.join();
@@ -148,7 +154,7 @@ pub(crate) mod releases {
 pub(crate) fn spawn_feeds(
     udp: Arc<UdpSocket>,
     tcp: Option<TcpListener>,
-    remote: Option<RemoteListener>,
+    remote: Option<Arc<RemoteFront>>,
     clients: Arc<OscClientRegistry>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<(Feeds, Receiver<Inbound>)> {
@@ -161,17 +167,10 @@ pub(crate) fn spawn_feeds(
             .name("osc-udp-rx".into())
             .spawn(move || receive_datagrams(&udp, tx, stop))?
     };
-    let remote = match remote {
-        Some(remote) => {
-            let (tx, clients, stop) = (tx.clone(), Arc::clone(&clients), Arc::clone(&stop));
-            Some(
-                std::thread::Builder::new()
-                    .name("osc-tls-accept".into())
-                    .spawn(move || accept_remote(remote, tx, clients, stop))?,
-            )
-        }
-        None => None,
-    };
+    // Its clients are this listener's from now on.
+    if let Some(front) = &remote {
+        front.serve_locally(tx.clone(), Arc::clone(&clients));
+    }
     let tcp = match tcp {
         Some(listener) => Some(
             std::thread::Builder::new()
@@ -479,7 +478,7 @@ fn revoke_relayed_session(packet: &[u8], from: &StreamPeer) {
 }
 
 /// Whether `packet` is a message to `addr`: the address, then its NUL.
-fn is_address(packet: &[u8], addr: &str) -> bool {
+pub(crate) fn is_address(packet: &[u8], addr: &str) -> bool {
     let addr = addr.as_bytes();
     packet.starts_with(addr) && packet.get(addr.len()) == Some(&0)
 }
@@ -563,29 +562,165 @@ pub(crate) struct PairingDesk {
     /// The connections admitted so far, by client name: revoking a client
     /// ends the ones it has open.
     sessions: Sessions,
+    /// Relayed sessions that ended lately: revoking their client still
+    /// tells the engine they were relayed to ([`EndedRelay`]).
+    ended_relays: EndedRelays,
+    /// Held through a whole [`PairingDesk::sweep`], until every connection
+    /// it took is revoked and every engine it took a session for is told: a
+    /// sweep that finds nothing left to take returns only once whichever
+    /// took it is done.
+    sweeping: Arc<std::sync::Mutex<()>>,
 }
 
 type Sessions = Arc<std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>>;
+type EndedRelays = Arc<std::sync::Mutex<Vec<EndedRelay>>>;
 
-/// End every open connection whose credential its client no longer holds
-/// (revoked, or paired again under its name). The session list is locked
-/// before the registry, here and wherever a connection joins it, so a
-/// connection is either in the list when a change sweeps it, or checked
-/// against the changed registry when it joins.
-fn sweep(sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>, auth: &RemoteAuth) {
-    let mut sessions = sessions.lock().unwrap();
-    sessions.retain(|(credential, peer)| match peer.upgrade() {
-        Some(peer) if !auth.is_current(credential) => {
-            log::info!(
-                "remote control: a connection of '{}' ended, its pairing changed",
-                credential.name
-            );
-            peer.revoke();
-            false
+/// A relayed session that ended without a revocation. The engine it was
+/// relayed to may still have packets of it to handle: revoking its client
+/// within [`ENDED_RELAY_KEPT`] still tells that engine, which drops them, as
+/// a direct client revoked as it left has what it queued dropped.
+struct EndedRelay {
+    credential: Credential,
+    until: std::time::Instant,
+    target: std::net::SocketAddrV4,
+    session: i64,
+    instance: i64,
+}
+
+/// Add `entry` to the ended relayed sessions, once those past their time
+/// are gone; its client's oldest goes when it has
+/// [`ENDED_RELAYS_PER_NAME`] already, never another client's.
+fn keep_ended(ended: &mut Vec<EndedRelay>, entry: EndedRelay, now: std::time::Instant) {
+    ended.retain(|e| e.until > now);
+    let same = |e: &EndedRelay| e.credential.name == entry.credential.name;
+    if ended.iter().filter(|e| same(e)).count() >= ENDED_RELAYS_PER_NAME
+        && let Some(oldest) = ended.iter().position(same)
+    {
+        ended.remove(oldest);
+    }
+    ended.push(entry);
+}
+
+/// How long an ended relayed session is kept for a revocation.
+const ENDED_RELAY_KEPT: Duration = Duration::from_secs(15);
+/// Ended relayed sessions kept per client name; past this its oldest goes,
+/// never another client's.
+const ENDED_RELAYS_PER_NAME: usize = 16;
+
+#[cfg(test)]
+impl PairingDesk {
+    /// The sessions open now.
+    pub(crate) fn open_sessions(&self) -> usize {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .iter()
+            .filter(|(_, p)| p.strong_count() > 0)
+            .count()
+    }
+
+    /// The ended relayed sessions kept for a revocation.
+    pub(crate) fn ended_relays(&self) -> usize {
+        self.ended_relays.lock().unwrap().len()
+    }
+}
+
+/// A [`PairingDesk::sweep`] run when dropped: once a re-paired client has
+/// its answer (revoking a relayed session waits for the engine it is
+/// relayed to), or on any way out of its admission that fails.
+struct SweepOnDrop<'a>(&'a PairingDesk);
+
+impl Drop for SweepOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.sweep();
+    }
+}
+
+impl PairingDesk {
+    /// End every open connection whose credential its client no longer holds
+    /// (revoked, or paired again under its name), and tell the engine of every
+    /// relayed session of it that ended lately. The session list is locked
+    /// before the registry, here and wherever a connection joins it, so a
+    /// connection is either in the list when a change sweeps it, or checked
+    /// against the changed registry when it joins. The open sessions are read
+    /// before the ended ones: a relayed session is recorded as ended before it
+    /// leaves the open list, so it is seen in one or the other (or both: a
+    /// second word is harmless).
+    /// The connections are revoked once the session list is free again:
+    /// revoking a relayed session tells the engine it is relayed to first,
+    /// which may take a few seconds ([`super::relay::ENGINE_PATIENCE`]), and is
+    /// done before the caller's answer goes out.
+    /// Sweeps run one at a time, each to its end (`sweeping`): one that
+    /// finds a connection or a session already taken waits for the sweep
+    /// that took it, so a revocation is never answered before what it
+    /// ends is ended.
+    fn sweep(&self) {
+        let _one_at_a_time = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
+        let auth = &*self.auth;
+        let mut ended = Vec::new();
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|(credential, peer)| match peer.upgrade() {
+                Some(peer) if !auth.is_current(credential) => {
+                    log::info!(
+                        "remote control: a connection of '{}' ended, its pairing changed",
+                        credential.name
+                    );
+                    ended.push(peer);
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            });
+        let now = std::time::Instant::now();
+        let mut words = Vec::new();
+        self.ended_relays.lock().unwrap().retain(|e| {
+            if e.until <= now {
+                false
+            } else if !auth.is_current(&e.credential) {
+                words.push((e.target, e.session, e.instance));
+                false
+            } else {
+                true
+            }
+        });
+        // One thread each: several relayed sessions are told in parallel, not
+        // one after another. A thread that cannot be started revokes inline.
+        std::thread::scope(|scope| {
+            for peer in &ended {
+                on_its_own_thread(scope, Box::new(move || peer.revoke()));
+            }
+            for &(target, session, instance) in &words {
+                on_its_own_thread(
+                    scope,
+                    Box::new(move || relay::revoke_on_engine(target, session, instance)),
+                );
+            }
+        });
+    }
+}
+
+/// Run `job` on a thread of `scope`, or here when none can be started.
+fn on_its_own_thread<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    job: Box<dyn FnOnce() + Send + 'env>,
+) {
+    let job = Arc::new(std::sync::Mutex::new(Some(job)));
+    let taken = Arc::clone(&job);
+    let spawned = std::thread::Builder::new()
+        .name("osc-revoke".into())
+        .spawn_scoped(scope, move || {
+            let job = taken.lock().unwrap().take();
+            if let Some(job) = job {
+                job();
+            }
+        });
+    if spawned.is_err() {
+        let job = job.lock().unwrap().take();
+        if let Some(job) = job {
+            job();
         }
-        Some(_) => true,
-        None => false,
-    });
+    }
 }
 
 impl PairingDesk {
@@ -594,7 +729,7 @@ impl PairingDesk {
     /// written) changes nothing and can be tried again.
     pub(crate) fn revoke(&self, name: &str) -> Result<bool, String> {
         let known = self.auth.revoke(name)?;
-        sweep(&self.sessions, &self.auth);
+        self.sweep();
         Ok(known)
     }
 }
@@ -630,6 +765,8 @@ impl RemoteListener {
                     fingerprint: identity.fingerprint,
                     port,
                     sessions: Sessions::default(),
+                    ended_relays: EndedRelays::default(),
+                    sweeping: Arc::default(),
                 },
             })
         })();
@@ -649,26 +786,238 @@ impl RemoteListener {
             }
         }
     }
+}
+
+/// Where an admitted client's session goes.
+#[derive(Clone)]
+enum Route {
+    /// This engine holds the control port: its listener serves the client.
+    Local {
+        tx: SyncSender<Inbound>,
+        clients: Arc<OscClientRegistry>,
+    },
+    /// This engine stands by: the session is relayed to the engine that
+    /// holds the control port now, at this loopback address.
+    Relay(SocketAddrV4),
+    /// Neither yet, or no more: admitted clients are let go.
+    Closed,
+}
+
+/// The authenticated listener, for the whole life of the engine's control
+/// server: bound once, with one client registry, and kept through standby,
+/// when it relays the clients it admits to the engine that took the control
+/// port (`docs/remote-control.md`, *Standby and the relay*). Every change of
+/// [`Route`] ends every open session, so none outlives the engine it was set
+/// up with; their clients reconnect and are routed afresh.
+///
+/// For a moment at each change of hands (between [`Self::stand_by`] and the
+/// listener letting the control port go, and between a resume's bind and
+/// [`Self::serve_locally`]), a client admitted is relayed to this engine's
+/// own control port: served as it should be, then ended by the route change
+/// that follows, like any other session.
+///
+/// The client registry is read once, when the listener first opens. It is
+/// the only one that writes `remote-clients.json` while it runs: an engine
+/// that takes the control port from this one does not open the files, and
+/// sends the pairing requests it is asked on to this engine's standby
+/// socket (`keeper`).
+pub(crate) struct RemoteFront {
+    desk: PairingDesk,
+    tls: Arc<rustls::ServerConfig>,
+    checks: Mutex<relay::RelayChecks>,
+    /// The route, and how many times it changed: a session joins only the
+    /// route it was set up for.
+    route: Mutex<(Route, u64)>,
+    stop: Arc<AtomicBool>,
+    /// Set while the engine stands by: its listener's feeds end without
+    /// taking this along.
+    standing_by: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// The authenticated port of the [`RemoteFront`] running in this process,
+/// 0 when none. A yield reply carries it: the engine that takes the control
+/// port then knows the clients of this machine's authenticated listener are
+/// relayed to it, opens none of its own and sends pairing requests here.
+static RUNNING_FRONT_PORT: AtomicU16 = AtomicU16::new(0);
+
+/// The port of the authenticated listener running in this process, if any.
+pub(crate) fn running_front_port() -> Option<u16> {
+    match RUNNING_FRONT_PORT.load(Ordering::SeqCst) {
+        0 => None,
+        port => Some(port),
+    }
+}
+
+impl RemoteFront {
+    /// Start accepting on `listener`'s port; nobody is served until a route
+    /// is set ([`Self::serve_locally`], [`Self::stand_by`]).
+    pub(crate) fn start(
+        listener: RemoteListener,
+        checks: relay::RelayChecks,
+    ) -> std::io::Result<Arc<Self>> {
+        listener.listener.set_nonblocking(true)?;
+        let front = Arc::new(Self {
+            desk: listener.desk,
+            tls: listener.tls,
+            checks: Mutex::new(checks),
+            route: Mutex::new((Route::Closed, 0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            standing_by: AtomicBool::new(false),
+            thread: Mutex::new(None),
+        });
+        let accepting = Arc::clone(&front);
+        let tcp = listener.listener;
+        let handle = std::thread::Builder::new()
+            .name("osc-tls-accept".into())
+            .spawn(move || accept_remote(tcp, &accepting))?;
+        *front.thread.lock().unwrap() = Some(handle);
+        RUNNING_FRONT_PORT.store(front.desk.port, Ordering::SeqCst);
+        Ok(front)
+    }
 
     pub(crate) fn desk(&self) -> PairingDesk {
         self.desk.clone()
     }
+
+    /// What the relay checks packets with: this engine's controls as they
+    /// are when the session starts.
+    fn checks(&self) -> relay::RelayChecks {
+        self.checks.lock().unwrap().clone()
+    }
+
+    /// The engine's controls and host as they are now: a listener that
+    /// starts again (a resume) may have been given others since.
+    pub(crate) fn set_checks(&self, checks: relay::RelayChecks) {
+        *self.checks.lock().unwrap() = checks;
+    }
+
+    /// Whether it still accepts: not stopped since it started.
+    pub(crate) fn is_running(&self) -> bool {
+        !self.stop.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_standing_by(&self) -> bool {
+        self.standing_by.load(Ordering::SeqCst)
+    }
+
+    /// The engine holds the control port: its listener (fed by `tx`) serves
+    /// the clients admitted from now on.
+    pub(crate) fn serve_locally(&self, tx: SyncSender<Inbound>, clients: Arc<OscClientRegistry>) {
+        self.standing_by.store(false, Ordering::SeqCst);
+        self.set_route(Route::Local { tx, clients });
+    }
+
+    /// The engine stands by and another holds the control port, reached at
+    /// `engine` on loopback: the clients admitted from now on are relayed
+    /// to it. Kept until [`Self::serve_locally`] or [`Self::stop_and_join`].
+    /// Standing by again for the same address (a resume that found the
+    /// port still held) changes nothing: the port did not change hands, so
+    /// the sessions relayed to it go on and the ended ones are still kept.
+    pub(crate) fn stand_by(&self, engine: SocketAddrV4) {
+        self.standing_by.store(true, Ordering::SeqCst);
+        if matches!(self.route.lock().unwrap().0, Route::Relay(current) if current == engine) {
+            log::debug!("remote control: still standing by for the engine at {engine}");
+            return;
+        }
+        log::info!("remote control: standing by; clients are relayed to the engine at {engine}");
+        self.set_route(Route::Relay(engine));
+    }
+
+    /// Stop accepting, end every session and release the port.
+    pub(crate) fn stop_and_join(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = RUNNING_FRONT_PORT.compare_exchange(
+            self.desk.port,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.set_route(Route::Closed);
+        let handle = self.thread.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// Change the route and end every open session: under the session
+    /// lock, as a session joins ([`Self::join`]), so each either is in the
+    /// list when it is ended, or sees the new route when it joins.
+    fn set_route(&self, route: Route) {
+        let mut sessions = self.desk.sessions.lock().unwrap();
+        {
+            let mut current = self.route.lock().unwrap();
+            current.0 = route;
+            current.1 += 1;
+        }
+        // A session number means something only to the engine that gave it:
+        // whoever holds the port next is not told about the last one's.
+        self.desk.ended_relays.lock().unwrap().clear();
+        for (_, peer) in sessions.drain(..) {
+            if let Some(peer) = peer.upgrade() {
+                peer.close();
+            }
+        }
+    }
+
+    /// Keep the relayed session `session` on `target`, of `credential`'s
+    /// client, for a revocation that comes after it ended; not once the
+    /// route it was relayed on has changed ([`Self::set_route`] clears the
+    /// list after changing it, so one of the two sees the other).
+    fn relay_ended(
+        &self,
+        credential: Credential,
+        (target, session, instance): (std::net::SocketAddrV4, i64, i64),
+        generation: u64,
+    ) {
+        let now = std::time::Instant::now();
+        let mut ended = self.desk.ended_relays.lock().unwrap();
+        if self.route.lock().unwrap().1 != generation {
+            return;
+        }
+        keep_ended(
+            &mut ended,
+            EndedRelay {
+                credential,
+                until: now + ENDED_RELAY_KEPT,
+                target,
+                session,
+                instance,
+            },
+            now,
+        );
+    }
+
+    /// The route an admitted client is to take, and its generation.
+    fn route(&self) -> (Route, u64) {
+        self.route.lock().unwrap().clone()
+    }
+
+    /// Add `peer` to the open sessions, if its client still holds
+    /// `credential` and the route it was set up for is still the one.
+    fn join(
+        &self,
+        credential: Credential,
+        peer: &Arc<StreamPeer>,
+        generation: u64,
+    ) -> Result<(), &'static str> {
+        let mut sessions = self.desk.sessions.lock().unwrap();
+        sessions.retain(|(_, p)| p.strong_count() > 0);
+        if self.route.lock().unwrap().1 != generation {
+            return Err("the engine handed the control port over while it connected");
+        }
+        if !self.desk.auth.is_current(&credential) {
+            return Err("it was revoked while it connected");
+        }
+        sessions.push((credential, Arc::downgrade(peer)));
+        Ok(())
+    }
 }
 
-fn accept_remote(
-    remote: RemoteListener,
-    tx: SyncSender<Inbound>,
-    clients: Arc<OscClientRegistry>,
-    stop: Arc<AtomicBool>,
-) {
-    if let Err(e) = remote.listener.set_nonblocking(true) {
-        log::warn!("remote control: listener unusable ({e})");
-        return;
-    }
+fn accept_remote(listener: TcpListener, front: &Arc<RemoteFront>) {
     let pending = Arc::new(AtomicUsize::new(0));
-    let open = Arc::clone(&remote.desk.sessions);
-    while !stop.load(Ordering::Relaxed) {
-        match remote.listener.accept() {
+    while front.is_running() {
+        match listener.accept() {
             Ok((stream, addr)) => {
                 if pending.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
                     pending.fetch_sub(1, Ordering::SeqCst);
@@ -677,19 +1026,17 @@ fn accept_remote(
                     );
                     continue;
                 }
-                let (tls, auth) = (Arc::clone(&remote.tls), Arc::clone(&remote.desk.auth));
-                let (tx, clients) = (tx.clone(), Arc::clone(&clients));
-                let (pending_in, open) = (Arc::clone(&pending), Arc::clone(&open));
+                let front = Arc::clone(front);
+                let pending_in = Arc::clone(&pending);
                 let spawned =
                     std::thread::Builder::new()
                         .name("osc-tls-rx".into())
                         .spawn(move || {
-                            let admitted = admit(&stream, addr, &tls, &auth, &open);
+                            let admitted = admit(&stream, addr, &front.tls, &front.desk);
                             pending_in.fetch_sub(1, Ordering::SeqCst);
                             match admitted {
                                 Ok((reader, writer, role, credential)) => serve_remote(
-                                    stream, addr, reader, writer, role, credential, tx, clients,
-                                    &auth, &open,
+                                    stream, addr, reader, writer, role, credential, &front,
                                 ),
                                 Err(reason) => {
                                     log::info!("remote control: {addr} not admitted: {reason}");
@@ -709,7 +1056,7 @@ fn accept_remote(
             }
         }
     }
-    for (_, peer) in open.lock().unwrap().drain(..) {
+    for (_, peer) in front.desk.sessions.lock().unwrap().drain(..) {
         if let Some(peer) = peer.upgrade() {
             peer.close();
         }
@@ -732,8 +1079,7 @@ fn admit(
     stream: &TcpStream,
     addr: SocketAddr,
     tls: &Arc<rustls::ServerConfig>,
-    auth: &RemoteAuth,
-    sessions: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
+    desk: &PairingDesk,
 ) -> Result<(tls::TlsReader, tls::TlsWriter, Role, Credential), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -750,14 +1096,17 @@ fn admit(
         Some(OscType::String(secret)) => secret.as_str(),
         _ => "",
     };
+    let auth = &*desk.auth;
+    let mut repaired = false;
     let admitted = match message.addr.as_str() {
         osc_contract::AUTH => auth.authenticate_credential(secret, addr.ip()),
         osc_contract::PAIR => {
             auth.pair_credential(secret, addr.ip())
                 .map(|(token, role, credential)| {
                     // The client this name named before is gone: so are its
-                    // connections, whatever this one does next.
-                    sweep(sessions, auth);
+                    // connections, once this one has its token and its
+                    // admission (below), before anything it sends is served.
+                    repaired = true;
                     let _ = write_packet(
                         &mut writer,
                         osc_contract::PAIR_TOKEN,
@@ -773,6 +1122,10 @@ fn admit(
         }
         other => return Err(format!("first packet is {other}, not an authentication")),
     };
+    // The name's earlier client is gone: its connections end however this
+    // admission ends (below, or on the way out if this one fails).
+    // Built only then: a guard dropped at once would sweep on every login.
+    let _sweep = repaired.then(|| SweepOnDrop(desk));
     match admitted {
         Ok((role, credential)) => {
             write_packet(
@@ -805,8 +1158,8 @@ fn admit(
 }
 
 /// An admitted client: from here on a stream client like any other, with
-/// the role it was paired as. Runs the reader on the calling thread.
-#[allow(clippy::too_many_arguments)]
+/// the role it was paired as, of this engine's listener or, while it stands
+/// by, of the engine it relays to. Runs on the calling thread.
 fn serve_remote(
     stream: TcpStream,
     addr: SocketAddr,
@@ -814,45 +1167,134 @@ fn serve_remote(
     writer: tls::TlsWriter,
     role: Role,
     credential: Credential,
-    tx: SyncSender<Inbound>,
-    clients: Arc<OscClientRegistry>,
-    auth: &RemoteAuth,
-    open: &std::sync::Mutex<Vec<(Credential, Weak<StreamPeer>)>>,
+    front: &RemoteFront,
 ) {
     let name = credential.name.clone();
     let name = name.as_str();
-    let peer = StreamPeer::with_role(stream, addr, role);
-    {
-        // Joined under the session lock, then checked: a revocation or a
-        // re-pairing that came after the token was checked either finds
-        // this connection in the list, or is seen here.
-        let mut open = open.lock().unwrap();
-        open.retain(|(_, p)| p.strong_count() > 0);
-        if !auth.is_current(&credential) {
-            drop(open);
-            log::info!("remote control: '{name}' from {addr} was revoked while it connected");
-            peer.revoke();
-            return;
-        }
-        open.push((credential, Arc::downgrade(&peer)));
-    }
-    let spawned = {
-        let peer = Arc::clone(&peer);
-        std::thread::Builder::new()
-            .name(format!("osc-tls-tx-{}", peer.id()))
-            .spawn(move || peer.run_writer(writer))
+    let (route, generation) = front.route();
+    // The engine to relay to is reached before the client joins: a session
+    // that cannot be relayed never counts as open.
+    let engine = match &route {
+        Route::Relay(target) => match relay::open_engine(*target, role, name) {
+            // A client that stops reading must not hold the relay's threads
+            // and sockets: past this, a write to it fails and the session
+            // ends. On the handles the halves write with: each duplicate
+            // keeps its own timeouts on Windows.
+            Ok(engine) => match writer
+                .set_write_timeout(Some(relay::CLIENT_PATIENCE))
+                .and_then(|()| reader.set_timeouts(None, Some(relay::CLIENT_PATIENCE)))
+            {
+                Ok(()) => Some(engine),
+                Err(e) => {
+                    log::info!("remote control: '{name}' from {addr} not relayed: {e}");
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            },
+            Err(why) => {
+                log::info!("remote control: '{name}' from {addr} not relayed: {why}");
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        },
+        _ => None,
     };
-    if let Err(e) = spawned {
-        log::warn!("remote control: could not start the writer of {addr}: {e}");
+    let peer = StreamPeer::with_role(stream, addr, role);
+    if let Route::Closed = route {
+        log::info!("remote control: '{name}' from {addr} let go: the engine is changing hands");
         peer.close();
         return;
     }
-    log::info!(
-        "remote control: '{name}' connected as {} (tcp#{} {addr})",
-        role.as_str(),
-        peer.id()
-    );
-    read_stream(reader, peer, tx, clients);
+    if let Err(why) = front.join(credential.clone(), &peer, generation) {
+        log::info!("remote control: '{name}' from {addr} let go: {why}");
+        if let Some(engine) = engine {
+            engine.close();
+        }
+        peer.revoke();
+        return;
+    }
+    match (route, engine) {
+        (Route::Local { tx, clients }, _) => {
+            let spawned = {
+                let peer = Arc::clone(&peer);
+                std::thread::Builder::new()
+                    .name(format!("osc-tls-tx-{}", peer.id()))
+                    .spawn(move || peer.run_writer(writer))
+            };
+            if let Err(e) = spawned {
+                log::warn!("remote control: could not start the writer of {addr}: {e}");
+                peer.close();
+                return;
+            }
+            log::info!(
+                "remote control: '{name}' connected as {} (tcp#{} {addr})",
+                role.as_str(),
+                peer.id()
+            );
+            read_stream(reader, peer, tx, clients);
+        }
+        (Route::Relay(target), Some(engine)) => {
+            log::info!(
+                "remote control: '{name}' connected as {}, relayed to {target} (tcp#{} {addr})",
+                role.as_str(),
+                peer.id()
+            );
+            let checks = front.checks();
+            let ids = engine.ids();
+            relay::run(reader, writer, engine, &peer, &checks);
+            if !peer.is_revoked() {
+                front.relay_ended(credential, ids, generation);
+            }
+            log::info!(
+                "remote control: '{name}' relayed session ended (tcp#{})",
+                peer.id()
+            );
+        }
+        _ => peer.close(),
+    }
+}
+
+#[cfg(test)]
+mod ended_relay_tests {
+    use super::*;
+
+    /// A client that opens and leaves many relayed sessions pushes out only
+    /// its own oldest, never another client's; those past their time go.
+    #[test]
+    fn a_client_pushes_out_only_its_own_ended_sessions() {
+        let now = std::time::Instant::now();
+        let at = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9000);
+        let entry = |name: &str, session, until| EndedRelay {
+            credential: Credential::of_name(name),
+            until,
+            target: at,
+            session,
+            instance: 1,
+        };
+        let mut ended = Vec::new();
+        keep_ended(&mut ended, entry("old", 0, now), now);
+        keep_ended(&mut ended, entry("other", 1, now + ENDED_RELAY_KEPT), now);
+        assert_eq!(ended.len(), 1, "one past its time is gone");
+        for session in 0..100 {
+            keep_ended(
+                &mut ended,
+                entry("busy", 100 + session, now + ENDED_RELAY_KEPT),
+                now,
+            );
+        }
+        let sessions = |name: &str| -> Vec<i64> {
+            ended
+                .iter()
+                .filter(|e| e.credential.name == name)
+                .map(|e| e.session)
+                .collect()
+        };
+        assert_eq!(sessions("other"), [1]);
+        assert_eq!(
+            sessions("busy"),
+            (200 - ENDED_RELAYS_PER_NAME as i64..200).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[cfg(test)]

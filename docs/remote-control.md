@@ -231,12 +231,80 @@ listener` with the file it could not read, and `orender pair` asked of it
 answers the same reason. This is what happens on Windows when the renderer
 service and a player's embedded engine both use `%ProgramData%\omniphony`:
 whichever ran first with `remote_control_port` set owns the files, and the
-other has no remote control. While a player plays there, it is the player's
-engine that holds the control ports. Use remote control with one of the two:
-the player's engine alone (no service), or the service alone. An engine
+other has no listener of its own. While a player plays, the service, standing
+by, keeps its listener and relays its clients to the player's engine (*Standby
+and the relay* below): remote control is the service's throughout. An engine
 started with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR`
 for an engine a player embeds) has its own identity and its own clients,
-paired separately.
+paired separately, except when the engine it took the control port from
+stands by and relays: it then opens no listener, whatever its config says,
+and serves the standby's clients. Those paired with it cannot connect
+meanwhile, and `orender pair` asked of it pairs with the standby.
+
+**Standby and the relay.** An engine that yields the control port to a
+player's embedded engine (`--osc-yield`, the standby handover) keeps its
+authenticated listener, its identity and its client registry, and relays
+the clients it admits to the engine holding the port, over loopback. The
+relayed connection's first packet, `/omniphony/relay/session [role, name]`,
+has that engine hold it to the client's role with its own checks, exactly
+as if it had admitted the client itself; the relay sends nothing more until
+the engine has answered that it did (an engine older than contract revision
+15 does not, and the client is let go). No credential crosses the relay.
+The relay also checks each packet itself before passing it on, so a client
+gets no more than either check allows. Every change of hands (the player
+takes the port, gives it back, or goes away) ends the open sessions, as the
+handover always did, and the clients reconnect to whoever holds the port
+then. Revoking a client ends its relayed sessions too: the relay tells the
+engine on the port before the revocation is answered, and that engine drops
+what they sent and it has not handled yet, however busy it is; so does a
+relayed session that ended in the last 15 seconds, while the same engine
+holds the port (the last 16 of each client: a client that reconnects
+faster than that keeps only its latest 16 covered). Re-pairing a name ends its sessions the same way, even
+when the new client leaves before it is admitted. The relay
+answers what it refuses in the order the client sent it, after the engine's
+answers to what came before, as the engine would (what it takes out of a
+guarded bundle, after the engine's answers to the rest of it), and drops unanswered what
+the engine would ignore; a client that stops reading for 20 seconds, or
+leaves over 1024 answers (8 MiB at most) waiting, is let go. The TLS session ends at the
+relay: the engine holding the loopback control port serves it, as it serves
+every local program, so the trust boundary is this machine's loopback, as
+for the control port itself.
+
+The standby's yield reply names the port it keeps relaying on, so the
+player's engine knows: it opens no authenticated listener of its own, even
+when its config asks for one, and the pairing requests it is asked on its
+control port (`orender pair`, Studio) go on to the standby, which answers
+them with its own registry. Pairing, withdrawing a code and revoking
+therefore work the same while a player plays: the player's engine checks
+the instance a request names against its own (the one the client asked)
+and puts its own on the answer. If the standby has gone meanwhile, the player's
+engine says so; its remote clients went with it, and the engines the player
+starts from then on decide afresh. A resume that finds the port still held
+(one sent early, or by another program) leaves the standby standing by,
+relaying, on the same resume port, and the sessions relayed to the player
+go on. A player that took the port as another one left it, before the
+standby could, asked nobody to yield and was told nothing: its own listener
+finds the authenticated port held. While the port is held, the standby
+therefore repeats its yield reply to the control port, every two seconds and
+as soon as a resume has failed. An engine with no listener of its own takes
+it as the answer to its own request, from then on forwards pairing, and
+resumes the standby when it leaves; until that word comes (a resume that
+fails takes five seconds) its pairing requests are refused with the reason.
+It is only taken from the loopback socket it names. Two players that ask for
+the port at once are told the same resume port, so whichever takes it
+reaches the standby. A player whose engine predates contract revision 18 does not read
+the relay port in the yield reply: it opens a listener of its own, which
+finds the authenticated port held, so pairing and revoking from its control
+port are off while it plays. From revision 15 on, it still takes the
+relayed sessions, so clients paired already keep control of it, unless
+its `osc_bind` is a loopback address other than `127.0.0.1` while the
+standby's listens on every address; an engine older than revision 15 does
+not, and remote control is off while it plays. The two engines' `osc_bind`
+may differ (the service has a configuration of its own): a standby bound
+to every address relays to the loopback address the player's engine asked
+it from, which is the one that engine listens on. This is tested on Linux.
+Whether Windows refuses a player's loopback address beside a service bound
+to every address, which is what makes the player ask, is not yet checked.
 
 `orender pair --list` and `orender pair --revoke <name>` manage clients;
 revoking one also ends the connections it has open, and withdraws a code
@@ -402,12 +470,10 @@ engine fully usable. Steps 5 and 6 remove the need for the tunnel.
 - **Discovery.** Should the engine announce the listener (mDNS) so Studio
   can list engines, with pairing still required? It reveals the engine's
   presence, nothing more.
-- **Two accounts, one config directory.** Checked with the installer on
-  Windows (2026-12-17): the identity and `remote-clients.json` belong to
-  the account that made them, so the service (`NT SERVICE\omniphony-renderer`)
-  and an engine in the user's session (the one a player embeds) cannot both
-  have the listener from `%ProgramData%\omniphony` (see *One account per
-  config directory* above). Letting the two share them means widening who
-  reads the private key, which is not decided.
+- **Two accounts, one config directory.** Decided for #1040 (2026-12-19):
+  nothing is shared between accounts. The service keeps the identity and
+  `remote-clients.json`, and relays its clients to a player's engine while
+  the player holds the control port (*Standby and the relay*). The options
+  set aside are in `docs/design/windows-shared-remote-identity.md`.
 - **Token lifetime.** Tokens do not expire in this draft; revocation is
   manual. An optional expiry per client is cheap to add.

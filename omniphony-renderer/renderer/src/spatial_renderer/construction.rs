@@ -526,7 +526,7 @@ impl SpatialRenderer {
             // Preallocated so a first block never allocates. Grows only if a
             // stream carries more channels than this.
             channel_states: Vec::with_capacity(64),
-            reset_requested: std::sync::atomic::AtomicBool::new(false),
+            reset_requested: std::sync::atomic::AtomicU8::new(0),
             rendered_samples: 0,
             schedule_active: false,
             static_mute: None,
@@ -554,6 +554,8 @@ impl SpatialRenderer {
             virtual_bus: Vec::new(),
             last_mix_num_speakers: 0,
             last_output_latency: 0,
+            headphone_path: None,
+            headphone_path_released: false,
             crossover_duty_ema: Default::default(),
             binaural_pos_buf: Vec::new(),
             binaural_gain_buf: Vec::new(),

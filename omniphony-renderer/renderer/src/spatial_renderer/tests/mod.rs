@@ -28,6 +28,10 @@ mod render_contract;
 mod speakers;
 mod switches;
 
+/// Blocks of 40 samples that reach past the latency of a headphone render
+/// (193 samples at 48 kHz): what the first one carries is heard by then.
+const PAST_HEADPHONE_LATENCY: usize = 8;
+
 /// A gain model that counts its `compute_gains` calls (equal gains over its
 /// speakers), so a test can tell a table build (one call per grid cell) from
 /// the build's smoke test (one call per reference position).
@@ -141,7 +145,15 @@ fn settle(r: &mut SpatialRenderer, pcm: &[f32]) {
 /// its point), so only under neutral settings does it collapse to the direct
 /// per-object render at a virtual speaker direction.
 fn build_cascade_test_renderer(eval: LiveEvaluationMode, neutral_room: bool) -> SpatialRenderer {
-    let layout = SpeakerLayout::preset("7.1.4").unwrap();
+    build_cascade_test_renderer_on(SpeakerLayout::preset("7.1.4").unwrap(), eval, neutral_room)
+}
+
+/// [`build_cascade_test_renderer`] on another layout.
+fn build_cascade_test_renderer_on(
+    layout: SpeakerLayout,
+    eval: LiveEvaluationMode,
+    neutral_room: bool,
+) -> SpatialRenderer {
     let (distance_model, room_ratio, rear, lower) = if neutral_room {
         (DistanceModel::None, [1.0f32, 1.0, 1.0], 1.0f32, 1.0f32)
     } else {
@@ -156,6 +168,78 @@ fn build_cascade_test_renderer(eval: LiveEvaluationMode, neutral_room: bool) -> 
         ..test_support::spec(layout)
     })
     .unwrap()
+}
+
+/// The three headphone renders: the HRTFs on their own, on virtual speakers,
+/// and a room of plain impulses.
+fn headphone_renderer(render: &str) -> SpatialRenderer {
+    let mut impulse = vec![0.0f32; 64];
+    impulse[0] = 1.0;
+    headphone_renderer_in(render, impulse)
+}
+
+/// [`headphone_renderer`], its room answering with `impulse`.
+fn headphone_renderer_in(render: &str, impulse: Vec<f32>) -> SpatialRenderer {
+    use crate::binaural::brir::{BrirPair, BrirSet};
+    let mut r = build_cascade_test_renderer(LiveEvaluationMode::PrecomputedCartesian, false);
+    {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.options.binaural_lfe_gain_db = 0.0;
+        match render {
+            "direct" => {}
+            "cascaded" => live.binaural.mode = crate::live_params::BinauralMode::Cascaded,
+            "brir" => {
+                live.binaural.hrir_source =
+                    crate::binaural::HrirSource::Brir("impulses (installed below)".into());
+            }
+            other => panic!("no headphone render named {other}"),
+        }
+    }
+    if render == "brir" {
+        let emitters: Vec<[f32; 3]> = [0.0f32, 30.0, -30.0, 90.0, -90.0, 150.0, -150.0]
+            .iter()
+            .map(|az| [az.to_radians().sin(), az.to_radians().cos(), 0.0])
+            .collect();
+        let pairs = emitters
+            .iter()
+            .map(|_| BrirPair {
+                left: impulse.clone(),
+                right: impulse.clone(),
+            })
+            .collect();
+        let set = BrirSet::from_pairs(emitters, vec![(0.0, 0.0)], pairs);
+        r.brir.install_set(std::sync::Arc::new(set), 12);
+    }
+    r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::LFE)]);
+    r
+}
+
+/// A renderer on the 7.1.4 layout with a resident BRIR set of the 7.1
+/// horizontal loudspeakers (SOFA azimuths, left positive), selected as the
+/// headphone source and reported loaded the way a real load reports it.
+/// Synchronous builds when `synchronous` (an offline render).
+fn brir_layout_test_renderer(synchronous: bool) -> SpatialRenderer {
+    brir_layout_test_renderer_on(SpeakerLayout::preset("7.1.4").unwrap(), synchronous)
+}
+
+/// [`brir_layout_test_renderer`] with another layout of the user's.
+fn brir_layout_test_renderer_on(layout: SpeakerLayout, synchronous: bool) -> SpatialRenderer {
+    use crate::binaural::brir_stage::test_support::synth_set;
+
+    let mut r =
+        build_cascade_test_renderer_on(layout, LiveEvaluationMode::PrecomputedCartesian, false);
+    r.set_synchronous_stage_builds(synchronous);
+    let path = "synthetic-7.1.sofa";
+    let opts = {
+        let mut live = r.control.live.write();
+        live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
+        live.binaural.hrir_source = crate::binaural::HrirSource::Brir(path.into());
+        cascade::brir_load_options(&live.binaural)
+    };
+    let set = synth_set(&[0.0, 30.0, -30.0, 90.0, -90.0, 135.0, -135.0], &[0.0], 400);
+    r.brir.install_set_as(path, opts, set, 12);
+    r
 }
 
 /// Build a 7.1.4 renderer whose first three speakers are split into distinct

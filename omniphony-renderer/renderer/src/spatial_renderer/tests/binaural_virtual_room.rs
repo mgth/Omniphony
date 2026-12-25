@@ -286,7 +286,7 @@ fn cascaded_binaural_follows_master_gain() {
             live.master_gain = master;
         }
         let mut out = Vec::new();
-        for i in 0..4 {
+        for i in 0..PAST_HEADPHONE_LATENCY {
             let ev: &[SpatialChannelEvent] = if i == 0 { &event } else { &[] };
             out = r
                 .render_frame(&pcm, 1, ev, Vec::new(), false)

@@ -21,12 +21,14 @@ mod guard;
 mod handoff_tests;
 mod hrtf_upload;
 mod inbound;
+mod keeper;
 mod measurement;
 mod metadata_emit;
 mod peer;
 mod playout;
 mod profiles;
 mod recompute;
+mod relay;
 mod remote_auth;
 #[cfg(test)]
 mod remote_tests;
@@ -68,46 +70,184 @@ const YIELD_REBIND_POLL: Duration = Duration::from_millis(50);
 /// Dynamic resume port advertised by a standby instance we displaced. When this
 /// (port-taking) instance later releases the RX port — at `OscSender::Drop`,
 /// e.g. mpv quitting — we send `/omniphony/control/resume` here so the standby
-/// comes back. `None` until a `yield_port` reply carries it.
+/// comes back. `None` until a `yield_port` reply carries it, or the word of a
+/// standby this instance did not displace ([`standby_announced`]).
 static RESUME_TARGET: Mutex<Option<u16>> = Mutex::new(None);
 
-/// Send `/omniphony/control/yield_port` to the local holder of `rx_port` and,
-/// briefly, listen for its reply advertising a dynamic resume port. A
-/// standby-capable holder replies with [`STANDBY_RESUME_REPLY`] carrying the
-/// port on which it will accept a later `resume`; we stash it in
-/// [`RESUME_TARGET`]. A holder that just shuts down (older, or non-standby)
-/// sends no reply — harmless.
+/// The authenticated port that standby keeps relaying on, when its reply or
+/// its word named one: this machine's remote clients are then its,
+/// relayed to this engine, and the pairing requests this engine is asked go
+/// to its resume port ([`RESUME_TARGET`]). Set and cleared with it.
+static RELAYED_BY: Mutex<Option<u16>> = Mutex::new(None);
+
+/// The standby's resume port and the port it relays on, when an engine
+/// stands by and relays to this one.
+fn relayed_by() -> Option<(u16, u16)> {
+    let standby = (*RESUME_TARGET.lock().unwrap())?;
+    let relay = (*RELAYED_BY.lock().unwrap())?;
+    Some((standby, relay))
+}
+
+/// A `/omniphony/control/yield_port` sent to the local holder of the RX
+/// port, and the socket its reply comes back on. A standby-capable holder
+/// replies with [`STANDBY_RESUME_REPLY`], carrying the port on which it will
+/// accept a later `resume` and, when it keeps the authenticated listener, the
+/// port it relays on: stashed in [`RESUME_TARGET`] and [`RELAYED_BY`]. A
+/// holder that just shuts down (older, or non-standby) sends no reply.
+///
+/// The socket stays open, and is read, for as long as the negotiation for
+/// the port lasts ([`bind_rx_socket`]): a busy holder can answer late, and
+/// still release the port in time. It sends the reply before it lets the
+/// port go, so the reply is in by the time the port binds.
 ///
 /// The request goes to the address this instance listens on ([`local_address`]):
 /// two engines sharing a config share `render.osc_bind`, and a holder bound to
 /// `127.0.0.2` never sees a datagram sent to `127.0.0.1`.
-fn send_yield_request(bind: Ipv4Addr, rx_port: u16) {
-    let target = local_address(bind);
-    let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
-        return;
-    };
-    let msg = OscMessage {
-        addr: runtime_control::osc_contract::CONTROL_YIELD_PORT.to_string(),
-        args: vec![],
-    };
-    if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(msg)) {
-        let _ = socket.send_to(&bytes, (target, rx_port));
+///
+/// It is sent from that address too: a holder bound to every address learns
+/// from it where this engine's stream transport listens, and relays its
+/// authenticated clients there ([`relay_address`]).
+struct YieldAsk {
+    socket: UdpSocket,
+    target: (Ipv4Addr, u16),
+}
+
+impl YieldAsk {
+    /// Ask the holder of `rx_port` to yield. `None`: no socket to ask from.
+    fn send(bind: Ipv4Addr, rx_port: u16) -> Option<Self> {
+        // `127.0.0.1` where this engine's address cannot be bound (macOS has
+        // no other loopback address): its control port cannot bind there
+        // either.
+        let socket = UdpSocket::bind((local_address(bind), 0))
+            .or_else(|_| UdpSocket::bind("127.0.0.1:0"))
+            .ok()?;
+        let ask = Self {
+            socket,
+            target: (local_address(bind), rx_port),
+        };
+        ask.resend();
+        // Asked even when the reply cannot be read without waiting.
+        ask.socket.set_nonblocking(true).ok()?;
+        Some(ask)
     }
-    // Wait briefly for the standby's resume-port reply (point-to-point).
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut buf = [0u8; 256];
-    if let Ok((len, _)) = socket.recv_from(&mut buf) {
-        if let Ok((_, OscPacket::Message(reply))) = decode::decode_datagram(&buf[..len]) {
-            if reply.addr == STANDBY_RESUME_REPLY {
-                if let Some(rosc::OscType::Int(port)) = reply.args.first() {
-                    if let Ok(port) = u16::try_from(*port) {
-                        *RESUME_TARGET.lock().unwrap() = Some(port);
-                        log::info!("standby holder will resume on port {port}");
-                    }
-                }
+
+    /// Ask again, from the same socket: a reply to either request is read.
+    fn resend(&self) {
+        let msg = OscMessage {
+            addr: runtime_control::osc_contract::CONTROL_YIELD_PORT.to_string(),
+            args: vec![],
+        };
+        if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(msg)) {
+            let _ = self.socket.send_to(&bytes, self.target);
+        }
+    }
+
+    /// Take the replies received so far, without waiting.
+    fn take_replies(&self) {
+        let mut buf = [0u8; 256];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, _)) => note_yield_reply(&buf[..len]),
+                // Windows reports a request that found the port closed on
+                // the next receive; a reply may still be behind it.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(_) => return,
             }
         }
     }
+}
+
+/// Stash what a holder's reply to a yield request says.
+fn note_yield_reply(datagram: &[u8]) {
+    let Ok((_, OscPacket::Message(reply))) = decode::decode_datagram(datagram) else {
+        return;
+    };
+    if let Some((resume, relay)) = yield_reply(&reply) {
+        *RESUME_TARGET.lock().unwrap() = Some(resume);
+        *RELAYED_BY.lock().unwrap() = relay;
+        log::info!("standby holder will resume on port {resume}");
+        if let Some(relay) = relay {
+            log::info!(
+                "remote control: the standby keeps the authenticated listener on \
+                 port {relay} and relays its clients to this engine"
+            );
+        }
+    }
+}
+
+/// The resume port and, when it relays, the relay port a standby names in
+/// its [`STANDBY_RESUME_REPLY`]; `None` for any other message.
+fn yield_reply(reply: &OscMessage) -> Option<(u16, Option<u16>)> {
+    let port = |at: usize| match reply.args.get(at) {
+        Some(rosc::OscType::Int(port)) => u16::try_from(*port).ok(),
+        _ => None,
+    };
+    (reply.addr == STANDBY_RESUME_REPLY)
+        .then(|| port(0))
+        .flatten()
+        .map(|resume| (resume, port(1)))
+}
+
+/// The [`STANDBY_RESUME_REPLY`] of a standby that takes `resume` on
+/// `resume_port` and relays on `relay_port`, when it does.
+pub(crate) fn yield_reply_packet(resume_port: u16, relay_port: Option<u16>) -> Option<Vec<u8>> {
+    let ports = std::iter::once(resume_port).chain(relay_port);
+    rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: STANDBY_RESUME_REPLY.to_string(),
+        args: ports.map(|p| rosc::OscType::Int(i32::from(p))).collect(),
+    }))
+    .ok()
+}
+
+/// Tell the engine holding the control port, at `holder`, that this one
+/// stands by on `resume_socket` and relays, in the words of its yield reply.
+/// For a holder that never asked it to yield, and so was told nothing: one
+/// that took the port when the engine before it left, before this one could
+/// take it back. The others know already, and ignore it, as does an engine
+/// that predates it. Nothing is said by a standby that does not relay.
+fn announce_standby(resume_socket: &UdpSocket, holder: SocketAddrV4) {
+    let Some(relay) = inbound::running_front_port() else {
+        return;
+    };
+    if let Ok(local) = resume_socket.local_addr()
+        && let Some(packet) = yield_reply_packet(local.port(), Some(relay))
+    {
+        let _ = resume_socket.send_to(&packet, holder);
+    }
+}
+
+/// A standby's word ([`announce_standby`]) received on the control port:
+/// its resume port, when this engine is to send pairing requests there from
+/// now on. Only an engine with no pairing desk heeds it: its own listener
+/// could not open (the standby holds the port), or its config asks for none.
+/// Only from the socket the word names, on `127.0.0.1` as every resume
+/// socket is: no client on another machine, relayed or not, and none on this
+/// one speaks for another socket.
+/// Recorded as a yield reply is, unless this engine displaced another
+/// standby, which it still has to resume: the engines this process starts
+/// next forward there too, and the last one resumes the standby as it leaves.
+fn standby_announced(msg: &OscMessage, from: &Peer, pairing: &Pairing) -> Option<u16> {
+    let Pairing::Off(_) = pairing else {
+        return None;
+    };
+    let (resume, Some(relay)) = yield_reply(msg)? else {
+        return None;
+    };
+    match from {
+        Peer::Udp(SocketAddr::V4(from))
+            if *from.ip() == Ipv4Addr::LOCALHOST && from.port() == resume => {}
+        _ => return None,
+    }
+    let mut target = RESUME_TARGET.lock().unwrap();
+    if target.is_none_or(|known| known == resume) {
+        *target = Some(resume);
+        *RELAYED_BY.lock().unwrap() = Some(relay);
+    }
+    log::info!(
+        "remote control: an engine standing by keeps the authenticated listener on port {relay} \
+         and relays its clients to this engine; pairing requests go on to it (port {resume})"
+    );
+    Some(resume)
 }
 
 /// The loopback address a program on this machine reaches the engine at,
@@ -123,6 +263,24 @@ pub fn local_address(bind: Ipv4Addr) -> Ipv4Addr {
     } else {
         Ipv4Addr::LOCALHOST
     }
+}
+
+/// Where a standby bound to `bind` relays its authenticated clients: the
+/// loopback address the engine that took its control port listens on.
+///
+/// A standby bound to a loopback address only hears a yield request sent
+/// to that address, which is the requester's own ([`local_address`]): so,
+/// its own. A standby bound to every address hears one sent to any
+/// loopback address: the requester's is the one it asked from
+/// ([`YieldAsk`]). `127.0.0.1` when there is none (a request that did not
+/// come from loopback), as before the requester said.
+fn relay_address(bind: Ipv4Addr, requester: Option<Ipv4Addr>) -> Ipv4Addr {
+    if bind.is_loopback() {
+        return bind;
+    }
+    requester
+        .filter(Ipv4Addr::is_loopback)
+        .unwrap_or(Ipv4Addr::LOCALHOST)
 }
 
 /// The socket every reply and state bundle leaves through. On a control
@@ -155,6 +313,7 @@ fn reply_socket(bind: Ipv4Addr) -> std::io::Result<UdpSocket> {
 /// instance releases the port (mpv quit / `orender_destroy`).
 fn send_resume_to_standby() {
     let target = RESUME_TARGET.lock().unwrap().take();
+    *RELAYED_BY.lock().unwrap() = None;
     let Some(port) = target else { return };
     let Ok(socket) = UdpSocket::bind("127.0.0.1:0") else {
         return;
@@ -175,18 +334,39 @@ fn send_resume_to_standby() {
 pub(crate) const STANDBY_RESUME_REPLY: &str = osc_contract::YIELD_RESUME_PORT;
 
 /// Dynamic resume socket allocated by the yield handler when this instance is
-/// asked to stand by. The render loop's standby path takes it to listen for
-/// `CONTROL_RESUME` (and it is what frees once we re-acquire the RX port).
-static RESUME_SOCKET: Mutex<Option<UdpSocket>> = Mutex::new(None);
+/// asked to stand by, until the render loop's standby path takes it to
+/// listen for `CONTROL_RESUME`: from then on it is that engine's own
+/// ([`OscSender::enter_standby`]). With it, the loopback address the
+/// request came from, when it came from one ([`relay_address`]).
+static RESUME_SOCKET: Mutex<Option<(UdpSocket, Option<Ipv4Addr>)>> = Mutex::new(None);
 
-/// Allocate the dynamic resume port for a standby handoff and stash its socket.
-/// Returns the chosen port so the yield handler can advertise it to the
-/// requester (mpv). The socket is non-blocking so the standby listener can poll.
-pub(crate) fn prepare_standby_resume_port() -> Option<u16> {
+/// Allocate the dynamic resume port for a standby handoff and stash its socket,
+/// with the loopback address the requester asked from. Returns the chosen
+/// port so the yield handler can advertise it to the requester (mpv).
+///
+/// One socket per handover: while the one made for an earlier request still
+/// waits for the standby to take it, it is advertised again. Two players may
+/// ask before the port is free, and either may win it: the port each was told
+/// has to be the one the standby listens on. The address kept is that of the
+/// last to ask; it only matters to a standby bound to every address
+/// ([`relay_address`]), asked from two different loopback ones.
+///
+/// The socket is non-blocking so the standby listener can poll. It answers the
+/// pairing requests forwarded to it, a client list among them, so it sends
+/// a datagram as large as the engine's own socket does.
+pub(crate) fn prepare_standby_resume_port(requester: Option<Ipv4Addr>) -> Option<u16> {
+    let mut pending = RESUME_SOCKET.lock().unwrap();
+    if let Some((sock, latest)) = pending.as_mut()
+        && let Ok(local) = sock.local_addr()
+    {
+        *latest = requester;
+        return Some(local.port());
+    }
     let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
     sock.set_nonblocking(true).ok()?;
+    ensure_send_buffer(&sock);
     let port = sock.local_addr().ok()?.port();
-    *RESUME_SOCKET.lock().unwrap() = Some(sock);
+    *pending = Some((sock, requester));
     Some(port)
 }
 
@@ -368,12 +548,21 @@ fn bind_rx_socket(
         "OSC RX port {} is busy; asking the holder to yield",
         rx_port
     );
-    send_yield_request(bind, rx_port);
+    let ask = YieldAsk::send(bind, rx_port);
+    let take_replies = || {
+        if let Some(ask) = &ask {
+            ask.take_replies();
+        }
+    };
     let start = std::time::Instant::now();
     let mut resent = false;
     loop {
         std::thread::sleep(YIELD_REBIND_POLL);
-        match UdpSocket::bind((bind, rx_port)) {
+        let bound = UdpSocket::bind((bind, rx_port));
+        // Read before deciding anything: who keeps remote control is said
+        // in the reply, which comes before the port is free.
+        take_replies();
+        match bound {
             Ok(socket) => {
                 log::info!("OSC RX port {} acquired after yield", rx_port);
                 return Ok(socket);
@@ -385,7 +574,9 @@ fn bind_rx_socket(
                 // One UDP retry in case the first request was lost.
                 if !resent && start.elapsed() >= budget / 2 {
                     resent = true;
-                    send_yield_request(bind, rx_port);
+                    if let Some(ask) = &ask {
+                        ask.resend();
+                    }
                 }
             }
             Err(e) => return Err(e),
@@ -580,10 +771,28 @@ pub struct OscSender {
     /// Where that listener keeps its identity and its clients, when not the
     /// engine's config directory (the tests).
     remote_control_dir: Option<std::path::PathBuf>,
+    /// The authenticated listener once open: kept through standby, when it
+    /// relays its clients to the engine that took the control port, and
+    /// ended with the listener otherwise ([`inbound::RemoteFront`]).
+    remote_front: Option<Arc<inbound::RemoteFront>>,
     /// Stop flag + handle for the standby resume-listener thread (active only
     /// while this instance is standing by, waiting for `resume`).
     standby_stop: Arc<AtomicBool>,
-    standby_thread: Mutex<Option<JoinHandle<()>>>,
+    /// The thread gives back the resume socket it watched when it ends.
+    standby_thread: Mutex<Option<JoinHandle<Option<UdpSocket>>>>,
+    /// What this engine's standby gave back, kept after a resume that found
+    /// the port still held: it stands by again on that socket, where the
+    /// engine holding the port still resumes it and forwards pairing. This
+    /// engine's own, once taken from [`RESUME_SOCKET`] (which only hands a
+    /// new one from the yield handler to the standby): no other engine of
+    /// the process takes or closes it. `Some(None)` when the standby gave
+    /// nothing back (its thread failed): it stands by again without one,
+    /// rather than on whatever socket the process slot holds then.
+    resume_socket: Option<Option<UdpSocket>>,
+    /// The loopback address the engine that took the control port asked
+    /// from ([`RESUME_SOCKET`]), kept with [`Self::resume_socket`]: where
+    /// this engine's standby relays.
+    standby_requester: Option<Ipv4Addr>,
     /// Whether the OSC RX listener is currently bound and running. Set once the
     /// listener thread is spawned, cleared on `enter_standby` and on a swallowed
     /// bind failure in `start_listener`. Lets the standby loop tell a real resume
@@ -627,6 +836,14 @@ struct WarnLimiter {
 
 impl WarnLimiter {
     const INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Nothing reported yet ([`Default`], for a `static`).
+    const fn new() -> Self {
+        Self {
+            last: None,
+            held_back: 0,
+        }
+    }
 
     /// Counts one occurrence at `now`: `Some(n)` when it is to be logged, `n`
     /// being the occurrences held back since the last one that was; `None`
@@ -765,8 +982,11 @@ impl OscSender {
             rx_bind: bind,
             remote_control: None,
             remote_control_dir: None,
+            remote_front: None,
             standby_stop: Arc::new(AtomicBool::new(false)),
             standby_thread: Mutex::new(None),
+            resume_socket: None,
+            standby_requester: None,
             listener_bound: false,
             stream_bound: false,
             adopt_live_on_listen: false,
@@ -912,35 +1132,81 @@ impl OscSender {
                 None
             }
         };
-        // The authenticated listener for clients on other machines, when the
-        // config asks for one (docs/remote-control.md).
-        let remote_listener = self.remote_control.map(|addr| {
-            let dir = self
-                .remote_control_dir
-                .clone()
-                // Next to this engine's config (`RendererControl::stores`),
-                // never another engine's of the same process.
-                .or_else(|| match control.as_ref() {
-                    Some(control) => control.stores().dir(),
-                    None => renderer::managed_files::config_dir(),
-                });
-            inbound::RemoteListener::open(addr, dir.as_deref())
-        });
-        // What a pairing request is answered with: the desk, or why there is
-        // none (the listener is not asked for, or could not be opened).
-        let pairing: Result<inbound::PairingDesk, ListenerOff> = match &remote_listener {
-            Some(Ok(listener)) => Ok(listener.desk()),
-            Some(Err(reason)) => Err(ListenerOff {
+        // The authenticated listener for clients on other machines: the one
+        // kept through a standby this listener resumes from, a new one when
+        // the config asks for it, or none when the engine this one took the
+        // control port from keeps it and relays (`keeper`).
+        let checks = relay::RelayChecks {
+            control: control.clone(),
+            host: host_handler.clone(),
+        };
+        let running = self
+            .remote_front
+            .as_ref()
+            .filter(|front| front.is_running())
+            .map(Arc::clone);
+        // A standby an engine before this one was told of may have stopped
+        // since, unnoticed when nobody asked to pair.
+        if let Some((standby, _)) = relayed_by() {
+            forget_a_gone_standby(standby);
+        }
+        let keeper = match running {
+            Some(_) => keeper::Keeper::Itself,
+            None => keeper::keeper(relayed_by(), self.remote_control.is_some()),
+        };
+        let remote_listener = match (&keeper, running, self.remote_control) {
+            (keeper::Keeper::Itself, Some(front), _) => {
+                front.set_checks(checks);
+                Some(Ok(front))
+            }
+            (keeper::Keeper::Itself, None, Some(addr)) => {
+                let dir = self
+                    .remote_control_dir
+                    .clone()
+                    // Next to this engine's config (`RendererControl::stores`),
+                    // never another engine's of the same process.
+                    .or_else(|| match control.as_ref() {
+                        Some(control) => control.stores().dir(),
+                        None => renderer::managed_files::config_dir(),
+                    });
+                let opened =
+                    inbound::RemoteListener::open(addr, dir.as_deref()).and_then(|listener| {
+                        inbound::RemoteFront::start(listener, checks)
+                            .map_err(|e| format!("could not start the authenticated listener: {e}"))
+                    });
+                if let Ok(front) = &opened {
+                    self.remote_front = Some(Arc::clone(front));
+                }
+                Some(opened)
+            }
+            _ => None,
+        };
+        // What a pairing request is answered with: the desk, the standby that
+        // keeps it, or why there is none.
+        let mut pairing = match (&remote_listener, keeper) {
+            (Some(Ok(front)), _) => Pairing::Desk(front.desk()),
+            (Some(Err(reason)), _) => Pairing::Off(ListenerOff {
                 unconfigured: false,
                 why: format!("the authenticated listener is off: {reason}"),
             }),
-            None => Err(ListenerOff {
+            (None, keeper::Keeper::Standby { standby, relay }) => {
+                if self.remote_control.is_some() {
+                    log::info!(
+                        "remote control: the engine standing by keeps the authenticated \
+                         listener (port {relay}) and relays its clients here; this engine \
+                         opens none, and sends pairing requests on to it"
+                    );
+                }
+                Pairing::Forward { standby }
+            }
+            // The config gives the listener no address.
+            (None, keeper::Keeper::Nobody(why)) => Pairing::Off(ListenerOff {
                 unconfigured: true,
-                why: "the authenticated listener is off: set render.remote_control_port in \
-                      config.yaml and restart the engine (with the port set, \
-                      render.remote_control_bind must be an IPv4 address: the engine's log \
-                      says when it is not)"
-                    .to_string(),
+                why,
+            }),
+            (None, keeper::Keeper::Itself) => Pairing::Off(ListenerOff {
+                unconfigured: true,
+                why: "the authenticated listener is off".to_string(),
             }),
         };
         let remote_listener = remote_listener.and_then(Result::ok);
@@ -1308,28 +1574,40 @@ impl OscSender {
                                     }
                                 }
 
+                                // A standby this engine did not displace
+                                // says where pairing requests go.
+                                Ok((_, OscPacket::Message(msg)))
+                                    if msg.addr == STANDBY_RESUME_REPLY =>
+                                {
+                                    if let Some(standby) = standby_announced(&msg, src, &pairing) {
+                                        pairing = Pairing::Forward { standby };
+                                    }
+                                }
+
                                 // Pairing a client of another machine, asked
                                 // from this one (docs/remote-control.md).
-                                Ok((_, OscPacket::Message(msg)))
-                                    if matches!(
-                                        msg.addr.as_str(),
-                                        osc_contract::PAIR_BEGIN
-                                            | osc_contract::PAIR_LIST
-                                            | osc_contract::PAIR_REVOKE
-                                            | osc_contract::PAIR_WITHDRAW
-                                    ) =>
-                                {
-                                    let reply = pairing_reply(
-                                        &msg,
-                                        src.role(),
-                                        pairing.as_ref(),
-                                        instance_epoch,
-                                    );
-                                    let reply = OscMessage {
-                                        addr: osc_contract::PAIR_REPLY.to_string(),
-                                        args: vec![rosc::OscType::String(reply.to_string())],
+                                Ok((_, OscPacket::Message(msg))) if is_pairing(&msg.addr) => {
+                                    let reply = match &pairing {
+                                        Pairing::Forward { standby }
+                                            if src.role() == runtime_control::remote_policy::Role::Local =>
+                                        {
+                                            forward_pairing(msg, *standby, instance_epoch, src.clone(), Arc::clone(&socket))
+                                        }
+                                        // Refused before any desk is looked at.
+                                        Pairing::Forward { .. } => Some(pairing_reply(
+                                            &msg,
+                                            src.role(),
+                                            Err(&ListenerOff { unconfigured: false, why: String::new() }),
+                                            instance_epoch,
+                                        )),
+                                        Pairing::Desk(desk) => {
+                                            Some(pairing_reply(&msg, src.role(), Ok(desk), instance_epoch))
+                                        }
+                                        Pairing::Off(off) => {
+                                            Some(pairing_reply(&msg, src.role(), Err(off), instance_epoch))
+                                        }
                                     };
-                                    if let Ok(bytes) = rosc::encoder::encode(&OscPacket::Message(reply)) {
+                                    if let Some(bytes) = reply.as_ref().and_then(pair_reply_packet) {
                                         let _ = src.send(&socket, &bytes);
                                     }
                                 }
@@ -1503,6 +1781,37 @@ impl OscSender {
     /// net — when `rx_port` becomes bindable again. The process stays alive; the
     /// render loop releases its audio output in parallel.
     pub fn enter_standby(&mut self) {
+        // Standing by already: nothing to hand off or release, and the
+        // standby goes on on its own resume socket.
+        if self.standby_thread.lock().unwrap().is_some() {
+            return;
+        }
+        // Its own, kept by a resume that failed, with the address of the
+        // engine that holds the port; else the one the yield handler made
+        // and advertised, with the address the request came from: looked
+        // at now, taken once the listener has stopped (below).
+        let kept = self.resume_socket.take();
+        let after_failed_resume = kept.is_some();
+        if kept.is_none() {
+            self.standby_requester = RESUME_SOCKET
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|(_, requester)| *requester);
+        }
+        let (rx_bind, rx_port) = (self.rx_bind, self.rx_port);
+        let stand_by = |front: Option<&Arc<inbound::RemoteFront>>, requester| {
+            if let Some(front) = front.filter(|f| f.is_running()) {
+                let player = relay_address(rx_bind, requester);
+                front.stand_by(SocketAddrV4::new(player, rx_port));
+            }
+        };
+
+        // The authenticated listener stays: its clients are relayed to the
+        // engine that takes the control port. Said before the listener
+        // stops, which would otherwise take it along.
+        stand_by(self.remote_front.as_ref(), self.standby_requester);
+
         // Hand off any unsaved live state to the successor (e.g. the mpv-embedded
         // renderer that just asked us to yield) *before* we release the RX port.
         // The successor's `negotiate_rx_port` waits for the port to free, then
@@ -1522,30 +1831,100 @@ impl OscSender {
         self.listener_stop.store(false, Ordering::Release);
         self.listener_bound = false;
         self.stream_bound = false;
+        // A yield request the listener answered while it stopped asked for
+        // the standby this is: left set, it would stand this engine by again
+        // once it resumes, with no engine to relay to.
+        let _ = sys::shutdown::take_standby_request();
 
-        let resume_socket = RESUME_SOCKET.lock().unwrap().take();
-        let rx_port = self.rx_port;
-        let rx_bind = self.rx_bind;
+        // Taken once the listener has stopped: a yield request it answered
+        // meanwhile (the requester asks again halfway through its wait, or
+        // another player asks too) advertised it as well. Relayed afresh if
+        // that one came from elsewhere.
+        let resume_socket = match kept {
+            Some(kept) => kept,
+            None => {
+                let (socket, requester) = RESUME_SOCKET.lock().unwrap().take().unzip();
+                let requester = requester.flatten();
+                if requester != self.standby_requester {
+                    stand_by(self.remote_front.as_ref(), requester);
+                    self.standby_requester = requester;
+                }
+                socket
+            }
+        };
+
+        // The pairing requests the engine taking the port sends on: answered
+        // on the resume socket, by the listener this engine keeps.
+        let desk = self
+            .remote_front
+            .as_ref()
+            .filter(|front| front.is_running())
+            .map(|front| front.desk());
+        let no_listener = ListenerOff {
+            unconfigured: false,
+            why: "the engine standing by has no authenticated listener".to_string(),
+        };
+        let instance_epoch = self.instance_epoch;
+        let holder = SocketAddrV4::new(relay_address(rx_bind, self.standby_requester), rx_port);
         let stop = Arc::clone(&self.standby_stop);
         stop.store(false, Ordering::Relaxed);
         let handle = std::thread::Builder::new()
             .name("osc-standby".into())
             .spawn(move || {
-                let mut buf = [0u8; 1024];
+                // Given back however this ends (the thread's result): a
+                // resume that finds the port still held stands by again on
+                // the same socket, the one the engine holding the port
+                // resumes and forwards pairing to.
+                // A pairing request with the longest name the engine reads.
+                let mut buf = vec![0u8; 64 << 10];
+                let announce = || {
+                    if let Some(socket) = &resume_socket {
+                        announce_standby(socket, holder);
+                    }
+                };
+                // A resume that found the port held: maybe by an engine that
+                // took it as the one before left. Told at once, and again at
+                // each probe below, since it may not be listening yet.
+                if after_failed_resume {
+                    announce();
+                }
                 let mut last_probe = std::time::Instant::now();
                 loop {
                     if stop.load(Ordering::Relaxed) {
-                        return;
+                        break;
                     }
                     // Primary path: a `resume` on the advertised dynamic port.
-                    if let Some(ref sock) = resume_socket {
-                        if let Ok((len, _)) = sock.recv_from(&mut buf) {
+                    if let Some(sock) = &resume_socket {
+                        if let Ok((len, from)) = sock.recv_from(&mut buf) {
                             if let Ok((_, OscPacket::Message(msg))) =
                                 decode::decode_datagram(&buf[..len])
                             {
                                 if msg.addr == runtime_control::osc_contract::CONTROL_RESUME {
                                     sys::shutdown::request_resume();
-                                    return;
+                                    break;
+                                }
+                                // Bound to loopback: whoever asks is on this
+                                // machine, as a client of the control port is.
+                                if is_pairing(&msg.addr) {
+                                    // Its own instance: the engine that
+                                    // forwards the request checked the one
+                                    // it named, and puts its own on the
+                                    // answer.
+                                    let reply = pairing_reply(
+                                        &msg,
+                                        runtime_control::remote_policy::Role::Local,
+                                        desk.as_ref().ok_or(&no_listener),
+                                        instance_epoch,
+                                    );
+                                    if let Some(bytes) = pair_reply_packet(&reply)
+                                        && let Err(e) = sock.send_to(&bytes, from)
+                                    {
+                                        log::warn!(
+                                            "remote control: could not answer a pairing request \
+                                             forwarded from {from} ({} bytes): {e}",
+                                            bytes.len()
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1555,14 +1934,21 @@ impl OscSender {
                     // release immediately so `resume` can re-bind cleanly).
                     if last_probe.elapsed() >= Duration::from_secs(2) {
                         last_probe = std::time::Instant::now();
-                        if let Ok(probe) = UdpSocket::bind((rx_bind, rx_port)) {
-                            drop(probe);
-                            sys::shutdown::request_resume();
-                            return;
+                        match UdpSocket::bind((rx_bind, rx_port)) {
+                            Ok(probe) => {
+                                drop(probe);
+                                sys::shutdown::request_resume();
+                                break;
+                            }
+                            // Held, by the engine this one yielded to or by
+                            // one that came after it, unseen from here.
+                            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => announce(),
+                            Err(_) => {}
                         }
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
+                resume_socket
             })
             .ok();
         *self.standby_thread.lock().unwrap() = handle;
@@ -1574,11 +1960,13 @@ impl OscSender {
     /// state the departing host handed off (at most 10 s).
     pub fn resume(&mut self) -> Result<()> {
         self.standby_stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.standby_thread.lock().unwrap().take() {
-            let _ = handle.join();
-        }
+        let socket = self
+            .standby_thread
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|handle| handle.join().ok().flatten());
         self.standby_stop.store(false, Ordering::Relaxed);
-        *RESUME_SOCKET.lock().unwrap() = None;
         // The host that just handed the port back wrote its unsaved live state
         // to the sidecar as it went; the listener we are about to start picks
         // it up. Without this we would come back on our pre-yield state and
@@ -1586,6 +1974,18 @@ impl OscSender {
         self.adopt_live_on_listen = true;
         let rx_port = self.rx_port;
         let started = self.start_listener(rx_port, true);
+        // The resume socket goes once the port is ours again. Kept when it is
+        // not: this engine stands by again on it ([`Self::enter_standby`]),
+        // where the engine holding the port still resumes it and forwards
+        // pairing.
+        self.resume_socket = if started.is_ok() && self.is_listening() {
+            self.standby_requester = None;
+            None
+        } else {
+            // With no standby since (a resume asked twice), the one kept
+            // before.
+            Some(socket.or_else(|| self.resume_socket.take().flatten()))
+        };
         // Return once the listener has applied the handed-off state: what
         // the caller does next (the engine takes its head tracker back)
         // must follow the returned settings, not the pre-yield ones.
@@ -1715,8 +2115,17 @@ impl Drop for OscSender {
         // Without this it outlives the OscSender, probing `rx_port` after its
         // owner is gone — a live thread leaked per destroy/create cycle.
         self.standby_stop.store(true, Ordering::Relaxed);
+        // The resume socket this engine stands by on (given back by that
+        // thread, or kept by a resume that failed) goes with it: the engine
+        // that holds the port then finds nobody standing by.
         if let Some(handle) = self.standby_thread.lock().unwrap().take() {
-            let _ = handle.join();
+            drop(handle.join());
+        }
+        self.resume_socket = None;
+        // The authenticated listener, kept through a standby: its clients,
+        // relayed or not, go with the engine.
+        if let Some(front) = self.remote_front.take() {
+            front.stop_and_join();
         }
         // Deregister from the same-process release registry only if we are still
         // the entry there: a successor may have overwritten it, before this
@@ -2017,6 +2426,271 @@ fn maybe_broadcast_head_pose(
     );
 }
 
+/// What a pairing request made on the control port is answered with.
+enum Pairing {
+    /// This engine's authenticated listener.
+    Desk(inbound::PairingDesk),
+    /// The engine standing by that keeps the listener and relays: the request
+    /// goes to its resume socket, on loopback, and its answer comes back.
+    Forward { standby: u16 },
+    /// None: why, told to whoever asks.
+    Off(ListenerOff),
+}
+
+fn is_pairing(addr: &str) -> bool {
+    matches!(
+        addr,
+        osc_contract::PAIR_BEGIN
+            | osc_contract::PAIR_LIST
+            | osc_contract::PAIR_REVOKE
+            | osc_contract::PAIR_WITHDRAW
+    )
+}
+
+/// A pairing answer, as the `/omniphony/pair/reply` datagram.
+fn pair_reply_packet(reply: &serde_json::Value) -> Option<Vec<u8>> {
+    rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: osc_contract::PAIR_REPLY.to_string(),
+        args: vec![rosc::OscType::String(reply.to_string())],
+    }))
+    .ok()
+}
+
+/// A pairing request waiting to be forwarded for a client, or the refusals
+/// owed to it, in the order it sent them.
+/// Each carries the instance of the engine that took it (its heartbeat
+/// epoch), which its answer names.
+enum Forwarded {
+    Ask {
+        msg: OscMessage,
+        standby: u16,
+        instance: i32,
+    },
+    /// This many requests came while [`FORWARDS_QUEUED_PER_CLIENT`] were
+    /// waiting: each is refused, after the ones before it are answered.
+    Busy { refused: u32, instance: i32 },
+}
+
+/// Requests a client may have waiting for the one being forwarded.
+const FORWARDS_QUEUED_PER_CLIENT: usize = 4;
+
+/// The clients with requests being forwarded, each with its line: one
+/// worker per client takes them one after another, so its answers come back
+/// in the order it asked, and a refusal for asking too much comes after the
+/// answers to what it asked before. Each entry holds a
+/// [`keeper::ForwardSlot`], so there are few.
+static FORWARD_LINES: Mutex<Vec<(Peer, std::collections::VecDeque<Forwarded>)>> =
+    Mutex::new(Vec::new());
+
+/// A refusal from the engine of `instance`.
+fn forward_refusal(error: &str, instance: i32) -> serde_json::Value {
+    serde_json::json!({ "ok": false, "error": error, "instance": instance })
+}
+
+/// Why a pairing request that names another instance is refused.
+const ANOTHER_INSTANCE: &str = "another engine answers on this port now: nothing was changed";
+
+/// `msg` as the standby is asked it, for the engine of `instance` that
+/// forwards it: refused when it names another instance (the engine a client
+/// read before this one took the port), as this engine refuses one it
+/// answers itself; else without that argument, which names this engine and
+/// not the standby.
+fn for_this_instance(mut msg: OscMessage, instance: i32) -> Result<OscMessage, serde_json::Value> {
+    if let Some(rosc::OscType::Int(meant_for)) = msg.args.last() {
+        if *meant_for != instance {
+            return Err(forward_refusal(ANOTHER_INSTANCE, instance));
+        }
+        msg.args.pop();
+    }
+    Ok(msg)
+}
+
+/// The standby's answer, `datagram`, as the engine of `instance` gives it:
+/// naming that engine, the one the client asked, and not the standby. An
+/// answer that cannot be read as a pairing reply is refused instead.
+fn answer_as(datagram: &[u8], instance: i32) -> serde_json::Value {
+    let answer = match decode::decode_datagram(datagram) {
+        Ok((_, OscPacket::Message(reply))) => match reply.args.first() {
+            Some(rosc::OscType::String(json)) => serde_json::from_str(json).ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    match answer {
+        Some(serde_json::Value::Object(mut answer)) => {
+            answer.insert("instance".into(), serde_json::json!(instance));
+            serde_json::Value::Object(answer)
+        }
+        _ => forward_refusal(
+            "the engine standing by on this machine gave an answer that cannot be read",
+            instance,
+        ),
+    }
+}
+
+const FORWARDS_TOO_MANY: &str = "too many pairing requests at once: ask again in a moment";
+
+/// Send a local client's pairing request on to the standby at `standby`,
+/// off the dispatcher's thread, and its answer back to `src`, after the
+/// answers to the ones it sent before. The engine forwarding it is the one
+/// the client asked, of `instance`: it checks the instance the request
+/// names and puts its own on the answer. `Some` is an answer to give at
+/// once: no worker could take it, and none was waiting for this client.
+fn forward_pairing(
+    msg: OscMessage,
+    standby: u16,
+    instance: i32,
+    src: Peer,
+    socket: Arc<UdpSocket>,
+) -> Option<serde_json::Value> {
+    let mut lines = FORWARD_LINES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, line)) = lines.iter_mut().find(|(peer, _)| *peer == src) {
+        // In line behind what it sent before, answered or refused there.
+        let waiting = line
+            .iter()
+            .filter(|f| matches!(f, Forwarded::Ask { .. }))
+            .count();
+        if waiting < FORWARDS_QUEUED_PER_CLIENT {
+            line.push_back(Forwarded::Ask {
+                msg,
+                standby,
+                instance,
+            });
+        } else if let Some(Forwarded::Busy {
+            refused,
+            instance: of,
+        }) = line.back_mut()
+            && *of == instance
+        {
+            *refused = refused.saturating_add(1);
+        } else {
+            line.push_back(Forwarded::Busy {
+                refused: 1,
+                instance,
+            });
+        }
+        return None;
+    }
+    // Nothing of this client's is waiting: a refusal now is in its order.
+    let Some(slot) = keeper::ForwardSlot::take() else {
+        return Some(forward_refusal(FORWARDS_TOO_MANY, instance));
+    };
+    lines.push((
+        src.clone(),
+        std::collections::VecDeque::from([Forwarded::Ask {
+            msg,
+            standby,
+            instance,
+        }]),
+    ));
+    // Started with the lines held: the worker finds its line, and a thread
+    // that cannot be started leaves none behind.
+    let worker = src.clone();
+    let spawned = std::thread::Builder::new()
+        .name("osc-pair-forward".into())
+        .spawn(move || {
+            let _slot = slot;
+            forward_in_line(&worker, &socket);
+        });
+    match spawned {
+        Ok(_) => None,
+        Err(e) => {
+            lines.retain(|(peer, _)| *peer != src);
+            Some(forward_refusal(
+                &format!("could not ask the engine standing by: {e}"),
+                instance,
+            ))
+        }
+    }
+}
+
+/// Forward `src`'s requests one after another, until its line is empty.
+fn forward_in_line(src: &Peer, socket: &UdpSocket) {
+    // A worker that panics takes its line with it: a line left without a
+    // worker would hold the client's requests unanswered. Only then: a
+    // worker that returns has removed its line itself, and the client may
+    // already have a new one, with a worker of its own.
+    struct LineGone<'a>(&'a Peer);
+    impl Drop for LineGone<'_> {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            FORWARD_LINES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(peer, _)| peer != self.0);
+        }
+    }
+    let _gone = LineGone(src);
+    loop {
+        let next = {
+            let mut lines = FORWARD_LINES.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(at) = lines.iter().position(|(peer, _)| peer == src) else {
+                return;
+            };
+            match lines[at].1.pop_front() {
+                Some(next) => next,
+                None => {
+                    lines.swap_remove(at);
+                    return;
+                }
+            }
+        };
+        match next {
+            Forwarded::Ask {
+                msg,
+                standby,
+                instance,
+            } => {
+                let answer = match for_this_instance(msg, instance) {
+                    Err(refused) => refused,
+                    Ok(msg) => match keeper::forward_pairing(&msg, standby) {
+                        Ok(datagram) => answer_as(&datagram, instance),
+                        Err(why) => {
+                            forget_a_gone_standby(standby);
+                            forward_refusal(&why, instance)
+                        }
+                    },
+                };
+                if let Some(bytes) = pair_reply_packet(&answer) {
+                    let _ = src.send(socket, &bytes);
+                }
+            }
+            Forwarded::Busy { refused, instance } => {
+                if let Some(bytes) =
+                    pair_reply_packet(&forward_refusal(FORWARDS_TOO_MANY, instance))
+                {
+                    for _ in 0..refused {
+                        let _ = src.send(socket, &bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Forget the standby at `standby` if it has stopped (a crash, or the
+/// renderer service stopped): its resume port is free, and the engines this
+/// process starts from now on no longer count on it (`keeper::keeper`
+/// decides afresh). A standby that is merely slow still holds its port, and
+/// stays. Asked when it did not answer a forwarded request, and by each
+/// engine about to count on it.
+fn forget_a_gone_standby(standby: u16) {
+    if UdpSocket::bind((Ipv4Addr::LOCALHOST, standby)).is_err() {
+        return;
+    }
+    let mut target = RESUME_TARGET.lock().unwrap();
+    if *target == Some(standby) {
+        *target = None;
+        *RELAYED_BY.lock().unwrap() = None;
+        log::warn!(
+            "remote control: the engine standing by on resume port {standby} has stopped; \
+             engines started here from now on decide afresh who keeps remote control"
+        );
+    }
+}
+
 /// Why an engine has no pairing desk.
 struct ListenerOff {
     /// The config gives the listener no address: `render.remote_control_port`
@@ -2026,7 +2700,7 @@ struct ListenerOff {
     why: String,
 }
 
-/// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke}`):
+/// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke,withdraw}`):
 /// from a client on this machine only, and only while the authenticated
 /// listener runs. `Err` is why it does not, told to the one who asks. The
 /// answer names this engine's instance (the heartbeat's epoch): a client
@@ -2051,10 +2725,7 @@ fn pairing_reply(
             if meant_for != instance_epoch
                 && role == runtime_control::remote_policy::Role::Local =>
         {
-            serde_json::json!({
-                "ok": false,
-                "error": "another engine answers on this port now: nothing was changed",
-            })
+            serde_json::json!({ "ok": false, "error": ANOTHER_INSTANCE })
         }
         _ => pairing_answer(msg, role, desk),
     };
@@ -2654,7 +3325,13 @@ mod yield_tests {
         });
 
         *RESUME_TARGET.lock().unwrap() = None;
-        send_yield_request(Ipv4Addr::LOCALHOST, rx_port);
+        let ask = YieldAsk::send(Ipv4Addr::LOCALHOST, rx_port).unwrap();
+        h.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while RESUME_TARGET.lock().unwrap().is_none() && std::time::Instant::now() < deadline {
+            ask.take_replies();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(*RESUME_TARGET.lock().unwrap(), Some(resume_port));
 
         send_resume_to_standby();
@@ -2669,7 +3346,40 @@ mod yield_tests {
         }
         // Taking it cleared the target.
         assert!(RESUME_TARGET.lock().unwrap().is_none());
+    }
+
+    /// A holder busy past the first half-second answers the yield late, and
+    /// still lets the port go within the budget: the engine that takes the
+    /// port has the answer, and knows the standby keeps remote control.
+    #[test]
+    fn a_late_yield_reply_is_still_taken() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let port = free_port();
+        let holder = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        holder
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        *LOCAL_RX_RELEASE.lock().unwrap() = None;
+        *RESUME_TARGET.lock().unwrap() = None;
+        *RELAYED_BY.lock().unwrap() = None;
+        let h = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let (_, src) = holder.recv_from(&mut buf).unwrap();
+            std::thread::sleep(Duration::from_millis(1_800));
+            let reply = OscMessage {
+                addr: STANDBY_RESUME_REPLY.to_string(),
+                args: vec![rosc::OscType::Int(40_001), rosc::OscType::Int(9_031)],
+            };
+            let bytes = rosc::encoder::encode(&OscPacket::Message(reply)).unwrap();
+            holder.send_to(&bytes, src).unwrap();
+            // The port goes with the holder, after its reply.
+        });
+        let socket = bind_rx_socket(Ipv4Addr::LOCALHOST, port, true, YIELD_REBIND_BUDGET);
         h.join().unwrap();
+        assert!(socket.is_ok(), "the port was let go within the budget");
+        assert_eq!(relayed_by(), Some((40_001, 9_031)));
+        *RESUME_TARGET.lock().unwrap() = None;
+        *RELAYED_BY.lock().unwrap() = None;
     }
 
     /// A *superseded* engine — a same-process successor (mpv switching audio

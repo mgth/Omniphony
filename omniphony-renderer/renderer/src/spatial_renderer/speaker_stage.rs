@@ -205,6 +205,9 @@ pub(super) struct SpeakerRenderStage {
     built_topology: Option<Arc<RenderTopology>>,
     /// Counts the topologies installed: see [`Self::layout_serial`].
     layout_serial: usize,
+    /// Counts the crossover banks installed, each with memory that starts
+    /// empty: see [`Self::bank_serial`].
+    bank_serial: usize,
     /// The set last asked of the worker and not answered yet.
     requested: Option<BandSetKey>,
     /// The set wanted could not be asked for, the worker's queue being full:
@@ -230,6 +233,11 @@ pub(super) struct SpeakerRenderStage {
     /// the speakers' set would play the headphones' fade-out on bands with
     /// the speakers' coverage gap. Set by the renderer every frame.
     pub(super) hold_band_switch: bool,
+    /// The headphones fade out one path to take up another: whatever set is
+    /// wanted waits likewise, as the path fading out plays through the
+    /// installed one, and a new crossover bank starts silent. Set by the
+    /// renderer every frame.
+    pub(super) hold_bands: bool,
     /// Merged multi-band cartesian table when all bands use cartesian
     /// evaluators (`None` → per-band path). `pub(super)`: tests force the
     /// per-band path by clearing it.
@@ -1722,12 +1730,14 @@ impl SpeakerRenderStage {
             built: None,
             built_topology: None,
             layout_serial: 0,
+            bank_serial: 0,
             requested: None,
             refused: false,
             landed: None,
             failed: None,
             worker: band_worker::spawn(Arc::clone(control), num_speakers, sample_rate),
             hold_band_switch: false,
+            hold_bands: false,
             unified_table: None,
             table_caches: Vec::new(),
             crossover_filter_bank: None,
@@ -1845,10 +1855,9 @@ impl SpeakerRenderStage {
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
         // The set of the incoming mode, while the outgoing one fades out.
-        let held = self.hold_band_switch
-            && self
-                .built
-                .is_some_and(|built| built.virtual_room != wanted.virtual_room);
+        let held = self.built.is_some_and(|built| {
+            self.hold_bands || (self.hold_band_switch && built.virtual_room != wanted.virtual_room)
+        });
         if self.worker.has_room()
             && let Some(newer) = self.worker.take()
             && let Some(older) = self.landed.replace(newer)
@@ -2079,6 +2088,7 @@ impl SpeakerRenderStage {
         swap(&mut self.render_bands, &mut set.render_bands);
         swap(&mut self.band_scratches, &mut set.band_scratches);
         if !same_bank {
+            self.bank_serial += 1;
             swap(
                 &mut self.crossover_filter_bank,
                 &mut set.crossover_filter_bank,
@@ -2671,6 +2681,26 @@ impl SpeakerRenderStage {
             0..frames,
         );
         bus.finish();
+    }
+
+    /// Which crossover bank this is: it changes when one is installed whose
+    /// memory starts empty, not when new bands keep the filters they had.
+    pub(super) fn bank_serial(&self) -> usize {
+        self.bank_serial
+    }
+
+    /// Forget the sound the stage still holds, in its crossover and in its
+    /// delays: it was not called for a while.
+    pub(super) fn clear_history(&mut self) {
+        for states in self.crossover_filter_states.iter_mut().flatten() {
+            states.reset();
+        }
+        for delay in self.bed_delays.iter_mut().flatten() {
+            delay.clear();
+        }
+        for line in &mut self.delay_lines {
+            line.clear();
+        }
     }
 
     /// Forget the gains the last mix pass left for the next one. For a frame

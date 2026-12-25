@@ -27,7 +27,9 @@ pub fn event_pos_raw(event: &Event) -> Option<[f64; 3]> {
 /// every host: the renderer drops its per-object and ramp state (live params
 /// stay), and OSC clients are told the content changed and get every object
 /// again on the next frame, so a smaller new layout does not leave the
-/// previous one's objects behind (7.1 → 5.1).
+/// previous one's objects behind (7.1 → 5.1). Where the sound breaks off (the
+/// bridge reset), the host also calls
+/// [`SpatialRenderer::reset_runtime_state`](renderer::spatial_renderer::SpatialRenderer::reset_runtime_state).
 ///
 /// The host resets its own per-stream state alongside (planners, object
 /// declarations, the dialogue-normalisation latch, …).
@@ -35,7 +37,7 @@ pub fn begin_segment(
     renderer: &renderer::spatial_renderer::SpatialRenderer,
     osc: Option<&mut crate::osc::OscSender>,
 ) {
-    renderer.reset_runtime_state();
+    renderer.begin_segment();
     if let Some(osc) = osc {
         osc.bump_content_generation();
         osc.request_full_object_resend();

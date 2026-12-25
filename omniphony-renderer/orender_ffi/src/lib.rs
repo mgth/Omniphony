@@ -637,7 +637,8 @@ pub unsafe extern "C" fn orender_source_label(
 /// Constant DSP latency of the rendered output, in samples at the engine
 /// sample rate: PCM fed to `orender_process` emerges this many samples later
 /// in the rendered stream. 0 for the default filters; non-zero when the
-/// linear-phase FIR crossover sits on the rendered path. The host should
+/// linear-phase FIR crossover sits on the rendered path, and in headphones
+/// (some 4 ms, more with a BRIR room). The host should
 /// subtract `latency / sample_rate` from the presentation timestamps of
 /// rendered frames (or delay video by the same amount) to preserve A/V sync.
 /// May change mid-stream (live crossover / output-mode switch), so poll it
