@@ -3,7 +3,6 @@ mod barycenter_backend;
 mod degenerate_vbap_backend;
 mod distance_attenuation;
 mod distance_diffuse;
-mod evaluation_artifact;
 mod experimental_distance_backend;
 mod gain_scratch;
 mod hybrid_backend;
@@ -26,9 +25,6 @@ pub use barycenter_backend::{BarycenterBackend, BarycenterLiveParams};
 pub use degenerate_vbap_backend::DegenerateVbapBackend;
 use distance_attenuation::DistanceAttenuatedModel;
 use distance_diffuse::DistanceDiffuseModel;
-pub use evaluation_artifact::{
-    BackendRestoreSnapshot, SerializedEvaluationMode, build_backend_restore_snapshot,
-};
 pub use experimental_distance_backend::{
     ExperimentalDistanceBackend, ExperimentalDistanceLiveParams,
 };
@@ -372,8 +368,7 @@ pub trait PreparedEvaluator: Send + Sync {
     }
     /// The decorated gain model this evaluator wraps, when it holds one. Shared
     /// (`Arc`) so a geometry-unchanged recompute can reuse it and rebuild only the
-    /// evaluation wrapper (no re-triangulation). Default `None` (e.g. a from-file
-    /// artifact evaluator that owns a table, not a model). See
+    /// evaluation wrapper (no re-triangulation). Default `None`. See
     /// `PreparedRenderEngine::decorated_model`.
     fn model_arc(&self) -> Option<Arc<dyn GainModel>> {
         None
@@ -384,7 +379,6 @@ pub trait PreparedEvaluator: Send + Sync {
     /// the flag, and they read it via interior mutability. Default: no-op
     /// (realtime evaluators recompute live and ignore it here).
     fn set_position_interpolation(&self, _interpolate: bool) {}
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()>;
     /// Borrow the sampled cartesian table + axes, when this evaluator is a
     /// precomputed cartesian one. Default `None` (realtime/polar). Crate-internal
     /// view type, used only to merge bands into a `MultiBandCartesianTable`.
@@ -403,13 +397,6 @@ pub trait PreparedEvaluator: Send + Sync {
     /// when it samples nothing.
     fn sampled_tables(&self) -> Vec<&[f32]> {
         Vec::new()
-    }
-    /// Serialize the precomputed evaluation table (gains grid + metadata) to the
-    /// portable artifact byte layout, so it can be shipped to clients (chunked) and
-    /// rebuilt verbatim. Default: unsupported (realtime evaluators hold no table).
-    fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        let _ = speaker_layout;
-        anyhow::bail!("evaluator has no precomputed table to serialize")
     }
 }
 
@@ -439,11 +426,6 @@ impl PreparedEvaluator for RealtimeEvaluator {
     fn compute_gains(&self, req: &RenderRequest, scratch: &mut GainScratch, out: &mut [f32]) {
         self.model.compute_gains(req, scratch, out)
     }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        let _ = (path, speaker_layout);
-        anyhow::bail!("only precomputed evaluators can be exported to a from-file artifact")
-    }
 }
 
 /// The gains given in place of sampling, when they are as many as the
@@ -454,11 +436,7 @@ fn of_size(gains: Option<Vec<f32>>, size: usize) -> Option<Vec<f32>> {
 
 pub struct SampledCartesianEvaluator {
     model: Arc<dyn GainModel>,
-    x_positions: Vec<f32>,
-    y_positions: Vec<f32>,
-    z_positions: Vec<f32>,
-    // Precomputed division-free lookups for the runtime table read. Kept in sync
-    // with the *_positions arrays above (the source of truth for serialization).
+    // Division-free lookups for the runtime table read.
     x_lut: AxisLut,
     y_lut: AxisLut,
     z_lut: AxisLut,
@@ -467,8 +445,6 @@ pub struct SampledCartesianEvaluator {
     /// Read-time only (nearest cell vs trilinear). Interior-mutable so the live
     /// toggle can update it without rebuilding the table (see `set_position_interpolation`).
     position_interpolation: AtomicBool,
-    frozen_request: RenderRequest,
-    backend_restore_snapshot: Option<BackendRestoreSnapshot>,
 }
 
 impl SampledCartesianEvaluator {
@@ -505,28 +481,17 @@ impl SampledCartesianEvaluator {
                 ]
             })
         });
-        let backend_restore_snapshot = build_backend_restore_snapshot(
-            model.backend_id(),
-            model.backend_label(),
-            SerializedEvaluationMode::PrecomputedCartesian,
-            config,
-        );
         let x_lut = AxisLut::from_values(&x_positions);
         let y_lut = AxisLut::from_values(&y_positions);
         let z_lut = AxisLut::from_values(&z_positions);
         Self {
             model,
-            x_positions,
-            y_positions,
-            z_positions,
             x_lut,
             y_lut,
             z_lut,
             gains,
             speaker_count,
             position_interpolation: AtomicBool::new(config.position_interpolation),
-            frozen_request: config.request_template,
-            backend_restore_snapshot,
         }
     }
 }
@@ -577,37 +542,11 @@ impl PreparedEvaluator for SampledCartesianEvaluator {
             out,
         );
     }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        std::fs::write(path, self.artifact_bytes(speaker_layout)?)?;
-        Ok(())
-    }
-
-    fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        evaluation_artifact::LoadedEvaluationArtifact::from_sampled_cartesian(
-            self.model.backend_id(),
-            self.model.backend_label(),
-            speaker_layout,
-            self.frozen_request,
-            self.position_interpolation.load(Ordering::Relaxed),
-            self.backend_restore_snapshot.as_ref(),
-            &self.x_positions,
-            &self.y_positions,
-            &self.z_positions,
-            &self.gains,
-            self.speaker_count,
-        )?
-        .to_serialized_bytes()
-    }
 }
 
 pub struct SampledPolarEvaluator {
     model: Arc<dyn GainModel>,
-    azimuth_positions: Vec<f32>,
-    elevation_positions: Vec<f32>,
-    distance_positions: Vec<f32>,
-    // Division-free lookups rebuilt from the *_positions arrays (the source of
-    // truth for serialization). Kept in sync with them.
+    // Division-free lookups for the runtime table read.
     azimuth_lut: AzimuthLut,
     elevation_lut: AxisLut,
     distance_lut: AxisLut,
@@ -616,8 +555,6 @@ pub struct SampledPolarEvaluator {
     /// Read-time only (nearest cell vs trilinear); interior-mutable, see
     /// `set_position_interpolation`.
     position_interpolation: AtomicBool,
-    frozen_request: RenderRequest,
-    backend_restore_snapshot: Option<BackendRestoreSnapshot>,
 }
 
 fn polar_grid_positions<'a>(
@@ -694,28 +631,17 @@ impl SampledPolarEvaluator {
                     ),
                 )
             });
-        let backend_restore_snapshot = build_backend_restore_snapshot(
-            model.backend_id(),
-            model.backend_label(),
-            SerializedEvaluationMode::PrecomputedPolar,
-            config,
-        );
         let azimuth_lut = AzimuthLut::from_values(&azimuth_positions);
         let elevation_lut = AxisLut::from_values(&elevation_positions);
         let distance_lut = AxisLut::from_values(&distance_positions);
         Self {
             model,
-            azimuth_positions,
-            elevation_positions,
-            distance_positions,
             azimuth_lut,
             elevation_lut,
             distance_lut,
             gains,
             speaker_count,
             position_interpolation: AtomicBool::new(config.position_interpolation),
-            frozen_request: config.request_template,
-            backend_restore_snapshot,
         }
     }
 }
@@ -765,28 +691,6 @@ impl PreparedEvaluator for SampledPolarEvaluator {
         );
         sample_polar_table_lut(self.parts(), [azimuth, elevation, distance], out);
     }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        std::fs::write(path, self.artifact_bytes(speaker_layout)?)?;
-        Ok(())
-    }
-
-    fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        evaluation_artifact::LoadedEvaluationArtifact::from_sampled_polar(
-            self.model.backend_id(),
-            self.model.backend_label(),
-            speaker_layout,
-            self.frozen_request,
-            self.position_interpolation.load(Ordering::Relaxed),
-            self.backend_restore_snapshot.as_ref(),
-            &self.azimuth_positions,
-            &self.elevation_positions,
-            &self.distance_positions,
-            &self.gains,
-            self.speaker_count,
-        )?
-        .to_serialized_bytes()
-    }
 }
 
 /// Wraps `N + 1` position tables, each baked at a fixed isotropic object size
@@ -797,8 +701,7 @@ impl PreparedEvaluator for SampledPolarEvaluator {
 ///
 /// `cartesian_parts`/`polar_parts` return `None`, so a crossover layout with this
 /// evaluator does not build the unified multi-band table and falls back to the
-/// per-band `compute_gains` path (see `build_unified_table`). Table export is
-/// likewise unsupported here.
+/// per-band `compute_gains` path (see `build_unified_table`).
 pub struct SizeInterpolatingEvaluator {
     model: Arc<dyn GainModel>,
     /// Sorted ascending in `[0, 1]`; `sizes[i] = i / N`. `len() == inners.len()`,
@@ -910,15 +813,6 @@ impl PreparedEvaluator for SizeInterpolatingEvaluator {
         for (gain, &upper) in out.iter_mut().zip(upper.iter()) {
             *gain = *gain * (1.0 - fraction) + upper * fraction;
         }
-    }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        std::fs::write(path, self.artifact_bytes(speaker_layout)?)?;
-        Ok(())
-    }
-
-    fn artifact_bytes(&self, _speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        anyhow::bail!("object-size interval tables are not serializable yet")
     }
 }
 
@@ -1076,7 +970,6 @@ pub struct PreparedRenderEngine {
     backend_label: &'static str,
     capabilities: BackendCapabilities,
     evaluation_mode: EffectiveEvaluationMode,
-    backend_restore_snapshot: Option<BackendRestoreSnapshot>,
     evaluator: Box<dyn PreparedEvaluator>,
     /// Whether `evaluator` reads a sampled table. `false` for a realtime
     /// engine, and for one built by [`wrap_unsampled_engine`], which reports a
@@ -1090,7 +983,6 @@ impl PreparedRenderEngine {
         backend_label: &'static str,
         capabilities: BackendCapabilities,
         evaluation_mode: EffectiveEvaluationMode,
-        backend_restore_snapshot: Option<BackendRestoreSnapshot>,
         evaluator: Box<dyn PreparedEvaluator>,
     ) -> Self {
         Self {
@@ -1098,7 +990,6 @@ impl PreparedRenderEngine {
             backend_label,
             capabilities,
             evaluation_mode,
-            backend_restore_snapshot,
             evaluator,
             sampled: evaluation_mode != EffectiveEvaluationMode::Realtime,
         }
@@ -1126,14 +1017,6 @@ impl PreparedRenderEngine {
     /// the speaker stage's band engines sample in.
     pub fn has_sampled_table(&self) -> bool {
         self.sampled
-    }
-
-    pub fn has_backend_restore_snapshot(&self) -> bool {
-        self.backend_restore_snapshot.is_some()
-    }
-
-    pub fn backend_restore_snapshot(&self) -> Option<&BackendRestoreSnapshot> {
-        self.backend_restore_snapshot.as_ref()
     }
 
     pub fn speaker_count(&self) -> usize {
@@ -1184,20 +1067,6 @@ impl PreparedRenderEngine {
     /// See [`PreparedEvaluator::sampled_tables`].
     pub(crate) fn sampled_tables(&self) -> Vec<&[f32]> {
         self.evaluator.sampled_tables()
-    }
-
-    pub fn save_to_file(
-        &self,
-        path: &std::path::Path,
-        speaker_layout: &SpeakerLayout,
-    ) -> Result<()> {
-        self.evaluator.save_to_file(path, speaker_layout)
-    }
-
-    /// Serialize the precomputed evaluation table (gains grid) to portable artifact
-    /// bytes for shipping to clients. Errors on non-precomputed (realtime) backends.
-    pub fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        self.evaluator.artifact_bytes(speaker_layout)
     }
 }
 
@@ -1261,7 +1130,6 @@ pub(crate) fn wrap_prepared_engine_with(
         backend_label,
         capabilities,
         evaluation_mode,
-        None,
         evaluator,
     ))
 }
@@ -1287,7 +1155,6 @@ pub fn wrap_unsampled_engine(
         model.backend_label(),
         model.capabilities(),
         evaluation_mode,
-        None,
         Box::new(RealtimeEvaluator::new(model)),
     );
     engine.sampled = false;
