@@ -16,6 +16,13 @@ use std::net::UdpSocket;
 /// refused over UDP as many times. So: the port TCP picks, the port UDP
 /// picks, and one drawn from 20000 to 44999, below the range Windows
 /// hands out by default.
+///
+/// The UDP socket asks for a large receive buffer, as the fixture of the
+/// engine's telemetry tests does: a file goes out as a burst of 32 KiB
+/// datagrams, the default buffer holds about two on Windows (64 KiB),
+/// and one lost because the test's thread was not scheduled in time is
+/// not what these tests are about. The kernel may grant less: the test
+/// below checks that it is enough.
 pub(crate) fn datagram_renderer() -> (UdpSocket, socket2::Socket) {
     let at = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let seed = std::process::id()
@@ -47,9 +54,43 @@ pub(crate) fn datagram_renderer() -> (UdpSocket, socket2::Socket) {
             }
         };
         match udp {
-            Ok(udp) => return (udp, tcp),
+            Ok(udp) => {
+                let _ = socket2::SockRef::from(&udp).set_recv_buffer_size(4 << 20);
+                return (udp, tcp);
+            }
             Err(e) => last_error = Some(e),
         }
     }
     panic!("no port free over both UDP and TCP; last refusal: {last_error:?}");
+}
+
+/// The burst of the upload tests (three chunks of 32 KiB and a short one)
+/// with room to spare, sent whole before anything is read.
+#[test]
+fn the_renderer_holds_a_burst_it_has_not_read_yet() {
+    const BURST: u8 = 8;
+    let (renderer, _tcp) = datagram_renderer();
+    renderer
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    super::ensure_send_buffer(&sender);
+    for n in 0..BURST {
+        sender
+            .send_to(&[n; 32 * 1024], renderer.local_addr().unwrap())
+            .unwrap();
+    }
+    let mut buf = vec![0; 65536];
+    let mut held = Vec::new();
+    while held.len() < usize::from(BURST)
+        && let Ok((32_768, _)) = renderer.recv_from(&mut buf)
+    {
+        held.push(buf[0]);
+    }
+    assert_eq!(
+        held,
+        (0..BURST).collect::<Vec<_>>(),
+        "receive buffer granted: {:?} bytes",
+        socket2::SockRef::from(&renderer).recv_buffer_size()
+    );
 }

@@ -116,16 +116,6 @@ pub struct StudioSpike {
     /// making sure its row is in view (see `reveal_selected_row`).
     pub(crate) revealed_selection: Selection,
     pub(crate) reveal_until: Option<Instant>,
-    /// The parametric HRTF settings. They travel inside the source string, so
-    /// the renderer never echoes them: this side owns them, as the web does.
-    pub(crate) pinna_preset: String,
-    pub(crate) pinna_d_scale: f32,
-    pub(crate) pinna_depth: f32,
-    pub(crate) prtf_depth: f32,
-    pub(crate) prtf_freq_scale: f32,
-    /// The renderer's last echo of the parametric settings above, so a new
-    /// one (connect, profile switch, reload) is adopted once.
-    pub(crate) hrir_params_seen: Option<serde_json::Value>,
     pub(crate) file_picker: Option<crate::ui::file_dialogs::PendingPicker>,
     pub(crate) layout_transfer: crate::ui::layout_transfer::LayoutTransfer,
     pub(crate) profiles: crate::panels::profiles::ProfilePanel,
@@ -477,12 +467,6 @@ impl StudioSpike {
             last_speaker_selection: None,
             revealed_selection: Selection::default(),
             reveal_until: None,
-            pinna_preset: "pbnh".to_owned(),
-            pinna_d_scale: 100.0,
-            pinna_depth: 100.0,
-            prtf_depth: 100.0,
-            prtf_freq_scale: 100.0,
-            hrir_params_seen: None,
             file_picker: None,
             layout_transfer: Default::default(),
             profiles: Default::default(),

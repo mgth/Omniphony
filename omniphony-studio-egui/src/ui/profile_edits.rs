@@ -25,6 +25,8 @@ pub struct ProfileEdits {
     /// one that last changed them.
     pub room: Option<crate::panels::room::RoomDimensions>,
     pub room_editing: bool,
+    /// Settings of the parametric HRTF sources, also of those not playing.
+    pub hrtf: crate::panels::binaural::ParametricHrtf,
     /// A drag or a number being typed was ended with the context: the pass it
     /// happens in is not drawn.
     skip_pass: bool,
@@ -46,6 +48,7 @@ impl ProfileEdits {
             pipe_path: String::new(),
             room: None,
             room_editing: false,
+            hrtf: Default::default(),
             skip_pass: false,
             refocus: None,
         }
