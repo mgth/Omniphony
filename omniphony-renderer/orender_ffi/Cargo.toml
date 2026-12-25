@@ -30,10 +30,12 @@ reference_bridge.workspace = true
 
 [features]
 # SOFA (personalised HRTF) support, on by default: liborender is the desktop
-# artifact and the pure-Rust reader adds no system dependency. Embedded
-# builds can use --no-default-features.
-default = ["sofa"]
+# artifact and the pure-Rust reader adds no system dependency. The Lua render
+# backend is on as well. Embedded builds can use --no-default-features.
+default = ["sofa", "script-backend"]
 sofa = ["orender_engine/sofa"]
+# The Lua render backend (see orender_engine's feature).
+script-backend = ["orender_engine/script-backend"]
 # The demonstration render backend (see orender_engine's feature).
 example-backend = ["orender_engine/example-backend"]
 

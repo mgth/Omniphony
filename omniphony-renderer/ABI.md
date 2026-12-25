@@ -96,6 +96,22 @@ returns 1 with zero frames and keeps the audio: call drain again with a larger
 buffer before sending more input — `orender_process` refuses input until it has
 been collected. `orender_reset` discards it.
 
+A drain tells the decoder nothing: a host may drain between two packets. A
+decoder bridge that holds audio back until it knows what follows
+([BRIDGE_API.md](BRIDGE_API.md#end-of-raw-input)) learns from an empty packet
+that nothing does; without one, that audio is lost. A host that feeds raw
+packets gets everything with:
+
+1. `orender_drain` until it returns 0 frames;
+2. one `orender_process` with `pkt_len` 0 (`pkt` must still not be NULL), and
+   play what it returns;
+3. `orender_drain` again until it returns 0 frames;
+4. from 2 again, unless neither 2 nor 3 returned a frame.
+
+The drain in 3 matters with `decode_thread` on: the empty packet is decoded on
+the thread too, so the call in 2 usually returns 0 frames and its audio comes
+from the drain.
+
 ## Bump checklist
 
 1. Edit `ORENDER_ABI_MINOR` (or `MAJOR`) in `orender_ffi/src/lib.rs` and extend

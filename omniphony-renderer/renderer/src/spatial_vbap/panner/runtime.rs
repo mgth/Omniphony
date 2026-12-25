@@ -1,14 +1,18 @@
 use super::*;
 
+const TOO_FEW_SPEAKERS: &str = "VBAP requires at least 3 speakers";
+
 impl VbapPanner {
     // ── Constructors ─────────────────────────────────────────────────────────
 
     /// Create a VBAP panner from speaker directions (azimuth, elevation degrees).
     ///
-    /// `az_res_deg` / `el_res_deg` are validated for range (kept for API parity),
-    /// but the panner no longer precomputes any grid — gains are computed directly
-    /// from the triangulation. `_spread` is unused (the initial-spread table is
-    /// gone); all precomputation now lives in the evaluation layer.
+    /// `az_res_deg` / `el_res_deg` are only range-checked and `_spread` is
+    /// ignored: the panner precomputes no grid, gains are computed directly
+    /// from the triangulation, and all precomputation lives in the evaluation
+    /// layer. They stay for the callers that still pass them (`script_backend`,
+    /// the renderer's initial construction);
+    /// [`Self::new_with_listener_layer`] does without.
     ///
     /// `mode` selects the out-of-hull rendering strategy; it is baked at
     /// construction because `VirtualPoles` shapes the triangulation itself.
@@ -21,14 +25,20 @@ impl VbapPanner {
         speaker_dirs_deg: &[[f32; 2]],
         az_res_deg: i32,
         el_res_deg: i32,
-        spread: f32,
+        _spread: f32,
         mode: crate::spatial_vbap::OutOfHullMode,
     ) -> Result<Self, String> {
+        if speaker_dirs_deg.len() < 3 {
+            return Err(TOO_FEW_SPEAKERS.to_string());
+        }
+        if !(1..=360).contains(&az_res_deg) {
+            return Err("Azimuth resolution must be between 1 and 360 degrees".to_string());
+        }
+        if !(1..=180).contains(&el_res_deg) {
+            return Err("Elevation resolution must be between 1 and 180 degrees".to_string());
+        }
         Self::new_with_listener_layer(
             speaker_dirs_deg,
-            az_res_deg,
-            el_res_deg,
-            spread,
             mode,
             &crate::spatial_vbap::ListenerLayer::default(),
         )
@@ -40,21 +50,12 @@ impl VbapPanner {
     /// backend ignores it too.
     pub fn new_with_listener_layer(
         speaker_dirs_deg: &[[f32; 2]],
-        az_res_deg: i32,
-        el_res_deg: i32,
-        _spread: f32,
         mode: crate::spatial_vbap::OutOfHullMode,
         listener: &crate::spatial_vbap::ListenerLayer,
     ) -> Result<Self, String> {
         let n_speakers = speaker_dirs_deg.len();
         if n_speakers < 3 {
-            return Err("VBAP requires at least 3 speakers".to_string());
-        }
-        if !(1..=360).contains(&az_res_deg) {
-            return Err("Azimuth resolution must be between 1 and 360 degrees".to_string());
-        }
-        if !(1..=180).contains(&el_res_deg) {
-            return Err("Elevation resolution must be between 1 and 180 degrees".to_string());
+            return Err(TOO_FEW_SPEAKERS.to_string());
         }
 
         #[cfg(not(feature = "saf_vbap"))]

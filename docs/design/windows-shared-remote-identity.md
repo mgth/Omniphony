@@ -169,7 +169,7 @@ arguments.
   service was stopped), the forwarded request is answered with that,
   after two seconds at most.
 - Studio's pairing panel (#1075, which landed first and took contract
-  revision 16, so this forwarding is revision 17) adds
+  revision 16; guarded bundles took 17, so this forwarding is revision 18) adds
   `/omniphony/pair/withdraw` and lets any pairing request end with
   `[instance i]`, the epoch of the engine it is meant for, which every
   other engine refuses. The forwarding engine handles them as follows,
@@ -229,7 +229,7 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, the relayed sessions and the ended ones kept for a revocation go on, pairing still forwarded | PR 2 |
 | Standby gone, a pairing request on the player's engine | Refused at once (the resume port refuses); the gone standby is forgotten, so the player's next engine decides afresh | PR 2 |
 | Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
-| Player's engine of revision 15 or 16 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
+| Player's engine of revision 15 to 17 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |

@@ -250,7 +250,10 @@ pub enum FileUse {
     /// The clip the object test plays.
     ObjectClip,
     /// A speaker's room correction filter.
-    CorrectionFilter { speaker: i32 },
+    /// The speaker it was picked for, and the names of all of them then: rows
+    /// can be moved or removed while the file dialog is open or the file is
+    /// sent.
+    CorrectionFilter { speaker: i32, rows: Vec<String> },
     /// A room response set (BRIR).
     Brir,
 }
@@ -260,7 +263,7 @@ impl FileUse {
     pub fn setting(&self) -> Setting {
         match self {
             FileUse::ObjectClip => Setting::ObjectClip,
-            FileUse::CorrectionFilter { speaker } => Setting::CorrectionFilter(*speaker),
+            FileUse::CorrectionFilter { speaker, .. } => Setting::CorrectionFilter(*speaker),
             FileUse::Brir => Setting::Hrir,
         }
     }
@@ -273,11 +276,27 @@ impl FileUse {
         }
     }
 
+    /// This use with its speaker where it is listed now; `None` when it is
+    /// no longer there, or the speakers can no longer be edited.
+    fn located(self, state: &SharedState) -> Option<Self> {
+        match self {
+            FileUse::CorrectionFilter { speaker, rows } => {
+                let (speaker, rows) = super::speakers::locate_speaker(state, speaker, &rows)?;
+                Some(FileUse::CorrectionFilter { speaker, rows })
+            }
+            other => Some(other),
+        }
+    }
+
     /// Tell the engine to use `file`: a path, or a name in the store.
     fn select(&self, state: &SharedState, file: String) {
-        match self {
+        let Some(purpose) = self.clone().located(state) else {
+            super::app::push_log(state, "warn", "files", format!("{file}: {SPEAKER_GONE}"));
+            return;
+        };
+        match &purpose {
             FileUse::ObjectClip => super::gain::control_object_test_clip(state, file),
-            FileUse::CorrectionFilter { speaker } => {
+            FileUse::CorrectionFilter { speaker, .. } => {
                 super::speakers::control_speaker_correction_filter(state, *speaker, Some(file))
             }
             FileUse::Brir => super::binaural::control_brir_file(state, &file),
@@ -290,6 +309,10 @@ impl FileUse {
 /// engine's store on a worker, then selected by name; a failure is logged,
 /// and the engine's own refusal arrives on `/state/file/upload`.
 pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
+    let Some(purpose) = purpose.located(state) else {
+        super::app::push_log(state, "warn", "files", format!("{path}: {SPEAKER_GONE}"));
+        return;
+    };
     // Asked on the UI thread, which reads nothing.
     if engine_shares_files_now(state) {
         // A choice too: an upload still under way loses to it.
@@ -340,18 +363,47 @@ pub fn use_file(state: &Arc<SharedState>, purpose: FileUse, path: String) {
 /// its file. Taken when the user makes the choice, before its worker opens
 /// anything, and handed to [`upload`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UploadTicket(Ticket);
+pub struct UploadTicket {
+    ticket: Ticket,
+    made_in: Place,
+}
+
+/// The engine and the profile a choice was made in. Not the session: an
+/// upload goes on across a reconnection to the same engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    engine: Option<std::net::SocketAddr>,
+    profile_changes: u64,
+}
+
+impl Place {
+    fn now(state: &SharedState) -> Self {
+        // One lock at a time.
+        let engine = *state.stats.target.lock().unwrap();
+        let profile_changes = state.inner.lock().unwrap().profile_changes;
+        Self {
+            engine,
+            profile_changes,
+        }
+    }
+}
 
 /// A ticket for an upload the user just asked for, for `setting` (see
 /// [`UploadTicket`]).
 pub fn upload_ticket(state: &SharedState, setting: Setting) -> UploadTicket {
-    UploadTicket(state.stats.upload_link.ticket(setting))
+    UploadTicket {
+        ticket: state.stats.upload_link.ticket(setting),
+        made_in: Place::now(state),
+    }
 }
 
 /// A choice the user made now for `setting` whose file is still to come
 /// (a download): see [`UploadTicket::renew`].
 pub fn reserve_choice(state: &SharedState, setting: Setting) -> UploadTicket {
-    UploadTicket(state.stats.upload_link.reserve(setting))
+    UploadTicket {
+        ticket: state.stats.upload_link.reserve(setting),
+        made_in: Place::now(state),
+    }
 }
 
 /// A choice the user made now for `setting` that needs no upload (a path
@@ -363,34 +415,51 @@ pub fn choose<R>(
     setting: Setting,
     select: impl FnOnce(UploadTicket) -> R,
 ) -> R {
+    let made_in = Place::now(state);
     state
         .stats
         .upload_link
-        .choose(setting, |ticket| select(UploadTicket(ticket)))
+        .choose(setting, |ticket| select(UploadTicket { ticket, made_in }))
 }
 
 impl UploadTicket {
     pub(crate) fn raw(self) -> Ticket {
-        self.0
+        self.ticket
+    }
+
+    /// Whether the engine and the profile are still those of the choice: it
+    /// is not carried over to others.
+    pub(crate) fn still_here(self, state: &SharedState) -> bool {
+        Place::now(state) == self.made_in
     }
 
     /// Select what this upload sent, unless a newer choice was made for its
-    /// setting since: whether it was selected.
+    /// setting since, or the engine or its profile changed: whether it was
+    /// selected.
     pub fn select_if_latest(self, state: &SharedState, select: impl FnOnce()) -> bool {
-        state.stats.upload_link.select_if_latest(self.0, select)
+        self.still_here(state)
+            && state
+                .stats
+                .upload_link
+                .select_if_latest(self.ticket, select)
     }
 
     /// A choice taken earlier (a download chosen then) made effective now
-    /// without an upload: as [`choose`], unless chosen over since. Whether
-    /// `select` ran.
+    /// without an upload: as [`choose`], unless chosen over since, or the
+    /// engine or its profile changed. Whether `select` ran.
     pub fn enact(self, state: &SharedState, select: impl FnOnce()) -> bool {
-        state.stats.upload_link.enact(self.0, select)
+        self.still_here(state) && state.stats.upload_link.enact(self.ticket, select)
     }
 
     /// A choice taken earlier (a download chosen then), still the last for
-    /// its setting, made an upload asked for now. `None` once chosen over.
+    /// its setting, made an upload asked for now. `None` once chosen over, or
+    /// once the engine or its profile changed.
     pub fn renew(self, state: &SharedState) -> Option<UploadTicket> {
-        state.stats.upload_link.renew(self.0).map(UploadTicket)
+        if !self.still_here(state) {
+            return None;
+        }
+        let ticket = state.stats.upload_link.renew(self.ticket)?;
+        Some(UploadTicket { ticket, ..self })
     }
 }
 
@@ -513,7 +582,7 @@ pub fn upload(
     // The engine this upload is for: if Studio is pointed elsewhere before it
     // ends, it is given up rather than sent on to another engine.
     let engine = *state.stats.target.lock().unwrap();
-    let UploadTicket(ticket) = ticket;
+    let ticket = ticket.raw();
     for attempt in 0..ATTEMPTS {
         if attempt > 0 {
             // Begun again only once the same engine is back: an attempt
@@ -792,9 +861,13 @@ fn file_changed(message: &str) -> bool {
 /// What the user is told of [`file_changed`].
 const FILE_CHANGED: &str = "the file changed during the upload; send it again once it is complete";
 
-/// An upload given up for a newer one.
-pub(crate) const SUPERSEDED: &str =
-    "another upload was started meanwhile, or the pairing it was sent under was forgotten";
+/// An upload given up for a newer one, or for the place it was made in.
+pub(crate) const SUPERSEDED: &str = "another upload was started meanwhile, the renderer or its \
+     profile changed, or the pairing it was sent under was forgotten";
+
+/// A correction filter whose speaker cannot take it any more.
+const SPEAKER_GONE: &str =
+    "not used: the speaker it was chosen for is no longer there, or cannot be edited now";
 
 /// What became of a transfer the engine was sent whole.
 #[derive(Debug, PartialEq, Eq)]
@@ -1232,6 +1305,72 @@ mod tests {
         assert_eq!(stored(before), Stored::LinkLost);
     }
 
+    /// The file dialog leaves the window usable, and an upload takes a while:
+    /// the rows can have moved when the filter is there.
+    #[test]
+    fn a_correction_filter_goes_to_the_speaker_it_was_picked_for() {
+        use crate::model::layouts::{Layout, Speaker};
+        let (state, rx) = crate::host::commands::tests::state_with_outbox(Arc::new(|| {}));
+        let list = |names: &[&str]| {
+            let speakers = names
+                .iter()
+                .map(|name| {
+                    serde_json::from_value::<Speaker>(
+                        serde_json::json!({"id": name, "x": 0.0, "y": 1.0, "z": 0.0}),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let mut live = state.inner.lock().unwrap();
+            live.app.layouts = vec![Layout {
+                key: "omniphony-live".into(),
+                name: "live".into(),
+                radius_m: 1.0,
+                speakers,
+            }];
+            live.app.selected_layout_key = Some("omniphony-live".into());
+        };
+        // The index the filter picked for row 1 of `rows` is sent for, if it
+        // is sent.
+        let sent_for = |rows: &[&str]| {
+            let picked = FileUse::CorrectionFilter {
+                speaker: 1,
+                rows: rows.iter().map(|name| name.to_string()).collect(),
+            };
+            picked.select(&state, "filter.wav".into());
+            rx.try_iter()
+                .map(|message| {
+                    let message = format!("{message:?}");
+                    let at = message.find(r#"\"id\":"#).expect("a speaker edit") + 7;
+                    message[at..=at].parse::<i32>().unwrap()
+                })
+                .next()
+        };
+        for (then, now, expected) in [
+            (&["L", "R", "C"][..], &["L", "R", "C"][..], Some(1)),
+            (&["L", "R", "C"], &["R", "L", "C"], Some(0)),
+            (&["L", "R", "C"], &["L", "C"], None),
+            (&["L", "R", "C"], &["L", "Right", "C"], Some(1)),
+            // Of two with one name, which one it was is known only while
+            // nothing moved.
+            (&["L", "R", "R"], &["L", "R", "R"], Some(1)),
+            (&["L", "R", "R"], &["L", "R"], None),
+            (&["L", "R", "C"], &["R", "L", "R"], None),
+        ] {
+            list(now);
+            assert_eq!(sent_for(then), expected, "{then:?} then {now:?}");
+        }
+        list(&["L", "R"]);
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .app
+            .render_backend_state
+            .frozen_speakers = true;
+        assert_eq!(sent_for(&["L", "R"]), None, "no longer editable");
+    }
+
     /// A newer upload asked for wins over an older one beginning again:
     /// the older can no longer begin a transfer.
     #[test]
@@ -1242,18 +1381,18 @@ mod tests {
         // made meanwhile, wins even though the first begins after it.
         let first = upload_ticket(&state, Setting::ObjectClip);
         let second = upload_ticket(&state, Setting::CorrectionFilter(0));
-        assert!(link.begin_as(second.0).is_some());
-        assert!(link.begin_as(first.0).is_none());
+        assert!(link.begin_as(second.raw()).is_some());
+        assert!(link.begin_as(first.raw()).is_none());
         // Its pairing forgotten, the upload under way is over and never
         // begun again (it would resend the whole file in the clear).
         let third = upload_ticket(&state, Setting::Hrir);
-        let transfer = link.begin_as(third.0).unwrap();
+        let transfer = link.begin_as(third.raw()).unwrap();
         link.revoke();
         assert_eq!(
             link.settled(transfer, 1, Duration::from_millis(10)),
             crate::osc::UploadFate::Superseded
         );
-        assert!(link.begin_as(third.0).is_none());
+        assert!(link.begin_as(third.raw()).is_none());
         let older = link.ticket(Setting::Hrir);
         assert!(link.begin_as(older).is_some());
         let newer = link.ticket(Setting::ObjectClip);

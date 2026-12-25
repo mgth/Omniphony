@@ -180,7 +180,7 @@ fn run() -> Result<()> {
 
     let result: Result<()> = match cli.command {
         Commands::Render(ref args) => cmd_render(args, &cli, &parsed.render_sources()),
-        Commands::GenerateVbap(ref args) => cmd_generate_vbap(args),
+        Commands::GenerateVbap(ref args) => cmd_generate_vbap(args, &cli),
         Commands::CheckBridges(ref args) => cli::check_bridges::cmd_check_bridges(args, &cli),
         Commands::Pair(ref args) => cli::pair::cmd_pair(args, &cli),
         Commands::WrapIec61937(ref args) => cli::wrap_iec61937::cmd_wrap_iec61937(args),
@@ -235,6 +235,31 @@ mod build_features {
             defaults.contains(&"sofa"),
             "`sofa` is no longer a default feature of the orender binary: default = {defaults:?}"
         );
+    }
+
+    /// Both hosts ship the Lua render backend: a config that names it must not
+    /// fall back to another because of how the host was built.
+    #[test]
+    fn the_script_backend_is_a_default_of_both_hosts() {
+        for (host, manifest) in [
+            (
+                "orender",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),
+            ),
+            (
+                "liborender",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/orender_ffi/Cargo.toml"
+                )),
+            ),
+        ] {
+            let defaults = default_features(manifest);
+            assert!(
+                defaults.contains(&"script-backend"),
+                "{host}: default = {defaults:?}"
+            );
+        }
     }
 
     #[test]
