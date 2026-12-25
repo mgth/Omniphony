@@ -53,7 +53,9 @@ use super::brir::{BrirLoadOptions, BrirSet};
 use super::head_pose::HeadPose;
 use super::lfe::{LfeFilter, LfeGain};
 use super::{ChannelFeed, DIRECT_EAR_GAIN};
-use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
+use crate::partitioned_conv::nonuniform::{
+    NonUniformKernel, NonUniformPlan, TailBanks, TailStreams,
+};
 use crate::partitioned_conv::{InputHistory, OutputScratch};
 use crate::stage_worker::{StageBuilder, StageWorker, StatusSink};
 
@@ -190,16 +192,6 @@ fn build_bank(plan: &NonUniformPlan, set: &Arc<BrirSet>, orientation: usize) -> 
     }
 }
 
-/// The banks a tail segment convolves: its blocks are computed a period
-/// ahead, so it follows the stage's bank at its own period starts.
-struct TailBanks {
-    /// The bank the period in flight is computed with.
-    current: Arc<KernelBank>,
-    /// The bank that period ramps from, on the period a swap reaches the
-    /// segment.
-    outgoing: Option<Arc<KernelBank>>,
-}
-
 /// The streaming state of every bus, sized for one set's longest kernel.
 struct Streams {
     /// Longest kernel the state is sized for, in samples.
@@ -208,7 +200,7 @@ struct Streams {
     inputs: Vec<InputHistory>,
     tails: TailStreams,
     /// One entry per tail segment.
-    tail_banks: Vec<TailBanks>,
+    tail_banks: Vec<TailBanks<KernelBank>>,
 }
 
 impl Streams {
@@ -233,12 +225,7 @@ impl Streams {
                 .map(|_| plan.head().make_input(capacity))
                 .collect(),
             tails: plan.make_tails(levels, taps, buses, 2),
-            tail_banks: (1..levels)
-                .map(|_| TailBanks {
-                    current: Arc::clone(bank),
-                    outgoing: None,
-                })
-                .collect(),
+            tail_banks: TailBanks::for_levels(levels, bank),
         }
     }
 }
@@ -887,13 +874,7 @@ impl BrirStage {
         self.streams.tails.reset();
         if let Some(bank) = self.bank.as_ref() {
             for banks in &mut self.streams.tail_banks {
-                if let Some(old) = banks.outgoing.take() {
-                    self.worker.retire(Retired::Bank(old));
-                }
-                if !Arc::ptr_eq(&banks.current, bank) {
-                    let old = std::mem::replace(&mut banks.current, Arc::clone(bank));
-                    self.worker.retire(Retired::Bank(old));
-                }
+                banks.restart_on(bank, |old| self.worker.retire(Retired::Bank(old)));
             }
         }
         if let Some(old) = self.fade_from.take() {
@@ -1072,25 +1053,14 @@ impl BrirStage {
         }
         for (segment, banks) in tail_banks.iter_mut().enumerate() {
             if tails.period_starts(segment) {
-                if let Some(old) = banks.outgoing.take() {
-                    self.worker.retire(Retired::Bank(old));
-                }
-                if !Arc::ptr_eq(&banks.current, bank) {
-                    banks.outgoing = Some(std::mem::replace(&mut banks.current, Arc::clone(bank)));
-                }
+                banks.start_period(bank, |old| self.worker.retire(Retired::Bank(old)));
             }
-            let current = &*banks.current;
-            let outgoing = banks.outgoing.as_deref();
             tails.run(
                 segment,
-                outgoing.is_some(),
+                banks.blends(),
                 |pass, bus, ear| {
-                    let bank = match outgoing {
-                        Some(outgoing) if pass == 0 => outgoing,
-                        _ => current,
-                    };
                     let emitter = bus_emitter.get(bus).copied().flatten();
-                    emitter.map(|e| bank.kernels[e][ear].tail(segment))
+                    emitter.map(|e| banks.of_pass(pass).kernels[e][ear].tail(segment))
                 },
                 &mut self.ear_block,
             );
@@ -2360,7 +2330,7 @@ mod tests {
             while queue.try_recv().is_some() {}
         }
         let tails = &stage.streams.tail_banks;
-        assert!(tails.iter().all(|b| b.outgoing.is_some()));
+        assert!(tails.iter().all(TailBanks::blends));
 
         // One more swap on the reserve, then every segment catches up while
         // nothing is freed.
