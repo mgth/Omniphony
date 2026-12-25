@@ -1134,8 +1134,9 @@ address (`unconfigured`: `render.remote_control_port` is not set, or
 not be opened, or this engine opens none of its own. On Windows, an engine
 that is not the renderer service, with the service installed and not
 standing by for it, says `failed`, since remote control is the service's,
-and `error` says why: the service is stopped (and how to start it), runs
-without relaying to that engine, or could not be asked about.
+and `error` says why, as the engine found it when it started: the service was
+stopped (and how to start it), was running without handing it the control
+port, or could not be asked about.
 `fingerprint` is the digest of the engine's certificate with the name of its
 algorithm, `sha384:<hex>`; a client checks it with the digest it names
 (`sha384` or `sha512`) and refuses one it does not know.

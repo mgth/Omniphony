@@ -2721,7 +2721,8 @@ fn forget_a_gone_standby(standby: u16) {
 struct ListenerOff {
     /// The config gives the listener no address: `render.remote_control_port`
     /// is not set, or `render.remote_control_bind` is not an IPv4 address.
-    /// Otherwise the listener was asked for and could not be opened.
+    /// Otherwise the listener could not be opened, or remote control is the
+    /// renderer service's.
     unconfigured: bool,
     why: String,
 }
@@ -2801,7 +2802,7 @@ fn pairing_answer(
     let desk = match desk {
         Ok(desk) => desk,
         // `listener` says what a client may advise: give the listener an
-        // address in the config, or read why the engine could not open it.
+        // address in the config, or read why the engine opened none.
         Err(off) => {
             return json!({
                 "ok": false,

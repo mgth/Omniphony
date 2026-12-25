@@ -209,8 +209,8 @@ code, a revocation or a withdrawal is asked on the connection whose list
 answer proved that instance. An engine before revision 16 neither says its
 instance nor checks it: there Studio has only the instance it heard last.
 While the listener is off it shows what to set in `config.yaml` when the
-config gives it no address, and the engine's reason when it failed to open; it
-never writes that setting. The code and the link are held in Studio's memory
+config gives it no address, and the engine's reason when it failed to open or
+when remote control is the Windows service's; it never writes that setting. The code and the link are held in Studio's memory
 while they are valid, and never logged or saved
 (`host::commands::pairing_desk`). *Copy* puts the link on the system
 clipboard, where a clipboard manager may keep it: the code in it is worthless
@@ -241,12 +241,19 @@ and the relay* below): remote control is the service's throughout.
 service (`omniphony-renderer`) installed, an engine that is not the service
 (a player's, or one Studio starts) never opens an authenticated listener of
 its own, whatever its config says: it would make an identity and a registry
-apart from the service's. Its log and its answer to `orender pair` say why:
-the service is not running (start it from Studio, or `sc start
-omniphony-renderer`: it starts only by hand unless its start type is
-Automatic), or it runs without relaying to that engine (it has no
-`render.remote_control_port`, or that engine did not take the control port
-over from it).
+apart from the service's. Its answer to `orender pair` says why, as does its
+log when its config asks for a listener: when it started, the service was not
+running, or was running and did not hand it the control port. The second also
+happens for a few seconds after another player has closed, until the service
+says that it relays (*Standby and the relay* below); otherwise the service's
+log says what is wrong (no `render.remote_control_port` in its config, files
+it may not read, or a control port already held when it started).
+
+Start or restart the service with the player closed, then open the player
+again: a service that starts while a player holds the control port runs
+without it, and does not try again when the player leaves. It is started from
+Studio or with `sc start omniphony-renderer`, and starts only by hand unless
+its start type is Automatic.
 
 Without the service installed, an engine opens the listener its config asks
 for, as on every other system. There, an engine started with its own
@@ -300,7 +307,8 @@ starts from then on decide afresh. A resume that finds the port still held
 relaying, on the same resume port, and the sessions relayed to the player
 go on. A player that took the port as another one left it, before the
 standby could, asked nobody to yield and was told nothing: its own listener
-finds the authenticated port held. While the port is held, the standby
+finds the authenticated port held, or, on Windows with the service installed,
+it opens none. While the port is held, the standby
 therefore repeats its yield reply to the control port, every two seconds and
 as soon as a resume has failed. An engine with no listener of its own takes
 it as the answer to its own request, from then on forwards pairing, and

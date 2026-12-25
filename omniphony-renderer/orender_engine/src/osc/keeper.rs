@@ -79,6 +79,9 @@ pub(crate) fn keeper(
 /// Why an engine that is not the renderer service has no authenticated
 /// listener, with the service installed: remote control needs the service
 /// running, and it starts by hand unless its start type says otherwise.
+/// Said as this engine found it when it started, and always to be settled
+/// with this engine closed: a service that starts while another engine holds
+/// the control port runs without it, and does not try again.
 pub(crate) fn service_reason(service: RendererService) -> String {
     let what = format!(
         "remote control on this machine is the renderer service's ({SERVICE_NAME}), and \
@@ -87,14 +90,18 @@ pub(crate) fn service_reason(service: RendererService) -> String {
     );
     match service {
         RendererService::Stopped => format!(
-            "{what}. The service is not running: start it (from Studio, or \
-             `sc start {SERVICE_NAME}`). It starts only by hand unless its start type is \
-             Automatic"
+            "{what}. The service was not running when this engine started: close this engine \
+             (the player), start the service (from Studio, or `sc start {SERVICE_NAME}`; \
+             restart it if it runs by now), then open the player again. The service starts \
+             only by hand unless its start type is Automatic"
         ),
         RendererService::Running => format!(
-            "{what}. The service is running, but does not relay to this engine: it has no \
-             authenticated listener (set render.remote_control_port in its config.yaml and \
-             restart it), or this engine did not take the control port over from it"
+            "{what}. The service was running when this engine started, but did not hand it the \
+             control port. If another player has just closed, ask again in a few seconds. \
+             Otherwise the service has no authenticated listener or no control port, and its \
+             log says why (render.remote_control_port not set in its config.yaml, files it may \
+             not read, a control port already held when it started): close this engine (the \
+             player), settle that, restart the service, then open the player again"
         ),
         RendererService::Unknown | RendererService::NotInstalled => format!(
             "{what}. The service manager could not be asked about the service (the engine's \
@@ -263,8 +270,13 @@ mod tests {
         assert!(stopped.contains("not running"), "{stopped}");
         assert!(stopped.contains("sc start omniphony-renderer"), "{stopped}");
         assert!(stopped.contains("only by hand"), "{stopped}");
+        // Started beside this engine, the service would find the control
+        // port held, and run without it.
+        assert!(stopped.contains("close this engine"), "{stopped}");
         let running = reason(RendererService::Running);
         assert!(running.contains("render.remote_control_port"), "{running}");
+        assert!(running.contains("ask again in a few seconds"), "{running}");
+        assert!(running.contains("close this engine"), "{running}");
         let unknown = reason(RendererService::Unknown);
         assert!(unknown.contains("could not be asked"), "{unknown}");
     }
