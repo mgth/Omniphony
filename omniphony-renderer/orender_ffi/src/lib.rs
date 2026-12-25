@@ -637,7 +637,8 @@ pub unsafe extern "C" fn orender_source_label(
 /// Constant DSP latency of the rendered output, in samples at the engine
 /// sample rate: PCM fed to `orender_process` emerges this many samples later
 /// in the rendered stream. 0 for the default filters; non-zero when the
-/// linear-phase FIR crossover sits on the rendered path. The host should
+/// linear-phase FIR crossover sits on the rendered path, and in headphones
+/// (some 4 ms, more with a BRIR room). The host should
 /// subtract `latency / sample_rate` from the presentation timestamps of
 /// rendered frames (or delay video by the same amount) to preserve A/V sync.
 /// May change mid-stream (live crossover / output-mode switch), so poll it
@@ -802,6 +803,10 @@ pub unsafe extern "C" fn orender_reset(r: *mut OrenderRenderer) {
 /// the >0 return above and a retry) - or from `orender_drain`: take the
 /// timestamps from one of those two, not from the packet just passed in, and
 /// drain at end of stream.
+///
+/// An empty packet (`pkt_len` 0, `pkt` still not NULL) tells the decoder that
+/// the input ends, so that it gives what it was holding back: see
+/// `orender_drain`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn orender_process(
     r: *mut OrenderRenderer,
@@ -865,6 +870,12 @@ pub unsafe extern "C" fn orender_process(
 /// Not a reset: the renderer keeps its state, because this audio continues
 /// what came before. Once it has returned 0 frames it keeps returning 0 until
 /// new input. `out` and the out-parameters are as for `orender_process`.
+///
+/// It tells the decoder nothing, so a host may call it between two packets.
+/// Audio that the decoder holds back until it knows what follows comes after an
+/// empty packet: at the end of the input, drain until 0 frames, pass one empty
+/// packet to `orender_process`, drain again, and repeat from the empty packet
+/// until neither gives a frame (ABI.md, "End of stream").
 ///
 /// Returns: 0 = OK (0 frames: nothing is left), >0 = output buffer too small
 /// (nothing written; call drain again with a larger buffer before sending

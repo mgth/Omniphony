@@ -21,6 +21,11 @@
 //! - **After a reset** (a seek), the last route is the fallback: a push whose
 //!   first byte starts another bridge's stream moves the route, anything else
 //!   goes to the fallback bridge, as the bridges' own detection did before.
+//! - **An empty raw packet** is the end of the input (`BRIDGE_API.md`, "End of
+//!   raw input"): it goes to the active bridge if the last packet that bridge
+//!   took since it was opened or reset was raw, otherwise to none. It is never
+//!   probed and moves no route; bytes still held undecided or on probation are
+//!   not delivered.
 //!
 //! Nothing here may panic: the methods run on the decode path of a player.
 
@@ -274,6 +279,14 @@ impl BridgeSet {
     }
 
     fn push_raw(&mut self, data: &[u8]) -> RPushResult {
+        // The end of the input: it is for the bridge that has the stream, and
+        // starts none.
+        if data.is_empty() {
+            return match self.fed && !self.fed_iec {
+                true => self.deliver(self.active, data),
+                false => empty_result(),
+            };
+        }
         match self.raw {
             RawRoute::Locked(index) => self.deliver(index, data),
             RawRoute::Probation(fallback) => self.push_on_probation(fallback, data),
@@ -886,6 +899,8 @@ mod tests {
     struct Log {
         bytes: Vec<u8>,
         bursts: Vec<u8>,
+        /// Empty raw packets.
+        ends: usize,
         resets: usize,
         configured: Vec<(String, String)>,
         drc: Vec<String>,
@@ -907,6 +922,7 @@ mod tests {
         ) -> RPushResult {
             let mut log = self.log.lock().unwrap();
             match transport {
+                RInputTransport::Raw if data.is_empty() => log.ends += 1,
                 RInputTransport::Raw => log.bytes.extend_from_slice(data.as_slice()),
                 RInputTransport::Iec61937 => log.bursts.push(data_type),
             }
@@ -1118,6 +1134,27 @@ mod tests {
 
     fn bytes(log: &Arc<Mutex<Log>>) -> Vec<u8> {
         log.lock().unwrap().bytes.clone()
+    }
+
+    /// The bridge that has the stream learns that it ends, also after a seek,
+    /// where an empty packet could be the start of any stream.
+    #[test]
+    fn the_end_of_raw_input_goes_to_the_bridge_that_has_the_stream() {
+        let (mut set, a, b) = set_ab();
+        let ends = || (a.lock().unwrap().ends, b.lock().unwrap().ends);
+        push_raw(&mut set, b"");
+        assert_eq!(ends(), (0, 0), "no stream yet");
+        push_raw(&mut set, b"BBBBpayload");
+        push_raw(&mut set, b"");
+        assert_eq!(ends(), (0, 1));
+        set.reset();
+        push_raw(&mut set, b"");
+        assert_eq!(ends(), (0, 1), "nothing came since the reset");
+        push_raw(&mut set, b"more");
+        push_raw(&mut set, b"");
+        assert_eq!(ends(), (0, 2));
+        assert_eq!(bytes(&b), b"BBBBpayloadmore");
+        assert!(bytes(&a).is_empty());
     }
 
     #[test]

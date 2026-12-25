@@ -176,13 +176,46 @@ link: omniphony://192.168.1.20:9001/?fp=sha384:3f9a…c2&code=7Q4K-M2PX-9TRD
 and port its config gives (`render.osc_bind`, `render.osc_rx_port`: an
 engine on `127.0.0.2` is asked there), or the ones `--bind` and `--port`
 name for an engine started with other flags. On a headless
-machine it is run over SSH, once per client; a local Studio can offer the
-same thing and show the string as a QR code for a phone. The client
-connects, checks the fingerprint, presents the code and receives a
-long-term 256-bit token. The engine stores only a hash of it, with the
-client's name and role, in `remote-clients.json` (owner-only, written by
-pairing and revocation, never by Save: it holds credentials, not render
-state, and is listed as such in the persistence policy's exceptions).
+machine it is run over SSH, once per client; on a desktop, Studio does the
+same (below). The client connects, checks the fingerprint, presents the code
+and receives a long-term 256-bit token. The engine stores only a hash of
+it, with the client's name and role, in `remote-clients.json` (owner-only,
+written by pairing and revocation, never by Save: it holds credentials, not
+render state, and is listed as such in the persistence policy's exceptions).
+
+**Pairing from Studio.** A Studio connected to an engine on its own machine
+shows a *Pair a device* section (both views): a name, a role, and which of
+this machine's addresses goes into the link (the one the default route leaves
+from is offered first, and an address the machine no longer has when the code
+is asked is refused, the choices read again); then the code, the link with a
+Copy button, its QR code for a phone or a tablet, and the time it has left;
+and the paired clients, each with Revoke. A code for a paired name replaces
+that device once used. A code can be withdrawn: Studio names it in
+`/omniphony/pair/withdraw`, which takes back that code and nothing else, so a
+device paired under the name, or one that used the code first, stays paired.
+An engine before contract revision 16 has no `withdraw`: there a code lasts
+until it is used or expires, and Studio says so. A withdrawal that finds the
+code gone (used under a name already paired, replaced by a newer one, or
+expired) says so too. Studio sends the requests `orender pair` sends, and
+`withdraw`, over its own loopback connections, asks the list before each code,
+on the connection that asks for it, and names the engine it pairs with: the
+Windows service, a player's engine, or a renderer started on its own
+(`service` in the `list` answer, and the engine's capabilities). Each request
+that changes something names the engine instance the section showed
+(`instance`); from revision 16 on, another instance that took the control port
+since refuses it, an answer from another instance is dropped, and so is an
+answer that does not say its instance (an older engine that took the port). A
+code, a revocation or a withdrawal is asked on the connection whose list
+answer proved that instance. An engine before revision 16 neither says its
+instance nor checks it: there Studio has only the instance it heard last.
+While the listener is off it shows what to set in `config.yaml` when the
+config gives it no address, and the engine's reason when it failed to open; it
+never writes that setting. The code and the link are held in Studio's memory
+while they are valid, and never logged or saved
+(`host::commands::pairing_desk`). *Copy* puts the link on the system
+clipboard, where a clipboard manager may keep it: the code in it is worthless
+once used, withdrawn or expired. On Windows the Start menu's *Omniphony - pair
+a device* opens Studio on that section (`--pair-device`).
 
 **One account per config directory.** The identity and the client registry
 are private to the account that made them: an engine reads them only when
@@ -213,12 +246,16 @@ the service is not running (start it from Studio, or `sc start
 omniphony-renderer`: it starts only by hand unless its start type is
 Automatic), or it runs without relaying to that engine (it has no
 `render.remote_control_port`, or that engine did not take the control port
-over from it). Without the service installed, an engine opens the listener
-its config asks for, as on every other system; there, an engine started
-with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR` for an
-engine a player embeds) has its own identity and its own clients, paired
-separately. With the service installed, that engine opens no listener
-either.
+over from it).
+
+Without the service installed, an engine opens the listener its config asks
+for, as on every other system. There, an engine started with its own
+`--config` in another directory (`OMNIPHONY_CONFIG_DIR` for an engine a
+player embeds) has its own identity and its own clients, paired separately,
+except when the engine it took the control port from stands by and relays: it
+then opens no listener, whatever its config says, and serves the standby's
+clients. Those paired with it cannot connect meanwhile, and `orender pair`
+asked of it pairs with the standby.
 
 **Standby and the relay.** An engine that yields the control port to a
 player's embedded engine (`--osc-yield`, the standby handover) keeps its
@@ -241,7 +278,8 @@ holds the port (the last 16 of each client: a client that reconnects
 faster than that keeps only its latest 16 covered). Re-pairing a name ends its sessions the same way, even
 when the new client leaves before it is admitted. The relay
 answers what it refuses in the order the client sent it, after the engine's
-answers to what came before, as the engine would, and drops unanswered what
+answers to what came before, as the engine would (what it takes out of a
+guarded bundle, after the engine's answers to the rest of it), and drops unanswered what
 the engine would ignore; a client that stops reading for 20 seconds, or
 leaves over 1024 answers (8 MiB at most) waiting, is let go. The TLS session ends at the
 relay: the engine holding the loopback control port serves it, as it serves
@@ -260,7 +298,17 @@ engine says so; its remote clients went with it, and the engines the player
 starts from then on decide afresh. A resume that finds the port still held
 (one sent early, or by another program) leaves the standby standing by,
 relaying, on the same resume port, and the sessions relayed to the player
-go on. A player whose engine predates contract revision 17 does not read
+go on. A player that took the port as another one left it, before the
+standby could, asked nobody to yield and was told nothing: its own listener
+finds the authenticated port held. While the port is held, the standby
+therefore repeats its yield reply to the control port, every two seconds and
+as soon as a resume has failed. An engine with no listener of its own takes
+it as the answer to its own request, from then on forwards pairing, and
+resumes the standby when it leaves; until that word comes (a resume that
+fails takes five seconds) its pairing requests are refused with the reason.
+It is only taken from the loopback socket it names. Two players that ask for
+the port at once are told the same resume port, so whichever takes it
+reaches the standby. A player whose engine predates contract revision 18 does not read
 the relay port in the yield reply: it opens a listener of its own, which
 finds the authenticated port held, so pairing and revoking from its control
 port are off while it plays. From revision 15 on, it still takes the

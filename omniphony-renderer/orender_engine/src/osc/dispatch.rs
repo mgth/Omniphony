@@ -52,6 +52,9 @@ pub(crate) enum ControlOutcome {
     /// Refused because of who sent it, for this reason
     /// ([`osc_contract::CONTROL_ERROR_NOT_ALLOWED`]).
     NotAllowed(String),
+    /// Validated for another engine instance or profile state than this one
+    /// ([`super::guard`], [`osc_contract::CONTROL_ERROR_STALE_DESTINATION`]).
+    Stale(String),
 }
 
 impl ControlOutcome {
@@ -274,7 +277,7 @@ fn hrtf_upload_end(d: &mut Dispatch) -> ControlOutcome {
                         &file,
                     );
                     let path = file.to_string_lossy().into_owned();
-                    let source = renderer::binaural::HrirSource::Sofa(path.clone());
+                    let source = renderer::binaural::HrirSource::Sofa(path.as_str().into());
                     let mut live = d.control.live.write();
                     renderer::options::remember_hrir_file(&mut live.binaural, &source);
                     live.binaural.hrir_source = source;
@@ -595,8 +598,8 @@ fn reload_replaced_file(
                 ];
                 for source in [&b.hrir_source, &built.requested] {
                     match source {
-                        HrirSource::Sofa(path) => sofa.push(path.clone()),
-                        HrirSource::Brir(path) => brir.push(path.clone()),
+                        HrirSource::Sofa(path) => sofa.push(path.to_string()),
+                        HrirSource::Brir(path) => brir.push(path.to_string()),
                         _ => {}
                     }
                 }
@@ -796,20 +799,12 @@ pub(crate) fn handle_control_message(
                     // until a `resume` arrives on that port (mpv exit).
                     match crate::osc::prepare_standby_resume_port(src.loopback_v4()) {
                         Some(resume_port) => {
-                            // The port this engine's authenticated listener
-                            // keeps relaying on, when it has one: the
-                            // requester opens none of its own and forwards
-                            // pairing requests to the resume port.
-                            let mut args = vec![OscType::Int(resume_port as i32)];
-                            if let Some(relay_port) = super::inbound::running_front_port() {
-                                args.push(OscType::Int(relay_port as i32));
-                            }
-                            let reply = OscMessage {
-                                addr: crate::osc::STANDBY_RESUME_REPLY.to_string(),
-                                args,
-                            };
-                            if let Ok(bytes) =
-                                rosc::encoder::encode(&rosc::OscPacket::Message(reply))
+                            // With the port this engine's authenticated
+                            // listener keeps relaying on, when it has one:
+                            // the requester opens none of its own and
+                            // forwards pairing requests to the resume port.
+                            let relay = super::inbound::running_front_port();
+                            if let Some(bytes) = crate::osc::yield_reply_packet(resume_port, relay)
                             {
                                 let _ = src.send(socket, &bytes);
                             }
@@ -1640,14 +1635,38 @@ fn realtime_speaker_gain(d: &mut Dispatch) -> ControlOutcome {
     // Each index makes an entry: one past the layout (a stale slider after
     // the layout shrank) is refused, and neither its gain nor its sequence
     // number is stored.
-    let speakers = control.with_editable_layout(|layout| layout.speakers.len());
+    let (speakers, seed) = control.with_editable_layout(|layout| {
+        (
+            layout.speakers.len(),
+            layout
+                .speakers
+                .get(idx)
+                .map(renderer::live_params::speaker_live_seed),
+        )
+    });
     if idx >= speakers.min(MAX_SPEAKER_INDEX) {
         return ControlOutcome::invalid(format!(
             "speaker index {idx} out of range ({speakers} speakers)"
         ));
     }
     realtime_seq.speaker_gain.insert(idx, seq);
-    control.live.write().speakers.entry(idx).or_default().gain = value;
+    let trimmed = {
+        // Compared with the gain the snapshot shows for the speaker and a
+        // Save writes: its live one, else its layout's (a speaker without a
+        // live entry of its own).
+        let mut live = control.live.write();
+        let params = live
+            .speakers
+            .entry(idx)
+            .or_insert_with(|| seed.unwrap_or_default());
+        let trimmed = params.gain != value;
+        params.gain = value;
+        trimmed
+    };
+    // A trim of a speaker of a stand-in layout makes it the user's own.
+    if trimmed {
+        control.adopt_layout_in_use();
+    }
     control.mark_speaker_params_dirty();
     notify_changed(control, host, socket, clients, Notify::CoalescedSnapshot);
     if let Ok(bytes) = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {

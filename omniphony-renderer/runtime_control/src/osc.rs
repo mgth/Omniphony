@@ -186,7 +186,7 @@ pub fn set_master_gain(control: &renderer::live_params::RendererControl, gain: f
 /// cutoff could be changed but never blanked. Pair with
 /// `#[serde(default, deserialize_with = "double_option")]`: `default` covers the
 /// absent case (the helper is only called when the field is present).
-fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -573,18 +573,17 @@ fn apply_layout_speaker_patch(
     let use_cartesian = has_cartesian && (!has_polar || coord_mode == "cartesian");
     let use_polar = has_polar && (!has_cartesian || coord_mode == "polar");
 
+    // Whether the speaker moved is read from the block the patch gives,
+    // before the other one is derived from it: a position sent again as it
+    // is (a client echoing the speakers it was shown) is no edit, although
+    // the round trip through the other representation need not give back
+    // the same bits.
     if use_cartesian {
         let x = patch.x.unwrap_or(speaker.x).clamp(-1.0, 1.0);
         let y = patch.y.unwrap_or(speaker.y).clamp(-1.0, 1.0);
         let z = patch.z.unwrap_or(speaker.z).clamp(-1.0, 1.0);
-        let (azimuth, elevation, distance) = geometry::hydrate_from_cartesian(x, y, z);
-        if speaker.x != x
-            || speaker.y != y
-            || speaker.z != z
-            || speaker.azimuth != azimuth
-            || speaker.elevation != elevation
-            || speaker.distance != distance
-        {
+        if speaker.x != x || speaker.y != y || speaker.z != z {
+            let (azimuth, elevation, distance) = geometry::hydrate_from_cartesian(x, y, z);
             speaker.x = x;
             speaker.y = y;
             speaker.z = z;
@@ -603,14 +602,11 @@ fn apply_layout_speaker_patch(
             .unwrap_or(speaker.elevation)
             .clamp(-90.0, 90.0);
         let distance = patch.distance.unwrap_or(speaker.distance).max(0.01);
-        let (x, y, z) = geometry::hydrate_from_spherical(azimuth, elevation, distance);
         if speaker.azimuth != azimuth
             || speaker.elevation != elevation
             || speaker.distance != distance
-            || speaker.x != x
-            || speaker.y != y
-            || speaker.z != z
         {
+            let (x, y, z) = geometry::hydrate_from_spherical(azimuth, elevation, distance);
             speaker.azimuth = azimuth;
             speaker.elevation = elevation;
             speaker.distance = distance;
@@ -1020,7 +1016,9 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
 
         if let Some(radius_m) = patch.radius_m {
             let radius_m = radius_m.max(0.01);
-            changed |= ctx.renderer.with_editable_layout(|layout| {
+            // The room's size, not the speakers: no edit of a stand-in
+            // layout's own (see below).
+            let _ = ctx.renderer.with_editable_layout(|layout| {
                 if (layout.radius_m - radius_m).abs() > f32::EPSILON {
                     layout.radius_m = radius_m;
                     true
@@ -1033,18 +1031,15 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         if let Some(add_speaker) = patch.add_speaker {
             let idx = ctx.renderer.editable_layout().speakers.len();
             let speaker = build_layout_speaker_from_patch(add_speaker, format!("spk-{idx}"));
-            let delay_ms = speaker.delay_ms;
+            // Seeded as a layout's speaker is (`speaker_live_from_layout`):
+            // its delay and gain are what it plays from the start.
+            let seeded = (speaker.delay_ms != 0.0 || speaker.gain_db != 0.0)
+                .then(|| renderer::live_params::speaker_live_seed(&speaker));
             ctx.renderer.with_editable_layout(|layout| {
                 layout.speakers.push(speaker);
             });
-            if delay_ms > 0.0 {
-                ctx.renderer
-                    .live
-                    .write()
-                    .speakers
-                    .entry(idx)
-                    .or_default()
-                    .delay_ms = delay_ms;
+            if let Some(seeded) = seeded {
+                ctx.renderer.live.write().speakers.insert(idx, seeded);
                 ctx.renderer.mark_speaker_params_dirty();
             }
             sync_output_filters(ctx);
@@ -1118,7 +1113,14 @@ fn config_layout(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Contro
         // amplification (stage → broadcast, apply → broadcast, recompute →
         // broadcast) for a single user edit, which previously fed back into the
         // studio's heatmap pull and saturated the renderer.
-        let _ = changed;
+
+        // The user's own edit of the speakers in use (another layout put in
+        // their place, one added, removed, moved, changed): where that
+        // layout stood in for a configured one that did not load, it is
+        // theirs from here on, and saved like any layout.
+        if changed {
+            ctx.renderer.adopt_layout_in_use();
+        }
     }
     Some(effects)
 }
@@ -1162,6 +1164,7 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
     let patch = parse_json_string_arg::<SpeakersConfigPatch>(msg.args.first());
     if let Some(patch) = patch {
         let mut changed = false;
+        let mut adopted = false;
         if let Some(speaker_edits) = patch.speaker_edits {
             let speakers = ctx.renderer.editable_layout().speakers.len();
             for speaker_patch in speaker_edits {
@@ -1171,18 +1174,28 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     continue;
                 }
                 if let Some(delay_ms) = speaker_patch.delay_ms.map(|value| value.max(0.0)) {
-                    ctx.renderer
-                        .live
-                        .write()
-                        .speakers
-                        .entry(speaker_patch.id)
-                        .or_default()
-                        .delay_ms = delay_ms;
-                    ctx.renderer.with_editable_layout(|layout| {
-                        if let Some(speaker) = layout.speakers.get_mut(speaker_patch.id) {
-                            speaker.delay_ms = delay_ms;
-                        }
+                    // Compared with the delay the speaker plays, as the
+                    // snapshot publishes it and a Save writes it: its live
+                    // one, else its layout's. The two can differ, as after a
+                    // reload whose layout did not load, which keeps the live
+                    // delays over the layout standing in.
+                    let seed = ctx.renderer.with_editable_layout(|layout| {
+                        let speaker = layout.speakers.get_mut(speaker_patch.id)?;
+                        let seed = renderer::live_params::speaker_live_seed(speaker);
+                        speaker.delay_ms = delay_ms;
+                        Some(seed)
                     });
+                    let previous = {
+                        let mut live = ctx.renderer.live.write();
+                        let params = live
+                            .speakers
+                            .entry(speaker_patch.id)
+                            .or_insert_with(|| seed.clone().unwrap_or_default());
+                        let previous = seed.is_some().then_some(params.delay_ms);
+                        params.delay_ms = delay_ms;
+                        previous
+                    };
+                    adopted |= previous.is_some_and(|previous| previous.max(0.0) != delay_ms);
                     ctx.renderer.mark_speaker_params_dirty();
                     changed = true;
                 }
@@ -1213,17 +1226,26 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     if edited || dropped_inline {
                         sync_output_filters(ctx);
                         changed = true;
+                        adopted = true;
                     }
                 }
                 // A mute is a listening gesture, not a setting: it is
                 // published, never saved (docs/persistence-policy.md).
                 if let Some(muted) = speaker_patch.muted {
+                    // A live entry made for the mute keeps the gain and
+                    // delay the speaker plays.
+                    let seed = ctx.renderer.with_editable_layout(|layout| {
+                        layout
+                            .speakers
+                            .get(speaker_patch.id)
+                            .map(renderer::live_params::speaker_live_seed)
+                    });
                     ctx.renderer
                         .live
                         .write()
                         .speakers
                         .entry(speaker_patch.id)
-                        .or_default()
+                        .or_insert_with(|| seed.unwrap_or_default())
                         .muted = muted;
                     ctx.renderer.mark_speaker_params_dirty();
                     effects.publish_only = true;
@@ -1232,6 +1254,11 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
         }
         if changed {
             effects.mark_dirty = true;
+        }
+        // A delay or a filter changed on a speaker of a stand-in layout:
+        // the user's own from here on (see `config_layout`).
+        if adopted {
+            ctx.renderer.adopt_layout_in_use();
         }
     }
     Some(effects)
@@ -1778,3 +1805,5 @@ mod head_capture_tests;
 mod master_gain_tests;
 #[cfg(test)]
 mod persistence_class_tests;
+#[cfg(test)]
+mod position_echo_tests;

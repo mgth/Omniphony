@@ -15,9 +15,9 @@
 //! filter — several thousand taps for a bass correction — on larger blocks
 //! whose work is spread over the head blocks ([`TailStreams`]). Nothing on
 //! the audio thread allocates or reads a file: filters are read, resampled
-//! to the engine rate and partitioned on the stage's worker thread, handed
-//! over through an [`ArcSwapOption`], and what the audio thread retires is
-//! sent back to the worker to be freed there.
+//! to the engine rate and partitioned on the stage's worker thread, and what
+//! the audio thread replaces is freed on another: see
+//! [`crate::stage_worker`].
 //!
 //! # Changes
 //!
@@ -28,17 +28,20 @@
 //! not move under the listener, which is what an A/B comparison needs). Only
 //! the first filter, the last one going away, a change of output count or a
 //! filter longer than the streams were sized for rebuild the streams, which
-//! restarts the outputs from silence for one block.
+//! restarts the outputs from silence for one block. A seek silences them in
+//! place ([`OutputCorrectionStage::clear_history`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use arc_swap::ArcSwapOption;
-
-use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
+use crate::dsp::gcd;
+use crate::partitioned_conv::nonuniform::{
+    NonUniformKernel, NonUniformPlan, TailBanks, TailStreams,
+};
 use crate::partitioned_conv::{InputHistory, OutputScratch, PartitionedKernel};
+use crate::stage_worker::{StageBuilder, StageWorker, StatusSink};
 
 /// Head block of the stage: its latency is one block less one sample.
 pub const CORRECTION_BLOCK: usize = 128;
@@ -273,7 +276,7 @@ pub struct OutputCorrectionStatus {
 }
 
 /// Where the worker reports each prepared set.
-pub type OutputCorrectionStatusSink = Arc<dyn Fn(OutputCorrectionStatus) + Send + Sync>;
+pub type OutputCorrectionStatusSink = StatusSink<OutputCorrectionStatus>;
 
 /// A filter brought to the engine rate.
 #[derive(Clone, Debug, PartialEq)]
@@ -342,7 +345,7 @@ pub fn max_source_taps(source_rate: u32) -> usize {
 
 /// [`load_filter`] on a WAV file's bytes.
 fn filter_from_wav(bytes: &[u8], sample_rate: u32) -> Result<LoadedFilter, String> {
-    let wav = crate::object_test::clip::parse_wav(bytes)?;
+    let wav = crate::wav::parse_wav(bytes)?;
     if wav.channels != 1 {
         return Err(format!(
             "the file has {} channels; a correction filter is one mono impulse response",
@@ -494,6 +497,7 @@ fn resample_filter(taps: &[f32], from: u32, to: u32) -> (Vec<f32>, usize) {
 }
 
 /// Modified Bessel function of the first kind, order 0 (the Kaiser window's).
+/// Differs from `crossover::fir`'s in its last bits: see the note there.
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
@@ -507,10 +511,6 @@ fn bessel_i0(x: f64) -> f64 {
         }
     }
     sum
-}
-
-fn gcd(a: u32, b: u32) -> u32 {
-    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// What the stage is asked for: the filter set, whether the correction is
@@ -542,14 +542,6 @@ struct Bank {
     kernels: Vec<Option<NonUniformKernel>>,
 }
 
-/// The banks a tail segment convolves: its blocks are computed a period
-/// ahead, so it follows the stage's bank at its own period starts (as the
-/// BRIR stage's do).
-struct TailBanks {
-    current: Arc<Bank>,
-    outgoing: Option<Arc<Bank>>,
-}
-
 /// The streaming state of every output, sized for one [`Geometry`], with the
 /// buffers the stage writes its output into: everything the audio thread
 /// needs to start on new streams, built on the worker.
@@ -560,7 +552,7 @@ struct Streams {
     /// One tail per output: output `o` is fed by input `o` alone.
     tails: Vec<TailStreams>,
     /// One entry per tail segment.
-    tail_banks: Vec<TailBanks>,
+    tail_banks: Vec<TailBanks<Bank>>,
     /// Per output: the block being produced.
     blocks: Vec<Vec<f32>>,
     /// Interleaved output of the last completed block.
@@ -595,12 +587,7 @@ impl Streams {
             tails: (0..outputs)
                 .map(|_| plan.make_tails(levels, taps, 1, 1))
                 .collect(),
-            tail_banks: (1..levels)
-                .map(|_| TailBanks {
-                    current: Arc::clone(bank),
-                    outgoing: None,
-                })
-                .collect(),
+            tail_banks: TailBanks::for_levels(levels, bank),
             blocks: vec![vec![0.0; CORRECTION_BLOCK]; outputs],
             fifo: vec![0.0; outputs * CORRECTION_BLOCK],
         }
@@ -608,140 +595,64 @@ impl Streams {
 }
 
 /// A prepared set: the bank, and the streams when the geometry changed.
-/// Shared with the audio thread through the incoming slot; the streams are
-/// taken out under a lock nobody else holds by then, so the audio thread
-/// moves them in without unwrapping (and freeing) the `Arc`.
 struct Prepared {
     key: Key,
     bank: Arc<Bank>,
-    streams: parking_lot::Mutex<Option<Streams>>,
+    streams: Option<Streams>,
 }
 
 /// What the audio thread hands to the reclaimer to be freed there. The
 /// fields are never read: they are carried only to be dropped.
+///
+/// Taking a set and then leaving the path retires twelve of these at most,
+/// within [`crate::stage_worker::RETIRE_RESERVE`]: the set's box, the fade
+/// the swap interrupts and its own, two banks per tail level (three levels),
+/// and the bank, the streams and a set in the slot when the stage stops.
 #[allow(dead_code)]
 enum Retired {
     Bank(Arc<Bank>),
     Streams(Streams),
-    Prepared(Arc<Prepared>),
-    Filters(OutputFilters),
+    Prepared(Box<Prepared>),
 }
 
 /// A filter set for the worker to prepare.
 struct Request {
     key: Key,
     filters: OutputFilters,
-    /// Where a bare name is looked up: this engine's filter store.
-    stores: crate::managed_files::StoreRoot,
     /// The geometry of the streams the stage runs: the bank is cut for it
     /// when it fits, so the swap keeps them.
     current: Option<Geometry>,
 }
 
-/// Requests queued for the worker. The stage counts them and sends no more
-/// than this, so a send never fails (and never frees the request on the
-/// audio thread): a change the queue cannot take is asked again on the next
-/// frame, by which time the worker, which keeps only the latest, has caught
-/// up.
-const REQUEST_CAPACITY: usize = 4;
-
-/// Retirements queued for the reclaimer, a thread that does nothing but free
-/// them, so the queue drains even while the worker spends seconds preparing a
-/// set. Both channels are bounded: their slots are allocated with them, and a
-/// send from the audio thread never allocates.
-const RETIRE_CAPACITY: usize = 64;
-
-/// Retirements the stage keeps, in storage allocated with it, while the
-/// reclaimer's queue is full; sent on as it drains.
-const DEFERRED_CAPACITY: usize = 64;
-
-/// Room [`Reclaim::has_room`] keeps free before the stage takes a new set:
-/// what adopting one retires (the outgoing streams and bank, a bank on its
-/// way out, the prepared set), what follows it (the fade's bank, one outgoing
-/// bank per tail level) and what a deactivation then retires (bank, fade,
-/// streams, a set in the slot), with margin. Past it, the stage keeps playing
-/// the set it has until the reclaimer catches up, so a retirement never has
-/// to be freed on the audio thread, however long the reclaimer stalls.
-const RETIRE_RESERVE: usize = 16;
-
-/// Where the audio thread hands what it replaces: the reclaimer's queue,
-/// overflowing into storage allocated with the stage, with a count of what
-/// has not been freed yet.
-struct Reclaim {
-    tx: mpsc::SyncSender<Retired>,
-    /// Retired and not yet freed by the reclaimer (queued or deferred).
-    pending: Arc<AtomicUsize>,
-    /// Waiting for room in the queue (capacity [`DEFERRED_CAPACITY`], never
-    /// grown).
-    deferred: Vec<Retired>,
-    /// Retirements freed on the audio thread for want of room. Zero by
-    /// construction ([`RETIRE_RESERVE`]); kept to be checked.
-    freed_here: u64,
+/// Prepares filter sets for a stage ([`OutputCorrectionStage::prepare`]).
+struct Builder {
+    plan: NonUniformPlan,
+    sample_rate: u32,
 }
 
-impl Reclaim {
-    /// The reclaimer's end and the receiver it drains.
-    fn new() -> (Self, mpsc::Receiver<Retired>, Arc<AtomicUsize>) {
-        let (tx, rx) = mpsc::sync_channel::<Retired>(RETIRE_CAPACITY);
-        let pending = Arc::new(AtomicUsize::new(0));
-        let reclaim = Self {
-            tx,
-            pending: Arc::clone(&pending),
-            deferred: Vec::with_capacity(DEFERRED_CAPACITY),
-            freed_here: 0,
-        };
-        (reclaim, rx, pending)
-    }
+impl StageBuilder for Builder {
+    const WORKER_NAME: &'static str = "output-correction-worker";
+    const RECLAIMER_NAME: &'static str = "output-correction-reclaim";
+    type Request = Request;
+    type Status = OutputCorrectionStatus;
+    type Output = Prepared;
+    type Retired = Retired;
 
-    /// The reclaimer: frees what it receives and counts it out.
-    fn drain(rx: mpsc::Receiver<Retired>, pending: &AtomicUsize) {
-        for retired in rx {
-            drop(retired);
-            pending.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    /// Whether the stage may take a new set: its retirements, and those of a
-    /// deactivation after it, fit in what is left ([`RETIRE_RESERVE`]).
-    fn has_room(&self) -> bool {
-        self.pending.load(Ordering::Acquire) + RETIRE_RESERVE <= RETIRE_CAPACITY + DEFERRED_CAPACITY
-    }
-
-    /// Hand `retired` to the reclaimer, or keep it while its queue is full.
-    fn retire(&mut self, retired: Retired) {
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        match self.tx.try_send(retired) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(retired)) => {
-                if self.deferred.len() < self.deferred.capacity() {
-                    self.deferred.push(retired);
-                } else {
-                    // Unreachable while the stage keeps to `has_room`.
-                    self.pending.fetch_sub(1, Ordering::AcqRel);
-                    self.freed_here += 1;
-                    drop(retired);
-                }
-            }
-            // The reclaimer is gone: the stage is being torn down.
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-    }
-
-    /// Send on what waited for room in the queue.
-    fn flush(&mut self) {
-        while let Some(retired) = self.deferred.pop() {
-            match self.tx.try_send(retired) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(retired)) => {
-                    // Back where it was: within the capacity it came from.
-                    self.deferred.push(retired);
-                    return;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => return,
-            }
-        }
+    fn build(
+        &self,
+        request: Request,
+        stores: &crate::managed_files::StoreRoot,
+        sink: &OutputCorrectionStatusSink,
+    ) -> Option<Prepared> {
+        Some(OutputCorrectionStage::prepare(
+            &self.plan,
+            request.key,
+            &request.filters,
+            request.current,
+            self.sample_rate,
+            sink,
+            stores,
+        ))
     }
 }
 
@@ -754,21 +665,13 @@ pub struct OutputCorrectionStage {
     bank: Option<Arc<Bank>>,
     /// The bank on its way out during the block a swap lands in.
     fade_from: Option<Arc<Bank>>,
-    incoming: Arc<ArcSwapOption<Prepared>>,
-    request_tx: mpsc::SyncSender<Request>,
-    /// Where a bare name is looked up ([`Self::set_stores`]).
-    stores: crate::managed_files::StoreRoot,
-    /// Requests sent and not yet taken by the worker.
-    requests_in_flight: Arc<AtomicUsize>,
-    reclaim: Reclaim,
+    worker: StageWorker<Builder>,
     streams: Streams,
     /// The head's partition of a one-tap unit filter: what an output without
     /// a filter ramps from or to.
     identity: PartitionedKernel,
     scratch: OutputScratch,
     read_pos: usize,
-    sink: OutputCorrectionStatusSink,
-    synchronous_builds: bool,
     /// The key of the bank the stage plays (since [`Self::adopt`]).
     resident: Option<Key>,
     /// Where the stage says which set every output plays through alone
@@ -797,7 +700,7 @@ impl OutputCorrectionStage {
 
     /// Look bare names up in `stores`: the engine's own filter store.
     pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
-        self.stores = stores;
+        self.worker.set_stores(stores);
     }
 
     /// A stage reporting every prepared set to `sink`.
@@ -806,67 +709,38 @@ impl OutputCorrectionStage {
     }
 
     fn with_ladder(sample_rate: u32, sink: OutputCorrectionStatusSink, ladder: &[usize]) -> Self {
-        let (stage, rx, pending) = Self::unreclaimed(sample_rate, sink, ladder);
-        std::thread::Builder::new()
-            .name("output-correction-reclaim".into())
-            .spawn(move || {
-                crate::background_pool::enter_background();
-                Reclaim::drain(rx, &pending)
-            })
-            .expect("spawn output correction reclaimer");
-        stage
+        Self::on_worker(sample_rate, ladder, |builder| {
+            StageWorker::with_status_sink(builder, sink)
+        })
     }
 
-    /// The stage without its reclaimer: the receiver and the pending count
-    /// it would drain, for [`Self::with_ladder`] to hand to one (and the
-    /// tests, to stall it).
-    fn unreclaimed(
+    /// The stage on the worker `start` makes of its builder.
+    fn on_worker(
         sample_rate: u32,
-        sink: OutputCorrectionStatusSink,
         ladder: &[usize],
-    ) -> (Self, mpsc::Receiver<Retired>, Arc<AtomicUsize>) {
+        start: impl FnOnce(Builder) -> StageWorker<Builder>,
+    ) -> Self {
         debug_assert_eq!(ladder[0], CORRECTION_BLOCK);
         let plan = NonUniformPlan::new(ladder);
-        let incoming: Arc<ArcSwapOption<Prepared>> = Arc::new(ArcSwapOption::empty());
-        let (request_tx, request_rx) = mpsc::sync_channel::<Request>(REQUEST_CAPACITY);
-        let requests_in_flight = Arc::new(AtomicUsize::new(0));
-        {
-            let plan = plan.clone();
-            let slot = Arc::clone(&incoming);
-            let sink = Arc::clone(&sink);
-            let in_flight = Arc::clone(&requests_in_flight);
-            std::thread::Builder::new()
-                .name("output-correction-worker".into())
-                .spawn(move || {
-                    crate::background_pool::enter_background();
-                    Self::worker(request_rx, &in_flight, plan, sample_rate, sink, slot)
-                })
-                .expect("spawn output correction worker");
-        }
-        let (reclaim, retire_rx, pending) = Reclaim::new();
-        let stage = Self {
+        Self {
             sample_rate,
             identity: plan.head().partition(&[1.0]),
             scratch: plan.head().make_scratch(),
+            worker: start(Builder {
+                plan: plan.clone(),
+                sample_rate,
+            }),
             plan,
             key: None,
             bank: None,
             fade_from: None,
-            incoming,
-            request_tx,
-            stores: crate::managed_files::StoreRoot::default(),
-            requests_in_flight,
-            reclaim,
             streams: Streams::empty(),
             read_pos: 0,
-            sink,
-            synchronous_builds: false,
             resident: None,
             settled: Arc::new(AtomicU64::new(0)),
             settled_published: false,
             settle_seen: false,
-        };
-        (stage, retire_rx, pending)
+        }
     }
 
     /// Prepare filter sets on the calling thread, inside [`Self::ensure`],
@@ -874,7 +748,7 @@ impl OutputCorrectionStage {
     /// whose output must not depend on how fast the worker is; a live host
     /// leaves it off (a set reads files).
     pub fn set_synchronous_builds(&mut self, on: bool) {
-        self.synchronous_builds = on;
+        self.worker.set_synchronous_builds(on);
     }
 
     /// Report on `flag` which set the outputs play through alone
@@ -910,39 +784,6 @@ impl OutputCorrectionStage {
         match &self.bank {
             Some(bank) if self.is_active() => self.plan.head().latency_samples() + bank.delay,
             _ => 0,
-        }
-    }
-
-    /// Hand `retired` to the reclaimer (see [`Reclaim::retire`]).
-    fn retire(&mut self, retired: Retired) {
-        self.reclaim.retire(retired);
-    }
-
-    /// The worker: reads and partitions filter sets. Only the latest request
-    /// queued is prepared.
-    fn worker(
-        rx: mpsc::Receiver<Request>,
-        in_flight: &AtomicUsize,
-        plan: NonUniformPlan,
-        sample_rate: u32,
-        sink: OutputCorrectionStatusSink,
-        slot: Arc<ArcSwapOption<Prepared>>,
-    ) {
-        while let Ok(mut latest) = rx.recv() {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-            while let Ok(next) = rx.try_recv() {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                latest = next;
-            }
-            let Request {
-                key,
-                filters,
-                stores,
-                current,
-            } = latest;
-            let prepared =
-                Self::prepare(&plan, key, &filters, current, sample_rate, &sink, &stores);
-            slot.store(Some(Arc::new(prepared)));
         }
     }
 
@@ -1032,11 +873,7 @@ impl OutputCorrectionStage {
                 .collect(),
         });
         let streams = (current != Some(geometry)).then(|| Streams::new(plan, &bank));
-        Prepared {
-            key,
-            bank,
-            streams: parking_lot::Mutex::new(streams),
-        }
+        Prepared { key, bank, streams }
     }
 
     /// Follow the live filters; called once per frame from the audio thread
@@ -1059,93 +896,54 @@ impl OutputCorrectionStage {
             enabled,
             outputs,
         };
-        if !self.reclaim.deferred.is_empty() {
-            self.reclaim.flush();
-        }
         // While the reclaimer is behind, the stage keeps the set it plays:
         // a new one is asked for and taken once its retirements fit.
-        if !self.reclaim.has_room() {
+        if !self.worker.has_room() {
             return;
         }
         // A request the queue could not take is asked again next frame.
         if self.key != Some(key) && self.request(key, filters) {
             self.key = Some(key);
         }
-        if let Some(prepared) = self.incoming.swap(None) {
+        if let Some(mut prepared) = self.worker.take() {
             if self.key == Some(prepared.key) {
-                self.adopt(&prepared, filters);
+                self.adopt(&mut prepared, filters);
             }
-            self.retire(Retired::Prepared(prepared));
+            self.worker.retire(Retired::Prepared(prepared));
         }
     }
 
-    /// Ask for `key`'s set: through the worker, or here with synchronous
-    /// builds (published through the worker's slot, so it is adopted the same
-    /// way, on this frame). `false` when the worker's queue is full: nothing
-    /// was sent, nothing taken.
+    /// Ask for `key`'s set. `false` when the worker's queue is full: nothing
+    /// was sent.
     fn request(&mut self, key: Key, filters: &OutputFilters) -> bool {
         let current = (!self.streams.inputs.is_empty()).then_some(self.streams.geometry);
-        if self.synchronous_builds {
-            let prepared = Self::prepare(
-                &self.plan,
-                key,
-                filters,
-                current,
-                self.sample_rate,
-                &self.sink,
-                &self.stores,
-            );
-            self.incoming.store(Some(Arc::new(prepared)));
-            return true;
-        }
-        // The only sender: below the capacity, the send cannot fail on a
-        // full queue.
-        if self.requests_in_flight.load(Ordering::Acquire) >= REQUEST_CAPACITY {
-            return false;
-        }
-        self.requests_in_flight.fetch_add(1, Ordering::AcqRel);
-        let request = Request {
+        self.worker.request(|| Request {
             key,
             filters: filters.clone(),
-            stores: self.stores.clone(),
             current,
-        };
-        match self.request_tx.try_send(request) {
-            Ok(()) => true,
-            Err(mpsc::TrySendError::Full(request)) => {
-                self.requests_in_flight.fetch_sub(1, Ordering::AcqRel);
-                self.retire(Retired::Filters(request.filters));
-                false
-            }
-            // The worker is gone: nothing will ever come, do not ask again
-            // on every frame.
-            Err(mpsc::TrySendError::Disconnected(request)) => {
-                self.retire(Retired::Filters(request.filters));
-                true
-            }
-        }
+        })
     }
 
     /// Take a prepared set: new streams start from silence, a bank for the
     /// running streams ramps in over the next block.
-    fn adopt(&mut self, prepared: &Prepared, filters: &OutputFilters) {
+    fn adopt(&mut self, prepared: &mut Prepared, filters: &OutputFilters) {
         let bank = Arc::clone(&prepared.bank);
-        let landed = (prepared.streams.lock().is_some() || bank.geometry == self.streams.geometry)
+        let landed = (prepared.streams.is_some() || bank.geometry == self.streams.geometry)
             .then_some(prepared.key);
         if landed.is_some() {
             self.resident = landed;
             self.unsettle();
         }
-        if let Some(streams) = prepared.streams.lock().take() {
+        if let Some(streams) = prepared.streams.take() {
             let old = std::mem::replace(&mut self.streams, streams);
             if !old.inputs.is_empty() {
-                self.retire(Retired::Streams(old));
+                self.worker.retire(Retired::Streams(old));
             }
             if let Some(old) = self.bank.replace(bank) {
-                self.retire(Retired::Bank(old));
+                self.worker.retire(Retired::Bank(old));
             }
             if let Some(old) = self.fade_from.take() {
-                self.retire(Retired::Bank(old));
+                self.worker.retire(Retired::Bank(old));
             }
             self.read_pos = 0;
             return;
@@ -1153,7 +951,7 @@ impl OutputCorrectionStage {
         if bank.geometry != self.streams.geometry {
             // Cut for streams that were replaced while it was prepared (a
             // set landing in between): ask again for the streams running now.
-            self.retire(Retired::Bank(bank));
+            self.worker.retire(Retired::Bank(bank));
             if !self.request(prepared.key, filters) {
                 self.key = None;
             }
@@ -1163,7 +961,7 @@ impl OutputCorrectionStage {
             Some(old) => {
                 if let Some(prev) = self.fade_from.replace(old) {
                     // Two swaps in one block: the middle bank never played.
-                    self.retire(Retired::Bank(prev));
+                    self.worker.retire(Retired::Bank(prev));
                 }
             }
             None => unreachable!("a bank without streams arrives only for running streams"),
@@ -1184,19 +982,44 @@ impl OutputCorrectionStage {
         self.resident = None;
         self.unsettle();
         if let Some(old) = self.bank.take() {
-            self.retire(Retired::Bank(old));
+            self.worker.retire(Retired::Bank(old));
         }
         if let Some(old) = self.fade_from.take() {
-            self.retire(Retired::Bank(old));
+            self.worker.retire(Retired::Bank(old));
         }
         let old = std::mem::replace(&mut self.streams, Streams::empty());
         if !old.inputs.is_empty() {
-            self.retire(Retired::Streams(old));
+            self.worker.retire(Retired::Streams(old));
         }
         // A set still on its way is for the filters just dropped.
-        if let Some(prepared) = self.incoming.swap(None) {
-            self.retire(Retired::Prepared(prepared));
+        if let Some(prepared) = self.worker.take() {
+            self.worker.retire(Retired::Prepared(prepared));
         }
+    }
+
+    /// Silence the stage in place, as new streams start: every output's
+    /// history, every tail segment and the output block. The filters stay,
+    /// and so does the latency. What a seek needs: the end of what played
+    /// before must not come out ahead of what plays next. Nothing allocates.
+    pub fn clear_history(&mut self) {
+        let Some(bank) = self.bank.as_ref() else {
+            return;
+        };
+        for input in &mut self.streams.inputs {
+            input.reset();
+        }
+        for tail in &mut self.streams.tails {
+            tail.reset();
+        }
+        for banks in &mut self.streams.tail_banks {
+            banks.restart_on(bank, |old| self.worker.retire(Retired::Bank(old)));
+        }
+        if let Some(old) = self.fade_from.take() {
+            self.worker.retire(Retired::Bank(old));
+        }
+        self.scratch.clear();
+        self.streams.fifo.fill(0.0);
+        self.read_pos = 0;
     }
 
     /// Filter the interleaved speaker feeds in `out` (`outputs` per sample)
@@ -1264,42 +1087,29 @@ impl OutputCorrectionStage {
             // Every output's tail was built and fed together: their periods
             // start on the same head block.
             if tails[0].period_starts(segment) {
-                if let Some(old) = banks.outgoing.take() {
-                    // What `retire` does, without borrowing the whole stage.
-                    self.reclaim.retire(Retired::Bank(old));
-                }
-                if !Arc::ptr_eq(&banks.current, bank) {
-                    banks.outgoing = Some(std::mem::replace(&mut banks.current, Arc::clone(bank)));
-                }
+                banks.start_period(bank, |old| self.worker.retire(Retired::Bank(old)));
             }
-            let current = &*banks.current;
-            let outgoing = banks.outgoing.as_deref();
             for (o, (tail, out)) in tails.iter_mut().zip(blocks.iter_mut()).enumerate() {
                 tail.run(
                     segment,
-                    outgoing.is_some(),
+                    banks.blends(),
                     |pass, _, _| {
-                        let bank = match outgoing {
-                            Some(outgoing) if pass == 0 => outgoing,
-                            _ => current,
-                        };
-                        bank.kernels[o].as_ref().map(|k| k.tail(segment))
+                        let kernel = banks.of_pass(pass).kernels[o].as_ref();
+                        kernel.map(|k| k.tail(segment))
                     },
                     std::slice::from_mut(out),
                 );
             }
         }
         if let Some(old) = self.fade_from.take() {
-            self.reclaim.retire(Retired::Bank(old));
+            self.worker.retire(Retired::Bank(old));
         }
         // The block just computed still carries tail output the previous
         // period computed ahead: the outputs are the new set's alone from
         // the block after the one every segment first runs on it.
         if !self.settled_published
             && let Some(key) = self.resident
-            && tail_banks
-                .iter()
-                .all(|b| b.outgoing.is_none() && Arc::ptr_eq(&b.current, bank))
+            && tail_banks.iter().all(|banks| banks.runs_alone(bank))
         {
             if self.settle_seen {
                 self.settled
@@ -1450,6 +1260,23 @@ mod tests {
         let mut s = OutputCorrectionStage::with_ladder(RATE, Arc::new(|_| {}), ladder);
         s.set_synchronous_builds(true);
         s
+    }
+
+    /// A stage without a reclaimer, and the queue one would drain: the test
+    /// alone does.
+    fn unreclaimed_stage() -> (
+        OutputCorrectionStage,
+        crate::stage_worker::Receiver<Retired>,
+    ) {
+        let mut queue = None;
+        let mut s = OutputCorrectionStage::on_worker(RATE, &CORRECTION_LADDER, |builder| {
+            StageWorker::with_reclaimer(builder, Arc::new(|_| {}), |rx| {
+                queue = Some(rx);
+                std::thread::current()
+            })
+        });
+        s.set_synchronous_builds(true);
+        (s, queue.expect("the stage starts its reclaimer"))
     }
 
     /// Interleave per-output signals.
@@ -1784,12 +1611,10 @@ mod tests {
     /// cleanly, and catches up with the last switch once the reclaimer runs
     /// again.
     #[test]
-    fn a_stalled_reclaimer_holds_the_resident_set_instead_of_freeing_here() {
+    fn a_stalled_reclaimer_holds_the_resident_set_instead_of_overflowing() {
         let (_d, src) = filter_file("stalled-reclaim", RATE, &[0.5, 0.25, 0.125]);
         let filters = OutputFilters::new(vec![Some(src)]);
-        let (mut s, rx, pending) =
-            OutputCorrectionStage::unreclaimed(RATE, Arc::new(|_| {}), &CORRECTION_LADDER);
-        s.set_synchronous_builds(true);
+        let (mut s, mut queue) = unreclaimed_stage();
         let mut buf = vec![0.5f32; 256];
         s.ensure(&filters, true, 1);
         s.process(&mut buf, 1);
@@ -1803,15 +1628,8 @@ mod tests {
                 "the resident set keeps playing"
             );
         }
-        assert!(
-            pending.load(Ordering::Acquire) + RETIRE_RESERVE > RETIRE_CAPACITY + DEFERRED_CAPACITY,
-            "the stage stopped at the reserve"
-        );
-        assert!(
-            pending.load(Ordering::Acquire) <= RETIRE_CAPACITY + DEFERRED_CAPACITY,
-            "retirements fit"
-        );
-        assert_eq!(s.reclaim.freed_here, 0, "nothing freed on the audio thread");
+        assert!(!s.worker.has_room(), "the stage stopped at the reserve");
+        assert_eq!(s.worker.leaked(), 0, "retirements fit");
         // A switch now waits for the reclaimer.
         let held = s.key.map(|k| k.enabled).unwrap();
         let last = !held;
@@ -1824,9 +1642,8 @@ mod tests {
         // stage takes the last switch.
         let mut freed = 0;
         for _ in 0..50 {
-            while let Ok(retired) = rx.try_recv() {
+            while let Some(retired) = queue.try_recv() {
                 drop(retired);
-                pending.fetch_sub(1, Ordering::AcqRel);
                 freed += 1;
             }
             s.ensure(&filters, last, 1);
@@ -1841,7 +1658,101 @@ mod tests {
         }
         s.deactivate();
         assert!(!s.is_active());
-        assert_eq!(s.reclaim.freed_here, 0);
+        assert_eq!(s.worker.leaked(), 0);
+    }
+
+    /// The most a set can retire once it is taken: it interrupts a fade, with
+    /// a bank on its way out of every tail level, and the stage then leaves
+    /// the path with another set in the slot. That is what [`Retired`] says
+    /// it is, and with only the reserve free it all fits.
+    #[test]
+    fn a_set_taken_on_the_reserve_retires_what_retired_says() {
+        use crate::stage_worker::RETIRE_RESERVE;
+        let samples = FilterSamples::new(RATE, filter(40_000, 3), RATE).unwrap();
+        let filters = OutputFilters::new(vec![Some(FilterSource::Samples(Arc::new(samples)))]);
+        let (mut s, mut queue) = unreclaimed_stage();
+        // One switch per block, so that every tail level starts each of its
+        // periods on another bank than the one before.
+        let mut on = false;
+        let mut switch = |s: &mut OutputCorrectionStage| {
+            on = !on;
+            s.ensure(&filters, on, 1);
+        };
+        let mut block = [0.5f32; CORRECTION_BLOCK];
+        for _ in 0..3 * 8192 / CORRECTION_BLOCK {
+            switch(&mut s);
+            s.process(&mut block, 1);
+            while queue.try_recv().is_some() {}
+        }
+        assert_eq!(s.streams.tail_banks.len(), 3);
+        assert!(s.streams.tail_banks.iter().all(TailBanks::blends));
+        // A swap whose fade the next one interrupts.
+        switch(&mut s);
+        assert!(s.fade_from.is_some());
+        while queue.try_recv().is_some() {}
+        // Fill the queue down to the reserve.
+        let spare = Arc::clone(s.bank.as_ref().unwrap());
+        while s.worker.has_room() {
+            s.worker.retire(Retired::Bank(Arc::clone(&spare)));
+        }
+        drop(queue.try_recv());
+        assert!(s.worker.has_room(), "exactly the reserve is free");
+
+        let key = s.key;
+        switch(&mut s);
+        assert_ne!(s.key, key, "taken on the reserve");
+        for _ in 0..2 * 8192 / CORRECTION_BLOCK {
+            s.process(&mut block, 1);
+        }
+        assert!(s.request(s.key.unwrap(), &filters), "one more in the slot");
+        s.deactivate();
+        assert_eq!(s.worker.leaked(), 0);
+        let queued = std::iter::from_fn(|| queue.try_recv()).count();
+        let filled = crate::stage_worker::RETIRE_CAPACITY - RETIRE_RESERVE;
+        assert_eq!(queued - filled, 12);
+    }
+
+    /// Cleared, the stage plays what a new one on the same filters does, to
+    /// the bit: also with a swap under way in the head and in every tail
+    /// segment, and with only the reserve free in the reclaimer's queue.
+    #[test]
+    fn a_cleared_stage_plays_like_a_new_one() {
+        let samples = FilterSamples::new(RATE, filter(40_000, 3), RATE).unwrap();
+        let filters = OutputFilters::new(vec![Some(FilterSource::Samples(Arc::new(samples)))]);
+        let (mut s, mut queue) = unreclaimed_stage();
+        s.clear_history();
+        assert!(!s.is_active(), "nothing to clear");
+        let mut on = false;
+        // One switch per block and one more: every segment ramps, and so
+        // will the head.
+        let mut before = noise(3 * 8192, 31);
+        for block in before.chunks_mut(CORRECTION_BLOCK) {
+            on = !on;
+            s.ensure(&filters, on, 1);
+            s.process(block, 1);
+            while queue.try_recv().is_some() {}
+        }
+        // Stop inside a block.
+        s.process(&mut [0.5; CORRECTION_BLOCK / 3], 1);
+        s.ensure(&filters, !on, 1);
+        while queue.try_recv().is_some() {}
+        assert!(s.fade_from.is_some());
+        assert!(s.streams.tail_banks.iter().all(TailBanks::blends));
+        let spare = Arc::clone(s.bank.as_ref().unwrap());
+        while s.worker.has_room() {
+            s.worker.retire(Retired::Bank(Arc::clone(&spare)));
+        }
+
+        let latency = s.latency_samples();
+        s.clear_history();
+        assert_eq!(s.worker.leaked(), 0);
+        assert_eq!(s.latency_samples(), latency);
+        while queue.try_recv().is_some() {}
+
+        let after = noise(60_000, 32);
+        let got = run(&mut s, &filters, !on, &after, 1, 480);
+        let mut fresh = stage(&CORRECTION_LADDER);
+        assert_eq!(got, run(&mut fresh, &filters, !on, &after, 1, 480));
     }
 
     #[test]

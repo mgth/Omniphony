@@ -29,9 +29,8 @@
 //! option whose value is a field inside a larger structure (binaural, room,
 //! evaluation, hybrid) can be a row of the macro's `@nested` form, which
 //! names the field's live and config paths and generates the registry row
-//! alone, listed in `HAND_WIRED_ROWS` in its place; the rows not folded yet,
-//! and those the form cannot express (an array element), are written there
-//! by hand.
+//! alone, listed in `NESTED_ROWS` in its place. No row is written by hand
+//! any more, and a ratchet (`tests/option_registry_ratchets.rs`) keeps it so.
 //!
 //! A kind is published in one shape, [`SchemaKind`] (shared with the
 //! plugins' [`ParamKind`](crate::backend_params::ParamKind)); the flat shape
@@ -47,15 +46,15 @@
 //! rebuild never starts on a half-written group.
 
 use crate::config::RenderConfig;
-use crate::live_params::{HrirUpdateLattice, LiveParams, PhantomExtractMode};
-use omniphony_osc_contract as osc_contract;
+use crate::live_params::{LiveParams, PhantomExtractMode};
 
 mod declared;
 pub mod doc_table;
 mod schema_kind;
 pub(crate) use declared::DECLARED_ENUM_KEYS;
 pub use declared::{
-    DeclaredEnum, DeclaredOptions, DeclaredOptionsConfig, DeclaredValue, defaults, store,
+    DeclaredEnum, DeclaredOptions, DeclaredOptionsConfig, DeclaredValue, defaults, nested_defaults,
+    store,
 };
 pub use schema_kind::{SchemaChoice, SchemaKind};
 
@@ -431,7 +430,11 @@ pub struct OptionSpec {
     /// the key out of the file at the default).
     pub config_store: fn(&mut RenderConfig, &LiveParams, &OptionEnv),
     /// Seed the live value from a loaded config; an absent key is a no-op
-    /// (the constructed default stays).
+    /// (the constructed default stays). `config.yaml` is edited by hand and
+    /// copied between machines, so its values are no more trusted than an OSC
+    /// argument: a NaN gain read from the file would render NaN on every
+    /// speaker. The row brings what it reads within [`Self::kind`], or keeps
+    /// the live value; nothing checks it again.
     pub config_seed: fn(&mut LiveParams, &RenderConfig, &OptionEnv),
 }
 
@@ -484,6 +487,21 @@ pub fn refused_by_grid_source(
 #[derive(Clone, Copy)]
 pub struct OptionEnv<'a> {
     control: Option<&'a crate::live_params::RendererControl>,
+    /// Where a seed reports the saved values it did not take as they are;
+    /// `None` reports nothing.
+    notes: Option<&'a SeedNotes>,
+}
+
+/// The saved values a seed changed or refused, each once: the option's key
+/// and the value as the file has it. Collected over a whole seed, so that the
+/// log says what each option ended on.
+#[derive(Default)]
+struct SeedNotes(std::cell::RefCell<Vec<(&'static str, String)>>);
+
+impl SeedNotes {
+    fn take(&self) -> Vec<(&'static str, String)> {
+        self.0.take()
+    }
 }
 
 impl<'a> OptionEnv<'a> {
@@ -491,13 +509,40 @@ impl<'a> OptionEnv<'a> {
     pub fn of(control: &'a crate::live_params::RendererControl) -> Self {
         Self {
             control: Some(control),
+            notes: None,
+        }
+    }
+
+    /// The same environment, reporting to `notes`.
+    fn noting<'b>(&self, notes: &'b SeedNotes) -> OptionEnv<'b>
+    where
+        'a: 'b,
+    {
+        OptionEnv {
+            control: self.control,
+            notes: Some(notes),
+        }
+    }
+
+    /// Report that `key`'s saved value was not taken as it is. The first
+    /// report of a key stands: a row of a forced grid reports the value the
+    /// file has, then the one it became in that grid.
+    fn note(&self, key: &'static str, saved: String) {
+        if let Some(notes) = self.notes {
+            let mut notes = notes.0.borrow_mut();
+            if !notes.iter().any(|(noted, _)| *noted == key) {
+                notes.push((key, saved));
+            }
         }
     }
 
     /// No control: only the built-in backends exist and no build facts are
     /// known. For code that works on bare `LiveParams` (tests, tools).
     pub const fn detached() -> Self {
-        Self { control: None }
+        Self {
+            control: None,
+            notes: None,
+        }
     }
 
     /// Whether a backend with this id is registered.
@@ -507,6 +552,11 @@ impl<'a> OptionEnv<'a> {
             // Detached: the built-in backends only.
             None => crate::render_backend::canonical_builtin_backend_id(id).is_some(),
         }
+    }
+
+    /// Why this build has no backend `id`, if its host declared so.
+    fn absent_backend(&self, id: &str) -> Option<&'static str> {
+        self.control.and_then(|control| control.absent_backend(id))
     }
 
     /// What the running renderer was built with (preferred evaluation mode,
@@ -675,12 +725,12 @@ const BINAURAL_LFE_GAIN_DB_KIND: OptionKind = OptionKind::Float {
 const ROOM_RATIO_KIND: OptionKind = OptionKind::FloatArray {
     len: 3,
     min: crate::config_fields::room::MIN_RATIO,
-    max: 100.0,
+    max: crate::config_fields::room::MAX_RATIO,
     step: 0.01,
 };
 const ROOM_EXTENT_KIND: OptionKind = OptionKind::Float {
     min: crate::config_fields::room::MIN_RATIO,
-    max: 100.0,
+    max: crate::config_fields::room::MAX_RATIO,
     step: 0.01,
 };
 const ROOM_CENTER_BLEND_KIND: OptionKind = OptionKind::Float {
@@ -742,31 +792,48 @@ const EVALUATION_MODES: &[&str] = &[
     "precomputed_cartesian",
 ];
 
-/// The polar grid as the renderer build lays it out for a config: the cell
-/// counts become integer degree / distance steps and back, so e.g. 100
-/// azimuth cells land as 90 values (a 4° step). Negative elevations follow
-/// the config's pin, else what the live params render (the bridge's hint or
-/// the forced grid's, seeded before the polar rows). The seed
-/// must round-trip exactly like the build, or a profile switch and a restart
-/// into the same profile disagree on the grid.
+/// `range` within what the polar grid covers; no number is the least.
+fn polar_distance_within(range: f32) -> f32 {
+    match POLAR_DISTANCE_MAX_KIND {
+        OptionKind::Float { min, .. } if range.is_nan() => min,
+        kind => clamp_to(kind, range),
+    }
+}
+
+/// The polar grid laid out for a config: the cell counts become integer
+/// degree / distance steps and back, so e.g. 100 azimuth cells land as 90
+/// values (a 4° step). The elevations span what the live params render (the
+/// bridge's hint or the forced grid's, seeded before the polar rows), not a
+/// `vbap_allow_negative_z` left over next to a grid that follows the bridge.
+/// The range is read within its bounds before the distance cells are laid
+/// over it; an infinite one is no range, and leaves the live one. The
+/// renderer is built on this grid, and a profile switch seeds the same.
 fn configured_polar_grid(
     render: &RenderConfig,
     live: &LiveParams,
 ) -> crate::live_params::PolarEvaluationParams {
-    use crate::config_fields::{
-        vbap_azimuth_resolution, vbap_distance_max, vbap_distance_res, vbap_elevation_resolution,
+    let allow_negative_z = live.evaluation.allow_negative_z;
+    let azimuth_cells = render
+        .vbap_azimuth_resolution
+        .unwrap_or(nested_defaults::vbap_azimuth_resolution);
+    let elevation_cells = render
+        .vbap_elevation_resolution
+        .unwrap_or(nested_defaults::vbap_elevation_resolution);
+    let distance_cells = render
+        .vbap_distance_res
+        .unwrap_or(nested_defaults::vbap_distance_res);
+    let distance_max = match render.vbap_distance_max {
+        None => nested_defaults::vbap_distance_max,
+        Some(range) if range == f32::INFINITY => {
+            let held = live.evaluation.polar.distance_max;
+            if held.is_finite() {
+                polar_distance_within(held)
+            } else {
+                nested_defaults::vbap_distance_max
+            }
+        }
+        Some(range) => polar_distance_within(range),
     };
-    let allow_negative_z = render
-        .vbap_allow_negative_z
-        .unwrap_or(live.evaluation.allow_negative_z);
-    let azimuth_cells =
-        vbap_azimuth_resolution::get(render).unwrap_or(vbap_azimuth_resolution::DEFAULT);
-    let elevation_cells =
-        vbap_elevation_resolution::get(render).unwrap_or(vbap_elevation_resolution::DEFAULT);
-    let distance_cells = vbap_distance_res::get(render).unwrap_or(vbap_distance_res::DEFAULT);
-    let distance_max = vbap_distance_max::get(render)
-        .unwrap_or(vbap_distance_max::DEFAULT)
-        .max(0.01);
     let azimuth_step_deg = (360.0f32 / (azimuth_cells.max(1) as f32)).max(1.0).round() as i32;
     let elevation_range = if allow_negative_z { 180.0f32 } else { 90.0 };
     let elevation_step_deg = (elevation_range / (elevation_cells.max(1) as f32))
@@ -840,10 +907,6 @@ fn non_negative(v: f32) -> bool {
     v >= 0.0
 }
 
-fn any_value(_: f32) -> bool {
-    true
-}
-
 fn binaural_cfg(render: &RenderConfig) -> Option<&crate::config::BinauralConfig> {
     render.binaural.as_ref()
 }
@@ -882,6 +945,29 @@ fn head_tracking_cfg_mut(render: &mut RenderConfig) -> &mut crate::config::HeadT
         .get_or_insert_with(Default::default)
 }
 
+/// The two ears' gains, left then right: the live value of
+/// `binaural_ear_gains`, each held next to its ear's mute.
+fn ear_gains(live: &LiveParams) -> [f32; 2] {
+    live.binaural.ears.map(|ear| ear.gain)
+}
+
+fn set_ear_gains(live: &mut LiveParams, gains: [f32; 2]) {
+    for (ear, gain) in live.binaural.ears.iter_mut().zip(gains) {
+        ear.gain = gain;
+    }
+}
+
+/// The OSC address the head tracking listens on, empty for none: the live
+/// value of `head_tracking_osc_address`.
+fn tracking_address(live: &LiveParams) -> String {
+    let address = live.binaural.tracking.address.as_deref();
+    address.unwrap_or_default().to_string()
+}
+
+fn set_tracking_address(live: &mut LiveParams, address: String) {
+    live.binaural.tracking.address = (!address.is_empty()).then(|| address.into());
+}
+
 /// Keep the file a `sofa:` / `brir:` source names, for a later bare
 /// selector and for the config (`last_sofa_path`, `last_brir_path`).
 pub fn remember_hrir_file(
@@ -890,8 +976,8 @@ pub fn remember_hrir_file(
 ) {
     use crate::binaural::HrirSource;
     match source {
-        HrirSource::Sofa(p) if !p.is_empty() => bin.last_sofa_path.clone_from(p),
-        HrirSource::Brir(p) if !p.is_empty() => bin.last_brir_path.clone_from(p),
+        HrirSource::Sofa(p) if !p.is_empty() => bin.last_sofa_path = p.to_string(),
+        HrirSource::Brir(p) if !p.is_empty() => bin.last_brir_path = p.to_string(),
         _ => {}
     }
 }
@@ -916,14 +1002,20 @@ fn hrir_selector(source: &crate::binaural::HrirSource) -> String {
     }
 }
 
-/// `auto` (follow the head-tracking address), `on` (every orientation) or
-/// `off` (the front one only).
-fn brir_head_tracking_str(value: Option<bool>) -> &'static str {
-    match value {
+/// The selector of the HRIR source in use: the live value of `hrir_source`.
+fn hrir_source_text(live: &LiveParams) -> String {
+    hrir_selector(&live.binaural.hrir_source)
+}
+
+/// The live value of `brir_head_tracking`: `auto` (follow the head-tracking
+/// input), `on` (every orientation) or `off` (the front one only).
+fn brir_tracking_text(live: &LiveParams) -> String {
+    match live.binaural.brir.head_tracking {
         None => "auto",
         Some(true) => "on",
         Some(false) => "off",
     }
+    .to_string()
 }
 
 const BRIR_MAX_LENGTH_KIND: OptionKind = OptionKind::Float {
@@ -1026,16 +1118,14 @@ fn resolve_hybrid_leg(raw: &str, env: &OptionEnv) -> Option<String> {
     (!id.is_empty() && id != "hybrid" && env.has_backend(&id)).then_some(id)
 }
 
-/// A string value parsed by the type's own `FromStr`, which accepts its
-/// aliases (`euclidean`, `inversesquare`, `x+y`, …); the setters report the
-/// canonical `Display` spelling back.
-fn raw_parse<T: std::str::FromStr>(raw: &RawOptionValue) -> Option<T> {
-    raw_str(raw)?.parse().ok()
-}
-
-/// A config string parsed the same way; `None` when absent or invalid.
-fn config_parse<T: std::str::FromStr>(value: Option<&str>) -> Option<T> {
-    value?.parse().ok()
+/// The hybrid leg a config names. Always one: an absent, unregistered or
+/// nested-hybrid leg falls back to `default`, as the construction path always
+/// did. Unlike a client's, the id is taken as written.
+fn configured_hybrid_leg(saved: Option<&str>, default: &str, env: &OptionEnv) -> String {
+    saved
+        .filter(|id| *id != "hybrid" && env.has_backend(id))
+        .unwrap_or(default)
+        .to_string()
 }
 
 /// The room a config describes, for the room rows' seeds. `None` for a
@@ -1050,12 +1140,12 @@ fn round6(v: f32) -> f32 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// Every live option: the flat `declared` rows, then `HAND_WIRED_ROWS`.
+/// Every live option: the flat `declared` rows, then `NESTED_ROWS`.
 /// Iterated by the OSC dispatcher, persistence, seeding, the snapshot, the
 /// schema dump, and the conformance net.
 pub static LIVE_OPTIONS: &[OptionSpec] = &concat_rows::<
-    { declared::DECLARED_ROWS.len() + HAND_WIRED_ROWS.len() },
->(declared::DECLARED_ROWS, HAND_WIRED_ROWS);
+    { declared::DECLARED_ROWS.len() + NESTED_ROWS.len() },
+>(declared::DECLARED_ROWS, NESTED_ROWS);
 
 const fn concat_rows<const N: usize>(a: &[OptionSpec], b: &[OptionSpec]) -> [OptionSpec; N] {
     let mut rows = [a[0]; N];
@@ -1074,352 +1164,35 @@ const fn concat_rows<const N: usize>(a: &[OptionSpec], b: &[OptionSpec]) -> [Opt
 
 /// The options whose live value sits inside a larger structure (the binaural
 /// stage, the room, the evaluation layer, the hybrid backend), in schema
-/// order: written by hand here, or declared once at their nested path
-/// (`declared::nested`, the `@nested` form of [`declared`]) and listed here
-/// by name, where the hand-written row was.
-const HAND_WIRED_ROWS: &[OptionSpec] = &[
-    OptionSpec {
-        key: "hrir_update_lattice",
-        kind: OptionKind::Enum(&["exact", "fine", "balanced", "coarse"]),
-        default: OptionDefault::Str("exact"),
-        // No REPLAN: the lattice only gates a per-block cache in the binaural
-        // stage, it does not change any synthesized-object topology.
-        flags: OptionFlags::NONE,
-        group: Some(&HRIR_SOURCE),
-        i18n_key: "binaural.hrirUpdateLatticeLabel",
-        help_i18n_key: Some("help.hrirUpdateLattice"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HRIR_UPDATE_LATTICE),
-        set: |live, raw, _env| {
-            let lattice = HrirUpdateLattice::from_str(raw_str(raw)?)?;
-            live.binaural.hrir_update_lattice = lattice;
-            Some(lattice.as_str().to_string())
-        },
-        get_json: |live| live.binaural.hrir_update_lattice.as_str().into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::hrir_update_lattice::store(
-                render,
-                live.binaural.hrir_update_lattice,
-            )
-        },
-        config_seed: |live, render, _env| {
-            if let Some(lattice) = crate::config_fields::hrir_update_lattice::get(render) {
-                live.binaural.hrir_update_lattice = lattice;
-            }
-        },
-    },
+/// order: each declared once at its nested path (`declared::nested`, the
+/// `@nested` form of [`declared`]) and listed here by name.
+const NESTED_ROWS: &[OptionSpec] = &[
+    declared::nested::hrir_update_lattice,
     // ── Room ────────────────────────────────────────────────────────────
     //
     // The room group: the proportions every position is scaled by before
-    // panning. The file stores them in metres (`config_fields::room`); the
-    // dedicated addresses stay as aliases and the snapshot's `roomRatio`
-    // block is still emitted.
-    OptionSpec {
-        key: "room_ratio",
-        kind: ROOM_RATIO_KIND,
-        default: OptionDefault::FloatArray(&[1.0, 2.0, 1.0]),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.summary.ratio",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO),
-        set: |live, raw, _env| {
-            let ratio = raw_floats::<3>(raw, ROOM_RATIO_KIND)?;
-            live.room_ratio = ratio;
-            Some(format!("{},{},{}", ratio[0], ratio[1], ratio[2]))
-        },
-        get_json: |live| live.room_ratio.as_slice().into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_ratio(render, live.room_ratio)
-        },
-        // Seeded as configured (not clamped), exactly as the renderer build
-        // reads it; only a client write is bounded. The same holds for the
-        // other room rows.
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio = room.ratio;
-            }
-        },
-    },
-    OptionSpec {
-        key: "room_ratio_rear",
-        kind: ROOM_EXTENT_KIND,
-        default: OptionDefault::Float(2.0),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.axis.rear",
-        help_i18n_key: Some("help.room.rear"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_REAR),
-        set: |live, raw, _env| {
-            let v = raw_float(raw, ROOM_EXTENT_KIND)?;
-            live.room_ratio_rear = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.room_ratio_rear.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_rear(render, live.room_ratio_rear)
-        },
-        // An absent rear follows the configured length (`room::parse`).
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio_rear = room.rear;
-            }
-        },
-    },
-    OptionSpec {
-        key: "room_ratio_lower",
-        kind: ROOM_EXTENT_KIND,
-        default: OptionDefault::Float(crate::config_fields::room::DEFAULT_LOWER),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.axis.lower",
-        help_i18n_key: Some("help.room.lower"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_LOWER),
-        set: |live, raw, _env| {
-            let v = raw_float(raw, ROOM_EXTENT_KIND)?;
-            live.room_ratio_lower = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.room_ratio_lower.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_lower(render, live.room_ratio_lower)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio_lower = room.lower;
-            }
-        },
-    },
-    OptionSpec {
-        key: "room_ratio_center_blend",
-        kind: ROOM_CENTER_BLEND_KIND,
-        default: OptionDefault::Float(crate::config_fields::room::DEFAULT_CENTER_BLEND),
-        flags: OptionFlags::NONE,
-        group: Some(&ROOM),
-        i18n_key: "room.centerBlend",
-        help_i18n_key: Some("help.room.centerBlend"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_ROOM_RATIO_CENTER_BLEND),
-        set: |live, raw, _env| {
-            let v = raw_float(raw, ROOM_CENTER_BLEND_KIND)?;
-            live.room_ratio_center_blend = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.room_ratio_center_blend.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::room::store_center_blend(render, live.room_ratio_center_blend)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(room) = configured_room(render) {
-                live.room_ratio_center_blend = room.center_blend;
-            }
-        },
-    },
+    // panning, declared once (`declared::nested`). The file stores them in
+    // metres, or in ratios next to their scale when the metres would not
+    // read back (`config_fields::room`); the dedicated addresses stay as
+    // aliases and the snapshot's `roomRatio` block is still emitted.
+    declared::nested::room_ratio,
+    declared::nested::room_ratio_rear,
+    declared::nested::room_ratio_lower,
+    declared::nested::room_ratio_center_blend,
     // ── Distance ────────────────────────────────────────────────────────
     //
     // The distance model and the distance diffuse: both baked into the
     // backend at a topology build. Their dedicated addresses stay as aliases
     // (the diffuse ones under `CONTROL_DISTANCE_DIFFUSE_PREFIX`) and the
     // snapshot keeps `distanceModel`, `distanceModelMetric` and the
-    // `distanceDiffuse` block.
-    OptionSpec {
-        key: "vbap_distance_model",
-        kind: OptionKind::Enum(DISTANCE_MODELS),
-        default: OptionDefault::Str(crate::config_fields::vbap_distance_model::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_MODEL),
-        i18n_key: "distance.model",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL),
-        set: |live, raw, _env| {
-            let model: crate::spatial_vbap::DistanceModel = raw_parse(raw)?;
-            live.distance_model = model;
-            Some(model.to_string())
-        },
-        get_json: |live| live.distance_model.to_string().into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_model::store(
-                render,
-                live.distance_model.to_string(),
-            )
-        },
-        // A malformed model fails the renderer build and the profile switch
-        // before any seed runs; here it is left alone.
-        config_seed: |live, render, _env| {
-            if let Some(model) =
-                config_parse(crate::config_fields::vbap_distance_model::get(render).as_deref())
-            {
-                live.distance_model = model;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_model_metric",
-        kind: OptionKind::Enum(DISTANCE_METRICS),
-        default: OptionDefault::Str("spherical"),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_MODEL),
-        i18n_key: "distance.metric",
-        help_i18n_key: Some("help.distanceModel.metric"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_DISTANCE_MODEL_METRIC),
-        set: |live, raw, _env| {
-            let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
-            live.distance_model_metric = metric;
-            Some(metric.to_string())
-        },
-        get_json: |live| live.distance_model_metric.to_string().into(),
-        config_store: |render, live, _env| {
-            render.distance_model_metric = (live.distance_model_metric
-                != crate::spatial_vbap::DistanceMetric::default())
-            .then(|| live.distance_model_metric.to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(metric) = config_parse(render.distance_model_metric.as_deref()) {
-                live.distance_model_metric = metric;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(crate::config_fields::distance_diffuse::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.enable",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "enabled",
-        },
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.use_distance_diffuse = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.use_distance_diffuse.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::distance_diffuse::store(render, live.use_distance_diffuse)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(enabled) = crate::config_fields::distance_diffuse::get(render) {
-                live.use_distance_diffuse = enabled;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_threshold",
-        kind: DISTANCE_DIFFUSE_THRESHOLD_KIND,
-        default: OptionDefault::Float(crate::config_fields::distance_diffuse_threshold::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.threshold",
-        help_i18n_key: Some("help.distanceDiffuse.threshold"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "threshold",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, DISTANCE_DIFFUSE_THRESHOLD_KIND)?;
-            live.distance_diffuse_threshold = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.distance_diffuse_threshold.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::distance_diffuse_threshold::store(
-                render,
-                live.distance_diffuse_threshold,
-            )
-        },
-        // Seeded as configured, as the renderer build reads it.
-        config_seed: |live, render, _env| {
-            if let Some(v) = crate::config_fields::distance_diffuse_threshold::get(render) {
-                live.distance_diffuse_threshold = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_curve",
-        kind: DISTANCE_DIFFUSE_CURVE_KIND,
-        default: OptionDefault::Float(crate::config_fields::distance_diffuse_curve::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.curve",
-        help_i18n_key: Some("help.distanceDiffuse.curve"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "curve",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, DISTANCE_DIFFUSE_CURVE_KIND)?;
-            live.distance_diffuse_curve = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.distance_diffuse_curve.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::distance_diffuse_curve::store(render, live.distance_diffuse_curve)
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = crate::config_fields::distance_diffuse_curve::get(render) {
-                live.distance_diffuse_curve = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_metric",
-        kind: OptionKind::Enum(DISTANCE_METRICS),
-        default: OptionDefault::Str("spherical"),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.metric",
-        help_i18n_key: Some("help.distanceDiffuse.metric"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "metric",
-        },
-        set: |live, raw, _env| {
-            let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
-            live.distance_diffuse_metric = metric;
-            Some(metric.to_string())
-        },
-        get_json: |live| live.distance_diffuse_metric.to_string().into(),
-        config_store: |render, live, _env| {
-            render.distance_diffuse_metric = (live.distance_diffuse_metric
-                != crate::spatial_vbap::DistanceMetric::default())
-            .then(|| live.distance_diffuse_metric.to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(metric) = config_parse(render.distance_diffuse_metric.as_deref()) {
-                live.distance_diffuse_metric = metric;
-            }
-        },
-    },
-    OptionSpec {
-        key: "distance_diffuse_mirror_axes",
-        kind: OptionKind::Enum(MIRROR_AXES),
-        default: OptionDefault::Str("xy"),
-        flags: OptionFlags::NONE,
-        group: Some(&DISTANCE_DIFFUSE),
-        i18n_key: "distance.mirrorAxes",
-        help_i18n_key: Some("help.distanceDiffuse.mirrorAxes"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX,
-            tail: "mirror_axes",
-        },
-        set: |live, raw, _env| {
-            let axes: crate::spatial_vbap::MirrorAxes = raw_parse(raw)?;
-            live.distance_diffuse_mirror_axes = axes;
-            Some(axes.to_string())
-        },
-        get_json: |live| live.distance_diffuse_mirror_axes.to_string().into(),
-        config_store: |render, live, _env| {
-            render.distance_diffuse_mirror_axes = (live.distance_diffuse_mirror_axes
-                != crate::spatial_vbap::MirrorAxes::default())
-            .then(|| live.distance_diffuse_mirror_axes.to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(axes) = config_parse(render.distance_diffuse_mirror_axes.as_deref()) {
-                live.distance_diffuse_mirror_axes = axes;
-            }
-        },
-    },
+    // `distanceDiffuse` block. Declared once (`declared::nested`).
+    declared::nested::vbap_distance_model,
+    declared::nested::distance_model_metric,
+    declared::nested::distance_diffuse,
+    declared::nested::distance_diffuse_threshold,
+    declared::nested::distance_diffuse_curve,
+    declared::nested::distance_diffuse_metric,
+    declared::nested::distance_diffuse_mirror_axes,
     // ── Evaluation ──────────────────────────────────────────────────────
     //
     // The evaluation layer: the table mode, the cartesian and polar grids,
@@ -1431,461 +1204,27 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // (`crate::evaluation_grid::resolve_config`). Before the grid rows: a
     // reset follows the bridge before the mode goes back to `auto`, which a
     // forced grid refuses; the grid rows seed the grid it says (the bridge's
-    // hint, or the forced grid completed and its `auto` resolved).
-    OptionSpec {
-        key: "evaluation_grid",
-        kind: OptionKind::Enum(crate::evaluation_grid::EVALUATION_GRID_SOURCES),
-        default: OptionDefault::Str("bridge"),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.grid.followBridge",
-        help_i18n_key: Some("help.eval.gridSource"),
-        legacy_control_addr: LegacyAddr::None,
-        // Following the bridge takes its hint; forcing the grid starts from
-        // the table in force (the installed one, not one being built), so
-        // nothing moves until it is edited.
-        set: |live, raw, env| {
-            use crate::evaluation_grid::{EvaluationGrid, EvaluationGridSource};
-            let source = EvaluationGridSource::parse(raw_str(raw)?)?;
-            if source != live.evaluation.source {
-                live.evaluation.source = source;
-                let grid = match source {
-                    EvaluationGridSource::Bridge => live.evaluation.bridge_hint,
-                    EvaluationGridSource::Custom => {
-                        Some(env.installed_grid().unwrap_or_else(|| {
-                            EvaluationGrid::of_live(live, env.preferred_evaluation_mode())
-                        }))
-                    }
-                };
-                if let Some(grid) = grid {
-                    grid.apply(live);
-                }
-            }
-            Some(source.as_str().to_string())
-        },
-        get_json: |live| live.evaluation.source.as_str().into(),
-        // Always written: a config this build saved is never migrated again.
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.evaluation_grid = Some(live.evaluation.source.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            live.evaluation.source =
-                crate::evaluation_grid::resolve_config(render, live.evaluation.bridge_hint).source;
-        },
-    },
-    OptionSpec {
-        key: "render_evaluation_mode",
-        kind: OptionKind::Enum(EVALUATION_MODES),
-        default: OptionDefault::Str("auto"),
-        flags: OptionFlags::BRIDGE_GRID,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.title",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_EVALUATION_MODE),
-        set: |live, raw, _env| {
-            let mode = crate::live_params::LiveEvaluationMode::from_str(raw_str(raw)?)?;
-            // A forced grid has a concrete mode: `auto` would make it
-            // depend on the bridge again.
-            if mode == crate::live_params::LiveEvaluationMode::Auto && grid_is_forced(live) {
-                return None;
-            }
-            live.set_evaluation_mode(mode);
-            Some(mode.as_str().to_string())
-        },
-        get_json: |live| live.requested_evaluation_mode().as_str().into(),
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.render_evaluation_mode = match live.requested_evaluation_mode() {
-                _ if !grid_is_forced(live) => None,
-                crate::live_params::LiveEvaluationMode::Auto => None,
-                other => Some(other.as_str().to_string()),
-            };
-        },
-        config_seed: |live, render, env| {
-            if let Some(grid) = seeded_grid(live, render, env) {
-                live.set_evaluation_mode(grid.mode);
-            } else if let Some(mode) = render
-                .render_evaluation_mode
-                .as_deref()
-                .and_then(crate::live_params::LiveEvaluationMode::from_str)
-            {
-                live.set_evaluation_mode(mode);
-            }
-        },
-    },
-    OptionSpec {
-        key: "evaluation_object_size_intervals",
-        kind: OBJECT_SIZE_INTERVALS_KIND,
-        default: OptionDefault::Int(0),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.objectSizeIntervals",
-        help_i18n_key: Some("help.eval.objectSizeIntervals"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
-        ),
-        set: |live, raw, _env| {
-            let intervals = raw_int(raw, OBJECT_SIZE_INTERVALS_KIND)?;
-            live.evaluation.object_size_intervals = intervals as usize;
-            Some(intervals.to_string())
-        },
-        get_json: |live| live.evaluation.object_size_intervals.into(),
-        // 0 is the default and stays out of the file.
-        config_store: |render, live, _env| {
-            render.evaluation_object_size_intervals = (live.evaluation.object_size_intervals > 0)
-                .then_some(live.evaluation.object_size_intervals);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(intervals) = render.evaluation_object_size_intervals {
-                live.evaluation.object_size_intervals = intervals;
-            }
-        },
-    },
-    OptionSpec {
-        key: "evaluation_cartesian_x_size",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::BRIDGE_GRID,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.cartesian.xSize",
-        help_i18n_key: Some("help.eval.cartesianGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-            tail: "x_size",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.cartesian.x_size = cells as usize;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.cartesian.x_size.into(),
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.evaluation_cartesian_x_size =
-                grid_is_forced(live).then_some(live.evaluation.cartesian.x_size.max(1));
-        },
-        // The grid the config says (see `seeded_grid`), else only a pinned
-        // size: otherwise the build's stays.
-        config_seed: |live, render, env| {
-            if let Some(grid) = seeded_grid(live, render, env) {
-                live.evaluation.cartesian.x_size = grid.cartesian.x_size;
-            } else if let Some(cells) = render.evaluation_cartesian_x_size {
-                live.evaluation.cartesian.x_size = cells.max(1);
-            }
-        },
-    },
-    OptionSpec {
-        key: "evaluation_cartesian_y_size",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::BRIDGE_GRID,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.cartesian.ySize",
-        help_i18n_key: Some("help.eval.cartesianGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-            tail: "y_size",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.cartesian.y_size = cells as usize;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.cartesian.y_size.into(),
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.evaluation_cartesian_y_size =
-                grid_is_forced(live).then_some(live.evaluation.cartesian.y_size.max(1));
-        },
-        // The grid the config says (see `seeded_grid`), else only a pinned
-        // size: otherwise the build's stays.
-        config_seed: |live, render, env| {
-            if let Some(grid) = seeded_grid(live, render, env) {
-                live.evaluation.cartesian.y_size = grid.cartesian.y_size;
-            } else if let Some(cells) = render.evaluation_cartesian_y_size {
-                live.evaluation.cartesian.y_size = cells.max(1);
-            }
-        },
-    },
-    OptionSpec {
-        key: "evaluation_cartesian_z_size",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::BRIDGE_GRID,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.cartesian.zSize",
-        help_i18n_key: Some("help.eval.cartesianGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-            tail: "z_size",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.cartesian.z_size = cells as usize;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.cartesian.z_size.into(),
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.evaluation_cartesian_z_size =
-                grid_is_forced(live).then_some(live.evaluation.cartesian.z_size.max(1));
-        },
-        // The grid the config says (see `seeded_grid`), else only a pinned
-        // size: otherwise the build's stays.
-        config_seed: |live, render, env| {
-            if let Some(grid) = seeded_grid(live, render, env) {
-                live.evaluation.cartesian.z_size = grid.cartesian.z_size;
-            } else if let Some(cells) = render.evaluation_cartesian_z_size {
-                live.evaluation.cartesian.z_size = cells.max(1);
-            }
-        },
-    },
-    OptionSpec {
-        key: "evaluation_cartesian_z_neg_size",
-        kind: GRID_CELLS_OR_NONE_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::BRIDGE_GRID,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.cartesian.zNegSize",
-        help_i18n_key: Some("help.eval.cartesianGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX,
-            tail: "z_neg_size",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_OR_NONE_KIND)?;
-            live.evaluation.cartesian.z_neg_size = cells as usize;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.cartesian.z_neg_size.into(),
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.evaluation_cartesian_z_neg_size =
-                grid_is_forced(live).then_some(live.evaluation.cartesian.z_neg_size);
-        },
-        // The grid the config says (see `seeded_grid`), else only a pinned
-        // size: otherwise the build's stays.
-        config_seed: |live, render, env| {
-            if let Some(grid) = seeded_grid(live, render, env) {
-                live.evaluation.cartesian.z_neg_size = grid.cartesian.z_neg_size;
-            } else if let Some(cells) = render.evaluation_cartesian_z_neg_size {
-                live.evaluation.cartesian.z_neg_size = cells;
-            }
-        },
-    },
+    // hint, or the forced grid completed and its `auto` resolved). The
+    // whole group is declared once (`declared::nested`).
+    declared::nested::evaluation_grid,
+    declared::nested::render_evaluation_mode,
+    declared::nested::evaluation_object_size_intervals,
+    declared::nested::evaluation_cartesian_x_size,
+    declared::nested::evaluation_cartesian_y_size,
+    declared::nested::evaluation_cartesian_z_size,
+    declared::nested::evaluation_cartesian_z_neg_size,
     // Rendering below the floor: the panner keeps a position's negative z or
     // clamps it onto the floor, and the polar grid spans 180° or 90° of
     // elevation. Part of the grid a bridge hints; seeded before the polar
     // rows, which lay their grid out with it.
-    OptionSpec {
-        key: "vbap_allow_negative_z",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Build,
-        flags: OptionFlags::BRIDGE_GRID,
-        group: Some(&NEGATIVE_Z),
-        i18n_key: "evaluation.allowNegativeZ",
-        help_i18n_key: Some("help.eval.allowNegativeZ"),
-        legacy_control_addr: LegacyAddr::None,
-        set: |live, raw, _env| {
-            let on = raw_bool(raw)?;
-            live.evaluation.allow_negative_z = on;
-            Some(bool_canonical(on))
-        },
-        get_json: |live| live.evaluation.allow_negative_z.into(),
-        config_store: |render, live, env| {
-            // A renderer that never settled its grid against a bridge (the
-            // standby runtime) keeps the grid keys as the file has them.
-            if !env.grid_settled() {
-                return;
-            }
-            render.vbap_allow_negative_z =
-                grid_is_forced(live).then_some(live.evaluation.allow_negative_z);
-        },
-        config_seed: |live, render, env| {
-            if let Some(grid) = seeded_grid(live, render, env) {
-                live.evaluation.allow_negative_z = grid.allow_negative_z;
-            } else if let Some(on) = render.vbap_allow_negative_z {
-                live.evaluation.allow_negative_z = on;
-            }
-        },
-    },
-    OptionSpec {
-        key: "vbap_azimuth_resolution",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Int(crate::config_fields::vbap_azimuth_resolution::DEFAULT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.azimuth",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "azimuth_resolution",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.azimuth_values = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.azimuth_values.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_azimuth_resolution::store(
-                render,
-                live.evaluation.polar.azimuth_values.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.azimuth_values =
-                configured_polar_grid(render, live).azimuth_values;
-        },
-    },
-    OptionSpec {
-        key: "vbap_elevation_resolution",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Build,
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.elevation",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "elevation_resolution",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.elevation_values = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.elevation_values.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_elevation_resolution::store(
-                render,
-                live.evaluation.polar.elevation_values.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.elevation_values =
-                configured_polar_grid(render, live).elevation_values;
-        },
-    },
-    OptionSpec {
-        key: "vbap_distance_res",
-        kind: GRID_CELLS_KIND,
-        default: OptionDefault::Int(crate::config_fields::vbap_distance_res::DEFAULT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.distanceRes",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "distance_res",
-        },
-        set: |live, raw, _env| {
-            let cells = raw_int(raw, GRID_CELLS_KIND)?;
-            live.evaluation.polar.distance_res = cells as i32;
-            Some(cells.to_string())
-        },
-        get_json: |live| live.evaluation.polar.distance_res.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_res::store(
-                render,
-                live.evaluation.polar.distance_res.max(1),
-            )
-        },
-        // Always seeded, laid out as the build lays it out.
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.distance_res = configured_polar_grid(render, live).distance_res;
-        },
-    },
-    OptionSpec {
-        key: "vbap_distance_max",
-        kind: POLAR_DISTANCE_MAX_KIND,
-        default: OptionDefault::Float(crate::config_fields::vbap_distance_max::DEFAULT),
-        flags: OptionFlags::NONE,
-        group: Some(&EVALUATION),
-        i18n_key: "evaluation.polar.distanceMax",
-        help_i18n_key: Some("help.eval.polarGrid"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX,
-            tail: "distance_max",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, POLAR_DISTANCE_MAX_KIND)?;
-            live.evaluation.polar.distance_max = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.evaluation.polar.distance_max.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::vbap_distance_max::store(
-                render,
-                live.evaluation.polar.distance_max.max(0.01),
-            )
-        },
-        config_seed: |live, render, _env| {
-            live.evaluation.polar.distance_max = configured_polar_grid(render, live).distance_max;
-        },
-    },
+    declared::nested::vbap_allow_negative_z,
+    declared::nested::vbap_azimuth_resolution,
+    declared::nested::vbap_elevation_resolution,
+    declared::nested::vbap_distance_res,
+    declared::nested::vbap_distance_max,
     // Read at table-read time (nearest cell or trilinear), synced into the
     // evaluators every frame: no rebuild, so no group.
-    OptionSpec {
-        key: "render_evaluation_position_interpolation",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(
-            crate::config_fields::render_evaluation_position_interpolation::DEFAULT,
-        ),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "vbap.positionInterpolation",
-        help_i18n_key: Some("help.vbap.positionInterpolation"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION,
-        ),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.evaluation.position_interpolation = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.evaluation.position_interpolation.into(),
-        config_store: |render, live, _env| {
-            crate::config_fields::render_evaluation_position_interpolation::store(
-                render,
-                live.evaluation.position_interpolation,
-            )
-        },
-        config_seed: |live, render, _env| {
-            if let Some(enabled) =
-                crate::config_fields::render_evaluation_position_interpolation::get(render)
-            {
-                live.evaluation.position_interpolation = enabled;
-            }
-        },
-    },
+    declared::nested::render_evaluation_position_interpolation,
     // ── Backend ─────────────────────────────────────────────────────────
     //
     // The render backend and the hybrid backend's legs, curve smoothing and
@@ -1893,358 +1232,25 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     // bag (`/control/backend/param`, keys declared by each backend's own
     // schema) stay hand-wired. The dedicated addresses stay as aliases; the
     // snapshot keeps `renderBackend` and `renderBackendState.hybrid`.
-    OptionSpec {
-        key: "render_backend",
-        kind: BACKENDS,
-        default: OptionDefault::Str("vbap"),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "backend.title",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_RENDER_BACKEND),
-        set: |live, raw, env| {
-            let raw = raw_str(raw)?.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            let id = resolve_backend(raw, env)?;
-            live.backend_id = id.clone();
-            Some(id)
-        },
-        get_json: |live| live.backend_id().into(),
-        config_store: |render, live, _env| {
-            render.render_backend =
-                (live.backend_id() != "vbap").then(|| live.backend_id().to_string());
-        },
-        config_seed: |live, render, env| {
-            if let Some(id) = render
-                .render_backend
-                .as_deref()
-                .and_then(|raw| resolve_backend(raw, env))
-            {
-                live.backend_id = id;
-            }
-        },
-    },
-    OptionSpec {
-        key: "hybrid_external_backend",
-        kind: BACKENDS,
-        default: OptionDefault::Str(crate::live_params::HYBRID_DEFAULT_EXTERNAL_BACKEND_ID),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "hybrid.external",
-        help_i18n_key: Some("help.hybrid.external"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "external_backend",
-        },
-        set: |live, raw, env| {
-            let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
-            live.hybrid.external_backend_id = id.clone();
-            Some(id)
-        },
-        get_json: |live| live.hybrid.external_backend_id.as_str().into(),
-        config_store: |render, live, _env| {
-            render.hybrid_external_backend = (live.hybrid.external_backend_id
-                != crate::live_params::HYBRID_DEFAULT_EXTERNAL_BACKEND_ID)
-                .then(|| live.hybrid.external_backend_id.clone());
-        },
-        // Always seeded: an absent, unregistered or nested-hybrid leg falls
-        // back to the default, as the construction path always did.
-        config_seed: |live, render, env| {
-            live.hybrid.external_backend_id = render
-                .hybrid_external_backend
-                .clone()
-                .filter(|id| id != "hybrid" && env.has_backend(id))
-                .unwrap_or_else(|| {
-                    crate::live_params::HYBRID_DEFAULT_EXTERNAL_BACKEND_ID.to_string()
-                });
-        },
-    },
-    OptionSpec {
-        key: "hybrid_internal_backend",
-        kind: BACKENDS,
-        default: OptionDefault::Str(crate::live_params::HYBRID_DEFAULT_INTERNAL_BACKEND_ID),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "hybrid.internal",
-        help_i18n_key: Some("help.hybrid.internal"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "internal_backend",
-        },
-        set: |live, raw, env| {
-            let id = resolve_hybrid_leg(raw_str(raw)?, env)?;
-            live.hybrid.internal_backend_id = id.clone();
-            Some(id)
-        },
-        get_json: |live| live.hybrid.internal_backend_id.as_str().into(),
-        config_store: |render, live, _env| {
-            render.hybrid_internal_backend = (live.hybrid.internal_backend_id
-                != crate::live_params::HYBRID_DEFAULT_INTERNAL_BACKEND_ID)
-                .then(|| live.hybrid.internal_backend_id.clone());
-        },
-        // Always seeded: an absent, unregistered or nested-hybrid leg falls
-        // back to the default, as the construction path always did.
-        config_seed: |live, render, env| {
-            live.hybrid.internal_backend_id = render
-                .hybrid_internal_backend
-                .clone()
-                .filter(|id| id != "hybrid" && env.has_backend(id))
-                .unwrap_or_else(|| {
-                    crate::live_params::HYBRID_DEFAULT_INTERNAL_BACKEND_ID.to_string()
-                });
-        },
-    },
-    OptionSpec {
-        key: "hybrid_curve_smoothing",
-        kind: HYBRID_CURVE_SMOOTHING_KIND,
-        default: OptionDefault::Float(crate::live_params::HYBRID_DEFAULT_CURVE_SMOOTHING),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "hybrid.smoothing",
-        help_i18n_key: Some("help.hybrid.smoothing"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "curve_smoothing",
-        },
-        set: |live, raw, _env| {
-            let v = raw_float(raw, HYBRID_CURVE_SMOOTHING_KIND)?;
-            // The old handler's tolerance: float noise is no change. A NaN
-            // compares unequal to nothing, so it is replaced outright.
-            let current = live.hybrid.curve_smoothing;
-            if current.is_nan() || (current - v).abs() > 1e-6 {
-                live.hybrid.curve_smoothing = v;
-            }
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.hybrid.curve_smoothing.into(),
-        config_store: |render, live, _env| {
-            render.hybrid_curve_smoothing = ((live.hybrid.curve_smoothing
-                - crate::live_params::HYBRID_DEFAULT_CURVE_SMOOTHING)
-                .abs()
-                > 1e-4)
-                .then_some(live.hybrid.curve_smoothing);
-        },
-        config_seed: |live, render, _env| {
-            live.hybrid.curve_smoothing = render
-                .hybrid_curve_smoothing
-                .map(|v| v.clamp(0.0, 1.0))
-                .unwrap_or(crate::live_params::HYBRID_DEFAULT_CURVE_SMOOTHING);
-        },
-    },
-    OptionSpec {
-        key: "hybrid_metric",
-        kind: OptionKind::Enum(DISTANCE_METRICS),
-        default: OptionDefault::Str("chebyshev"),
-        flags: OptionFlags::NONE,
-        group: Some(&BACKEND),
-        i18n_key: "distance.metric",
-        help_i18n_key: Some("help.hybrid.metric"),
-        legacy_control_addr: LegacyAddr::Prefixed {
-            prefix: osc_contract::CONTROL_HYBRID_PREFIX,
-            tail: "metric",
-        },
-        set: |live, raw, _env| {
-            let metric: crate::spatial_vbap::DistanceMetric = raw_parse(raw)?;
-            live.hybrid.metric = metric;
-            Some(metric.to_string())
-        },
-        get_json: |live| live.hybrid.metric.to_string().into(),
-        config_store: |render, live, _env| {
-            render.hybrid_metric = (live.hybrid.metric
-                != crate::live_params::HybridLiveParams::default().metric)
-                .then(|| live.hybrid.metric.to_string());
-        },
-        config_seed: |live, render, _env| {
-            live.hybrid.metric = config_parse(render.hybrid_metric.as_deref())
-                .unwrap_or(crate::live_params::HybridLiveParams::default().metric);
-        },
-    },
+    // Declared once (`declared::nested`).
+    declared::nested::render_backend,
+    declared::nested::hybrid_external_backend,
+    declared::nested::hybrid_internal_backend,
+    declared::nested::hybrid_curve_smoothing,
+    declared::nested::hybrid_metric,
     // ── Binaural ────────────────────────────────────────────────────────
     //
     // The headphone stage. Grouped: the HRIR source (with the update
     // lattice above), the BRIR load options, the head-tracking input and the
     // crossover (above). The rest are independent scalars read every block.
     // The dedicated addresses stay as aliases; the snapshot keeps its
-    // `binaural` block. Kept hand-wired: the ear mutes, the manual head pose,
-    // the recenter / axis calibration (written at once, by exception) and
-    // the SOFA upload.
-    OptionSpec {
-        key: "output_mode",
-        kind: OptionKind::Enum(&["speaker", "binaural"]),
-        default: OptionDefault::Str("speaker"),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "outputMode.selectTitle",
-        help_i18n_key: Some("help.outputMode"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_OUTPUT_MODE),
-        set: |live, raw, _env| {
-            let mode = crate::live_params::OutputMode::from_str(raw_str(raw)?)?;
-            live.binaural.output_mode = mode;
-            Some(mode.as_str().to_string())
-        },
-        get_json: |live| live.binaural.output_mode.as_str().into(),
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).output_mode =
-                Some(live.binaural.output_mode.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(mode) = binaural_cfg(render)
-                .and_then(|b| b.output_mode.as_deref())
-                .and_then(crate::live_params::OutputMode::from_str)
-            {
-                live.binaural.output_mode = mode;
-            }
-        },
-    },
-    OptionSpec {
-        key: "binaural_mode",
-        kind: OptionKind::Enum(&["direct", "cascaded"]),
-        default: OptionDefault::Str("direct"),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.mode",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_MODE),
-        set: |live, raw, _env| {
-            let mode = crate::live_params::BinauralMode::from_str(raw_str(raw)?)?;
-            live.binaural.mode = mode;
-            Some(mode.as_str().to_string())
-        },
-        get_json: |live| live.binaural.mode.as_str().into(),
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).mode = Some(live.binaural.mode.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(mode) = binaural_cfg(render)
-                .and_then(|b| b.mode.as_deref())
-                .and_then(crate::live_params::BinauralMode::from_str)
-            {
-                live.binaural.mode = mode;
-            }
-        },
-    },
-    OptionSpec {
-        key: "hrir_source",
-        kind: OptionKind::Str,
-        default: OptionDefault::Str("saf"),
-        flags: OptionFlags::NONE,
-        group: Some(&HRIR_SOURCE),
-        i18n_key: "binaural.hrtfSource",
-        help_i18n_key: Some("help.binaural.hrtf"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_HRIR_SOURCE),
-        set: |live, raw, _env| {
-            use crate::binaural::HrirSource;
-            let raw = raw_str(raw)?.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            // A bare `sofa` / `brir` reopens the file last named for it (a
-            // selector, or the config); without one it stays bare, and the
-            // embedded KEMAR set plays while the status says why.
-            let source = match HrirSource::from_str(raw)? {
-                HrirSource::Sofa(p) if p.is_empty() => {
-                    HrirSource::Sofa(live.binaural.last_sofa_path.clone())
-                }
-                HrirSource::Brir(p) if p.is_empty() => {
-                    HrirSource::Brir(live.binaural.last_brir_path.clone())
-                }
-                other => other,
-            };
-            remember_hrir_file(&mut live.binaural, &source);
-            let canonical = hrir_selector(&source);
-            live.binaural.hrir_source = source;
-            Some(canonical)
-        },
-        get_json: |live| hrir_selector(&live.binaural.hrir_source).into(),
-        // The selector, with the SOFA and BRIR files in their own keys: the
-        // file in use, else the one last named, so a save while another
-        // source renders keeps the file for the next time it is chosen.
-        config_store: |render, live, _env| {
-            use crate::binaural::HrirSource;
-            let (selector, sofa, brir) = match &live.binaural.hrir_source {
-                HrirSource::Sofa(p) if !p.is_empty() => ("sofa".to_string(), Some(p), None),
-                HrirSource::Brir(p) if !p.is_empty() => ("brir".to_string(), None, Some(p)),
-                other => (hrir_selector(other), None, None),
-            };
-            let file = |active: Option<&String>, last: &String| {
-                active
-                    .or_else(|| (!last.is_empty()).then_some(last))
-                    .map(std::path::PathBuf::from)
-            };
-            let bin = binaural_cfg_mut(render);
-            bin.hrir_source = Some(selector);
-            bin.hrtf_sofa_path = file(sofa, &live.binaural.last_sofa_path);
-            bin.brir_sofa_path = file(brir, &live.binaural.last_brir_path);
-        },
-        // The two file keys are remembered whatever the selector says; a
-        // bare "sofa" / "brir" then takes its file from its own key, and
-        // falls back to the embedded KEMAR set without one.
-        config_seed: |live, render, _env| {
-            use crate::binaural::HrirSource;
-            let Some(bin) = binaural_cfg(render) else {
-                return;
-            };
-            let file =
-                |path: Option<&std::path::PathBuf>| path.map(|p| p.to_string_lossy().into_owned());
-            if let Some(path) = file(bin.hrtf_sofa_path.as_ref()) {
-                live.binaural.last_sofa_path = path;
-            }
-            if let Some(path) = file(bin.brir_sofa_path.as_ref()) {
-                live.binaural.last_brir_path = path;
-            }
-            let Some(source) = bin.hrir_source.as_deref().and_then(HrirSource::from_str) else {
-                return;
-            };
-            let source =
-                match source {
-                    HrirSource::Sofa(p) if p.is_empty() => file(bin.hrtf_sofa_path.as_ref())
-                        .map_or(HrirSource::SafKemar, HrirSource::Sofa),
-                    HrirSource::Brir(p) if p.is_empty() => file(bin.brir_sofa_path.as_ref())
-                        .map_or(HrirSource::SafKemar, HrirSource::Brir),
-                    other => other,
-                };
-            remember_hrir_file(&mut live.binaural, &source);
-            live.binaural.hrir_source = source;
-        },
-    },
-    OptionSpec {
-        key: "brir_head_tracking",
-        kind: OptionKind::Enum(&["auto", "on", "off"]),
-        default: OptionDefault::Str("auto"),
-        flags: OptionFlags::NONE,
-        group: Some(&BRIR),
-        i18n_key: "binaural.brirHeadTracking",
-        help_i18n_key: Some("help.binaural.brirHeadTracking"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_BRIR_HEAD_TRACKING),
-        // `auto` follows whether head tracking is in use (an OSC address
-        // with the `osc` source, or a helper source); a bool (or on / off)
-        // forces every orientation resident, or only the front one.
-        set: |live, raw, _env| {
-            let value = match raw {
-                RawOptionValue::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
-                    "auto" => None,
-                    "on" | "true" | "all" => Some(true),
-                    "off" | "false" | "front" => Some(false),
-                    _ => return None,
-                },
-                other => Some(raw_bool(other)?),
-            };
-            live.binaural.brir.head_tracking = value;
-            Some(brir_head_tracking_str(value).to_string())
-        },
-        get_json: |live| brir_head_tracking_str(live.binaural.brir.head_tracking).into(),
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).brir_head_tracking = live.binaural.brir.head_tracking;
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = binaural_cfg(render).and_then(|b| b.brir_head_tracking) {
-                live.binaural.brir.head_tracking = Some(v);
-            }
-        },
-    },
-    // Binaural scalars: declared once (`declared::nested`).
+    // `binaural` block. Declared once (`declared::nested`). Not options, and
+    // kept hand-wired: the ear mutes, the manual head pose, the recenter /
+    // axis calibration (written at once, by exception) and the SOFA upload.
+    declared::nested::output_mode,
+    declared::nested::binaural_mode,
+    declared::nested::hrir_source,
+    declared::nested::brir_head_tracking,
     declared::nested::brir_max_length_s,
     declared::nested::brir_tail_floor_db,
     declared::nested::brir_room_level_db,
@@ -2253,190 +1259,12 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     declared::nested::binaural_air_absorption,
     declared::nested::binaural_diffuse_field_eq,
     declared::nested::binaural_sphere_coordinates,
-    OptionSpec {
-        key: "reflections_enabled",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.earlyReflections",
-        help_i18n_key: Some("help.binaural.earlyReflections"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REFLECTIONS_ENABLED),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.binaural.reflections.enabled = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.binaural.reflections.enabled.into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).enabled = Some(live.binaural.reflections.enabled);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.enabled) {
-                live.binaural.reflections.enabled = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_level",
-        kind: UNIT_LEVEL_KIND,
-        default: OptionDefault::Float(0.5),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.reflectionLevel",
-        help_i18n_key: Some("help.binaural.reflectionLevel"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_BINAURAL_REFLECTIONS_LEVEL),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, UNIT_LEVEL_KIND, any_value)?;
-            live.binaural.reflections.level = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.level.into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).level = Some(live.binaural.reflections.level);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.level)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.reflections.level = v.clamp(0.0, 1.0);
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_wall_cutoff_hz",
-        kind: WALL_CUTOFF_KIND,
-        default: OptionDefault::Float(6000.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.wallDamping",
-        help_i18n_key: Some("help.binaural.wallDamping"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_WALL_CUTOFF,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, WALL_CUTOFF_KIND, any_value)?;
-            live.binaural.reflections.wall_cutoff_hz = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.wall_cutoff_hz.into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).wall_cutoff_hz =
-                Some(live.binaural.reflections.wall_cutoff_hz);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.wall_cutoff_hz)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.reflections.wall_cutoff_hz = v.clamp(
-                    crate::binaural::reflections::MIN_WALL_CUTOFF_HZ,
-                    crate::binaural::reflections::MAX_WALL_CUTOFF_HZ,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_room_width_m",
-        kind: REFLECTION_ROOM_KIND,
-        default: OptionDefault::Float(4.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.roomWidth",
-        help_i18n_key: Some("help.binaural.room"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_ROOM_WIDTH,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REFLECTION_ROOM_KIND, positive)?;
-            live.binaural.reflections.room_size_m[0] = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.room_size_m[0].into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).room_width_m =
-                Some(live.binaural.reflections.room_size_m[0]);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.room_width_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reflections.room_size_m[0] = v.clamp(
-                    crate::binaural::reflections::MIN_ROOM_M,
-                    crate::binaural::reflections::MAX_ROOM_M,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_room_depth_m",
-        kind: REFLECTION_ROOM_KIND,
-        default: OptionDefault::Float(5.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.roomDepth",
-        help_i18n_key: Some("help.binaural.room"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_ROOM_DEPTH,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REFLECTION_ROOM_KIND, positive)?;
-            live.binaural.reflections.room_size_m[1] = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.room_size_m[1].into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).room_depth_m =
-                Some(live.binaural.reflections.room_size_m[1]);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.room_depth_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reflections.room_size_m[1] = v.clamp(
-                    crate::binaural::reflections::MIN_ROOM_M,
-                    crate::binaural::reflections::MAX_ROOM_M,
-                );
-            }
-        },
-    },
-    OptionSpec {
-        key: "reflections_room_height_m",
-        kind: REFLECTION_ROOM_KIND,
-        default: OptionDefault::Float(2.7),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.roomHeight",
-        help_i18n_key: Some("help.binaural.room"),
-        legacy_control_addr: LegacyAddr::Exact(
-            osc_contract::CONTROL_BINAURAL_REFLECTIONS_ROOM_HEIGHT,
-        ),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, REFLECTION_ROOM_KIND, positive)?;
-            live.binaural.reflections.room_size_m[2] = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.reflections.room_size_m[2].into(),
-        config_store: |render, live, _env| {
-            reflections_cfg_mut(render).room_height_m =
-                Some(live.binaural.reflections.room_size_m[2]);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = reflections_cfg(render).and_then(|r| r.room_height_m)
-                && v.is_finite()
-                && v > 0.0
-            {
-                live.binaural.reflections.room_size_m[2] = v.clamp(
-                    crate::binaural::reflections::MIN_ROOM_M,
-                    crate::binaural::reflections::MAX_ROOM_M,
-                );
-            }
-        },
-    },
-    // Late reverb: declared once (`declared::nested`).
+    declared::nested::reflections_enabled,
+    declared::nested::reflections_level,
+    declared::nested::reflections_wall_cutoff_hz,
+    declared::nested::reflections_room_width_m,
+    declared::nested::reflections_room_depth_m,
+    declared::nested::reflections_room_height_m,
     declared::nested::reverb_enabled,
     declared::nested::reverb_level,
     declared::nested::reverb_rt60_s,
@@ -2444,271 +1272,16 @@ const HAND_WIRED_ROWS: &[OptionSpec] = &[
     declared::nested::reverb_size,
     declared::nested::reverb_rt60_low_ratio,
     declared::nested::reverb_rt60_high_ratio,
-    OptionSpec {
-        key: "head_tracking_smoothing",
-        kind: TRACKING_SMOOTHING_KIND,
-        default: OptionDefault::Float(0.2),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackSmoothing",
-        help_i18n_key: Some("help.binaural.trackSmoothing"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SMOOTHING),
-        set: |live, raw, _env| {
-            let v = raw_float_if(raw, TRACKING_SMOOTHING_KIND, any_value)?;
-            live.binaural.tracking.smoothing = v;
-            Some(format!("{v}"))
-        },
-        get_json: |live| live.binaural.tracking.smoothing.into(),
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).smoothing = Some(live.binaural.tracking.smoothing);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = head_tracking_cfg(render).and_then(|h| h.smoothing)
-                && v.is_finite()
-                && true
-            {
-                live.binaural.tracking.smoothing = v.clamp(0.0, 0.999);
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_invert",
-        kind: OptionKind::Bool,
-        default: OptionDefault::Bool(false),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.invertRotation",
-        help_i18n_key: Some("help.binaural.invertRotation"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_INVERT),
-        set: |live, raw, _env| {
-            let enabled = raw_bool(raw)?;
-            live.binaural.tracking.invert = enabled;
-            Some(bool_canonical(enabled))
-        },
-        get_json: |live| live.binaural.tracking.invert.into(),
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).invert = Some(live.binaural.tracking.invert);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(v) = head_tracking_cfg(render).and_then(|h| h.invert) {
-                live.binaural.tracking.invert = v;
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_osc_address",
-        kind: OptionKind::Str,
-        default: OptionDefault::Str(""),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.oscAddressLabel",
-        help_i18n_key: Some("help.binaural.oscAddress"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_ADDRESS),
-        // Empty disables tracking with the `osc` source (a helper source
-        // ignores the address).
-        set: |live, raw, _env| {
-            let address = raw_str(raw)?.trim();
-            live.binaural.tracking.address = (!address.is_empty()).then(|| address.into());
-            Some(address.to_string())
-        },
-        get_json: |live| {
-            live.binaural
-                .tracking
-                .address
-                .as_deref()
-                .unwrap_or("")
-                .into()
-        },
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).osc_address = live
-                .binaural
-                .tracking
-                .address
-                .as_deref()
-                .map(str::to_string);
-        },
-        config_seed: |live, render, _env| {
-            if let Some(address) = head_tracking_cfg(render).and_then(|h| h.osc_address.as_ref()) {
-                live.binaural.tracking.address =
-                    (!address.is_empty()).then(|| address.as_str().into());
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_format",
-        kind: OptionKind::Enum(&["auto", "quat", "rotvec", "euler"]),
-        default: OptionDefault::Str("auto"),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackFormatLabel",
-        help_i18n_key: Some("help.binaural.trackFormat"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_FORMAT),
-        set: |live, raw, _env| {
-            let format = crate::binaural::HeadTrackingFormat::from_str(raw_str(raw)?.trim())?;
-            live.binaural.tracking.format = format;
-            Some(format.as_str().to_string())
-        },
-        get_json: |live| live.binaural.tracking.format.as_str().into(),
-        config_store: |render, live, _env| {
-            head_tracking_cfg_mut(render).format =
-                Some(live.binaural.tracking.format.as_str().to_string());
-        },
-        config_seed: |live, render, _env| {
-            if let Some(format) = head_tracking_cfg(render)
-                .and_then(|h| h.format.as_deref())
-                .and_then(crate::binaural::HeadTrackingFormat::from_str)
-            {
-                live.binaural.tracking.format = format;
-            }
-        },
-    },
-    // The helper sources leave the OSC address and format alone: they are
-    // what the user set for the OSC source, and come back with it.
-    OptionSpec {
-        key: "head_tracking_source",
-        kind: OptionKind::Enum(&crate::binaural::HeadTrackingSource::ALL),
-        default: OptionDefault::Str("osc"),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackSourceLabel",
-        help_i18n_key: Some("help.binaural.trackSource"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SOURCE),
-        set: |live, raw, _env| {
-            let source = crate::binaural::HeadTrackingSource::parse(raw_str(raw)?)?;
-            live.binaural.tracking.source = source;
-            // A choice, the default included: it replaces whatever the
-            // config held.
-            live.binaural.tracking.unknown_source_kept = false;
-            Some(source.as_str().to_string())
-        },
-        get_json: |live| live.binaural.tracking.source.as_str().into(),
-        // Omitted at the default, except that a value this build does not
-        // know (a newer build's source) is kept for as long as no source was
-        // chosen: a save about something else must not lose it, while the
-        // default chosen explicitly replaces it like any other source.
-        config_store: |render, live, _env| {
-            let tracking = &live.binaural.tracking;
-            let ht = head_tracking_cfg_mut(render);
-            if tracking.source.uses_helper() {
-                ht.source = Some(tracking.source.as_str().to_string());
-            } else if !tracking.unknown_source_kept
-                || ht
-                    .source
-                    .as_deref()
-                    .is_none_or(|s| crate::binaural::HeadTrackingSource::parse(s).is_some())
-            {
-                ht.source = None;
-            }
-        },
-        config_seed: |live, render, _env| {
-            let stored = head_tracking_cfg(render).and_then(|h| h.source.as_deref());
-            let known = stored.map(crate::binaural::HeadTrackingSource::parse);
-            live.binaural.tracking.unknown_source_kept = known == Some(None);
-            match (stored, known) {
-                (_, Some(Some(source))) => live.binaural.tracking.source = source,
-                (Some(raw), _) => log::warn!(
-                    "render.binaural.head_tracking.source: unknown value '{raw}', \
-                     using osc (the value is kept in the file until a source is chosen)"
-                ),
-                _ => {}
-            }
-        },
-    },
-    OptionSpec {
-        key: "head_tracking_sony_port",
-        kind: SONY_PORT_KIND,
-        default: OptionDefault::Int(crate::binaural::DEFAULT_SONY_PORT as i64),
-        flags: OptionFlags::NONE,
-        group: Some(&HEAD_TRACKING),
-        i18n_key: "binaural.trackSonyPortLabel",
-        help_i18n_key: Some("help.binaural.trackSonyPort"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT),
-        set: |live, raw, _env| {
-            let port = raw_int(raw, SONY_PORT_KIND)? as u16;
-            live.binaural.tracking.sony_port = port;
-            Some(port.to_string())
-        },
-        get_json: |live| live.binaural.tracking.sony_port.into(),
-        // Omitted at the default.
-        config_store: |render, live, _env| {
-            let port = live.binaural.tracking.sony_port;
-            head_tracking_cfg_mut(render).sony_port =
-                (port != crate::binaural::DEFAULT_SONY_PORT).then_some(i64::from(port));
-        },
-        // Brought into the option's range like a client's value.
-        config_seed: |live, render, _env| {
-            if let Some(port) = head_tracking_cfg(render).and_then(|h| h.sony_port) {
-                live.binaural.tracking.sony_port = port.clamp(1, u16::MAX as i64) as u16;
-            }
-        },
-    },
+    declared::nested::head_tracking_smoothing,
+    declared::nested::head_tracking_invert,
+    declared::nested::head_tracking_osc_address,
+    declared::nested::head_tracking_format,
+    declared::nested::head_tracking_source,
+    declared::nested::head_tracking_sony_port,
     // Both ears at once. The pre-registry address sets one ear by index and
     // stays hand-wired; this row has no dedicated address of its own.
-    OptionSpec {
-        key: "binaural_ear_gains",
-        kind: EAR_GAINS_KIND,
-        default: OptionDefault::FloatArray(&[1.0, 1.0]),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "binaural.earGains",
-        help_i18n_key: None,
-        legacy_control_addr: LegacyAddr::None,
-        set: |live, raw, _env| {
-            let [left, right] = raw_floats::<2>(raw, EAR_GAINS_KIND)?;
-            live.binaural.ears[0].gain = left;
-            live.binaural.ears[1].gain = right;
-            Some(format!("{left},{right}"))
-        },
-        get_json: |live| {
-            serde_json::json!([live.binaural.ears[0].gain, live.binaural.ears[1].gain])
-        },
-        config_store: |render, live, _env| {
-            binaural_cfg_mut(render).ear_gains =
-                Some([live.binaural.ears[0].gain, live.binaural.ears[1].gain]);
-        },
-        // Each ear on its own: an out-of-range one is left alone.
-        config_seed: |live, render, _env| {
-            if let Some(gains) = binaural_cfg(render).and_then(|b| b.ear_gains) {
-                for (ear, gain) in live.binaural.ears.iter_mut().zip(gains) {
-                    if gain.is_finite() && (0.0..=4.0).contains(&gain) {
-                        ear.gain = gain;
-                    }
-                }
-            }
-        },
-    },
-    OptionSpec {
-        key: "master_gain",
-        kind: MASTER_GAIN_KIND,
-        default: OptionDefault::Float(1.0),
-        flags: OptionFlags::NONE,
-        group: None,
-        i18n_key: "master.title",
-        help_i18n_key: Some("help.master.gain"),
-        legacy_control_addr: LegacyAddr::Exact(osc_contract::CONTROL_GAIN),
-        // Linear, under the rule every gain path shares
-        // (`live_params::is_settable_gain`): negative or above the ceiling
-        // is rejected, as `/control/realtime/master_gain` does, never
-        // clamped into a level the client did not ask for.
-        set: |live, raw, _env| {
-            let gain = raw_float_if(raw, MASTER_GAIN_KIND, crate::live_params::is_settable_gain)?;
-            live.master_gain = gain;
-            Some(format!("{gain}"))
-        },
-        get_json: |live| live.master_gain.into(),
-        // The file stores decibels.
-        config_store: |render, live, _env| {
-            crate::config_fields::master_gain::store(render, 20.0_f32 * live.master_gain.log10())
-        },
-        config_seed: |live, render, _env| {
-            if let Some(db) = crate::config_fields::master_gain::get(render) {
-                let gain = crate::dsp::db::db_to_linear(db);
-                if gain.is_finite() {
-                    live.master_gain = gain.clamp(0.0, crate::live_params::MAX_LINEAR_GAIN);
-                }
-            }
-        },
-    },
+    declared::nested::binaural_ear_gains,
+    declared::nested::master_gain,
 ];
 
 /// The longest `FloatArray` a row declares (checked by a test), so a default
@@ -2877,54 +1450,6 @@ pub fn reset_live_to_defaults(live: &mut LiveParams, env: &OptionEnv) {
     live.placement.reset_settings();
 }
 
-/// Seed one option from a loaded config, within the bounds its setter
-/// enforces on the wire.
-///
-/// `config.yaml` is edited by hand and copied between machines, so its values
-/// are no more trusted than an OSC argument; but the rows' `config_seed`
-/// copy them as they are. A value the option's kind does not admit goes
-/// through the setter instead, which clamps a finite number as it would one
-/// from the wire; what the setter refuses (NaN, an infinity) leaves the
-/// option as it was before the file was read. A NaN gain read from the file
-/// would otherwise render NaN on every speaker. If the option already held
-/// an unsound value — a host's boot copied it from the same file before the
-/// seed — it gets its declared default.
-fn seed_option(spec: &OptionSpec, live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
-    let before = (spec.get_json)(live);
-    (spec.config_seed)(live, render, env);
-    let seeded = (spec.get_json)(live);
-    if spec.kind.admits(&seeded) {
-        return;
-    }
-    let clamped = set_from_json(spec, live, &seeded, env).is_some()
-        && spec.kind.admits(&(spec.get_json)(live));
-    // What the option held before is not necessarily sound either: a host's
-    // boot copies some values from the same file before seeding (the master
-    // gain into the renderer it builds, say). Failing that, the declared
-    // default.
-    if !clamped
-        && !(set_from_json(spec, live, &before, env).is_some()
-            && spec.kind.admits(&(spec.get_json)(live)))
-    {
-        let _ = set_from_json(spec, live, &spec.default.to_json(), env);
-    }
-    log::warn!(
-        "config: {} = {seeded} is outside what the option accepts; using {}",
-        spec.key,
-        (spec.get_json)(live)
-    );
-}
-
-/// Apply a `get_json`-shaped value through the option's setter.
-fn set_from_json(
-    spec: &OptionSpec,
-    live: &mut LiveParams,
-    value: &serde_json::Value,
-    env: &OptionEnv,
-) -> Option<String> {
-    with_raw_of(value, |raw| (spec.set)(live, raw, env))
-}
-
 /// Run `f` on the raw form of a `get_json`-shaped value.
 fn with_raw_of<T>(
     value: &serde_json::Value,
@@ -2944,10 +1469,9 @@ fn with_raw_of<T>(
     }
 }
 
-/// Bring every host option back within its kind: `seed_option`'s guard,
-/// for a host whose state was built straight from the config (the standalone
-/// renderer's audio output and live input are) rather than seeded through
-/// the rows. A value its kind does not admit goes through the row's setter,
+/// Bring every host option back within its kind, for a host whose state was
+/// built straight from the config (the standalone renderer's audio output and
+/// live input are) rather than seeded through the rows. A value its kind does not admit goes through the row's setter,
 /// which clamps a finite number; what the setter refuses gets the declared
 /// default. Returns the keys it changed, each also logged.
 pub fn bound_host_options<H>(host: &H, specs: &[HostOptionSpec<H>]) -> Vec<&'static str> {
@@ -2977,9 +1501,30 @@ pub fn bound_host_options<H>(host: &H, specs: &[HostOptionSpec<H>]) -> Vec<&'sta
 /// parameter values are `RendererControl`'s
 /// (`seed_plugin_params(PluginParams::from_config(..))`). Shared by the CLI bootstrap and `Engine::from_paths` so the
 /// two boot paths cannot drift (the FFI/CLI parity bug class).
+///
+/// `live` comes from a construction ([`construction_live_params`]) or a reset
+/// ([`reset_live_to_defaults`]) of such a state: a row that refuses a saved
+/// value keeps the live one, and nothing brings that one within its kind.
+///
+/// Logs each value a row reports as outside what its option accepts
+/// ([`OptionEnv::note`]), once, with the one the option ends on.
 pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
+    let notes = SeedNotes::default();
+    seed_all(live, render, &env.noting(&notes));
+    for (key, saved) in notes.take() {
+        let used = find(key).map(|spec| (spec.get_json)(live));
+        log::warn!(
+            "config: {key} = {saved} is outside what the option accepts; using {}",
+            used.unwrap_or_default()
+        );
+    }
+}
+
+/// [`seed_live_from_config`] without its log: for a scratch state, whose
+/// values nothing runs on.
+fn seed_all(live: &mut LiveParams, render: &RenderConfig, env: &OptionEnv) {
     for spec in LIVE_OPTIONS {
-        seed_option(spec, live, render, env);
+        (spec.config_seed)(live, render, env);
     }
     // Migrate the old phantom boolean + `phantom_params.method` split into the
     // explicit three-position mode. A remembered method remains available even
@@ -3025,12 +1570,75 @@ pub fn seed_live_from_config(live: &mut LiveParams, render: &RenderConfig, env: 
     }
 }
 
+/// The live params a renderer on `layout` is built with
+/// ([`crate::spatial_renderer::SpatialRenderer::from_live`]): the declared
+/// defaults, the first bridge's `hint` for the grid, and over them what
+/// `render` says, read by the same rows that seed a running control. So the
+/// first topology is the one the live state describes, whatever the file
+/// holds.
+///
+/// Two kinds of settings are left at their defaults for the seeds that
+/// follow the construction: the backends, which need the ones the host
+/// registers on the control ([`seed_rebuilding_rows_from_config`] then asks
+/// for a rebuild), and what a frame reads and no topology is built with
+/// ([`seed_live_from_config`], which also logs what the file had wrong).
+pub fn construction_live_params(
+    layout: &crate::speaker_layout::SpeakerLayout,
+    render: &RenderConfig,
+    hint: crate::evaluation_grid::EvaluationGrid,
+) -> LiveParams {
+    /// No rebuild applies these, but the renderer starts on them.
+    const STARTING: [&str; 4] = [
+        "render_evaluation_position_interpolation",
+        "master_gain",
+        "auto_gain",
+        "use_loudness",
+    ];
+    let env = OptionEnv::detached();
+    let mut live = LiveParams {
+        speakers: crate::live_params::speaker_live_from_layout(layout),
+        output_filters: crate::output_correction::OutputFilters::from_layout(layout),
+        ..LiveParams::default()
+    };
+    reset_live_to_defaults(&mut live, &env);
+    live.evaluation.bridge_hint = Some(hint);
+    live.evaluation.bridge_index = Some(0);
+    hint.apply(&mut live);
+    for spec in LIVE_OPTIONS {
+        let backend = spec.group.is_some_and(|group| group.key == BACKEND.key);
+        if (rebuild_for(spec) != Rebuild::None && !backend) || STARTING.contains(&spec.key) {
+            (spec.config_seed)(&mut live, render, &env);
+        }
+    }
+    seed_spread_fallbacks(&mut live, render);
+    live
+}
+
+/// The spread tuning used where the `vbap` parameters say nothing: the
+/// config's keys from before those parameters, else the defaults. No row
+/// declares them; the parameters themselves are migrated from the same keys.
+pub fn seed_spread_fallbacks(live: &mut LiveParams, render: &RenderConfig) {
+    use crate::config_fields::{
+        spread_distance_curve, spread_distance_range, spread_from_distance, vbap_spread_max,
+        vbap_spread_min,
+    };
+    live.spread_min = vbap_spread_min::get(render).unwrap_or(vbap_spread_min::DEFAULT);
+    live.spread_max = vbap_spread_max::get(render).unwrap_or(vbap_spread_max::DEFAULT);
+    live.spread_from_distance =
+        spread_from_distance::get(render).unwrap_or(spread_from_distance::DEFAULT);
+    live.spread_distance_range =
+        spread_distance_range::get(render).unwrap_or(spread_distance_range::DEFAULT);
+    live.spread_distance_curve =
+        spread_distance_curve::get(render).unwrap_or(spread_distance_curve::DEFAULT);
+}
+
 /// Seed the options whose groups shape the topology or the evaluation layer
 /// — the part of a config the renderer must hold before its first rebuild —
 /// and report the one rebuild the seeded changes ask for. Called by the
-/// construction path before it decides whether to rebuild; the full
+/// construction path before it decides whether to rebuild (the renderer was
+/// built with all but the backends, [`construction_live_params`]); the full
 /// [`seed_live_from_config`] that follows seeds these rows again, to the
-/// same values.
+/// same values, and logs those of the file it did not take.
 pub fn seed_rebuilding_rows_from_config(
     live: &mut LiveParams,
     render: &RenderConfig,
@@ -3043,7 +1651,7 @@ pub fn seed_rebuilding_rows_from_config(
             continue;
         }
         let before = (spec.get_json)(live);
-        seed_option(spec, live, render, env);
+        (spec.config_seed)(live, render, env);
         if (spec.get_json)(live) != before {
             rebuild = rebuild.max(effect);
         }
@@ -3064,7 +1672,8 @@ pub fn store_client_values(
 ) -> Vec<String> {
     let mut live = LiveParams::default();
     reset_live_to_defaults(&mut live, env);
-    seed_live_from_config(&mut live, render, env);
+    // The renderer built on the section says what it does not take of it.
+    seed_all(&mut live, render, env);
     let mut refused = Vec::new();
     let mut applied = Vec::new();
     for (key, raw) in values {
@@ -3082,10 +1691,11 @@ pub fn store_client_values(
 }
 
 /// A room value given on its own is pinned as its ratio key, not stored as a
-/// save writes it. A save stores the room in metres against the layout
-/// radius, width being the reference, so a width other than 1 is folded into
-/// the radius when the file is loaded again; a launch never reloads, and the
-/// renderer build reads the ratio keys (which win over the metres in a loaded
+/// save writes it. A save stores the room against the layout radius, in
+/// metres when they read back (width being the reference, so a width other
+/// than 1 is folded into the radius when the file is loaded again), else in
+/// ratios next to `room_scale_m`; a launch never reloads, and the
+/// renderer is built on the ratio keys (which win over the metres in a loaded
 /// config, `config_fields::room::resolve`). `false` for any other key.
 fn pin_room_ratio(render: &mut RenderConfig, live: &LiveParams, key: &str) -> bool {
     match key {
@@ -3103,13 +1713,96 @@ fn pin_room_ratio(render: &mut RenderConfig, live: &LiveParams, key: &str) -> bo
     true
 }
 
+/// A config key that names a backend, and its field.
+struct BackendKey {
+    key: &'static str,
+    get: fn(&RenderConfig) -> Option<&str>,
+    set: fn(&mut RenderConfig, Option<String>),
+    /// Whether this build knows the id, as the field's row reads it.
+    known: fn(&str, &OptionEnv) -> bool,
+}
+
+/// A hybrid leg takes the id as written ([`configured_hybrid_leg`]). `hybrid`
+/// itself is registered: known, though not a backend a leg can be.
+fn hybrid_leg_known(id: &str, env: &OptionEnv) -> bool {
+    env.has_backend(id)
+}
+
+const BACKEND_KEYS: [BackendKey; 3] = [
+    BackendKey {
+        key: "render_backend",
+        get: |render| render.render_backend.as_deref(),
+        set: |render, id| render.render_backend = id,
+        known: |id, env| resolve_backend(id, env).is_some(),
+    },
+    BackendKey {
+        key: "hybrid_external_backend",
+        get: |render| render.hybrid_external_backend.as_deref(),
+        set: |render, id| render.hybrid_external_backend = id,
+        known: hybrid_leg_known,
+    },
+    BackendKey {
+        key: "hybrid_internal_backend",
+        get: |render| render.hybrid_internal_backend.as_deref(),
+        set: |render, id| render.hybrid_internal_backend = id,
+        known: hybrid_leg_known,
+    },
+];
+
+/// The keys of a config that name a backend this build does not have, with
+/// the id and, for one its host declared left out
+/// ([`crate::live_params::RendererControl::declare_absent_backend`]), the
+/// reason. The host registers its backends before it reads a config, so none
+/// of them is reported here.
+fn absent_backends_named(
+    render: &RenderConfig,
+    env: &OptionEnv,
+) -> Vec<(&'static BackendKey, String, Option<&'static str>)> {
+    BACKEND_KEYS
+        .iter()
+        .filter_map(|field| {
+            let id = (field.get)(render)?;
+            // A blank value names nothing.
+            let absent = !id.trim().is_empty() && !(field.known)(id, env);
+            absent.then(|| (field, id.to_string(), env.absent_backend(id)))
+        })
+        .collect()
+}
+
+/// Log each backend a config names that this build does not have, and the
+/// one `live`, seeded from that config, uses instead.
+pub fn warn_absent_backends(live: &LiveParams, render: &RenderConfig, env: &OptionEnv) {
+    for (field, id, reason) in absent_backends_named(render, env) {
+        let why = match reason {
+            Some(reason) => format!("is not in this build ({reason})"),
+            None => "is not the id of a backend in this build".to_string(),
+        };
+        let used = find(field.key).map(|spec| (spec.get_json)(live));
+        log::warn!(
+            "config: {} = {id:?} {why}; using {}. The config file keeps the setting",
+            field.key,
+            used.unwrap_or_default()
+        );
+    }
+}
+
 /// Write every declared live option — plus the placement — into a config
 /// (the plugin parameter values are `RendererControl`'s:
 /// `PluginParams::store_to_config`). Used by the full live-state save; the OSC targeted
 /// persist stores single options through `OptionSpec::config_store`.
+///
+/// A backend the config names and this build does not have stays named,
+/// unless another than the default was chosen in its place: the rule of the
+/// enum values a build does not know (`config::unknown_values`).
 pub fn store_live_to_config(render: &mut RenderConfig, live: &LiveParams, env: &OptionEnv) {
+    let absent = absent_backends_named(render, env);
     for spec in LIVE_OPTIONS {
         (spec.config_store)(render, live, env);
+    }
+    for (field, id, _) in absent {
+        if (field.get)(render).is_none() {
+            (field.set)(render, Some(id));
+        }
     }
     // Legacy global-host and phantom boolean keys are read-only migrations.
     render.channel_render_mode = None;
@@ -3585,13 +2278,15 @@ mod tests {
             set(&mut live, "brir").as_deref(),
             Some("brir:/rooms/g.sofa")
         );
-        assert!(matches!(&live.binaural.hrir_source, HrirSource::Brir(p) if p == "/rooms/g.sofa"));
+        assert!(
+            matches!(&live.binaural.hrir_source, HrirSource::Brir(p) if &**p == "/rooms/g.sofa")
+        );
         assert_eq!(
             set(&mut live, "sofa").as_deref(),
             Some("sofa:/hrtf/pp12.sofa")
         );
         // The file in use wins over the one last named when they differ.
-        live.binaural.hrir_source = HrirSource::Brir("/rooms/h.sofa".to_owned());
+        live.binaural.hrir_source = HrirSource::Brir("/rooms/h.sofa".into());
         let mut render = RenderConfig::default();
         (spec.config_store)(&mut render, &live, &env);
         assert_eq!(
@@ -3707,5 +2402,108 @@ mod tests {
         head_tracking_cfg_mut(&mut plain).source = Some("future_tracker".to_owned());
         (spec.config_store)(&mut plain, &live, &env);
         assert_eq!(stored(&plain), None, "the other profile's unknown value");
+    }
+
+    /// A backend this build does not have, declared left out by its host or
+    /// unknown altogether, keeps its place in a saved config until another
+    /// than the default is chosen. One a build has does not, nor a nested
+    /// hybrid, nor a blank.
+    #[test]
+    fn a_save_keeps_the_backends_this_build_does_not_have() {
+        let control = crate::test_support::fixture_control();
+        control.declare_absent_backend("lua", "left out");
+        let env = OptionEnv::of(&control);
+        let saved_as = |named: &str, choose: &[(&str, &str)]| {
+            let mut render = RenderConfig {
+                render_backend: Some(named.into()),
+                hybrid_external_backend: Some(named.into()),
+                hybrid_internal_backend: Some(named.into()),
+                ..RenderConfig::default()
+            };
+            let mut live = control.live.read().clone();
+            seed_all(&mut live, &render, &env);
+            for (key, id) in choose {
+                let spec = find(key).expect("a row");
+                assert!((spec.set)(&mut live, &RawOptionValue::Str(id), &env).is_some());
+            }
+            store_live_to_config(&mut render, &live, &env);
+            [
+                render.render_backend,
+                render.hybrid_external_backend,
+                render.hybrid_internal_backend,
+            ]
+        };
+        let some = |id: &str| Some(id.to_string());
+
+        for absent in ["lua", "nobody"] {
+            assert_eq!(
+                saved_as(absent, &[]),
+                [some(absent), some(absent), some(absent)]
+            );
+            assert_eq!(
+                saved_as(
+                    absent,
+                    &[
+                        ("render_backend", "barycenter"),
+                        ("hybrid_internal_backend", "vbap")
+                    ]
+                ),
+                [some("barycenter"), some(absent), some("vbap")]
+            );
+            assert_eq!(
+                saved_as(absent, &[("hybrid_external_backend", "barycenter")]),
+                [some(absent), some("barycenter"), some(absent)]
+            );
+        }
+        // An alias is known where the row reads aliases: the main field.
+        assert_eq!(
+            saved_as("distance", &[]),
+            [
+                some("experimental_distance"),
+                some("distance"),
+                some("distance")
+            ]
+        );
+        assert_eq!(saved_as("hybrid", &[]), [some("hybrid"), None, None]);
+        for spelled in ["Hybrid", " hybrid "] {
+            assert_eq!(
+                saved_as(spelled, &[]),
+                [some("hybrid"), some(spelled), some(spelled)]
+            );
+        }
+        assert_eq!(saved_as(" ", &[]), [None, None, None]);
+
+        // One the host registered is as known as a built-in.
+        struct Plugin;
+        impl crate::plugin::PluginFactory for Plugin {
+            fn id(&self) -> &'static str {
+                "nobody"
+            }
+        }
+        impl crate::backend_registry::BackendFactory for Plugin {
+            fn build_plan(
+                &self,
+                _ctx: &crate::backend_registry::BackendBuildCtx<'_>,
+            ) -> Option<crate::backend_registry::BackendBuildPlan> {
+                None
+            }
+        }
+        let named = RenderConfig {
+            render_backend: Some("nobody".into()),
+            hybrid_external_backend: Some("nobody".into()),
+            hybrid_internal_backend: Some("nobody".into()),
+            ..RenderConfig::default()
+        };
+        assert_eq!(absent_backends_named(&named, &env).len(), 3);
+        control.register_backend(Box::new(Plugin));
+        assert_eq!(absent_backends_named(&named, &env).len(), 0);
+        assert_eq!(
+            saved_as("nobody", &[("render_backend", "vbap")]),
+            [None, some("nobody"), some("nobody")]
+        );
+        assert_eq!(
+            saved_as("barycenter", &[]),
+            [some("barycenter"), some("barycenter"), None]
+        );
     }
 }

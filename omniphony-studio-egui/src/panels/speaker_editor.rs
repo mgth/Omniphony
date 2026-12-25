@@ -9,6 +9,7 @@
 use egui::{RichText, Ui};
 
 use crate::app::StudioSpike;
+use crate::host::commands::SharedState;
 use crate::host::commands::{gain, speakers};
 use crate::host::room_metres::{
     SpeakerPlacement, aligned_speaker_delays_ms, speaker_axis_from_metres, speaker_distance_m,
@@ -18,6 +19,7 @@ use crate::host::services::speaker_test;
 use crate::i18n::t;
 use crate::model::app_state::RoomRatio;
 use crate::model::layouts::Speaker;
+use crate::ui::asked::Asked;
 use crate::ui::group::Group;
 use crate::ui::widgets::{CoordCell, CoordRow};
 use crate::ui::{section, theme, widgets};
@@ -194,6 +196,7 @@ impl StudioSpike {
             let name = widgets::label_row_help(ui, t("common.name"), "help.speaker.name", |ui| {
                 self.speaker_name_edit.show(
                     ui,
+                    self.profile_edits.context(),
                     ("speaker-name", &layout_key, index),
                     &speaker.id,
                     "",
@@ -202,7 +205,10 @@ impl StudioSpike {
                 )
             });
             if let Some(name) = name {
-                self.edit_speaker(id, "name", serde_json::json!(name));
+                let host = self.host.clone();
+                name.commit(&host, |name| {
+                    self.edit_speaker(id, "name", serde_json::json!(name))
+                });
             }
             let mut spatialize = speaker.spatialize != 0;
             if widgets::switch_row_help(
@@ -443,11 +449,27 @@ impl StudioSpike {
             self.set_option("output_correction", serde_json::json!(enabled));
         }
         match action {
-            Some(0) => self.pick_files(
-                ui.ctx(),
-                crate::ui::file_dialogs::Purpose::CorrectionFilter { speaker: index },
-                &["wav".to_owned()],
-            ),
+            Some(0) => {
+                let rows: Vec<String> = self
+                    .host
+                    .read()
+                    .selected_speakers()
+                    .iter()
+                    .map(|speaker| speaker.id.clone())
+                    .collect();
+                // The rows may have moved since this frame read its speaker:
+                // the next one shows them, to click on.
+                if rows.get(index) == Some(&speaker.id) {
+                    self.pick_files(
+                        ui.ctx(),
+                        crate::ui::file_dialogs::Purpose::CorrectionFilter {
+                            speaker: index,
+                            rows,
+                        },
+                        &["wav".to_owned()],
+                    );
+                }
+            }
             Some(1) => crate::host::commands::speakers::clear_speaker_correction_filter(
                 &self.host,
                 index as i32,
@@ -800,7 +822,7 @@ impl StudioSpike {
             &tools.map(|tool| (t(tool.label_key()), true)),
         );
         if let Some(index) = clicked {
-            self.delay_tool_confirm = Some(tools[index]);
+            self.delay_tool_confirm = Some(Asked::new(&self.host, tools[index]));
         }
     }
 
@@ -811,7 +833,7 @@ impl StudioSpike {
 
     /// The web asks with `window.confirm`; here a modal with the same text.
     pub(crate) fn delay_tool_modal(&mut self, ctx: &egui::Context) {
-        let Some(tool) = self.delay_tool_confirm else {
+        let Some(tool) = Asked::current(&mut self.delay_tool_confirm, &self.host) else {
             return;
         };
         let mut run = false;
@@ -836,63 +858,12 @@ impl StudioSpike {
                 });
             });
         if run {
-            self.run_delay_tool(tool);
+            Asked::accept(&mut self.delay_tool_confirm, &self.host, |tool| {
+                run_delay_tool(&self.host, tool)
+            });
         }
-        if run || cancel || modal.should_close() {
+        if cancel || modal.should_close() {
             self.delay_tool_confirm = None;
-        }
-    }
-
-    fn run_delay_tool(&mut self, tool: DelayTool) {
-        let (speakers, frozen, room) = {
-            let live = self.host.read();
-            (
-                live.selected_speakers().to_vec(),
-                live.app.speakers_read_only(),
-                live.app.speaker_room(),
-            )
-        };
-        if frozen || speakers.is_empty() {
-            return;
-        }
-        // Both tools measure each speaker where it stands in the room.
-        match tool {
-            DelayTool::CalcDelays => {
-                let edits: Vec<serde_json::Value> = aligned_speaker_delays_ms(&room, &speakers)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
-                    .collect();
-                speakers::control_speakers_config(
-                    &self.host,
-                    serde_json::json!({ "speakerEdits": edits }),
-                );
-            }
-            DelayTool::DelayToDistance => {
-                // Each speaker moved to its new distance in the room, in its
-                // own mode, one layout edit for the lot.
-                let edits: Vec<serde_json::Value> = speaker_positions_for_delays(&room, &speakers)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, placement)| match placement {
-                        SpeakerPlacement::Cartesian(at) => serde_json::json!({
-                            "id": id,
-                            "coordMode": "cartesian",
-                            "x": at[0],
-                            "y": at[1],
-                            "z": at[2],
-                        }),
-                        SpeakerPlacement::Polar(distance) => serde_json::json!({
-                            "id": id,
-                            "distance": distance,
-                        }),
-                    })
-                    .collect();
-                speakers::apply_layout_document(
-                    &self.host,
-                    serde_json::json!({ "speakerEdits": edits }),
-                );
-            }
         }
     }
 
@@ -961,4 +932,50 @@ fn select_row(
         });
     });
     (chosen != current).then_some(chosen)
+}
+fn run_delay_tool(host: &SharedState, tool: DelayTool) {
+    let (speakers, frozen, room) = {
+        let live = host.read();
+        (
+            live.selected_speakers().to_vec(),
+            live.app.speakers_read_only(),
+            live.app.speaker_room(),
+        )
+    };
+    if frozen || speakers.is_empty() {
+        return;
+    }
+    // Both tools measure each speaker where it stands in the room.
+    match tool {
+        DelayTool::CalcDelays => {
+            let edits: Vec<serde_json::Value> = aligned_speaker_delays_ms(&room, &speakers)
+                .into_iter()
+                .enumerate()
+                .map(|(id, delay_ms)| serde_json::json!({ "id": id, "delayMs": delay_ms }))
+                .collect();
+            speakers::control_speakers_config(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+        DelayTool::DelayToDistance => {
+            // Each speaker moved to its new distance in the room, in its
+            // own mode, one layout edit for the lot.
+            let edits: Vec<serde_json::Value> = speaker_positions_for_delays(&room, &speakers)
+                .into_iter()
+                .enumerate()
+                .map(|(id, placement)| match placement {
+                    SpeakerPlacement::Cartesian(at) => serde_json::json!({
+                        "id": id,
+                        "coordMode": "cartesian",
+                        "x": at[0],
+                        "y": at[1],
+                        "z": at[2],
+                    }),
+                    SpeakerPlacement::Polar(distance) => serde_json::json!({
+                        "id": id,
+                        "distance": distance,
+                    }),
+                })
+                .collect();
+            speakers::apply_layout_document(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+    }
 }

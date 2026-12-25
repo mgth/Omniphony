@@ -2,9 +2,7 @@
 //! `controls/audio.js`): the format line, the output backend, the device or
 //! file destination, the channel mapping and the sample rate.
 //!
-//! Several of these controls share one batched configuration message
-//! (`sendAudioConfig`), which the host resolves before sending; the resolver
-//! is `host::audio_config`, copied verbatim from the Tauri host.
+//! Each control sends its own value alone (`host::commands::audio`).
 
 use egui::{RichText, Ui};
 
@@ -125,7 +123,6 @@ impl StudioSpike {
             },
         );
         if chosen != current {
-            // Deliberately outside the batched config, like the web panel.
             audio::control_audio_output_backend(&self.host, chosen);
         }
     }
@@ -207,9 +204,11 @@ impl StudioSpike {
         ) {
             if named_pipe {
                 // Restore the path the switch remembered, if there is one.
-                audio::set_output_file(&self.host, self.audio_pipe_path.clone());
+                let path = self.profile_edits.pipe_path.clone();
+                self.profile_edits
+                    .commit(&self.host, || audio::set_output_file(&self.host, path));
             } else {
-                self.audio_pipe_path = file.clone();
+                self.profile_edits.pipe_path = file.clone();
                 audio::set_output_file(&self.host, "-".to_owned());
             }
         }
@@ -218,6 +217,7 @@ impl StudioSpike {
                 widgets::label_row_help(ui, t("audio.outputFile"), "help.audio.outputFile", |ui| {
                     self.output_path_edit.show(
                         ui,
+                        self.profile_edits.context(),
                         "output-file",
                         if file == "-" { "" } else { &file },
                         "/path/to/fifo",
@@ -226,10 +226,13 @@ impl StudioSpike {
                     )
                 });
             if let Some(path) = path {
-                if !path.is_empty() {
-                    self.audio_pipe_path = path.clone();
-                }
-                audio::set_output_file(&self.host, path);
+                let remembered = &mut self.profile_edits.pipe_path;
+                path.commit(&self.host, |path| {
+                    if !path.is_empty() {
+                        *remembered = path.clone();
+                    }
+                    audio::set_output_file(&self.host, path);
+                });
             }
         }
         let current = audio
@@ -322,29 +325,45 @@ impl StudioSpike {
                 });
             // Not overwritten while it is being typed in: the field holds
             // what the user is writing, not what the renderer last said.
-            if self.sample_rate_edit.is_none() {
-                self.sample_rate_edit = Some(current.to_string());
-            }
-            let text = self.sample_rate_edit.get_or_insert_with(String::new);
+            // Another profile's field is another one, undo history included.
+            let id = ui.make_persistent_id((self.profile_edits.context(), "sample-rate"));
+            let text = self
+                .profile_edits
+                .sample_rate
+                .get_or_insert_with(|| current.to_string());
             let response = ui.add(
                 egui::TextEdit::singleline(text)
+                    .id(id)
                     .desired_width(90.0)
                     .font(egui::FontId::proportional(theme::FONT_SIZE)),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                apply = Some(text.trim().parse::<u32>().unwrap_or(0));
+                apply = typed_rate(text, 1..=768_000);
             }
             if !response.has_focus() && apply.is_none() {
                 // Back to the renderer's answer as soon as the field is
-                // left, so an abandoned edit does not linger as a claim.
+                // left, so an abandoned edit, or one that is no rate, does
+                // not linger as a claim.
                 *text = current.to_string();
             }
         });
         if let Some(rate) = apply {
-            self.sample_rate_edit = Some(rate.to_string());
-            audio::set_sample_rate(&self.host, rate);
+            self.profile_edits.sample_rate = Some(rate.to_string());
+            self.profile_edits
+                .commit(&self.host, || audio::set_sample_rate(&self.host, rate));
         }
     }
+}
+
+/// The rate typed in the field, within `range`: 0 is the native one, and what
+/// is no whole number (`48k`, nothing at all) is no rate, not the native one.
+fn typed_rate(text: &str, range: std::ops::RangeInclusive<u32>) -> Option<u32> {
+    let rate: u32 = text.trim().parse().ok()?;
+    Some(if rate == 0 {
+        0
+    } else {
+        rate.clamp(*range.start(), *range.end())
+    })
 }
 
 /// `Native (0)` for the zero preset, `48000 Hz` otherwise.
@@ -402,4 +421,22 @@ fn summary(
         summary.push_str(&format!(" • Error: {error}"));
     }
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed_rate;
+
+    /// Only a zero selects the native rate: text that is no rate selects
+    /// none, and the one in force stays.
+    #[test]
+    fn text_that_is_no_rate_is_not_the_native_one() {
+        let typed_rate = |text| typed_rate(text, 1..=768_000);
+        assert_eq!(typed_rate("0"), Some(0));
+        assert_eq!(typed_rate(" 48000 "), Some(48000));
+        assert_eq!(typed_rate("1000000"), Some(768_000));
+        for text in ["48k", "", " ", "-1", "44100.5", "4294967296"] {
+            assert_eq!(typed_rate(text), None, "{text:?}");
+        }
+    }
 }

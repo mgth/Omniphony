@@ -215,14 +215,15 @@ is accepted, and what would close it.
   is also a visible change the review would report. Closed by the same
   GitHub App, receiving review events directly.
 - **Studio command in flight across a profile or session change** (accepted
-  2026-12-04, mgth/Omniphony#916). The Studio validates an edit against
-  the renderer session and profile it was made for when it queues the
-  command. A command already queued, sent, or waiting in the renderer's
-  input when the renderer changes profile, restarts, or is replaced by
-  another instance is still applied by whichever renderer and profile
-  receives it; this includes the second command of a switch-and-delete or
-  create-and-switch pair, and an edit addressed by a speaker's index when
-  the layout is replaced meanwhile. It was already so before #916, which
+  2026-12-04, mgth/Omniphony#916). The Studio validates what is typed,
+  staged or chosen against the renderer session and profile it was made for
+  when it queues the command. A command already queued, sent, or waiting in
+  the renderer's input when the renderer changes profile, restarts, or is
+  replaced by another instance is still applied by whichever renderer and
+  profile receives it; this includes the second command of a
+  switch-and-delete or create-and-switch pair, and an edit addressed by a
+  speaker's index when the layout is replaced meanwhile. That validation
+  (mgth/Omniphony#1142, #1144, #1145, #1146 and #1151, in place of #916)
   narrows the window and cannot close it: only the receiver knows what is
   current when the command is applied. Accepted because it needs a profile
   or session change within the delivery of one command, usually made by a
@@ -234,17 +235,24 @@ is accepted, and what would close it.
   2026-12-04, mgth/Omniphony#916). The Studio lets an edit through on the
   state it holds, which can be behind the renderer's: the values of a
   profile just announced and not yet received, a snapshot older than one
-  already applied, a save flag or speaker permissions not yet published
-  for the new profile, a registration that ended without the Studio having
-  re-registered, a profile operation asked and not yet answered. #916
+  already applied, a save flag or speaker permissions not yet published for
+  the new profile, a registration that ended without the Studio having
+  re-registered, a profile operation asked and not yet answered. The Studio
   binds drafts and choices to the session and profile shown and does not
-  wait for the renderer's state. Accepted because the windows are those of
-  a profile change in progress and the edit is visible and undoable from
-  the Studio, save for a switch that discards unsaved edits it did not
-  know of. Closed by mgth/Omniphony#922 (state synchronisation in the
-  Studio: waits settled by confirmed state, older snapshots rejected, a
-  three-state save flag) and by the engine check above, which makes an
-  edit validated for another generation harmless.
+  wait for the renderer's state. Accepted because the windows are those of a
+  profile change in progress and the edit is visible and undoable from the
+  Studio, save for a switch that discards unsaved edits it did not know of.
+  Closed only in part by the engine check above (mgth/Omniphony#928, with
+  its Studio side mgth/Omniphony#938), which refuses an edit validated for
+  an instance or a profile generation that is no longer current: one sent
+  while a profile operation was unanswered and has since been carried out,
+  or made over an older snapshot or an ended registration of another
+  generation or instance. It does not refuse an edit whose generation is
+  current: one made once the new profile is announced, over values, a save
+  flag or speaker permissions still to come, or over an older snapshot or an
+  ended registration of the same generation. Those are closed only by a
+  Studio that waits for the renderer's confirmed state, as
+  mgth/Omniphony#922 (closed, not merged) set out to do.
 - **Tracker helper: Windows non-byte stdio pipes** (accepted 2026-12-04,
   mgth/Omniphony#915). If a supervisor gives `omniphony-tracker` a stdin or
   stdout that is a `PIPE_NOWAIT` or message-mode named pipe, the helper can
@@ -288,31 +296,3 @@ is accepted, and what would close it.
   device's command format, and a longer `--secs` settles the doubt. Closed
   by a verdict based on the measured cadence, saying "inconclusive" when
   the observation is too short.
-- **Decoder-less runtime: the diagnostic layout can be saved** (accepted
-  2026-12-07, mgth/Omniphony#914). When the configured speaker-layout file
-  cannot be loaded at an embedded start, the decoder-less runtime shows a
-  7.1.4 layout to report the error; a Save, a save-and-switch, a profile
-  creation or a handoff from that runtime then stores those twelve speakers
-  in place of the configured link. Accepted because it predates #914 (on
-  main the decoder-less runtime already played 7.1.4 and Save embedded it),
-  needs a layout file missing at start and a save before the next restart,
-  and is repaired by restoring the link. Closed by mgth/Omniphony#949,
-  stacked on #914: a substituted layout is marked as such and is kept out
-  of saves, profile copies and handoffs until the configured layout loads
-  or one is chosen explicitly.
-- **Embedded host: room scale lost with a non-unit width ratio** (accepted
-  2026-12-07, mgth/Omniphony#914). A configuration saved from the command
-  line with a non-unit room ratio (`--room-ratio 2,3,1` for an 8 m room)
-  does not carry the physical scale: an embedded host that restarts from it
-  with an implicit layout, a restored layout link or an explicit host
-  layout comes back at a 1 m radius, and the next live Save writes the
-  shrunken dimensions (a 4 m width and a 3 m front distance where 16 m and
-  12 m were expected). An embedded layout or a working link keeps the
-  scale. Accepted because it needs a non-unit width ratio, a command-line
-  save and an embedded restart before the next live Save, a unit ratio
-  loses nothing, it predates #914 (on main every command-line save drops
-  the metres, whatever the ratio), and keeping the scale takes a stored
-  value of its own for every layout source, which is a new mechanism
-  rather than a fix to what #914 changes. Closed by mgth/Omniphony#955
-  (the scale is stored next to a room kept in ratios and read by every
-  layout source), stacked on #914.

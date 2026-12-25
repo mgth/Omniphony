@@ -1385,10 +1385,6 @@ impl AppState {
         self.audio.audio_output_file_format = value.filter(|v| !v.trim().is_empty());
     }
 
-    pub fn set_audio_sample_format(&mut self, value: String) {
-        self.audio.audio_sample_format = Some(value);
-    }
-
     pub fn set_audio_output_host(&mut self, value: &str) {
         self.audio.audio_output_host = if value.trim().is_empty() {
             None

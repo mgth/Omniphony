@@ -163,7 +163,7 @@ fn fixture_control() -> Arc<RendererControl> {
             z_size: 3,
             z_neg_size: 3,
         },
-        // The declared default (`config_fields::vbap_distance_model`).
+        // The declared default (`options::nested_defaults::vbap_distance_model`).
         distance_model: DistanceModel::None,
         // The declared room defaults (`renderer::config_fields::room`), so
         // the snapshot-vs-schema default net holds for the room rows.
@@ -551,13 +551,61 @@ mod registry {
         "binaural_air_absorption",
         "binaural_diffuse_field_eq",
         "binaural_sphere_coordinates",
+        "room_ratio",
+        "room_ratio_rear",
+        "room_ratio_lower",
+        "room_ratio_center_blend",
+        "vbap_distance_model",
+        "distance_model_metric",
+        "distance_diffuse",
+        "distance_diffuse_threshold",
+        "distance_diffuse_curve",
+        "distance_diffuse_metric",
+        "distance_diffuse_mirror_axes",
+        "hrir_update_lattice",
+        "evaluation_grid",
+        "render_evaluation_mode",
+        "evaluation_object_size_intervals",
+        "evaluation_cartesian_x_size",
+        "evaluation_cartesian_y_size",
+        "evaluation_cartesian_z_size",
+        "evaluation_cartesian_z_neg_size",
+        "vbap_allow_negative_z",
+        "vbap_azimuth_resolution",
+        "vbap_elevation_resolution",
+        "vbap_distance_res",
+        "vbap_distance_max",
+        "render_evaluation_position_interpolation",
+        "render_backend",
+        "hybrid_external_backend",
+        "hybrid_internal_backend",
+        "hybrid_curve_smoothing",
+        "hybrid_metric",
+        "head_tracking_smoothing",
+        "head_tracking_invert",
+        "head_tracking_osc_address",
+        "head_tracking_format",
+        "head_tracking_source",
+        "head_tracking_sony_port",
+        "binaural_ear_gains",
+        "master_gain",
+        "output_mode",
+        "binaural_mode",
+        "hrir_source",
+        "brir_head_tracking",
+        "reflections_enabled",
+        "reflections_level",
+        "reflections_wall_cutoff_hz",
+        "reflections_room_width_m",
+        "reflections_room_depth_m",
+        "reflections_room_height_m",
     ];
 
     /// Each folded row alone, through the file: its sample, saved to a
     /// config file and read back, seeds a fresh renderer to the same value.
     /// One row at a time, so that no other row's value stands in for a lost
-    /// one. (Not every row can be checked alone: the evaluation grid's are
-    /// saved only while the grid is pinned.)
+    /// one. The values of the evaluation grid are saved only while the grid is
+    /// forced, so theirs is.
     #[test]
     fn each_folded_option_round_trips_through_the_saved_file() {
         let base = temp_path("each-base-missing");
@@ -567,10 +615,27 @@ mod registry {
                 .find(|spec| spec.key == *key)
                 .unwrap_or_else(|| panic!("`{key}` is a registry row"));
             let control = fixture_control();
-            let raw = sample_for(spec);
+            let raw = match *key {
+                // Not the mode a forced grid starts from, which a reload
+                // completes a lost one with.
+                "render_evaluation_mode" => RawOptionValue::Str("precomputed_polar"),
+                _ => sample_for(spec),
+            };
+            if spec.flags.contains(options::OptionFlags::BRIDGE_GRID) {
+                let source = options::find("evaluation_grid").expect("registered");
+                let custom = RawOptionValue::Str("custom");
+                assert!((source.set)(&mut control.live.write(), &custom, &env(&control)).is_some());
+            }
+            let before = (spec.get_json)(&control.live.read());
             assert!(
                 (spec.set)(&mut control.live.write(), &raw, &env(&control)).is_some(),
                 "{}: sample value rejected",
+                spec.key
+            );
+            assert_ne!(
+                (spec.get_json)(&control.live.read()),
+                before,
+                "{}: the sample is not a change",
                 spec.key
             );
             let out = temp_path(&format!("each-{}", spec.key));
@@ -578,6 +643,11 @@ mod registry {
             let config = Config::load_or_default(&out);
             let _ = std::fs::remove_file(&out);
             let render = config.render.unwrap_or_default();
+            if *key == "evaluation_grid" {
+                // A file without the key reads back as forced too, inferred
+                // from the grid saved with it.
+                assert_eq!(render.evaluation_grid.as_deref(), Some("custom"));
+            }
             let fresh = fixture_control();
             options::seed_live_from_config(&mut fresh.live.write(), &render, &env(&fresh));
             assert_eq!(
