@@ -2384,6 +2384,16 @@ mod tests {
             }
         };
 
+        // Past the latency of fresh streams, so that every block after it is
+        // heard. The head faces the bank being played: no swap is asked for.
+        let settle = |stage: &mut BrirStage| {
+            let facing = head(stage.bank_orientation().unwrap());
+            for _ in 0..stage.latency_samples().div_ceil(BRIR_BLOCK) {
+                render(stage, &signal, 2, BRIR_BLOCK, facing);
+            }
+        };
+        settle(&mut stage);
+
         // Held back, then taken: the first block asks the worker for it.
         fill(&mut stage);
         block(&mut stage, 1);
@@ -2451,6 +2461,8 @@ mod tests {
         assert_eq!(stage.set_generation(), generation + 1);
         let retired = std::iter::from_fn(|| queue.try_recv()).count() - filled;
         assert_eq!(retired, 5, "two keys, the set, its bank, its streams");
+
+        settle(&mut stage);
 
         // Offline: no room at all, and the head turns all the same.
         stage.set_synchronous_builds(true);
