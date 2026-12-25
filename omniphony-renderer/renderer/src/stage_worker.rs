@@ -274,6 +274,17 @@ impl<B: StageBuilder> StageWorker<B> {
         !self.ready.ptr.load(Ordering::Relaxed).is_null()
     }
 
+    /// Hold the worker's builds back until the guard is dropped: whatever is
+    /// requested meanwhile stays under way, for the tests that look at a stage
+    /// then. A stage may take an outcome in the very call that asks for it, so
+    /// a worker left alone can always be quicker than the test. Synchronous
+    /// builds are not held.
+    #[cfg(test)]
+    pub(crate) fn hold_builds(&self) -> HeldBuilds<B::Output> {
+        self.ready.held.store(true, Ordering::Release);
+        HeldBuilds(Arc::clone(&self.ready))
+    }
+
     /// Whether the stage may take a new build: what adopting it retires, and
     /// leaving the path after it, fits in the reclaimer's queue.
     pub fn has_room(&self) -> bool {
@@ -327,6 +338,10 @@ impl<B: StageBuilder> StageWorker<B> {
                 };
             }
             let Job { request, stores } = latest;
+            #[cfg(test)]
+            while ready.held.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let built = catch_unwind(AssertUnwindSafe(|| {
                 if let Some(built) = builder.build(request, &stores, sink) {
                     Self::hand_over(ready, built);
@@ -451,6 +466,9 @@ struct Slot<T> {
     /// Values left so far, counted once they are in the slot.
     #[cfg(test)]
     puts: std::sync::atomic::AtomicUsize,
+    /// See [`StageWorker::hold_builds`].
+    #[cfg(test)]
+    held: std::sync::atomic::AtomicBool,
     /// Owns a `T` and hands it from thread to thread without sharing it: the
     /// auto traits of a `Mutex<Box<T>>` (`Sync` for a `T` that is `Send`).
     _owns: PhantomData<std::sync::Mutex<Box<T>>>,
@@ -462,6 +480,8 @@ impl<T> Slot<T> {
             ptr: AtomicPtr::new(std::ptr::null_mut()),
             #[cfg(test)]
             puts: Default::default(),
+            #[cfg(test)]
+            held: Default::default(),
             _owns: PhantomData,
         }
     }
@@ -487,6 +507,18 @@ impl<T> Slot<T> {
         // SAFETY: a non-null pointer in the slot came from `Box::into_raw` in
         // `put`, and the swap that takes it out makes this its only owner.
         (!old.is_null()).then(|| unsafe { Box::from_raw(old) })
+    }
+}
+
+/// See [`StageWorker::hold_builds`].
+#[cfg(test)]
+#[must_use]
+pub(crate) struct HeldBuilds<T>(Arc<Slot<T>>);
+
+#[cfg(test)]
+impl<T> Drop for HeldBuilds<T> {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
     }
 }
 

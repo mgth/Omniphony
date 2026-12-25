@@ -4996,8 +4996,8 @@ fn a_real_time_host_without_osc_moves_onto_the_brir_set() {
 
 /// Synchronous stage builds (offline renders): a source change is live on the
 /// frame that requests it, and the setting survives the stage rebuild a
-/// sample-rate change does. Without it the same frame still renders the old
-/// grid — the swap only happens on a later frame, whenever the worker is done.
+/// sample-rate change does. Without it the build is the worker's, held here:
+/// the frame does not wait for it and still renders the old grid.
 #[test]
 fn synchronous_stage_builds_land_on_the_requesting_frame() {
     let first_frame_pending = |synchronous: bool| {
@@ -5009,6 +5009,7 @@ fn synchronous_stage_builds_land_on_the_requesting_frame() {
             live.binaural.output_mode = crate::live_params::OutputMode::Binaural;
             live.binaural.hrir_source = crate::binaural::HrirSource::Synthetic;
         }
+        let _held = r.binaural.hold_builds();
         let pcm = vec![0.0f32; 40];
         r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
         r.binaural_rebuild_pending()
