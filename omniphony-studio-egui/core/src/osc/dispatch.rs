@@ -131,6 +131,12 @@ pub struct Live {
     pub snapshot_epoch: u64,
     /// Layout imports must not outlive a transport reset or local profile intent.
     pub(crate) layout_context_generation: u64,
+    /// The last profile the renderer said it runs, and how many times that
+    /// was another one than before. Both outlive a reconnection, which says
+    /// the same profile again: work that goes on across one (an upload) tells
+    /// a change of profile from it.
+    pub(crate) announced_profile: Option<String>,
+    pub(crate) profile_changes: u64,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -654,6 +660,8 @@ impl Live {
             last_frame_reset: None,
             snapshot_epoch: 0,
             layout_context_generation: 0,
+            announced_profile: None,
+            profile_changes: 0,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
@@ -1135,6 +1143,13 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 if let Some(binaural) = live.app.binaural.as_mut().and_then(|b| b.as_object_mut()) {
                     binaural.remove("hrirParams");
                 }
+            }
+            let active = &live.app.active_profile;
+            if active.is_some() && *active != live.announced_profile {
+                if live.announced_profile.is_some() {
+                    live.profile_changes += 1;
+                }
+                live.announced_profile.clone_from(active);
             }
             snapshot_if(applied)
         }

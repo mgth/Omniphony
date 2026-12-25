@@ -856,8 +856,9 @@ impl StudioSpike {
                                         browser.status(
                                             format!(
                                                 "Downloaded {name}; not made active: another \
-                                                 HRTF was chosen meanwhile, or the pairing \
-                                                 was forgotten."
+                                                 HRTF was chosen meanwhile, the renderer \
+                                                 or its profile changed, or the pairing was \
+                                                 forgotten."
                                             ),
                                             false,
                                         );
@@ -871,7 +872,8 @@ impl StudioSpike {
                                     browser.status(
                                         format!(
                                             "Downloaded {name}; not made active: another HRTF \
-                                             was chosen meanwhile."
+                                             was chosen meanwhile, or the renderer or its \
+                                             profile changed."
                                         ),
                                         false,
                                     );

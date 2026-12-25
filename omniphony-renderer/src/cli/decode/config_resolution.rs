@@ -32,6 +32,10 @@ pub(super) fn apply_render_cfg_overrides(
     render: &mut renderer::config::RenderConfig,
     args: &RenderArgs,
 ) {
+    // The args hold the config's own path when the flag is not given.
+    if args.vbap_table.is_some() {
+        render.vbap_table = args.vbap_table.clone();
+    }
     if let Some(localize) = args.barycenter_localize {
         render.barycenter_localize = Some(localize);
     }

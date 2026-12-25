@@ -5,6 +5,12 @@
 pub mod db;
 pub mod iir;
 
+/// Greatest common divisor, to reduce a pair of sample rates; `gcd(a, 0)` is
+/// `a`.
+pub(crate) fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 /// Put the calling thread's FPU in flush-to-zero / denormals-are-zero mode,
 /// once per thread (issue #154).
 ///
@@ -55,4 +61,25 @@ pub fn ensure_denormals_flushed() {
             std::arch::asm!("msr fpcr, {}", in(reg) fpcr);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gcd;
+
+    #[test]
+    fn gcd_reduces_rate_pairs_in_either_order() {
+        for (a, b, g) in [
+            (48_000, 44_100, 300),
+            (96_000, 48_000, 48_000),
+            (192_000, 176_400, 1_200),
+            (48_000, 47_999, 1),
+            (48_000, 48_000, 48_000),
+            (48_000, 0, 48_000),
+            (0, 0, 0),
+        ] {
+            assert_eq!(gcd(a, b), g, "gcd({a}, {b})");
+            assert_eq!(gcd(b, a), g, "gcd({b}, {a})");
+        }
+    }
 }

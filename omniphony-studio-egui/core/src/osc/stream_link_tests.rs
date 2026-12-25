@@ -15,69 +15,22 @@ struct FakeEngine {
 }
 
 impl FakeEngine {
-    /// A UDP socket and, with `stream`, a TCP listener on its port number
-    /// (another port is taken when that number is busy over UDP).
-    ///
-    /// A port free over both protocols is looked for three ways in turn,
-    /// because Windows reserves ranges of ports per protocol (Hyper-V,
-    /// WinNAT) inside the range it hands out, and a run of ephemeral
-    /// ports of one protocol can sit entirely in a range reserved for
-    /// the other: a UDP port refused over TCP 16 times in a row on CI,
-    /// then a TCP port refused over UDP 64 times in a row. So: the port
-    /// TCP picks, the port UDP picks, and one drawn below the range the
-    /// system hands out, where nothing is reserved.
+    /// A UDP socket and, with `stream`, a TCP listener on its port number.
     fn new(stream: bool) -> Self {
-        let timed = |udp: UdpSocket| {
-            udp.set_read_timeout(Some(Duration::from_millis(100)))
-                .unwrap();
-            udp
+        let (udp, held) = super::test_ports::datagram_renderer();
+        udp.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let (tcp, reserved) = if stream {
+            held.listen(128).unwrap();
+            (Some(held.into()), None)
+        } else {
+            (None, Some(held))
         };
-        if !stream {
-            let (udp, reserved) = super::test_ports::datagram_renderer();
-            return Self {
-                udp: timed(udp),
-                tcp: None,
-                _reserved: Some(reserved),
-            };
+        Self {
+            udp,
+            tcp,
+            _reserved: reserved,
         }
-        let seed = std::process::id()
-            ^ std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-        let mut last_error = None;
-        for attempt in 0..96u32 {
-            let (tcp, udp) = match attempt % 3 {
-                0 => {
-                    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-                    let port = tcp.local_addr().unwrap().port();
-                    (Ok(tcp), UdpSocket::bind(("127.0.0.1", port)))
-                }
-                1 => {
-                    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-                    let port = udp.local_addr().unwrap().port();
-                    (TcpListener::bind(("127.0.0.1", port)), Ok(udp))
-                }
-                _ => {
-                    let drawn = seed.wrapping_add(attempt.wrapping_mul(7919)) % 25_000;
-                    let port = 20_000 + drawn as u16;
-                    (
-                        TcpListener::bind(("127.0.0.1", port)),
-                        UdpSocket::bind(("127.0.0.1", port)),
-                    )
-                }
-            };
-            match (tcp, udp) {
-                (Ok(tcp), Ok(udp)) => {
-                    return Self {
-                        udp: timed(udp),
-                        tcp: Some(tcp),
-                        _reserved: None,
-                    };
-                }
-                (Err(e), _) | (_, Err(e)) => last_error = Some(e),
-            }
-        }
-        panic!("no port free over both TCP and UDP; last refusal: {last_error:?}");
     }
 
     fn addr(&self) -> SocketAddr {
