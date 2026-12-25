@@ -558,8 +558,8 @@ fn a_change_of_headphone_render_is_faded_not_cut() {
             // ramp's is 4e-3 of it, and up to 6e-2 where the response of the
             // head or of the room sets in some samples into the ramp.
             let corner = out[at - 960..]
-                .array_windows::<3>()
-                .fold(0.0f32, |m, [a, b, c]| m.max((a - 2.0 * b + c).abs()));
+                .windows(3)
+                .fold(0.0f32, |m, w| m.max((w[0] - 2.0 * w[1] + w[2]).abs()));
             assert!(
                 corner < 0.1 * before.max(after),
                 "{what}: a corner of {corner} in a tone of {before}, then {after}"
@@ -624,8 +624,8 @@ fn leaving_the_headphones_during_a_change_of_render_cuts_nothing() {
         let peak = played.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak > 0.05, "wait {wait}: {peak}");
         let corner = played
-            .array_windows::<3>()
-            .fold(0.0f32, |m, [a, b, c]| m.max((a - 2.0 * b + c).abs()));
+            .windows(3)
+            .fold(0.0f32, |m, w| m.max((w[0] - 2.0 * w[1] + w[2]).abs()));
         assert!(
             corner < 0.1 * peak,
             "wait {wait}: a corner of {corner} in a tone of {peak}"
