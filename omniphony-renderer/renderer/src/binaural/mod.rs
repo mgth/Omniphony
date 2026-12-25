@@ -2441,28 +2441,39 @@ mod tests {
     #[test]
     fn a_change_the_full_request_queue_refuses_is_asked_again() {
         use crate::stage_worker::REQUEST_CAPACITY as QUEUED;
+        use std::sync::atomic::Ordering;
         let gate = Arc::new(std::sync::Mutex::new(()));
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sink: HrirStatusSink = {
-            let gate = Arc::clone(&gate);
-            Arc::new(move |_| drop(gate.lock().unwrap()))
+            let (gate, reached) = (Arc::clone(&gate), Arc::clone(&reached));
+            Arc::new(move |_| {
+                reached.store(true, Ordering::Release);
+                drop(gate.lock().unwrap());
+            })
         };
         let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
         let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
-        // The worker cannot finish a build while the gate is held.
+        // The first grid, built here, went through the gate as well.
+        reached.store(false, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         let held = gate.lock().unwrap();
+        r.ensure_source(&HrirSource::Synthetic, 0.07, eq, 0);
+        // Until its first build is at the gate the worker empties the queue,
+        // as fast as it fills if need be; from here on, no more.
+        while !reached.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "never held up");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let mut radius = 0.07;
-        let mut changes = 0;
-        while !r.request_due {
-            assert!(changes < 3 * QUEUED, "the queue never filled");
-            changes += 1;
+        for change in 0..=QUEUED {
+            assert!(!r.request_due, "refused after {change}");
             // Never the radius of the change before.
-            radius = 0.07 + 0.001 * (changes % 50) as f32;
+            radius = 0.071 + 0.001 * (change % 50) as f32;
             r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         }
-        assert!(changes > QUEUED);
+        assert!(r.request_due, "the queue is full");
         assert!(r.rebuild_pending());
         drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         while r.rebuild_pending() {
             assert!(std::time::Instant::now() < deadline, "rebuild never landed");
             std::thread::sleep(std::time::Duration::from_millis(5));

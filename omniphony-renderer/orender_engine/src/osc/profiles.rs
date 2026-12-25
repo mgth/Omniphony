@@ -610,6 +610,10 @@ fn apply_switched_profile(
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile, its live state and its save flag.
     crate::renderer_build::check_render_config(render)?;
+    // Read before anything below is staged: what plays meanwhile is the
+    // outgoing settings whole, not a mix that lasts as long as the read. A band
+    // built then only takes a table of the settings it has.
+    crate::renderer_build::seed_table_file(control, Some(render));
 
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying. A reload and a
@@ -733,6 +737,71 @@ mod tests {
         assert!(!sidecar.exists(), "stale sidecar not discarded");
         assert!(!control.config_dirty.load(Ordering::Relaxed));
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
+    }
+
+    /// The gain table file is the running profile's: a switch reads the
+    /// incoming one's, or goes on without when it has none or one that cannot
+    /// be read. It is read before anything of the switch is heard.
+    #[test]
+    fn a_switch_reads_the_gain_table_file_before_it_stages_anything() {
+        use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
+        let dir = TempDir::new("orender-switch-table-file");
+        let naming = |file: &str| {
+            let mut config = config_with_layout("7.1.4");
+            let render = config.render.as_mut().unwrap();
+            render.render_evaluation_mode = Some("precomputed_cartesian".into());
+            render.vbap_table = Some(dir.join(file));
+            config
+        };
+        let hint = RVbapCartesianDefaults {
+            x_size: 5,
+            y_size: 5,
+            z_size: 3,
+            z_neg_size: 0,
+            allow_negative_z: false,
+        };
+        let tables = crate::table_file::sample_tables(
+            naming("room.vbap").render.unwrap(),
+            None,
+            Ok((hint, RVbapTableMode::Cartesian)),
+        )
+        .expect("tables, though the file is not there");
+        std::fs::write(dir.join("room.vbap"), tables.to_bytes().unwrap()).unwrap();
+
+        let control = fixture_control();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let cache = Arc::new(GaintableCache::new());
+        let switch = |config: &Config| {
+            apply_switched_profile(config, true, &control, &socket, &clients, &cache)
+                .expect("a switch");
+        };
+        let held = || control.table_file().map(|file| file.len());
+        // Nothing live can change while this guard is held (a `read` is a
+        // snapshot, and holds nobody back).
+        let read_first = std::thread::scope(|scope| {
+            let live = control.live.write();
+            let switched = scope.spawn(|| switch(&naming("room.vbap")));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while held().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let read_first = held().is_some();
+            drop(live);
+            switched.join().expect("no panic");
+            read_first
+        });
+        assert!(
+            read_first,
+            "the file is read while half the switch is heard"
+        );
+        assert_eq!(held(), Some(1));
+        switch(&naming("missing.vbap"));
+        assert_eq!(held(), None);
+        switch(&naming("room.vbap"));
+        assert_eq!(held(), Some(1));
+        switch(&config_with_layout("7.1.4"));
+        assert_eq!(held(), None);
     }
 
     /// A Reload discards unsaved edits, the inline correction filters a
