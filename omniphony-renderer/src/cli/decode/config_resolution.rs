@@ -58,13 +58,22 @@ pub(super) fn apply_render_cfg_overrides(
     }
 }
 
+/// The gain table file flags. They go into a render section before the settings
+/// of the file do: the other flags win over those.
+pub(super) fn table_flags(args: &RenderArgs) -> renderer::gain_tables::file_config::TableKeys {
+    renderer::gain_tables::file_config::TableKeys {
+        table: args.vbap_table.clone(),
+        config: args.vbap_table_config.then_some(true),
+    }
+}
+
 /// Write the renderer flags given explicitly on the command line that are not
 /// registry options (the VBAP spread keys, the master gain in dB) into a
 /// render config, over whatever the file says.
 ///
 /// The renderer is built from the result by
-/// [`SpatialRendererParams::from_render_config`], the resolution the embedded
-/// engine runs too (both go through `Engine`), so a config key one host
+/// [`orender_engine::renderer_build::build_spatial_renderer`], which the
+/// embedded engine runs too (both go through `Engine`), so a config key one host
 /// honours cannot be missed by the other, nor defaulted differently. Only explicit flags are written: a flag
 /// left at its clap default must not mask the file. Values go to the raw
 /// fields (never through the skip-if-default `store`), so an explicit default
@@ -155,9 +164,6 @@ pub(super) fn merge_render_config(
     // --- Option fields: fill only when None ---
     if args.speaker_layout.is_none() {
         args.speaker_layout = cfg.speaker_layout.clone();
-    }
-    if args.vbap_table.is_none() {
-        args.vbap_table = cfg.vbap_table.clone();
     }
     // The registered options' flags are already folded into `cfg`, so the
     // fields below that mirror them are read from it unconditionally.
@@ -278,21 +284,103 @@ pub(super) fn effective_to_config(
         render.current_layout = Some(SpeakerLayout::from_file(layout_path)?);
         render.speaker_layout = None;
     }
-    render.vbap_table = args.vbap_table.clone();
+    table_flags(args).put_over(&mut render);
     renderer::config_fields::vbap_spread::store(&mut render, args.vbap_spread);
-    // The room was loaded as ratios (metres are derived into them at load);
-    // drop the metre fields so the ratios stay authoritative, unless a room
-    // flag below stores the room again (in metres, as a live save does).
-    render.room_width_m = None;
-    render.room_front_m = None;
-    render.room_rear_m = None;
-    render.room_height_m = None;
-    render.room_lower_m = None;
+    // The layout written plays at the scale the file's room stores (half
+    // its width in metres, or its `room_scale_m`), as the run played it: a
+    // layout file given as a flag, or a link embedded, included, whether or
+    // not a room flag replaces the room below.
+    if let Some(mut layout) = render.current_layout.take() {
+        render.fit_layout_to_room(&mut layout);
+        render.current_layout = Some(layout);
+    }
+    // The room was loaded as ratios (metres are derived into them at load).
+    // Without a room flag the file's room stays as stored (in metres, or in
+    // ratios next to their scale): the only place its scale is kept for a
+    // layout the section does not embed. A room flag is pinned as ratio
+    // keys, which metres would override at the next load: the room so
+    // edited is stored back at the scale the file's room had, in metres
+    // when they can hold it and in ratios next to that scale otherwise
+    // (below). A file that stores no scale keeps its room in ratios alone:
+    // its scale is the radius of the layout it plays on, as before.
+    let file_scale = render.room_scale();
+    // A room length the file holds that is no length (infinite, not a
+    // number) was ignored at load: it is not written back.
+    let length = |metres: Option<f32>| metres.filter(|metres| metres.is_finite());
+    let room_in_metres = (
+        length(render.room_width_m.take()),
+        length(render.room_front_m.take()),
+        length(render.room_rear_m.take()),
+        length(render.room_height_m.take()),
+        length(render.room_lower_m.take()),
+    );
+    render.room_scale_m = render
+        .room_scale_m
+        .filter(|scale| scale.is_finite() && *scale > 0.0);
+    let given = sources.option_values();
+    let room_flag = given
+        .iter()
+        .any(|(key, _)| matches!(*key, "room_ratio" | "room_ratio_rear" | "room_ratio_lower"));
     // The registered options given as flags, through their rows.
-    crate::cli::options::store_given_values(&mut render, &sources.option_values())?;
+    crate::cli::options::store_given_values(&mut render, &given)?;
     // The other renderer flags over the file's values — the same effective
     // config the run builds its renderer from.
     apply_explicit_renderer_args(&mut render, args, sources);
+    // The room the run plays. One the renderer refuses to start on (a ratio
+    // that overflows or does not parse) is not saved, whichever flags came
+    // with it: only a `--room-ratio` that replaces it makes it playable.
+    let played_room = renderer::config_fields::room::resolve(&render).map_err(|e| {
+        anyhow::anyhow!("config not saved: the room is not one the renderer can play: {e}")
+    })?;
+    // A rear, lower or centre blend that is no number reads as absent: it
+    // is not written back.
+    for value in [
+        &mut render.room_ratio_rear,
+        &mut render.room_ratio_lower,
+        &mut render.room_ratio_center_blend,
+    ] {
+        *value = value.filter(|value| value.is_finite());
+    }
+    if !room_flag {
+        if room_in_metres.0.is_some() {
+            // As stored: the ratio keys were derived from these metres at
+            // load, and the metres win over them at the next one.
+            render.room_ratio = None;
+            render.room_ratio_rear = None;
+            render.room_ratio_lower = None;
+        }
+        (
+            render.room_width_m,
+            render.room_front_m,
+            render.room_rear_m,
+            render.room_height_m,
+            render.room_lower_m,
+        ) = room_in_metres;
+    } else if let Some(scale) = file_scale {
+        // Bounded ratios at a bounded scale: finite lengths.
+        let metres = |ratio: f32| Some(renderer::config_fields::room::metres(ratio, scale));
+        let room = played_room;
+        if (room.ratio[0] - 1.0).abs() <= 1e-6 {
+            render.room_width_m = metres(room.ratio[0] * 2.0);
+            render.room_front_m = metres(room.ratio[1]);
+            render.room_height_m = metres(room.ratio[2]);
+            render.room_rear_m = metres(room.rear);
+            render.room_lower_m = metres(room.lower);
+            render.room_ratio = None;
+            render.room_ratio_rear = None;
+            render.room_ratio_lower = None;
+            render.room_scale_m = None;
+        } else {
+            // Metres hold a width of 1 (the width is the scale): a room
+            // edited to another width keeps its ratio keys, which the run
+            // played. In metres it would load at another radius with other
+            // ratios: the same size, but not the same render (distances are
+            // measured in ratio units). Its scale is stored next to the
+            // ratios, so the next start plays it on whichever layout it
+            // resolves.
+            render.room_scale_m = Some(scale);
+        }
+    }
     if render.room_ratio.as_deref() == Some(DEFAULT_ROOM_RATIO) {
         render.room_ratio = None;
     }
@@ -651,9 +739,7 @@ mod tests {
         super::apply_explicit_renderer_args(&mut render, &args, &cli.render_sources());
 
         let renderer = orender_engine::renderer_build::build_spatial_renderer(
-            &orender_engine::renderer_build::SpatialRendererParams::from_render_config(Some(
-                &render,
-            )),
+            &orender_engine::renderer_build::HostBuildOptions::default(),
             renderer::speaker_layout::SpeakerLayout::preset("7.1.4").expect("preset"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -671,11 +757,12 @@ mod tests {
         assert_eq!(bag["vbap"].get("spread_max"), Some(&ParamValue::Float(0.5)));
     }
 
-    /// The renderer params are the shared config resolution, of the render
-    /// section with the explicit flags written over it, and nothing else:
-    /// with no flags, the two hosts build the same renderer.
+    /// The renderer is built from the render section with the explicit flags
+    /// written over it, and nothing else: with no flags, the section is the
+    /// file's, so the two hosts build the same renderer (the build reads
+    /// nothing but the section, `build_spatial_renderer`).
     #[test]
-    fn renderer_params_are_the_engine_resolution_plus_explicit_flags() {
+    fn the_renderer_is_built_from_the_section_with_the_explicit_flags() {
         let file = renderer::config::RenderConfig {
             master_gain: Some(-6.0),
             room_ratio: Some("1.0,1.5,0.8".to_string()),
@@ -696,12 +783,10 @@ mod tests {
             )
             .expect("valid flags");
             super::apply_explicit_renderer_args(&mut render, &args, &cli.render_sources());
-            orender_engine::renderer_build::SpatialRendererParams::from_render_config(Some(&render))
+            render
         };
 
-        let engine =
-            orender_engine::renderer_build::SpatialRendererParams::from_render_config(Some(&file));
-        assert_eq!(format!("{:?}", resolve(&[])), format!("{engine:?}"));
+        assert_eq!(format!("{:?}", resolve(&[])), format!("{file:?}"));
 
         let cli = resolve(&[
             "--master-gain",
@@ -710,16 +795,22 @@ mod tests {
             "--render-evaluation-mode",
             "precomputed_polar",
         ]);
-        // An explicit default still beats the file.
-        assert_eq!(cli.master_gain, 0.0);
-        assert!(!cli.auto_gain);
+        // An explicit default still beats the file (a registry option at its
+        // default is stored as its absence, which the build reads as the
+        // default).
+        assert_eq!(cli.master_gain, Some(0.0));
+        assert!(
+            !cli.options
+                .auto_gain
+                .unwrap_or(renderer::options::defaults::auto_gain)
+        );
         assert_eq!(
-            cli.render_evaluation_mode,
-            Some(orender_engine::renderer_build::EvalMode::Polar)
+            cli.render_evaluation_mode.as_deref(),
+            Some("precomputed_polar")
         );
         // Untouched by the flags: the file's.
-        assert_eq!(cli.room_ratio, "1.0,1.5,0.8");
-        assert_eq!(cli.vbap_distance_model, "linear");
+        assert_eq!(cli.room_ratio.as_deref(), Some("1.0,1.5,0.8"));
+        assert_eq!(cli.vbap_distance_model.as_deref(), Some("linear"));
     }
 
     /// Room flags reach the renderer as given, a width other than 1 and
@@ -753,14 +844,15 @@ mod tests {
             )
             .expect("valid flags");
             super::apply_explicit_renderer_args(&mut render, &args, &cli.render_sources());
-            let params = orender_engine::renderer_build::SpatialRendererParams::from_render_config(
-                Some(&render),
-            );
+            // The room the build reads: the ratio keys, as given.
             let room = renderer::config_fields::room::parse(
-                &params.room_ratio,
-                params.room_ratio_rear,
-                params.room_ratio_lower,
-                params.room_ratio_center_blend,
+                render
+                    .room_ratio
+                    .as_deref()
+                    .unwrap_or(renderer::config_fields::room::DEFAULT_RATIO),
+                render.room_ratio_rear,
+                render.room_ratio_lower,
+                render.room_ratio_center_blend,
             )
             .expect("room parses");
             assert_eq!(room.ratio, [2.0, 6.0, 2.0], "{file:?}");

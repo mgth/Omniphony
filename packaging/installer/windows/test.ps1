@@ -52,6 +52,10 @@ if ((Get-Content "$dir\player\orender.dll") -ne 'fallback') { Fail "the player's
 Has $config
 HasNot "$config\config.yaml"
 Has "$menu\Omniphony\Omniphony Studio.lnk"; Has "$menu\Omniphony\mpv-omniphony.lnk"
+Has "$menu\Omniphony\Omniphony - pair a device.lnk"
+$pairLink = (New-Object -ComObject WScript.Shell).CreateShortcut("$menu\Omniphony\Omniphony - pair a device.lnk")
+if ($pairLink.Arguments -ne '--pair-device') { Fail "pair-a-device shortcut arguments: $($pairLink.Arguments)" }
+if ($pairLink.WorkingDirectory -ne "$dir\studio") { Fail "pair-a-device shortcut folder: $($pairLink.WorkingDirectory)" }
 HasNot $startup
 if ((UninstallValue CurrentUser 'DisplayVersion') -ne 'v1.0') { Fail 'uninstall entry' }
 

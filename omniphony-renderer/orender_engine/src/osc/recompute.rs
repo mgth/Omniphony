@@ -476,7 +476,7 @@ mod tests {
         fn new() -> Self {
             let a = hint(5);
             let renderer = crate::renderer_build::build_spatial_renderer(
-                &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+                &crate::renderer_build::HostBuildOptions::default(),
                 SpeakerLayout::preset("7.1.4").expect("preset"),
                 48_000,
                 bridge_api::RVbapCartesianDefaults {

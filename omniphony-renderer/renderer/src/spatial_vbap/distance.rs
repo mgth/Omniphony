@@ -13,14 +13,21 @@ impl Default for DistanceModel {
     }
 }
 
+impl DistanceModel {
+    /// Its canonical spelling, which `FromStr` reads back.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DistanceModel::None => "none",
+            DistanceModel::Linear => "linear",
+            DistanceModel::Quadratic => "quadratic",
+            DistanceModel::InverseSquare => "inverse-square",
+        }
+    }
+}
+
 impl std::fmt::Display for DistanceModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DistanceModel::None => write!(f, "none"),
-            DistanceModel::Linear => write!(f, "linear"),
-            DistanceModel::Quadratic => write!(f, "quadratic"),
-            DistanceModel::InverseSquare => write!(f, "inverse-square"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -52,6 +59,14 @@ pub enum DistanceMetric {
 }
 
 impl DistanceMetric {
+    /// Its canonical spelling, which `FromStr` reads back.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DistanceMetric::Spherical => "spherical",
+            DistanceMetric::Chebyshev => "chebyshev",
+        }
+    }
+
     /// Reduce a position to a scalar distance under this metric.
     #[inline]
     pub fn measure(self, position: [f32; 3]) -> f32 {
@@ -70,10 +85,7 @@ impl DistanceMetric {
 
 impl std::fmt::Display for DistanceMetric {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DistanceMetric::Spherical => write!(f, "spherical"),
-            DistanceMetric::Chebyshev => write!(f, "chebyshev"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -134,6 +146,21 @@ impl MirrorAxes {
         z: true,
     };
 
+    /// Its canonical spelling, which `FromStr` reads back: the flipped axes'
+    /// letters in order, `none` without one.
+    pub const fn as_str(self) -> &'static str {
+        match (self.x, self.y, self.z) {
+            (false, false, false) => "none",
+            (true, false, false) => "x",
+            (false, true, false) => "y",
+            (false, false, true) => "z",
+            (true, true, false) => "xy",
+            (true, false, true) => "xz",
+            (false, true, true) => "yz",
+            (true, true, true) => "xyz",
+        }
+    }
+
     /// True when no axis is flipped. The mirror is then the source itself and
     /// the blend collapses to identity after renormalization, so callers skip
     /// the second evaluation entirely.
@@ -168,19 +195,7 @@ impl Default for MirrorAxes {
 
 impl std::fmt::Display for MirrorAxes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_identity() {
-            return write!(f, "none");
-        }
-        if self.x {
-            write!(f, "x")?;
-        }
-        if self.y {
-            write!(f, "y")?;
-        }
-        if self.z {
-            write!(f, "z")?;
-        }
-        Ok(())
+        f.write_str(self.as_str())
     }
 }
 

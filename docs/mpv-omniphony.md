@@ -106,7 +106,8 @@ does not go through mpv, and takes a file or a live stream as its input
   path list: `:` on Unix, `;` on Windows), names the files instead (no globs,
   and no fallback to discovery for a path that is wrong; the others still
   load). A named combined `libharletty_bridge` of `bridge_api` 0.5 stands for
-  the family libraries in its folder for one release.
+  the family libraries in its folder until a release retires that rule
+  (`docs/multi-bridge.md`, "Loading").
 - The **shared omniphony config** (the same one the `orender` CLI and Studio
   use): `~/.config/omniphony/config.yaml` on Linux and macOS,
   `%ProgramData%\omniphony\config.yaml` on Windows, or

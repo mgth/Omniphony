@@ -35,6 +35,7 @@ use runtime_control::osc_contract;
 use runtime_control::osc_contract::stream::{MAX_PACKET as STREAM_PACKET_MAX, frame, read_frame};
 use runtime_control::remote_policy::{self, Role};
 
+use super::guard;
 use super::inbound::is_address;
 use super::peer::StreamPeer;
 use super::tls::{TlsReader, TlsWriter};
@@ -72,11 +73,46 @@ pub(crate) enum Verdict {
     /// does ([`UNDECODABLE_ANSWERS`]).
     Undecodable(String),
     /// Not passed on: answered `/omniphony/state/control_error <address>
-    /// not_allowed <reason>`, as the engine answers a refused control.
-    Refuse { address: String, reason: String },
+    /// <code> <reason>`, as the engine answers a refused control
+    /// (`not_allowed`) or a malformed guarded bundle (`invalid_arguments`).
+    Refuse(Refusal),
+    /// A guarded bundle with controls the client may not send: `packet`, the
+    /// bundle without them (its guard at least, which the engine still
+    /// checks), is passed on, and each of them is answered.
+    Guarded {
+        packet: Vec<u8>,
+        refused: Vec<Refusal>,
+    },
     /// A pairing request: answered `{ok: false}`, as the engine answers one
     /// from another machine, and not passed on.
     Pairing,
+}
+
+/// One control the relay refuses, as it is answered.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    address: String,
+    code: &'static str,
+    reason: String,
+}
+
+impl Refusal {
+    fn new(address: &str, code: &'static str, reason: &str) -> Self {
+        Self {
+            address: clip(address, ECHO_MAX),
+            code,
+            reason: clip(reason, REASON_MAX),
+        }
+    }
+
+    fn not_allowed(address: &str, reason: &str) -> Self {
+        Self::new(address, osc_contract::CONTROL_ERROR_NOT_ALLOWED, reason)
+    }
+
+    /// The `/omniphony/state/control_error` that says it, framed.
+    fn framed(self) -> std::io::Result<Vec<u8>> {
+        control_error(self.address, self.code, self.reason)
+    }
 }
 
 /// The most of a client's address a refusal echoes back, and of its reason
@@ -97,25 +133,84 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-fn refuse(address: &str, reason: impl Into<String>) -> Verdict {
-    Verdict::Refuse {
-        address: clip(address, ECHO_MAX),
-        reason: clip(&reason.into(), REASON_MAX),
-    }
-}
-
 /// What the relay does with `packet` from a client paired as `role`. It
 /// follows the dispatcher's routes: controls are asked of
 /// `remote_policy::refusal`, pairing is the engine's machine's, and what
 /// is neither a control nor a session address is a head-tracking feed,
-/// which moves nothing for a viewer. A bundle is forwarded only when all it
-/// holds would be, and otherwise dropped: the engine takes a bundle as a
-/// head-tracking feed and answers none. What cannot be decoded is answered
-/// as the engine answers it.
+/// which moves nothing for a viewer. A guarded bundle's controls are each
+/// checked as if they had come alone ([`check_guarded`]). Any other bundle
+/// is forwarded only when all it holds would be, and otherwise dropped: the
+/// engine takes one as a head-tracking feed and answers none. What cannot be
+/// decoded is answered as the engine answers it.
 pub(crate) fn check(packet: &[u8], role: Role, checks: &RelayChecks) -> Verdict {
     match super::decode::decode_datagram(packet) {
+        // The engine's own test of what is a guarded bundle.
+        Ok((_, bundle @ OscPacket::Bundle(_))) if guard::carries_controls(&bundle, packet) => {
+            check_guarded(packet, role, checks)
+        }
         Ok((_, packet)) => check_packet(&packet, role, checks, true),
         Err(e) => Verdict::Undecodable(clip(&e.to_string(), REASON_MAX)),
+    }
+}
+
+/// A guarded bundle (`osc_contract::CONTROL_GUARD`), which the engine
+/// dispatches control by control, each checked for its sender: so is it
+/// here. The controls the client may not send alone are taken out and
+/// refused; the others go on behind the guard, which only the engine holding
+/// the port can compare with its instance and its profile. The guard goes on
+/// even alone, so that a stale one is said. A bundle that is not well formed
+/// is refused whole, as the engine refuses it: read whole and strictly
+/// (`guard::guarded_messages`), nothing goes on that was not checked.
+fn check_guarded(packet: &[u8], role: Role, checks: &RelayChecks) -> Verdict {
+    let invalid = |reason: &str| {
+        Verdict::Refuse(Refusal::new(
+            osc_contract::CONTROL_GUARD,
+            osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS,
+            reason,
+        ))
+    };
+    let mut messages = match guard::guarded_messages(packet) {
+        Ok((messages, _)) => messages.into_iter(),
+        Err(reason) => return invalid(&reason),
+    };
+    let mut content: Vec<OscPacket> = messages
+        .next()
+        .map(OscPacket::Message)
+        .into_iter()
+        .collect();
+    let mut refused = Vec::new();
+    for msg in messages {
+        match refused_control(&msg, role, checks) {
+            Some(reason) => refused.push(Refusal::not_allowed(&msg.addr, &reason)),
+            None => content.push(OscPacket::Message(msg)),
+        }
+    }
+    if refused.is_empty() {
+        return Verdict::Forward;
+    }
+    let immediately = rosc::OscTime {
+        seconds: 0,
+        fractional: 1,
+    };
+    match rosc::encoder::encode(&OscPacket::Bundle(rosc::OscBundle {
+        timetag: immediately,
+        content,
+    })) {
+        Ok(packet) => Verdict::Guarded { packet, refused },
+        Err(e) => invalid(&e.to_string()),
+    }
+}
+
+/// Why a client paired as `role` may not send the control `msg`, if it may
+/// not.
+fn refused_control(msg: &OscMessage, role: Role, checks: &RelayChecks) -> Option<String> {
+    let addr = msg.addr.as_str();
+    match &checks.control {
+        Some(control) => remote_policy::refusal(msg, role, control, checks.host.as_deref()),
+        // Without this engine's controls the path checks cannot run: only
+        // what a viewer may send goes on.
+        None => (!remote_policy::VIEWER_ADDRESSES.contains(&addr))
+            .then(|| format!("{addr}: refused, the relay cannot check it")),
     }
 }
 
@@ -145,8 +240,9 @@ fn check_packet(packet: &OscPacket, role: Role, checks: &RelayChecks, top: bool)
 
 fn check_message(msg: &OscMessage, role: Role, checks: &RelayChecks, top: bool) -> Verdict {
     let addr = msg.addr.as_str();
-    // The engine ignores a relay's word from anyone but a relay.
-    if addr.starts_with("/omniphony/relay/") {
+    // The engine ignores a relay's word from anyone but a relay, and a
+    // standby's from anyone but that standby.
+    if addr.starts_with("/omniphony/relay/") || addr == osc_contract::YIELD_RESUME_PORT {
         return Verdict::Drop;
     }
     if matches!(
@@ -158,16 +254,13 @@ fn check_message(msg: &OscMessage, role: Role, checks: &RelayChecks, top: bool) 
     ) {
         return if top { Verdict::Pairing } else { Verdict::Drop };
     }
+    // Alone it guards nothing, whoever sends it: the engine says so.
+    if top && addr == osc_contract::CONTROL_GUARD {
+        return Verdict::Forward;
+    }
     if addr.starts_with("/omniphony/control/") {
-        let refused = match &checks.control {
-            Some(control) => remote_policy::refusal(msg, role, control, checks.host.as_deref()),
-            // Without this engine's controls the path checks cannot run:
-            // only what a viewer may send goes on.
-            None => (!remote_policy::VIEWER_ADDRESSES.contains(&addr))
-                .then(|| format!("{addr}: refused, the relay cannot check it")),
-        };
-        return match refused {
-            Some(reason) => refuse(addr, reason),
+        return match refused_control(msg, role, checks) {
+            Some(reason) => Verdict::Refuse(Refusal::not_allowed(addr, &reason)),
             None => Verdict::Forward,
         };
     }
@@ -192,6 +285,18 @@ fn framed(addr: &str, args: Vec<OscType>) -> std::io::Result<Vec<u8>> {
     }))
     .map_err(std::io::Error::other)?;
     frame(&packet)
+}
+
+/// A `/omniphony/state/control_error`, framed.
+fn control_error(address: String, code: &str, reason: String) -> std::io::Result<Vec<u8>> {
+    framed(
+        osc_contract::STATE_CONTROL_ERROR,
+        vec![
+            OscType::String(address),
+            OscType::String(code.to_string()),
+            OscType::String(reason),
+        ],
+    )
 }
 
 /// A relayed session on the engine holding the control port: the loopback
@@ -484,6 +589,9 @@ fn forward(
         if peer.is_revoked() {
             continue;
         }
+        // What goes to the engine ahead of the relay's own answer: a guarded
+        // bundle, less what is refused of it.
+        let mut ahead = Vec::new();
         let answer = match check(&packet, role, checks) {
             Verdict::Forward => None,
             Verdict::Drop => continue,
@@ -508,29 +616,20 @@ fn forward(
                         continue;
                     }
                 }
-                Some(framed(
-                    osc_contract::STATE_CONTROL_ERROR,
-                    vec![
-                        OscType::String(String::new()),
-                        OscType::String(osc_contract::CONTROL_ERROR_UNDECODABLE.to_string()),
-                        OscType::String(reason),
-                    ],
+                Some(control_error(
+                    String::new(),
+                    osc_contract::CONTROL_ERROR_UNDECODABLE,
+                    reason,
                 ))
             }
-            Verdict::Refuse { address, reason } => {
-                log::debug!(
-                    "remote control: relayed client tcp#{}: {address} refused: {reason}",
-                    peer.id()
-                );
-                Some(framed(
-                    osc_contract::STATE_CONTROL_ERROR,
-                    vec![
-                        OscType::String(address),
-                        OscType::String(osc_contract::CONTROL_ERROR_NOT_ALLOWED.to_string()),
-                        OscType::String(reason),
-                    ],
-                ))
-            }
+            Verdict::Refuse(refusal) => Some(refused_answer(peer, vec![refusal])),
+            Verdict::Guarded { packet, refused } => match frame(&packet) {
+                Ok(bundle) => {
+                    ahead = bundle;
+                    Some(refused_answer(peer, refused))
+                }
+                Err(e) => Some(Err(e)),
+            },
             Verdict::Pairing => Some(framed(
                 osc_contract::PAIR_REPLY,
                 vec![OscType::String(
@@ -576,10 +675,29 @@ fn forward(
         if peer.is_revoked() {
             continue;
         }
-        if out.and_then(|out| (&*engine).write_all(&out)).is_err() {
+        let sent = out.and_then(|out| {
+            ahead.extend_from_slice(&out);
+            (&*engine).write_all(&ahead)
+        });
+        if sent.is_err() {
             return;
         }
     }
+}
+
+/// The answers to what the relay refused of one packet, one after another.
+fn refused_answer(peer: &StreamPeer, refused: Vec<Refusal>) -> std::io::Result<Vec<u8>> {
+    let mut answer = Vec::new();
+    for refusal in refused {
+        log::debug!(
+            "remote control: relayed client tcp#{}: {} refused: {}",
+            peer.id(),
+            refusal.address,
+            refusal.reason
+        );
+        answer.extend(refusal.framed()?);
+    }
+    Ok(answer)
 }
 
 fn too_far_behind(peer: &StreamPeer) {
@@ -754,7 +872,7 @@ mod tests {
     }
 
     fn refused(verdict: &Verdict) -> bool {
-        matches!(verdict, Verdict::Refuse { .. })
+        matches!(verdict, Verdict::Refuse(_))
     }
 
     fn dropped(verdict: &Verdict) -> bool {
@@ -809,10 +927,14 @@ mod tests {
             ] {
                 assert_eq!(check(&pairing, role, &checks), Verdict::Pairing);
             }
-            // A client never speaks for the relay.
+            // A client never speaks for the relay, nor for a standby.
             for relay in [
                 encode(osc_contract::RELAY_SESSION, vec![s("admin"), s("x")]),
                 encode(osc_contract::RELAY_SESSION_REVOKED, vec![]),
+                encode(
+                    osc_contract::YIELD_RESUME_PORT,
+                    vec![OscType::Int(40001), OscType::Int(9031)],
+                ),
             ] {
                 assert!(dropped(&check(&relay, role, &checks)), "{role:?}");
             }
@@ -885,6 +1007,100 @@ mod tests {
                 )),
                 "a client never speaks for the relay, in a bundle either"
             );
+        }
+    }
+
+    /// A guarded bundle's controls are each checked as if they came alone:
+    /// what the role may not send is taken out and answered, and the rest
+    /// goes on behind the guard. One that is not well formed, which the
+    /// engine refuses whole, is refused here, wherever its guard is.
+    #[test]
+    fn a_guarded_bundle_is_checked_control_by_control() {
+        use crate::osc::guard::tests::bundle;
+        let checks = checks();
+        let message = |addr: &str, args: Vec<OscType>| {
+            OscPacket::Message(OscMessage {
+                addr: addr.to_string(),
+                args,
+            })
+        };
+        let guard = || {
+            message(
+                osc_contract::CONTROL_GUARD,
+                vec![OscType::Int(1), OscType::Int(2)],
+            )
+        };
+        let gain = || message(osc_contract::CONTROL_GAIN, vec![OscType::Float(0.5)]);
+        let save = || message(osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+        let bridge = || message(osc_contract::CONTROL_RENDER_BRIDGE_PATH, vec![s("/x.so")]);
+        let split = |packet: Vec<u8>, role| match check(&packet, role, &checks) {
+            Verdict::Guarded { packet, refused } => {
+                let refused: Vec<_> = refused.into_iter().map(|r| (r.address, r.code)).collect();
+                (packet, refused)
+            }
+            other => panic!("{other:?}"),
+        };
+        let not_allowed = |addr: &str| (addr.to_string(), osc_contract::CONTROL_ERROR_NOT_ALLOWED);
+
+        let fine = bundle(vec![guard(), gain(), save()]);
+        assert_eq!(check(&fine, Role::Admin, &checks), Verdict::Forward);
+        assert_eq!(
+            split(fine, Role::Operator),
+            (
+                bundle(vec![guard(), gain()]),
+                vec![not_allowed(osc_contract::CONTROL_SAVE_CONFIG)]
+            )
+        );
+        assert_eq!(
+            split(bundle(vec![guard(), bridge(), gain()]), Role::Admin),
+            (
+                bundle(vec![guard(), gain()]),
+                vec![not_allowed(osc_contract::CONTROL_RENDER_BRIDGE_PATH)]
+            )
+        );
+        // A viewer's guard still goes on: the engine says when it is stale.
+        assert_eq!(
+            split(bundle(vec![guard(), gain()]), Role::Viewer),
+            (
+                bundle(vec![guard()]),
+                vec![not_allowed(osc_contract::CONTROL_GAIN)]
+            )
+        );
+
+        let nested = OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime {
+                seconds: 0,
+                fractional: 1,
+            },
+            content: vec![bridge()],
+        });
+        let mut cut_short = bundle(vec![guard(), gain(), bridge()]);
+        cut_short.truncate(cut_short.len() - 4);
+        for malformed in [
+            bundle(vec![gain(), guard(), bridge()]),
+            bundle(vec![guard(), gain(), nested]),
+            bundle(vec![guard(), message(osc_contract::PAIR_LIST, vec![])]),
+            bundle(vec![
+                guard(),
+                message(osc_contract::RELAY_SESSION_REVOKED, vec![]),
+            ]),
+            cut_short,
+        ] {
+            match check(&malformed, Role::Admin, &checks) {
+                Verdict::Refuse(refusal) => {
+                    assert_eq!(refusal.address, osc_contract::CONTROL_GUARD);
+                    assert_eq!(refusal.code, osc_contract::CONTROL_ERROR_INVALID_ARGUMENTS);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Alone, for the engine to refuse, whoever sends it.
+        let alone = encode(
+            osc_contract::CONTROL_GUARD,
+            vec![OscType::Int(1), OscType::Int(2)],
+        );
+        for role in [Role::Viewer, Role::Operator, Role::Admin] {
+            assert_eq!(check(&alone, role, &checks), Verdict::Forward);
         }
     }
 
@@ -988,7 +1204,9 @@ mod tests {
         let long = format!("/omniphony/control/{}", "é".repeat(300_000));
         let packet = encode(&long, vec![]);
         match check(&packet, Role::Viewer, &checks) {
-            Verdict::Refuse { address, reason } => {
+            Verdict::Refuse(Refusal {
+                address, reason, ..
+            }) => {
                 assert!(
                     address.len() <= ECHO_MAX + '…'.len_utf8(),
                     "{}",

@@ -2643,7 +2643,7 @@ pub(crate) mod tests {
         use renderer::placement::PlacementMode;
         use renderer::speaker_layout::Speaker;
         let renderer = crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -2763,7 +2763,7 @@ pub(crate) mod tests {
 
     fn small_renderer(layout: SpeakerLayout) -> renderer::spatial_renderer::SpatialRenderer {
         crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             layout,
             48_000,
             bridge_api::RVbapCartesianDefaults {

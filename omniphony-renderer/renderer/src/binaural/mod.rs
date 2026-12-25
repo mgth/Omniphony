@@ -54,6 +54,9 @@ pub use tracking::{
     HeadTrackingFormat, HeadTrackingSource, HelperSpec, HelperState,
 };
 
+use std::sync::Arc;
+
+use crate::delay_line::IntegerDelay;
 use itd_delay::ItdDelay;
 
 /// Gain of a dry direct feed into each ear: constant power, the binaural
@@ -97,6 +100,8 @@ impl ChannelFeed {
 }
 
 use crate::live_params::{BinauralReflections, BinauralReverb};
+use crate::managed_files::StoreRoot;
+use crate::stage_worker::{StageBuilder, StageWorker};
 use convolver::EarConvolver;
 use hrir::{DirectionKey, HRIR_LEN, HrirPair, HrirSet, ParametricPinnaHrir};
 use measured::MeasuredHrirData;
@@ -138,6 +143,9 @@ impl PinnaPreset {
 }
 
 /// Which HRIR data set the binaural stage convolves with.
+///
+/// The files are shared strings: the audio thread copies the source with
+/// every build it asks for, without touching the heap.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HrirSource {
     /// Built-in analytic head-shadow model (no measured data, lightest).
@@ -146,13 +154,13 @@ pub enum HrirSource {
     #[default]
     SafKemar,
     /// A SOFA file loaded from disk (requires the `sofa` build feature).
-    Sofa(String),
+    Sofa(Arc<str>),
     /// A binaural room impulse response set from a SOFA file
     /// (`MultiSpeakerBRIR`, or a per-direction set carrying room-length
     /// responses). Rendered by the cascaded virtual-speaker path
     /// ([`brir_stage`]); the direct path has no use for a room response, so
     /// its grid is the embedded KEMAR set while this source is selected.
-    Brir(String),
+    Brir(Arc<str>),
     /// Parametric structural model: analytic head shadow + the Brown-Duda pinna
     /// echo train (exact Table I coefficients). `preset` picks a published `D_n`
     /// column (the only per-listener parameter), `d_scale_pct` fine-tunes it,
@@ -197,10 +205,10 @@ impl HrirSource {
     pub fn from_str(s: &str) -> Option<Self> {
         let s = s.trim();
         if let Some(path) = s.strip_prefix("sofa:") {
-            return Some(Self::Sofa(path.to_string()));
+            return Some(Self::Sofa(path.into()));
         }
         if let Some(path) = s.strip_prefix("brir:") {
-            return Some(Self::Brir(path.to_string()));
+            return Some(Self::Brir(path.into()));
         }
         let lower = s.to_ascii_lowercase();
         // "pinna" | "pinna:<preset>:<dscale>:<depth>" (preset = pbnh|rd,
@@ -241,8 +249,8 @@ impl HrirSource {
         match lower.as_str() {
             "synthetic" | "synth" => Some(Self::Synthetic),
             "saf" | "kemar" | "saf_kemar" => Some(Self::SafKemar),
-            "sofa" => Some(Self::Sofa(String::new())),
-            "brir" => Some(Self::Brir(String::new())),
+            "sofa" => Some(Self::Sofa("".into())),
+            "brir" => Some(Self::Brir("".into())),
             "pinna" | "parametric" => Some(Self::Pinna {
                 preset: PinnaPreset::PbNh,
                 d_scale_pct: 100,
@@ -337,17 +345,18 @@ struct DirectionInputs {
 struct ChannelDsp {
     delay_l: ItdDelay,
     delay_r: ItdDelay,
-    /// The direct (non-spatialized) feed's own delay of
-    /// [`itd_delay::LOOKAHEAD`] samples, so it stays aligned with the
-    /// spatialized channels, which the ITD lines delay that much.
+    /// The dry direct feed's own delay of [`itd_delay::LOOKAHEAD`] samples,
+    /// so it stays aligned with the spatialized channels, which the ITD
+    /// lines delay that much. The LFE's feed has none: its low-pass is what
+    /// the others wait for (see [`lfe`]).
     direct_ring: [f32; itd_delay::LOOKAHEAD],
     direct_pos: usize,
     /// Samples still in `direct_ring` that the output has not had yet: the
-    /// whole ring after a direct block. When the channel leaves direct
-    /// routing they are played out on schedule by the spatialized path,
+    /// whole ring after a dry direct block. When the channel leaves that
+    /// feed they are played out on schedule ([`Self::play_out_direct`]),
     /// so the ring holds nothing to replay if it comes back.
     direct_pending: usize,
-    /// The direct feed's low-pass (see [`lfe`]).
+    /// The LFE feed's low-pass (see [`lfe`]).
     lfe_lp: lfe::LfeFilter,
     /// The spatialized path has run on this state since it last entered
     /// direct routing: its ITD, convolver and reflection histories may hold
@@ -417,6 +426,24 @@ impl ChannelDsp {
         self.direct_pending = 0;
         self.lfe_lp.reset();
         self.clear_spatial_history();
+    }
+
+    /// The channel has left the dry direct feed: play into `out`
+    /// (interleaved stereo, `span` frames) what its lookahead ring still
+    /// holds, at the times it was due, oldest first, and leave the ring
+    /// silent.
+    fn play_out_direct(&mut self, span: usize, out: &mut [f32]) {
+        let n = self.direct_pending.min(span);
+        for s in 0..n {
+            let v = std::mem::take(&mut self.direct_ring[self.direct_pos]);
+            self.direct_pos += 1;
+            if self.direct_pos == itd_delay::LOOKAHEAD {
+                self.direct_pos = 0;
+            }
+            out[s * 2] += v;
+            out[s * 2 + 1] += v;
+        }
+        self.direct_pending -= n;
     }
 
     /// Zero the spatialized path's histories (ITD lines, convolver windows,
@@ -555,14 +582,12 @@ struct HrirRequest {
     head_radius_m: f32,
     diffuse_field_eq: bool,
     file_generation: u64,
-    /// Where a bare SOFA name is looked up: this engine's HRTF store.
-    stores: crate::managed_files::StoreRoot,
 }
 
 /// Receives each build's [`HrirStatus`]; the renderer's owner wires it to the
 /// state broadcast. Called on the rebuild worker (or, for the initial grid,
 /// on the constructing thread), never on the audio thread.
-pub type HrirStatusSink = std::sync::Arc<dyn Fn(HrirStatus) + Send + Sync>;
+pub type HrirStatusSink = crate::stage_worker::StatusSink<HrirStatus>;
 
 /// An HRIR grid together with the source it was built from.
 ///
@@ -599,11 +624,65 @@ impl Grid {
     }
 }
 
+/// What the audio thread hands back to be freed on the reclaimer's thread.
+/// The fields are never read: they are carried only to be dropped.
+///
+/// One [`BinauralRenderer::ensure_source`] retires three at most, within
+/// [`crate::stage_worker::RETIRE_RESERVE`]: a grid it finds in the slot, or
+/// the one that replaces; the source a change replaces, whose file name may
+/// have no other holder left; and the same again for a grid that is there
+/// once the change is asked for, as a synchronous build's is.
+#[allow(dead_code)]
+enum Retired {
+    Grid(Box<Grid>),
+    Source(HrirSource),
+}
+
+/// Builds the grids ([`BinauralRenderer::ensure_source`]).
+struct GridBuilder {
+    sample_rate: u32,
+}
+
+impl GridBuilder {
+    /// The grid `request` asks for, its status reported to `sink` before it
+    /// is handed over, so the status is never behind what is convolved.
+    fn grid(&self, request: HrirRequest, stores: &StoreRoot, sink: &HrirStatusSink) -> Grid {
+        let mut grid = BinauralRenderer::build_grid(
+            request.source,
+            request.head_radius_m,
+            request.diffuse_field_eq,
+            self.sample_rate,
+            stores,
+        );
+        grid.file_generation = request.file_generation;
+        sink(grid.status());
+        grid
+    }
+}
+
+impl StageBuilder for GridBuilder {
+    const WORKER_NAME: &'static str = "binaural-hrir-rebuild";
+    const RECLAIMER_NAME: &'static str = "binaural-hrir-reclaim";
+    type Request = HrirRequest;
+    type Status = HrirStatus;
+    type Output = Grid;
+    type Retired = Retired;
+
+    fn build(
+        &self,
+        request: HrirRequest,
+        stores: &StoreRoot,
+        sink: &HrirStatusSink,
+    ) -> Option<Grid> {
+        Some(self.grid(request, stores, sink))
+    }
+}
+
 /// Owns the per-channel binaural DSP state and the HRIR set; renders all input
 /// channels of a frame to interleaved stereo.
 pub struct BinauralRenderer {
     sample_rate: u32,
-    hrir: std::sync::Arc<Grid>,
+    hrir: Box<Grid>,
     /// HRIR source last *requested* (the active grid may briefly lag it while
     /// the worker builds — see [`Self::ensure_source`]).
     source: HrirSource,
@@ -616,23 +695,14 @@ pub struct BinauralRenderer {
     ///
     /// [`RendererControl::hrir_file_generation`]: crate::live_params::RendererControl::hrir_file_generation
     file_generation: u64,
-    /// Finished grids from the rebuild worker, awaiting the audio-thread swap.
-    incoming: std::sync::Arc<arc_swap::ArcSwapOption<Grid>>,
-    /// Requests to the long-lived rebuild worker. Dropping the renderer drops
-    /// the sender, which terminates the worker.
-    rebuild_tx: std::sync::mpsc::Sender<HrirRequest>,
-    /// Where a bare SOFA name is looked up: this engine's HRTF store
-    /// ([`Self::set_stores`]); the default config directory until then.
-    stores: crate::managed_files::StoreRoot,
-    /// Grids the audio thread has swapped out, handed to the worker to be
-    /// freed there: the last reference to a grid must not drop on the audio
-    /// thread (half a megabyte and up).
-    retire_tx: std::sync::mpsc::Sender<std::sync::Arc<Grid>>,
-    /// Where build statuses go; the synchronous path reports through it too.
-    status_sink: HrirStatusSink,
-    /// Build grids on the calling thread instead of the worker — see
-    /// [`Self::set_synchronous_builds`].
-    synchronous_builds: bool,
+    /// The request for the source above has not reached the worker yet: its
+    /// queue was full. Sent again on the next frame.
+    request_due: bool,
+    /// A change is waiting for room in the reclaimer's queue: none of the
+    /// fields above has taken it up yet.
+    held_back: bool,
+    /// Builds the grids off the audio thread, and frees the replaced ones.
+    worker: StageWorker<GridBuilder>,
     /// Per-input-channel DSP state, indexed directly by channel. The first
     /// [`PREALLOC_CHANNELS`] slots are built at construction; a wider stream
     /// grows the vector and fills the extra slots on first use.
@@ -668,6 +738,12 @@ pub struct BinauralRenderer {
     refl_hp: [crate::dsp::iir::Biquad; 2],
     /// The direct (LFE) feed's level over the set's bass (see [`lfe`]).
     lfe_gain: lfe::LfeGain,
+    /// The LFE's feed, one sample per frame, alike in both ears (reused):
+    /// kept out of the mix the others are delayed in.
+    lfe_bus: Vec<f32>,
+    /// Per ear, holds back the mix of everything but the LFE until the LFE
+    /// is through its low-pass (see [`lfe::delay_samples`]).
+    lfe_wait: [IntegerDelay; 2],
 }
 
 impl BinauralRenderer {
@@ -689,70 +765,50 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         sink: HrirStatusSink,
     ) -> Self {
+        Self::on_worker(
+            sample_rate,
+            diffuse_field_eq,
+            sink,
+            StageWorker::with_status_sink,
+        )
+    }
+
+    /// [`Self::with_status_sink`] on the worker `start` makes of the builder
+    /// and the sink.
+    fn on_worker(
+        sample_rate: u32,
+        diffuse_field_eq: bool,
+        sink: HrirStatusSink,
+        start: impl FnOnce(GridBuilder, HrirStatusSink) -> StageWorker<GridBuilder>,
+    ) -> Self {
         let source = HrirSource::default();
-        let incoming: std::sync::Arc<arc_swap::ArcSwapOption<Grid>> =
-            std::sync::Arc::new(arc_swap::ArcSwapOption::empty());
-        // Long-lived rebuild worker: grid builds (allocations, provider
-        // renders, SOFA file I/O) must never run on the audio thread. The
-        // worker drains request bursts to the latest one, builds, and
-        // publishes into `incoming` for the audio thread to swap in.
-        let (rebuild_tx, rebuild_rx) = std::sync::mpsc::channel::<HrirRequest>();
-        let (retire_tx, retire_rx) = std::sync::mpsc::channel::<std::sync::Arc<Grid>>();
-        {
-            let slot = std::sync::Arc::clone(&incoming);
-            let sink = std::sync::Arc::clone(&sink);
-            std::thread::Builder::new()
-                .name("binaural-hrir-rebuild".into())
-                .spawn(move || {
-                    crate::background_pool::enter_background();
-                    while let Ok(mut req) = rebuild_rx.recv() {
-                        while let Ok(newer) = rebuild_rx.try_recv() {
-                            req = newer;
-                        }
-                        // Free whatever the audio thread has retired, here
-                        // rather than there.
-                        while retire_rx.try_recv().is_ok() {}
-                        let mut grid = Self::build_grid(
-                            req.source,
-                            req.head_radius_m,
-                            req.diffuse_field_eq,
-                            sample_rate,
-                            &req.stores,
-                        );
-                        grid.file_generation = req.file_generation;
-                        // Reported before the grid is handed over, so the
-                        // status is never behind what is being convolved.
-                        sink(grid.status());
-                        slot.store(Some(std::sync::Arc::new(grid)));
-                    }
-                })
-                .expect("spawn binaural HRIR rebuild worker");
-        }
         // The initial (default) grid is built synchronously: `new` runs on
         // a control thread, and the renderer must be usable immediately.
+        // Later builds (allocations, provider renders, SOFA file I/O) must
+        // never run on the audio thread: they are the worker's.
         let head_radius_m = itd::DEFAULT_HEAD_RADIUS_M;
-        // The default source reads no file.
-        let initial = Self::build_grid(
-            source.clone(),
-            head_radius_m,
-            diffuse_field_eq,
-            sample_rate,
-            &crate::managed_files::StoreRoot::default(),
-        );
-        sink(initial.status());
+        let builder = GridBuilder { sample_rate };
+        let initial = Box::new(builder.grid(
+            HrirRequest {
+                source: source.clone(),
+                head_radius_m,
+                diffuse_field_eq,
+                file_generation: 0,
+            },
+            // The default source reads no file.
+            &StoreRoot::default(),
+            &sink,
+        ));
         Self {
             sample_rate,
-            hrir: std::sync::Arc::new(initial),
+            hrir: initial,
             source,
             head_radius_mm: head_radius_key(head_radius_m),
             diffuse_field_eq,
             file_generation: 0,
-            incoming,
-            rebuild_tx,
-            stores: crate::managed_files::StoreRoot::default(),
-            retire_tx,
-            status_sink: sink,
-            synchronous_builds: false,
+            request_due: false,
+            held_back: false,
+            worker: start(builder, sink),
             // Every state a stream up to PREALLOC_CHANNELS wide can need,
             // built here on the control thread.
             channels: (0..PREALLOC_CHANNELS)
@@ -772,7 +828,22 @@ impl BinauralRenderer {
             refl_bus_r: Vec::with_capacity(REVERB_BUS_CAPACITY),
             refl_hp: [reflections::highpass(sample_rate); 2],
             lfe_gain: lfe::LfeGain::default(),
+            lfe_bus: Vec::with_capacity(REVERB_BUS_CAPACITY),
+            // The ITD lines' lookahead is part of the wait.
+            lfe_wait: std::array::from_fn(|_| {
+                IntegerDelay::new(
+                    lfe::delay_samples(sample_rate).saturating_sub(itd_delay::LOOKAHEAD),
+                )
+            }),
         }
+    }
+
+    /// Samples the rendered output is behind its input: the ITD lines'
+    /// lookahead and the wait for the LFE's low-pass, together what that
+    /// filter delays the LFE by ([`lfe::delay_samples`]). The same whether or
+    /// not a channel carries an LFE.
+    pub fn latency_samples(&self) -> usize {
+        itd_delay::LOOKAHEAD + self.lfe_wait[0].delay()
     }
 
     /// What one sample on a direct (LFE) channel weighs in each ear, past
@@ -800,14 +871,20 @@ impl BinauralRenderer {
     /// steady-state per-frame cost is the same either way. Set it before the
     /// first frame: a build already handed to the worker still lands late.
     pub fn set_synchronous_builds(&mut self, on: bool) {
-        self.synchronous_builds = on;
+        self.worker.set_synchronous_builds(on);
+    }
+
+    /// See [`StageWorker::hold_builds`].
+    #[cfg(test)]
+    pub(crate) fn hold_builds(&self) -> impl Drop + use<> {
+        self.worker.hold_builds()
     }
 
     /// Silence every history in place: each channel's ITD lines, convolver
-    /// windows, reflection ring and air filter, the extra source's, and the
-    /// late-reverb network. Kernels and parameters stay. What a seek needs:
-    /// the room of what played before must not ring on into what plays next.
-    /// Nothing allocates.
+    /// windows, reflection ring and air filter, the extra source's, the
+    /// late-reverb network and what waits for the LFE. Kernels and
+    /// parameters stay. What a seek needs: the room of what played before
+    /// must not ring on into what plays next. Nothing allocates.
     pub fn clear_history(&mut self) {
         for dsp in self.channels.iter_mut().flatten() {
             dsp.clear_history();
@@ -817,6 +894,9 @@ impl BinauralRenderer {
         self.fdn_live = false;
         for hp in &mut self.refl_hp {
             hp.reset();
+        }
+        for wait in &mut self.lfe_wait {
+            wait.clear();
         }
     }
 
@@ -840,12 +920,12 @@ impl BinauralRenderer {
     /// Identity of the active HRIR grid (tests observe the async swap with it).
     #[cfg(test)]
     fn hrir_grid_id(&self) -> usize {
-        std::sync::Arc::as_ptr(&self.hrir) as usize
+        &raw const *self.hrir as usize
     }
 
     /// Look bare SOFA names up in `stores`: the engine's own HRTF store.
-    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
-        self.stores = stores;
+    pub fn set_stores(&mut self, stores: StoreRoot) {
+        self.worker.set_stores(stores);
     }
 
     /// Whether a requested source change has not been swapped in yet, i.e. the
@@ -856,7 +936,7 @@ impl BinauralRenderer {
     /// and "live" are genuinely different questions. Anything that must
     /// attribute its output to a specific HRIR set has to wait on this.
     pub fn rebuild_pending(&self) -> bool {
-        !self.is_requested(&self.hrir)
+        self.held_back || !self.is_requested(&self.hrir)
     }
 
     /// Whether `grid` is the one last requested.
@@ -876,7 +956,7 @@ impl BinauralRenderer {
         head_radius_m: f32,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &crate::managed_files::StoreRoot,
+        stores: &StoreRoot,
     ) -> Grid {
         let (set, effective, error) = match &requested {
             HrirSource::Sofa(path) => {
@@ -974,7 +1054,7 @@ impl BinauralRenderer {
         path: &str,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &crate::managed_files::StoreRoot,
+        stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         if path.trim().is_empty() {
             return Err("no SOFA file selected".to_string());
@@ -987,7 +1067,7 @@ impl BinauralRenderer {
         path: &str,
         diffuse_field_eq: bool,
         sample_rate: u32,
-        stores: &crate::managed_files::StoreRoot,
+        stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         measured::hrir_set_from_sofa(path, stores, sample_rate, diffuse_field_eq)
             .map_err(|e| e.to_string())
@@ -998,18 +1078,23 @@ impl BinauralRenderer {
         _path: &str,
         _diffuse_field_eq: bool,
         _sample_rate: u32,
-        _stores: &crate::managed_files::StoreRoot,
+        _stores: &StoreRoot,
     ) -> Result<HrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
     }
 
     /// Track the requested HRIR source and head radius. Called once per frame from the audio
-    /// thread; the steady-state cost is one compare plus one atomic swap. On
+    /// thread; the steady-state cost is one compare plus a few atomic loads. On
     /// an actual change it only pushes a request to the rebuild worker — the
     /// grid build (allocations, provider renders, SOFA file I/O) never runs
     /// here (issue #153). Frames keep rendering with the previous grid until
     /// the worker's result lands — unless [`Self::set_synchronous_builds`] is
     /// on, in which case the grid is built here and live on this frame.
+    ///
+    /// Nothing here allocates or frees (synchronous builds aside): what is
+    /// replaced goes to the reclaimer, and while that thread is behind the
+    /// renderer keeps the grid it has and holds the change back, rather than
+    /// run out of room for what it replaces.
     pub fn ensure_source(
         &mut self,
         source: &HrirSource,
@@ -1017,17 +1102,6 @@ impl BinauralRenderer {
         diffuse_field_eq: bool,
         file_generation: u64,
     ) {
-        if let Some(grid) = self.incoming.swap(None) {
-            // A worker result for a request since superseded by a grid
-            // built here (synchronous builds) would otherwise replace it,
-            // and nothing would ask for the right one again.
-            if self.is_requested(&grid) {
-                self.install_grid(grid);
-            } else {
-                // Freed on the worker, never here.
-                let _ = self.retire_tx.send(grid);
-            }
-        }
         // The head radius only matters to the parametric sources: a measured
         // set was measured on its own head, and a live radius tweak must not
         // rebuild it for nothing.
@@ -1038,51 +1112,58 @@ impl BinauralRenderer {
         // its direct path is the embedded set).
         let file_replaced =
             file_generation != self.file_generation && matches!(source, HrirSource::Sofa(_));
+        let source_moved = &self.source != source;
+        let changed = source_moved || radius_moved || eq_moved || file_replaced;
+        // An offline render's output must not depend on the reclaimer.
+        if !self.worker.has_room() && !self.worker.builds_synchronously() {
+            self.held_back = changed;
+            return;
+        }
+        self.held_back = false;
+        // Before the change is taken up: a grid landing on the frame of the
+        // next change plays until that one's lands.
+        self.take_grid();
         self.file_generation = file_generation;
-        if &self.source != source || radius_moved || eq_moved || file_replaced {
-            self.source = source.clone();
-            self.head_radius_mm = radius_mm;
-            self.diffuse_field_eq = diffuse_field_eq;
-            if self.synchronous_builds {
-                let mut grid = Self::build_grid(
-                    source.clone(),
-                    head_radius_m,
-                    diffuse_field_eq,
-                    self.sample_rate,
-                    &self.stores,
-                );
-                grid.file_generation = file_generation;
-                (self.status_sink)(grid.status());
-                self.install_grid(std::sync::Arc::new(grid));
-                return;
-            }
-            // `send` allocates one queue node — rare (a user-initiated source,
-            // radius or equalisation change), unlike the megabytes+I/O of the
-            // build it replaces.
-            let _ = self.rebuild_tx.send(HrirRequest {
+        // A measured source remembers the radius too, so a later switch to a
+        // parametric one builds with the current head, not a stale one.
+        self.head_radius_mm = radius_mm;
+        self.diffuse_field_eq = diffuse_field_eq;
+        if source_moved {
+            let replaced = std::mem::replace(&mut self.source, source.clone());
+            self.worker.retire(Retired::Source(replaced));
+        }
+        self.request_due |= changed;
+        if self.request_due {
+            // Refused while the worker's queue is full: asked again on the
+            // next frame.
+            self.request_due = !self.worker.request(|| HrirRequest {
                 source: source.clone(),
                 head_radius_m,
                 diffuse_field_eq,
                 file_generation,
-                stores: self.stores.clone(),
             });
-        } else if radius_mm != self.head_radius_mm {
-            // Measured source: remember the radius so a later switch to a
-            // parametric one builds with the current head, not a stale one.
-            self.head_radius_mm = radius_mm;
+            // A synchronous build is there already.
+            self.take_grid();
         }
     }
 
-    /// Make `grid` the one convolved from this frame on.
-    fn install_grid(&mut self, grid: std::sync::Arc<Grid>) {
-        let retired = std::mem::replace(&mut self.hrir, grid);
-        // The old grid goes back to the worker to be freed; dropping it
-        // here would free its megabytes on the audio thread. (`send`
-        // allocates one queue node, as a rebuild request does — rare.)
-        let _ = self.retire_tx.send(retired);
-        // Invalidates every channel's cached lattice direction at once —
-        // the new grid answers differently for the same key.
-        self.hrir_generation = self.hrir_generation.wrapping_add(1);
+    /// Install the grid the worker has finished, if there is one and it is
+    /// still the one wanted: a result for a request since superseded by a
+    /// synchronous build would otherwise replace that build's, and nothing
+    /// would ask for the right one again.
+    fn take_grid(&mut self) {
+        let Some(grid) = self.worker.take() else {
+            return;
+        };
+        let replaced = if self.is_requested(&grid) {
+            // Invalidates every channel's cached lattice direction at once —
+            // the new grid answers differently for the same key.
+            self.hrir_generation = self.hrir_generation.wrapping_add(1);
+            std::mem::replace(&mut self.hrir, grid)
+        } else {
+            grid
+        };
+        self.worker.retire(Retired::Grid(replaced));
     }
 
     /// Render one frame to interleaved stereo.
@@ -1191,6 +1272,8 @@ impl BinauralRenderer {
         // own bass (see [`lfe`]). Once per frame.
         let lfe_ear_gain = self.lfe_gain.linear() * self.hrir.set.bass_gain();
         let lfe_settle = lfe::settle_samples(self.sample_rate);
+        self.lfe_bus.clear();
+        self.lfe_bus.resize(sample_length, 0.0);
 
         for c in 0..source_count {
             // Past the input channels sits the extra source (the object test).
@@ -1258,9 +1341,11 @@ impl BinauralRenderer {
             };
             if feed.is_direct() {
                 let lfe = feed == ChannelFeed::Lfe;
-                // Delayed by the ITD lines' lookahead, like every spatialized
-                // channel, so a bed's LFE lands with the rest of it (and the
-                // output latency the renderer reports holds for it too).
+                // The dry feed is delayed by the ITD lines' lookahead, like
+                // every spatialized channel; the LFE goes to its own bus,
+                // and the rest waits for its low-pass at the end of the
+                // frame. Either way a bed lands with the rest of the mix, at
+                // the output latency the renderer reports.
                 // Preallocated up to PREALLOC_CHANNELS, like the path below.
                 let rate = self.sample_rate;
                 let dsp = self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate));
@@ -1284,20 +1369,29 @@ impl BinauralRenderer {
                     dsp.clear_spatial_history();
                     dsp.flush = dsp.direct_pending as u32;
                 }
-                // Once silent, the LFE's low-pass rings on past the lookahead
-                // ring: the drain runs both out.
+                // Once silent, the LFE's low-pass rings on, and the dry feed
+                // has its lookahead ring left: the drain runs them out.
                 dsp.flush = if silent {
                     dsp.flush.saturating_sub(span as u32)
                 } else if lfe {
-                    itd_delay::LOOKAHEAD as u32 + lfe_settle
+                    lfe_settle
                 } else {
                     itd_delay::LOOKAHEAD as u32
                 };
-                let ear_gain = if lfe { lfe_ear_gain } else { DIRECT_EAR_GAIN };
+                if lfe {
+                    // If the channel's feed was dry until now, its ring
+                    // plays out first.
+                    dsp.play_out_direct(span, out);
+                    for (s, bus) in self.lfe_bus[..span].iter_mut().enumerate() {
+                        let g = gain.start + gain.step * s as f32;
+                        let x = src_pcm[s * src_stride + src_offset] * g;
+                        *bus += dsp.lfe_lp.process(x) * lfe_ear_gain;
+                    }
+                    continue;
+                }
                 for s in 0..span {
                     let g = gain.start + gain.step * s as f32;
-                    let x = src_pcm[s * src_stride + src_offset] * g;
-                    let v = if lfe { dsp.lfe_lp.process(x) } else { x } * ear_gain;
+                    let v = src_pcm[s * src_stride + src_offset] * g * DIRECT_EAR_GAIN;
                     let delayed = std::mem::replace(&mut dsp.direct_ring[dsp.direct_pos], v);
                     dsp.direct_pos += 1;
                     if dsp.direct_pos == itd_delay::LOOKAHEAD {
@@ -1347,23 +1441,10 @@ impl BinauralRenderer {
                 // first use (an allocation on this thread, once per slot).
                 self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate))
             };
-            // The channel was routed direct until now: what its lookahead
-            // ring still holds comes out at the times it was due, oldest
-            // first, and leaves the ring silent.
             dsp.spatial_live = true;
-            if dsp.direct_pending > 0 {
-                let n = dsp.direct_pending.min(span);
-                for s in 0..n {
-                    let v = std::mem::take(&mut dsp.direct_ring[dsp.direct_pos]);
-                    dsp.direct_pos += 1;
-                    if dsp.direct_pos == itd_delay::LOOKAHEAD {
-                        dsp.direct_pos = 0;
-                    }
-                    out[s * 2] += v;
-                    out[s * 2 + 1] += v;
-                }
-                dsp.direct_pending -= n;
-            }
+            // If the channel's feed was dry until now, its ring plays out
+            // first.
+            dsp.play_out_direct(span, out);
             // History clears retain the delay targets and kernels. A hit
             // skips only target calculation: the existing ramps, fades
             // and distance-dependent cues still advance normally.
@@ -1645,6 +1726,14 @@ impl BinauralRenderer {
             self.fdn
                 .process_block(&self.reverb_bus_l, &self.reverb_bus_r, reverb.level, out);
         }
+
+        // All of that waits for the LFE, which its low-pass plays late (see
+        // [`lfe`]).
+        let [wait_l, wait_r] = &mut self.lfe_wait;
+        for (pair, &lfe) in out.as_chunks_mut::<2>().0.iter_mut().zip(&self.lfe_bus) {
+            pair[0] = wait_l.push(pair[0]) + lfe;
+            pair[1] = wait_r.push(pair[1]) + lfe;
+        }
     }
 }
 
@@ -1771,12 +1860,10 @@ mod tests {
     /// tenth of a second, then unmuted on silence. The output is the
     /// impulse's whole low-passed feed, as if nothing had been muted, and
     /// nothing after it. Without the drain, the channel stopped with the
-    /// lookahead ring: the ring cut the tail short and the filter resumed it
-    /// on unmute.
+    /// mute, and the filter resumed the tail on unmute.
     #[test]
     fn a_muted_lfe_rings_out_and_keeps_nothing() {
         let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
         let mut r = BinauralRenderer::new(48_000);
         let feed = lfe_impulse_feed(&r, 48_000);
         let mut out = Vec::new();
@@ -1805,7 +1892,7 @@ mod tests {
             block(&vec![0.0; n], 1.0);
         }
         for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
-            let want = t.checked_sub(latency).map_or(0.0, |k| feed[k]);
+            let want = feed[t];
             assert!(
                 (f[0] - want).abs() < 1e-9 && f[0] == f[1],
                 "sample {t}: {f:?}, {want} expected"
@@ -1814,14 +1901,15 @@ mod tests {
     }
 
     /// A dry direct channel (a fixed bed speaker, not the LFE) plays an
-    /// impulse whole, full band, at constant power in both ears, after the
-    /// lookahead; muted, it drains that ring and keeps nothing; switched to
-    /// the LFE on silence it brings nothing of an LFE low-pass with it.
+    /// impulse whole, full band, at constant power in both ears, at the
+    /// renderer's latency; muted, it drains its ring and keeps nothing;
+    /// switched to the LFE on silence it brings nothing of an LFE low-pass
+    /// with it.
     #[test]
     fn a_dry_direct_channel_plays_full_band_and_drains() {
         let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
         let mut r = BinauralRenderer::new(48_000);
+        let latency = r.latency_samples();
         let mut out = Vec::new();
         let mut block = |input: &[f32], gain: f32, feed: ChannelFeed| {
             let mut o = vec![0.0f32; input.len() * 2];
@@ -1856,14 +1944,14 @@ mod tests {
         }
     }
 
-    /// A seek (`clear_history`) leaves nothing of the LFE's low-pass to
-    /// ring on into what plays next: an impulse on the LFE, a clear, then
-    /// silence comes out silent, as from a fresh renderer.
+    /// A seek (`clear_history`) leaves nothing of the LFE's low-pass, nor of
+    /// what waits for it, to ring on into what plays next: an impulse on the
+    /// LFE, on a dry channel or on a placed one, a clear, then silence comes
+    /// out silent, as from a fresh renderer.
     #[test]
-    fn clearing_the_history_silences_the_lfe_low_pass() {
+    fn clearing_the_history_silences_the_lfe_and_what_waits_for_it() {
         let n = 64;
-        let mut r = BinauralRenderer::new(48_000);
-        let block = |r: &mut BinauralRenderer, input: &[f32]| -> Vec<f32> {
+        let block = |r: &mut BinauralRenderer, input: &[f32], feed: ChannelFeed| -> Vec<f32> {
             let mut o = vec![0.0f32; input.len() * 2];
             r.render_frame(
                 input,
@@ -1872,7 +1960,7 @@ mod tests {
                 &dry_params(),
                 &[[0.0, 1.0, 0.0]],
                 &[ChannelGain::flat(1.0)],
-                &[ChannelFeed::Lfe],
+                &[feed],
                 None,
                 &mut o,
             );
@@ -1880,10 +1968,18 @@ mod tests {
         };
         let mut impulse = vec![0.0f32; n];
         impulse[0] = 1.0;
-        let _ = block(&mut r, &impulse);
-        r.clear_history();
-        let after = block(&mut r, &vec![0.0; n]);
-        assert!(after.iter().all(|&v| v == 0.0), "rang on: {after:?}");
+        for feed in [ChannelFeed::Lfe, ChannelFeed::Dry, ChannelFeed::Spatialized] {
+            let mut r = BinauralRenderer::new(48_000);
+            let _ = block(&mut r, &impulse, feed);
+            r.clear_history();
+            for _ in 0..r.latency_samples().div_ceil(n) + 1 {
+                let after = block(&mut r, &vec![0.0; n], feed);
+                assert!(
+                    after.iter().all(|&v| v == 0.0),
+                    "{feed:?} rang on: {after:?}"
+                );
+            }
+        }
     }
 
     /// Above its band the LFE is cut like a subwoofer's low-pass cuts it:
@@ -2278,7 +2374,7 @@ mod tests {
             Some(HrirStatus::default()),
             "the initial build must report the default set"
         );
-        let missing = HrirSource::Sofa("/nonexistent/listener.sofa".to_string());
+        let missing = HrirSource::Sofa("/nonexistent/listener.sofa".into());
         r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while r.rebuild_pending() {
@@ -2298,9 +2394,21 @@ mod tests {
     /// nothing would ask for the right grid again.
     #[test]
     fn a_superseded_worker_grid_is_not_installed() {
-        let mut r = BinauralRenderer::new(48_000);
+        // Holds the worker's builds, not those made here.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let sink: HrirStatusSink = {
+            let gate = Arc::clone(&gate);
+            let here = std::thread::current().id();
+            Arc::new(move |_| {
+                if std::thread::current().id() != here {
+                    drop(gate.lock().unwrap());
+                }
+            })
+        };
         let radius = itd::DEFAULT_HEAD_RADIUS_M;
         let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
+        let held = gate.lock().unwrap();
         // Request A on the worker.
         r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         assert!(r.rebuild_pending());
@@ -2309,8 +2417,9 @@ mod tests {
         r.ensure_source(&HrirSource::default(), radius, !eq, 0);
         r.set_synchronous_builds(false);
         let built = r.hrir_grid_id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while r.incoming.load().is_none() {
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while !r.worker.has_landed() {
             assert!(std::time::Instant::now() < deadline, "A never landed");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -2318,6 +2427,128 @@ mod tests {
         assert_eq!(r.hrir_grid_id(), built, "A replaced B");
         assert!(!r.rebuild_pending());
         assert_eq!(r.grid_source(), &HrirSource::default());
+    }
+
+    /// The reclaimer stalled: the renderer keeps its grid and holds a change
+    /// back, still saying it is pending, while what it retires may not fit,
+    /// and takes it up once there is room. The most one call retires - a
+    /// grid that landed, installed and then replaced by a synchronous build -
+    /// is what [`Retired`] says, and none of it leaks. An offline render does
+    /// not wait for room: what the queue cannot take is freed on the spot.
+    #[test]
+    fn a_stalled_reclaimer_holds_the_grid_until_there_is_room() {
+        use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
+        let radius = itd::DEFAULT_HEAD_RADIUS_M;
+        let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut queue = None;
+        let mut r = BinauralRenderer::on_worker(48_000, eq, Arc::new(|_| {}), |builder, sink| {
+            StageWorker::with_reclaimer(builder, sink, |rx| {
+                queue = Some(rx);
+                std::thread::current()
+            })
+        });
+        let mut queue = queue.expect("the queue");
+        // A grid of the worker's, not taken yet: held, or the call that asks
+        // for it could take it.
+        let held = r.hold_builds();
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while !r.worker.has_landed() {
+            assert!(std::time::Instant::now() < deadline, "never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while queue.try_recv().is_some() {}
+        while r.worker.has_room() {
+            r.worker.retire(Retired::Source(HrirSource::SafKemar));
+        }
+        let file = HrirSource::Sofa("/nonexistent/listener.sofa".into());
+        let (generation, grid) = (r.hrir_generation, r.hrir_grid_id());
+        for _ in 0..200 {
+            r.ensure_source(&file, radius, eq, 0);
+        }
+        assert_eq!((r.hrir_generation, r.hrir_grid_id()), (generation, grid));
+        assert!(r.rebuild_pending());
+        // Back to what the renderer plays: only what it had asked for before
+        // the change is still on its way.
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        assert!(!r.held_back);
+        r.set_synchronous_builds(true);
+        // Exactly the reserve is free.
+        drop(queue.try_recv());
+        assert!(r.worker.has_room());
+        r.ensure_source(&file, radius, eq, 0);
+        assert_eq!(r.hrir_generation, generation.wrapping_add(2));
+        assert_eq!(r.grid_source(), &file);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.worker.leaked(), 0);
+        let queued = std::iter::from_fn(|| queue.try_recv()).count();
+        assert_eq!(queued - (RETIRE_CAPACITY - RETIRE_RESERVE), 3);
+
+        for _ in 0..RETIRE_CAPACITY {
+            r.worker.retire(Retired::Source(HrirSource::SafKemar));
+        }
+        r.ensure_source(&HrirSource::SafKemar, radius, eq, 0);
+        assert_eq!(r.grid_source(), &HrirSource::SafKemar);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.worker.leaked(), 0);
+
+        // Nothing on its way, the queue still full: a change held back is
+        // pending all the same, and no longer is once taken back.
+        r.set_synchronous_builds(false);
+        r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        assert!(r.rebuild_pending());
+        r.ensure_source(&HrirSource::SafKemar, radius, eq, 0);
+        assert!(!r.rebuild_pending());
+        assert_eq!(r.grid_source(), &HrirSource::SafKemar);
+    }
+
+    /// More changes than the worker's queue holds while it is busy: the one
+    /// it refuses stays pending, is asked again on the following calls, and
+    /// is the one that ends up live.
+    #[test]
+    fn a_change_the_full_request_queue_refuses_is_asked_again() {
+        use crate::stage_worker::REQUEST_CAPACITY as QUEUED;
+        use std::sync::atomic::Ordering;
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: HrirStatusSink = {
+            let (gate, reached) = (Arc::clone(&gate), Arc::clone(&reached));
+            Arc::new(move |_| {
+                reached.store(true, Ordering::Release);
+                drop(gate.lock().unwrap());
+            })
+        };
+        let eq = crate::live_params::DEFAULT_DIFFUSE_FIELD_EQ;
+        let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
+        // The first grid, built here, went through the gate as well.
+        reached.store(false, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let held = gate.lock().unwrap();
+        r.ensure_source(&HrirSource::Synthetic, 0.07, eq, 0);
+        // Until its first build is at the gate the worker empties the queue,
+        // as fast as it fills if need be; from here on, no more.
+        while !reached.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "never held up");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut radius = 0.07;
+        for change in 0..=QUEUED {
+            assert!(!r.request_due, "refused after {change}");
+            // Never the radius of the change before.
+            radius = 0.071 + 0.001 * (change % 50) as f32;
+            r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        }
+        assert!(r.request_due, "the queue is full");
+        assert!(r.rebuild_pending());
+        drop(held);
+        while r.rebuild_pending() {
+            assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        }
+        assert!(!r.request_due);
+        assert_eq!(r.hrir.head_radius_mm, head_radius_key(radius));
     }
 
     /// With synchronous builds (offline renders) the requested grid is built
@@ -2381,8 +2612,10 @@ mod tests {
         r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         r.set_synchronous_builds(false);
         let g0 = r.hrir_grid_id();
+        let held = r.hold_builds();
         r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
         assert!(r.rebuild_pending(), "the old grid is still live");
+        drop(held);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while r.rebuild_pending() {
             assert!(std::time::Instant::now() < deadline, "rebuild never landed");
@@ -2426,13 +2659,15 @@ mod tests {
         assert_ne!(g_large, g_small);
     }
 
-    /// A source switch must not stall rendering: the frame right after the
-    /// request still uses the old grid (and produces audio), and the new grid
-    /// lands asynchronously within a bounded delay (issue #153).
+    /// A source switch must not stall rendering: while the new grid is being
+    /// built the request returns and frames use the old one (and produce
+    /// audio), and once it is built it lands (issue #153). The build is held
+    /// here, so neither depends on how fast the worker is.
     #[test]
     fn hrir_source_switch_lands_asynchronously_without_blocking_render() {
         let mut r = BinauralRenderer::new(48_000);
-        let n = 128;
+        // Longer than the latency: a frame carries its own impulse's sound.
+        let n = 512;
         let mut input = vec![0.0f32; n];
         input[0] = 1.0;
         let pos = [[0.5, 1.0, 0.0]];
@@ -2453,11 +2688,14 @@ mod tests {
         };
 
         let initial_grid = r.hrir_grid_id();
-        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
-        // Immediately after the request the old grid must still be active and
-        // rendering must work (the build happens on the worker).
-        assert_eq!(r.hrir_grid_id(), initial_grid, "swap must be asynchronous");
-        assert!(render(&mut r) > 1e-9, "render stalled during rebuild");
+        let held = r.hold_builds();
+        for _ in 0..3 {
+            r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
+            assert_eq!(r.hrir_grid_id(), initial_grid, "swap must be asynchronous");
+            assert!(r.rebuild_pending());
+            assert!(render(&mut r) > 1e-9, "render stalled during rebuild");
+        }
+        drop(held);
 
         // The new grid must land within a bounded delay.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -2495,7 +2733,10 @@ mod tests {
         let mut input = vec![0.0f32; n];
         input[0] = 1.0;
         let pos = [[0.0, 2.0, 0.0]];
-        let tail = |out: &[f32]| -> f32 { out[250 * 2..].iter().map(|x| x * x).sum::<f32>() };
+        let tail = |out: &[f32]| -> f32 {
+            let late = &out[(lfe_wait() + 250) * 2..];
+            late.iter().map(|x| x * x).sum::<f32>()
+        };
 
         let mut dry = vec![0.0f32; n * 2];
         let mut r = BinauralRenderer::new(48_000);
@@ -2638,35 +2879,38 @@ mod tests {
         }
     }
 
-    /// The direct feed (the LFE) is delayed by the ITD lines' lookahead like
-    /// every spatialized channel: a bed's LFE impulse and the same impulse
-    /// straight ahead (zero ITD) start on the same sample, the one the
-    /// reported latency names — also when the frame is shorter than the
-    /// lookahead. Before, the direct feed came out that many samples early.
+    /// The dry direct feed (a "fixed bed" speaker) is delayed like every
+    /// spatialized channel: its impulse and the same impulse straight ahead
+    /// (zero ITD) come out on the same sample, the one the reported latency
+    /// names, which is the delay of the LFE's low-pass; the LFE starts that
+    /// low-pass at once. Also when the frame is shorter than either delay.
+    /// Before, the LFE started its low-pass with the others' impulse, and
+    /// its bass came out behind theirs by all of that delay.
     #[test]
-    fn the_direct_feed_lands_with_the_spatialized_channels() {
-        let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
-        // Channel 0 straight ahead, channel 1 direct; an impulse on both.
-        let mut input = vec![0.0f32; n * 2];
-        input[0] = 1.0;
-        input[1] = 1.0;
-        let pos = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
-        let direct = [ChannelFeed::Spatialized, ChannelFeed::Lfe];
-        let render = |gains: [f32; 2], block: usize| -> Vec<f32> {
-            let gains = gains.map(ChannelGain::flat);
+    fn the_direct_feeds_land_with_the_spatialized_channels() {
+        let n = 256;
+        let latency = lfe::delay_samples(48_000);
+        assert_eq!(BinauralRenderer::new(48_000).latency_samples(), latency);
+        // Channel 0 straight ahead, 1 the LFE, 2 dry; an impulse on each.
+        let mut input = vec![0.0f32; n * 3];
+        input[..3].fill(1.0);
+        let pos = [[0.0, 1.0, 0.0]; 3];
+        let feeds = [ChannelFeed::Spatialized, ChannelFeed::Lfe, ChannelFeed::Dry];
+        let render = |heard: usize, block: usize| -> Vec<f32> {
+            let gains: [ChannelGain; 3] =
+                std::array::from_fn(|c| ChannelGain::flat(if c == heard { 1.0 } else { 0.0 }));
             let mut r = BinauralRenderer::new(48_000);
             let mut out = vec![0.0f32; n * 2];
             for start in (0..n).step_by(block) {
                 let len = block.min(n - start);
                 r.render_frame(
-                    &input[start * 2..(start + len) * 2],
-                    2,
+                    &input[start * 3..(start + len) * 3],
+                    3,
                     len,
                     &dry_params(),
                     &pos,
                     &gains,
-                    &direct,
+                    &feeds,
                     None,
                     &mut out[start * 2..(start + len) * 2],
                 );
@@ -2676,33 +2920,34 @@ mod tests {
         let onset = |out: &[f32]| out.iter().position(|v| v.abs() > 1e-6).map(|i| i / 2);
         let feed = lfe_impulse_feed(&BinauralRenderer::new(48_000), n);
         for block in [n, 3] {
-            let spatial = render([1.0, 0.0], block);
-            let lfe = render([0.0, 1.0], block);
+            let spatial = render(0, block);
             assert_eq!(onset(&spatial), Some(latency), "spatial, block {block}");
-            // The direct feed is the impulse's low-pass, both ears alike,
-            // from the latency on and not a sample before.
-            for (t, f) in lfe.as_chunks::<2>().0.iter().enumerate() {
-                let want = t.checked_sub(latency).map_or(0.0, |k| feed[k]);
-                assert_eq!(*f, [want, want], "direct, block {block}, sample {t}");
+            for (t, f) in render(1, block).as_chunks::<2>().0.iter().enumerate() {
+                assert_eq!(*f, [feed[t]; 2], "LFE, block {block}, sample {t}");
+            }
+            for (t, f) in render(2, block).as_chunks::<2>().0.iter().enumerate() {
+                let want = if t == latency { DIRECT_EAR_GAIN } else { 0.0 };
+                assert_eq!(*f, [want; 2], "dry, block {block}, sample {t}");
             }
         }
     }
 
-    /// A channel that leaves direct routing plays out what its lookahead
-    /// ring holds on schedule, and does not replay it when it comes back:
-    /// direct with an impulse on the last sample, spatialized on silence,
-    /// direct on silence. Before, the ring froze while spatialized and the
-    /// impulse came out again in the third block. And back: the spatialized
-    /// tail is dropped when the channel goes direct, not replayed when it
-    /// returns.
+    /// A channel that leaves the dry direct feed, for a place or for the
+    /// LFE's, plays out what its lookahead ring holds on schedule, and does
+    /// not replay it when it comes back: dry with an impulse on the last
+    /// sample, the other feed on silence, dry on silence. Before, the ring
+    /// froze while spatialized and the impulse came out again in the third
+    /// block. And back: the spatialized tail is dropped when the channel
+    /// goes direct, not replayed when it returns.
     #[test]
     fn leaving_direct_routing_drains_the_lookahead() {
-        let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
+        let n = 256;
         let mut r = BinauralRenderer::new(48_000);
+        let latency = r.latency_samples();
+        assert!(latency < n, "the impulse is due in the second block");
         let pos = [[0.0, 1.0, 0.0]];
         let gains = [ChannelGain::flat(1.0)];
-        let mut block = |input: &[f32], direct: bool| -> Vec<f32> {
+        let mut block = |input: &[f32], feed: ChannelFeed| -> Vec<f32> {
             let mut out = vec![0.0f32; n * 2];
             r.render_frame(
                 input,
@@ -2711,11 +2956,7 @@ mod tests {
                 &dry_params(),
                 &pos,
                 &gains,
-                &[if direct {
-                    ChannelFeed::Lfe
-                } else {
-                    ChannelFeed::Spatialized
-                }],
+                &[feed],
                 None,
                 &mut out,
             );
@@ -2724,48 +2965,65 @@ mod tests {
         let mut impulse = vec![0.0f32; n];
         impulse[n - 1] = 1.0;
         let silence = vec![0.0f32; n];
-        let first = block(&impulse, true);
-        let second = block(&silence, false);
-        let third = block(&silence, true);
-        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
-        // Due `latency` samples after the last frame of the first block:
-        // the first sample of its low-pass, the only one that entered the
-        // ring before the channel left direct routing.
-        let at = (latency - 1) * 2;
-        let v0 = lfe_impulse_feed(&BinauralRenderer::new(48_000), 1)[0];
-        assert_eq!(second[at], v0);
-        assert_eq!(second[at + 1], v0);
-        let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * v0;
-        assert!(rest.abs() < 1e-6, "second: {rest}");
-        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+        for next in [ChannelFeed::Spatialized, ChannelFeed::Lfe] {
+            let first = block(&impulse, ChannelFeed::Dry);
+            let second = block(&silence, next);
+            let third = block(&silence, ChannelFeed::Dry);
+            assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+            // Due `latency` samples after the last frame of the first block.
+            let at = (latency - 1) * 2;
+            assert_eq!(second[at..at + 2], [DIRECT_EAR_GAIN; 2], "{next:?}");
+            let rest = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(rest.abs() < 1e-6, "second, {next:?}: {rest}");
+            assert!(
+                third.iter().all(|&v| v == 0.0),
+                "replayed after {next:?}: {third:?}"
+            );
+        }
 
         // The reverse: spatialized with an impulse on the last sample, direct
         // on silence, spatialized on silence. The spatial tail is dropped at
         // the switch, not frozen and replayed when the channel comes back.
-        let first = block(&impulse, false);
-        let second = block(&silence, true);
-        let third = block(&silence, false);
-        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
-        assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
-        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+        for direct in [ChannelFeed::Dry, ChannelFeed::Lfe] {
+            let first = block(&impulse, ChannelFeed::Spatialized);
+            let second = block(&silence, direct);
+            let third = block(&silence, ChannelFeed::Spatialized);
+            assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+            assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
+            assert!(
+                third.iter().all(|&v| v == 0.0),
+                "replayed after {direct:?}: {third:?}"
+            );
+        }
+
+        // And the LFE's low-pass: what it held when the channel was placed is
+        // not played when the channel is the LFE's again.
+        block(&impulse, ChannelFeed::Lfe);
+        block(&silence, ChannelFeed::Spatialized);
+        let third = block(&silence, ChannelFeed::Lfe);
+        assert!(third.iter().all(|&v| v == 0.0), "low-pass: {third:?}");
     }
 
-    /// A muted channel that switches back to direct routing before its
-    /// lookahead ring has drained still plays the rest out on schedule:
-    /// direct with an impulse on the last sample, one muted spatialized
-    /// sample, then muted direct, then direct at unity on silence. Before,
-    /// entering direct routing reset the drain counter, the muted channel
-    /// was skipped with the impulse still in the ring, and it came out on
-    /// unmute — 64 samples late.
+    /// A muted channel that switches back to the dry direct feed before its
+    /// lookahead ring has drained still plays the rest out on schedule: dry
+    /// with an impulse on the last sample, a few muted samples of another
+    /// feed, then muted dry, then dry at unity on silence. Before, entering
+    /// direct routing reset the drain counter, the muted channel was skipped
+    /// with the impulse still in the ring, and it came out on unmute — a
+    /// block late.
     #[test]
     fn switching_back_mid_drain_keeps_the_direct_schedule() {
-        let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
-        for spatial_len in 1..latency {
+        let n = 256;
+        let others = [ChannelFeed::Spatialized, ChannelFeed::Lfe];
+        for (other, other_len) in others
+            .into_iter()
+            .flat_map(|f| (1..itd_delay::LOOKAHEAD).map(move |len| (f, len)))
+        {
             let mut r = BinauralRenderer::new(48_000);
+            let latency = r.latency_samples();
             let pos = [[0.0, 1.0, 0.0]];
             let mut out = Vec::new();
-            let mut block = |input: &[f32], direct: bool, gain: f32| {
+            let mut block = |input: &[f32], feed: ChannelFeed, gain: f32| {
                 let mut o = vec![0.0f32; input.len() * 2];
                 r.render_frame(
                     input,
@@ -2774,11 +3032,7 @@ mod tests {
                     &dry_params(),
                     &pos,
                     &[ChannelGain::flat(gain)],
-                    &[if direct {
-                        ChannelFeed::Lfe
-                    } else {
-                        ChannelFeed::Spatialized
-                    }],
+                    &[feed],
                     None,
                     &mut o,
                 );
@@ -2786,20 +3040,16 @@ mod tests {
             };
             let mut impulse = vec![0.0f32; n];
             impulse[n - 1] = 1.0;
-            block(&impulse, true, 1.0);
-            block(&vec![0.0; spatial_len], false, 0.0);
-            block(&[0.0], true, 0.0);
-            block(&vec![0.0; n], true, 0.0);
-            block(&vec![0.0; n], true, 1.0);
+            block(&impulse, ChannelFeed::Dry, 1.0);
+            block(&vec![0.0; other_len], other, 0.0);
+            block(&[0.0], ChannelFeed::Dry, 0.0);
+            block(&vec![0.0; n], ChannelFeed::Dry, 0.0);
+            block(&vec![0.0; n], ChannelFeed::Dry, 1.0);
             let at = (n - 1 + latency) * 2;
-            let v0 = lfe_impulse_feed(&BinauralRenderer::new(48_000), 1)[0];
-            assert_eq!(out[at], v0, "after {spatial_len} spatial");
-            assert_eq!(out[at + 1], v0, "after {spatial_len} spatial");
-            let rest: f32 = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * v0;
-            assert!(
-                rest.abs() < 1e-6,
-                "after {spatial_len} spatial: replayed {rest}"
-            );
+            let after = format!("after {other_len} {other:?}");
+            assert_eq!(out[at..at + 2], [DIRECT_EAR_GAIN; 2], "{after}");
+            let rest = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(rest.abs() < 1e-6, "{after}: replayed {rest}");
         }
     }
 
@@ -2910,13 +3160,19 @@ mod tests {
             .expect("no reflections at all");
         // 0.7 m of extra path = 98 samples, minus the smoothing of the
         // tap gain ramping up over the first block, behind the direct
-        // sound's ITD interpolator lookahead.
-        let la = itd_delay::LOOKAHEAD;
+        // sound, which lands with the LFE's low-pass.
+        let la = lfe::delay_samples(48_000);
         assert!(
             (80 + la..=100 + la).contains(&first_diff),
             "nearest reflection lands at sample {first_diff}, expected ≈ {} (0.7 m)",
             98 + la
         );
+    }
+
+    /// Samples the wait for the LFE puts in front of a 48 kHz render: the
+    /// timings the tests measure are those of what comes after it.
+    fn lfe_wait() -> usize {
+        lfe::delay_samples(48_000) - itd_delay::LOOKAHEAD
     }
 
     /// Energy of an impulse render split at `split` samples: the direct
@@ -2963,7 +3219,7 @@ mod tests {
             // The nearest image (front wall) of the 2.4 m source is 0.2 m
             // beyond it: 28 samples. Split after the direct HRIR but before
             // that: 20 samples — the direct kernel's head holds its energy.
-            let (direct, refl) = head_tail_energy(&out, 20);
+            let (direct, refl) = head_tail_energy(&out, lfe_wait() + 20);
             refl / direct
         };
         let (near, far) = (ratio(1.0), ratio(2.4));
@@ -3053,7 +3309,7 @@ mod tests {
                 None,
                 &mut out,
             );
-            head_tail_energy(&out, 4_000).1
+            head_tail_energy(&out, lfe_wait() + 4_000).1
         };
         let centre = tail([0.0, 1.0, 0.0]);
         let ratios: Vec<f32> = [[1.0, 1.0, 0.0], [-1.0, -1.0, 0.0], [1.0, 1.0, 1.0]]
@@ -3115,7 +3371,7 @@ mod tests {
                 .find(|&s| (wet[s * 2 + ear] - dry[s * 2 + ear]).abs() > 1e-5)
                 .expect("no reflection energy at all")
         };
-        let (l, r) = (onset(0), onset(1));
+        let (l, r) = (onset(0) - lfe_wait(), onset(1) - lfe_wait());
         assert!((210..250).contains(&r), "right-ear first reflection at {r}");
         let itd = l as i64 - r as i64;
         assert!(
@@ -3485,6 +3741,21 @@ mod tests {
             None,
             &mut ramped,
         );
+        // Heard after the wait for the LFE, on into the next block.
+        let mut next = vec![0.0f32; n * 2];
+        r.render_frame(
+            &input,
+            1,
+            n,
+            &dry_params(),
+            &pos,
+            &[ChannelGain::flat(1.0)],
+            &[],
+            None,
+            &mut next,
+        );
+        ramped.extend(next);
+        let ramped = &ramped[lfe_wait() * 2..][..n * 2];
         // The pre-convolution signal is s/n; after the settled front kernel
         // (unity-ish DC gain) the output must grow across the block, with
         // its first quarter well below its last quarter.
@@ -3514,7 +3785,7 @@ mod tests {
     #[test]
     fn muted_channel_is_silent() {
         let mut r = BinauralRenderer::new(48_000);
-        let n = 64;
+        let n = 2 * r.latency_samples();
         let input = vec![1.0f32; n];
         let mut out = vec![0.0f32; n * 2];
         r.render_frame(

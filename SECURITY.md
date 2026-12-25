@@ -34,7 +34,8 @@ What the project protects, so a report can say which promise it breaks:
   set it listens on every interface unless `render.remote_control_bind`
   narrows it. It speaks TLS 1.3, and clients pin the engine's self-signed
   certificate when they pair. A client is paired with a one-time code issued
-  on the engine's machine (`orender pair`), then authenticates each
+  on the engine's machine (`orender pair`, or Studio's *Pair a device*
+  section when Studio runs there), then authenticates each
   connection with its own token, which the engine keeps only as a hash. Each
   client has a role: `viewer`, `operator` or `admin`. An admin may, among
   other things, upload into the engine's file stores and use what is in
@@ -43,11 +44,11 @@ What the project protects, so a report can say which promise it breaks:
   is trusted with what the render plays, not with the machine. No role names
   a path, loads a decoder bridge, or sets the input pipe, the output file or
   the output backend. Failed codes and tokens are rate limited per address,
-  and `orender pair --revoke <name>` withdraws a client and ends its
-  connections. The engine's key and its client registry are private to the
-  account that made them: an engine run by another account from the same
-  config directory (a Windows service and a player's engine) has no
-  listener of its own, and says so. While a player plays, the engine that
+  and `orender pair --revoke <name>` (or Revoke in that section) withdraws a
+  client and ends its connections. The engine's key and its client registry
+  are private to the account that made them: an engine run by another account
+  from the same config directory (a Windows service and a player's engine) has
+  no listener of its own, and says so. While a player plays, the engine that
   yielded the control port to it keeps its listener and relays its clients
   to the player's engine over loopback; that engine holds each relayed
   session to its client's role, and the relay checks each packet as well.

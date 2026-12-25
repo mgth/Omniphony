@@ -94,6 +94,14 @@ dispatcher routes it:
 - pairing addresses are refused (pairing is asked from the engine's
   machine);
 - head-tracking packets and bundles are refused to a viewer;
+- a guarded bundle (`/omniphony/control/guard`, #928) is checked control by
+  control, as the engine dispatches it: the ones the role may not send are
+  taken out and each refused, the others go on behind the guard, which only
+  the player's engine can compare with its instance and profile. The guard
+  goes on even alone, so a stale one is still said (with the refusals of
+  what was taken out, which the engine alone would not add); a bundle that is not
+  well formed is refused whole, as the engine refuses it. Any other bundle
+  goes on only when all it holds may, and is dropped otherwise;
 - an undecodable packet is not forwarded: it is answered as the engine
   answers one (`/omniphony/state/control_error "" undecodable <reason>`),
   at the engine's rate (one answer each 5 s, over every relayed session),
@@ -155,7 +163,9 @@ arguments.
   (absent: none). Older engines read the first argument only.
 - An engine that took the control port from a relaying yielder does not
   open an authenticated listener of its own. It could not bind the port,
-  and on Windows it could not read the files anyway.
+  and on Windows it could not read the files anyway. That holds for an engine
+  with a config directory, an identity and a port of its own too: it serves
+  the standby's clients, and those paired with it cannot connect meanwhile.
 - Pairing requests (`/omniphony/pair/{begin,list,revoke,withdraw}`) that reach
   that engine are forwarded to the yielder's standby socket, off the
   dispatcher thread, and its answer is sent back. Each client's requests
@@ -168,8 +178,20 @@ arguments.
   client must pin and reach. If the yielder has gone meanwhile (the
   service was stopped), the forwarded request is answered with that,
   after two seconds at most.
+- Two players may ask before the port is free: the standby advertises one
+  resume port per handover, so whichever takes the control port reaches it.
+- A player that takes the port between two owners (the one before it left,
+  the standby has not bound it yet) asks nobody, and is told nothing. The
+  standby cannot see who holds the port, only that it is held: while it is,
+  it sends its yield reply to the control port, from its resume socket, at
+  each probe (2 s) and as soon as a resume has failed. An engine without a
+  pairing desk takes that as the answer to a yield request of its own; one
+  that has a desk, or forwards already, ignores it. It is taken only from
+  the socket it names, on `127.0.0.1`, so no remote client, and no program
+  speaking for another's socket, redirects pairing. An engine that displaced
+  another standby still resumes that one.
 - Studio's pairing panel (#1075, which landed first and took contract
-  revision 16, so this forwarding is revision 17) adds
+  revision 16; guarded bundles took 17, so this forwarding is revision 18) adds
   `/omniphony/pair/withdraw` and lets any pairing request end with
   `[instance i]`, the epoch of the engine it is meant for, which every
   other engine refuses. The forwarding engine handles them as follows,
@@ -189,15 +211,17 @@ arguments.
   and finds the `omniphony-renderer` service installed never opens an
   authenticated listener of its own. Opening one would make credentials
   that diverge from the service's. Its pairing answer and its log say
-  why, and what to do:
-  every reason starts "remote control on this machine is the renderer
-  service's (omniphony-renderer), and needs it running", then:
-  - service stopped: start it (from Studio, or `sc start
-    omniphony-renderer`); it starts only by hand unless its start type is
-    Automatic;
-  - service running but not relaying to this engine: it has no
-    `render.remote_control_port` (set it and restart the service), or
-    this engine did not take the control port over from it;
+  why, and what to do. Every reason starts "remote control on this machine
+  is the renderer service's (omniphony-renderer), and needs it running",
+  then:
+  - service stopped when this engine started: close the player, start the
+    service (from Studio, or `sc start omniphony-renderer`), open the player
+    again; it starts only by hand unless its start type is Automatic;
+  - service running, but it did not hand this engine the control port: ask
+    again in a few seconds if another player has just closed (the service
+    then says that it relays, section 4); otherwise its log says why (no
+    `render.remote_control_port`, files it may not read, a control port held
+    when it started): close the player, settle that, restart the service;
   - the service manager could not be asked: the log says why, and the
     engine stays off (fail closed).
 - With no service installed, behaviour is today's: the player's engine
@@ -254,17 +278,19 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Resume while the port is still held | The service stands by again on the same resume socket: route stays relay, the relayed sessions and the ended ones kept for a revocation go on, pairing still forwarded | PR 2 |
 | Standby gone, a pairing request on the player's engine | Refused at once (the resume port refuses); the gone standby is forgotten, so the player's next engine decides afresh | PR 2 |
 | Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
-| Player's engine of revision 15 or 16 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
+| Player's engine of revision 15 to 17 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
-| Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
+| Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service was not running | PR 3 |
+| The player's engine has its own config directory, with remote control on | When it took the control port from a relaying standby, or on Windows with the service installed, it opens no listener. Behind a standby, it serves the standby's clients, and its pairing requests go to the standby. Clients paired with it cannot connect meanwhile | PR 2 (documented) |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
-| Both engines at once: service started while a player holds the port | The service fails to start, as today (`starting the OSC server`); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
+| Both engines at once: service started while a player holds the port | The service runs without a control port, as today (its log says so), until it is restarted with the player closed; the player says so (the service was not running when it started) | PR 3 (reason); starting in standby is a follow-up |
 | Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions, and the player's engine drops what they queued | PR 2 |
 | Pairing while relaying | Forwarded to the service's standby socket | PR 2 |
 | A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |
 | A relayed client stops reading | Let go after 20 seconds of a blocked write | PR 2 |
 | A client revoked just after its relayed session ended | The engine is still told (15 s, the last 16 sessions of each client), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
-| Player A quits, player B takes the port before the service binds it again | B finds the port free and asks nothing: the service's resume fails and it stands by again relaying to A's address. With a service on every address and A and B on different loopback addresses, the relayed sessions end until the next handover | PR 2 (documented) |
+| Player A quits, player B takes the port before the service binds it again | B finds the port free and asks nothing: the service's resume fails and it stands by again relaying to A's address, and says there that it relays: B, on that address, serves the relayed sessions and forwards pairing from then on (section 4). With a service on every address and A and B on different loopback addresses, B hears nothing and the relayed sessions end until the next handover | PR 2 |
+| Players A and B both ask for the port before it is free | Both are told the same resume port; the winner reaches the standby. A standby on every address relays to the address of the last to ask | PR 2 |
 | Upgrade or install with files the player made | Handed to the service | PR 4 |
 | Service removed | Files handed back to the removing account | PR 4 |
 | Service removed by an administrator approving another user's prompt | The files go to that administrator; the user pairs again | PR 4 (documented) |

@@ -11,6 +11,7 @@ use egui::RichText;
 use crate::app::StudioSpike;
 use crate::host::commands::engine::{self, SaveOutcome};
 use crate::i18n::t;
+use crate::ui::asked::Asked;
 use crate::ui::{theme, widgets};
 
 /// Where the quit prompt stands.
@@ -149,14 +150,14 @@ impl StudioSpike {
     /// Reload throws the unsaved edits away: ask first when there are some.
     pub(crate) fn request_reload(&mut self) {
         if engine::has_unsaved_edits(&self.host) {
-            self.reload_confirm_open = true;
+            self.reload_confirm = Some(Asked::new(&self.host, ()));
         } else {
             engine::control_reload_config(&self.host);
         }
     }
 
     pub(crate) fn reload_confirm_modal(&mut self, ctx: &egui::Context) {
-        if !self.reload_confirm_open {
+        if Asked::current(&mut self.reload_confirm, &self.host).is_none() {
             return;
         }
         let modal = egui::Modal::new(egui::Id::unique("reload-confirm"))
@@ -172,16 +173,17 @@ impl StudioSpike {
                 ui.add_space(theme::PANEL_GAP);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("unsaved.reloadDiscard")).clicked() {
-                        engine::control_reload_config(&self.host);
-                        self.reload_confirm_open = false;
+                        Asked::accept(&mut self.reload_confirm, &self.host, |()| {
+                            engine::control_reload_config(&self.host)
+                        });
                     }
                     if ui.button(t("common.cancel")).clicked() {
-                        self.reload_confirm_open = false;
+                        self.reload_confirm = None;
                     }
                 });
             });
         if modal.should_close() {
-            self.reload_confirm_open = false;
+            self.reload_confirm = None;
         }
     }
 }

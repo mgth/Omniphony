@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -139,8 +139,9 @@ pub struct RenderConfig {
     pub live_input: Option<LiveInputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_backend: Option<String>,
-    /// Destination for the `file` output backend: `-` (stdout) or a path to a
-    /// regular file or named pipe (FIFO).
+    /// Destination for the `file` output backend: `-` (stdout, as when the key
+    /// is absent) or a path to a regular file or named pipe (FIFO). Empty for
+    /// none: nothing is written until a client names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_file: Option<String>,
     /// Format for the `file` output backend: `raw_f32` or `caf`.
@@ -165,8 +166,27 @@ pub struct RenderConfig {
     /// Embedded current speaker layout (preferred over `speaker_layout` path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_layout: Option<crate::speaker_layout::SpeakerLayout>,
+    /// A gain table file (`orender generate-vbap`) the bands take their tables
+    /// from, `docs/from-file-evaluator-architecture.md`. Read at the start,
+    /// on a profile change, a reload and leaving standby; a save keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_table: Option<PathBuf>,
+    /// Run on the rendering settings `vbap_table` carries instead of this
+    /// section's: the layout, the room, the crossover, the distance model, the
+    /// backend and the evaluation grid. This section's are left as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbap_table_config: Option<bool>,
+    /// The settings changed on this device while it ran on those of the file,
+    /// which win over them. Written by a Save, beside this section's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbap_table_config_changes: Option<crate::gain_tables::file_config::FileConfigChanges>,
+    /// The file of `vbap_table` where it was read before the renderer was
+    /// built, in memory only.
+    #[serde(skip)]
+    pub table_read_ahead: Option<crate::gain_tables::ReadAhead>,
+    /// Set once the settings of the file are in this section, in memory only.
+    #[serde(skip)]
+    pub file_config: Option<Arc<crate::gain_tables::file_config::FileConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_azimuth_resolution: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,6 +247,15 @@ pub struct RenderConfig {
     pub room_height_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_lower_m: Option<f32>,
+    /// The room scale in metres per ratio unit (the layout radius), for a
+    /// room kept in the `room_ratio*` keys: a width other than 1, which the
+    /// metre fields cannot hold (their width is the scale). Whichever layout
+    /// the section plays on gets this radius
+    /// ([`RenderConfig::fit_layout_to_room`]). Ignored next to
+    /// `room_width_m`, which carries the scale itself; absent in a config
+    /// written before it existed, whose scale is its layout's own radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_scale_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1009,31 +1038,69 @@ impl RenderConfig {
     /// renderer-facing ratios + the layout radius from them so the rest of the
     /// pipeline keeps consuming `room_ratio` + `current_layout.radius_m`
     /// unchanged. Width is the reference: `radius = Width/2` (so width ratio is
-    /// always 1). A no-op when the metre fields are absent (legacy config).
+    /// always 1). A room kept in ratios with a scale of its own
+    /// (`room_scale_m`) keeps its ratios and gives the layout that scale. A
+    /// no-op when both are absent (legacy config).
     pub fn normalize_room_meters(&mut self) {
-        let Some(derived) = self.room_ratios_from_meters() else {
-            return;
-        };
-        self.room_ratio = Some(derived.ratio);
-        self.room_ratio_rear = Some(derived.rear);
-        self.room_ratio_lower = Some(derived.lower);
-        if let Some(layout) = self.current_layout.as_mut() {
-            layout.radius_m = derived.radius;
+        if let Some(derived) = self.room_ratios_from_meters() {
+            self.room_ratio = Some(derived.ratio);
+            self.room_ratio_rear = Some(derived.rear);
+            self.room_ratio_lower = Some(derived.lower);
         }
+        if let Some(scale) = self.room_scale()
+            && let Some(layout) = self.current_layout.as_mut()
+        {
+            layout.radius_m = scale;
+        }
+    }
+
+    /// Give `layout`, whichever this section plays on (its own, a file it
+    /// links, the host's, 7.1.4), the radius its room stands for
+    /// ([`Self::room_scale`]). Unchanged when the section stores no scale.
+    pub fn fit_layout_to_room(&self, layout: &mut crate::speaker_layout::SpeakerLayout) {
+        if let Some(scale) = self.room_scale() {
+            layout.radius_m = scale;
+        }
+    }
+
+    /// The room scale this section stores, in metres per ratio unit: half
+    /// the width of a room in metres, else `room_scale_m` (a room kept in
+    /// ratios). `None` when the section stores neither: its scale is then
+    /// the radius of the layout it plays on. A finite length between
+    /// [`MIN_ROOM_SCALE_M`] and [`MAX_ROOM_SCALE_M`]: a width or a scale
+    /// that is no length (infinite, not a number, a scale of 0 or below) is
+    /// ignored, one beyond the bounds is brought to them.
+    pub fn room_scale(&self) -> Option<f32> {
+        if let Some(derived) = self.room_ratios_from_meters() {
+            return Some(derived.radius);
+        }
+        self.room_scale_m
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .map(|scale| scale.clamp(MIN_ROOM_SCALE_M, MAX_ROOM_SCALE_M))
     }
 
     /// The ratio keys and layout radius the metre fields stand for, without
     /// writing them (see [`Self::normalize_room_meters`]). `None` when the
-    /// room is not stored in metres.
+    /// room is not stored in metres, or its width is no length (infinite,
+    /// not a number). An extent that is no length reads as absent; every
+    /// one is bounded, so the ratios are finite.
     pub fn room_ratios_from_meters(&self) -> Option<RoomFromMeters> {
-        let width_m = self.room_width_m?;
-        let radius = (width_m / 2.0).max(0.01);
-        let front = self.room_front_m.unwrap_or(2.0 * radius).max(0.0);
-        let rear = self.room_rear_m.unwrap_or(radius).max(0.0);
-        let height = self.room_height_m.unwrap_or(radius).max(0.0);
-        let lower = self.room_lower_m.unwrap_or(0.5 * radius).max(0.0);
+        let width_m = self.room_width_m.filter(|width| width.is_finite())?;
+        let radius = (width_m / 2.0).clamp(MIN_ROOM_SCALE_M, MAX_ROOM_SCALE_M);
+        let extent = |stored: Option<f32>, default: f32| {
+            stored
+                .filter(|metres| metres.is_finite())
+                .unwrap_or(default)
+                .clamp(0.0, MAX_ROOM_EXTENT_M)
+        };
+        let front = extent(self.room_front_m, 2.0 * radius);
+        let rear = extent(self.room_rear_m, radius);
+        let height = extent(self.room_height_m, radius);
+        let lower = extent(self.room_lower_m, 0.5 * radius);
         Some(RoomFromMeters {
-            ratio: format!("1.0,{:.6},{:.6}", front / radius, height / radius),
+            // Shortest exact form, so a room saved in metres reads back as
+            // it was saved.
+            ratio: format!("1.0,{},{}", front / radius, height / radius),
             rear: (rear / radius).max(0.01),
             lower: (lower / radius).max(0.01),
             radius,
@@ -1041,12 +1108,26 @@ impl RenderConfig {
     }
 }
 
+/// Floor of a stored room scale (half a room width in metres, or
+/// `room_scale_m`).
+pub(crate) const MIN_ROOM_SCALE_M: f32 = 0.01;
+
+/// Ceiling of a stored room scale: a room 2 km wide. Within it, a room
+/// ratio (at most `config_fields::room::MAX_RATIO`) times the scale is a
+/// finite length.
+pub(crate) const MAX_ROOM_SCALE_M: f32 = 1000.0;
+
+/// Ceiling of a room extent in metres: the largest room ratio at the
+/// largest scale, so a room saved in metres reads back as it played, and an
+/// extent over the floor of the scale stays finite.
+const MAX_ROOM_EXTENT_M: f32 = crate::config_fields::room::MAX_RATIO * MAX_ROOM_SCALE_M;
+
 /// The renderer-facing room derived from the metre fields
 /// ([`RenderConfig::room_ratios_from_meters`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomFromMeters {
-    /// The `room_ratio` string (`"1.0,length,height"`, six decimals — the
-    /// width is the reference).
+    /// The `room_ratio` string (`"1.0,length,height"`, each in its shortest
+    /// exact form — the width is the reference).
     pub ratio: String,
     pub rear: f32,
     pub lower: f32,
@@ -2137,7 +2218,7 @@ mod tests {
         rc.normalize_room_meters();
         // radius = Width / 2 = 2, so width ratio = 1 and the others = m / radius.
         assert_eq!(rc.current_layout.as_ref().unwrap().radius_m, 2.0);
-        assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2.000000,1.000000"));
+        assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2,1"));
         assert_eq!(rc.room_ratio_rear, Some(1.0));
         assert_eq!(rc.room_ratio_lower, Some(0.5));
     }
@@ -2888,6 +2969,9 @@ render:
         discard_live_sidecar(&kept);
     }
 }
+
+#[cfg(test)]
+mod room_scale_tests;
 
 #[cfg(test)]
 mod profile_tests {
