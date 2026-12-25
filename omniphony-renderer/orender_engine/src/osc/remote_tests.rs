@@ -2636,7 +2636,7 @@ fn a_player_that_took_the_port_between_owners_is_told_who_keeps_pairing() {
     let mut bench = Bench::new("announced");
     let (_, token, rport, fingerprint) = bench.pair("tablet", "operator");
     // Yielded to A, which has left; B finds the port free.
-    super::prepare_standby_resume_port(None).unwrap();
+    let resume_port = super::prepare_standby_resume_port(None).unwrap();
     bench.sender.enter_standby();
     let player_dir = std::env::temp_dir().join(format!(
         "remote-tests-announced-player-{}",
@@ -2684,6 +2684,7 @@ fn a_player_that_took_the_port_between_owners_is_told_who_keeps_pairing() {
     // B leaves: it resumes the standby, on the port the standby named.
     drop(studio);
     assert!(player.resumes_external_standby_on_drop());
+    assert_eq!(*super::RESUME_TARGET.lock().unwrap(), Some(resume_port));
     drop(player);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !sys::shutdown::take_resume_request() {
