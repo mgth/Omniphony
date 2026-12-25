@@ -36,8 +36,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::backend_registry::TopologyBuildPlan;
+use crate::config::RenderConfig;
 use crate::render_backend::PreparedRenderEngine;
 
+pub mod file_config;
 mod settings;
 
 pub use settings::NoSettings;
@@ -232,6 +234,9 @@ struct Header {
     /// The version of Omniphony that wrote the file, for the messages.
     generator: String,
     gain_model_revision: u32,
+    /// The config the tables are for ([`file_config`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config: Option<serde_json::Value>,
     tables: Vec<Entry>,
 }
 
@@ -252,6 +257,7 @@ struct Entry {
 #[derive(Default)]
 pub struct GainTables {
     tables: Vec<StoredTable>,
+    config: Option<serde_json::Value>,
     /// What [`StoredTable::payload`] points into.
     bytes: Vec<u8>,
 }
@@ -340,7 +346,11 @@ impl GainTables {
         }
         ensure!(start == bytes.len(), "bytes after the last table");
         bytes.shrink_to_fit();
-        Ok(Self { tables, bytes })
+        Ok(Self {
+            tables,
+            config: header.config,
+            bytes,
+        })
     }
 
     /// Add a table: its gains, one slice per size step, all of one length, and
@@ -381,11 +391,19 @@ impl GainTables {
         Ok(())
     }
 
+    /// Have the file carry the rendering settings of `render`, a config as a
+    /// Save writes it ([`file_config`]).
+    pub fn set_config(&mut self, render: &RenderConfig) -> Result<()> {
+        self.config = Some(file_config::to_value(render)?);
+        Ok(())
+    }
+
     /// The file these tables make.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let header = serde_json::to_vec(&Header {
             generator: env!("CARGO_PKG_VERSION").to_string(),
             gain_model_revision: GAIN_MODEL_REVISION,
+            config: self.config.clone(),
             tables: self
                 .tables
                 .iter()

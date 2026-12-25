@@ -9,7 +9,7 @@ use crate::renderer_build::{
 use anyhow::{Result, ensure};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use renderer::config::RenderConfig;
-use renderer::evaluation_grid::{EvaluationGrid, settle_config};
+use renderer::evaluation_grid::{EvaluationGrid, EvaluationGridSource, settle_config};
 use renderer::gain_tables::{GainTables, TableRecorder};
 use renderer::live_params::LiveEvaluationMode;
 use std::path::Path;
@@ -91,7 +91,45 @@ pub fn sample_tables(
     // its loudspeakers then take the layout's place: their tables as well.
     renderer.set_synchronous_stage_builds(true);
     renderer.prepare_speaker_stage()?;
-    recorder.finish()
+    let mut tables = recorder.finish()?;
+
+    // The config as a Save writes it, on the grid of these tables whichever
+    // bridge a renderer that takes it has.
+    control.live.write().evaluation.source = EvaluationGridSource::Custom;
+    let config = runtime_control::persist::live_section(&control);
+    say_what_is_left_out(&render_cfg, &config);
+    if let Err(error) = tables.set_config(&config) {
+        log::warn!(
+            "the file has the tables alone, a renderer cannot take its config from it: {error:#}"
+        );
+    }
+    Ok(tables)
+}
+
+/// Name the files the config uses that are not in the one being made.
+fn say_what_is_left_out(render_cfg: &RenderConfig, config: &RenderConfig) {
+    let layout = config.current_layout.iter();
+    let filtered: Vec<&str> = layout
+        .flat_map(|layout| &layout.speakers)
+        .filter(|speaker| speaker.correction_filter.is_some())
+        .map(|speaker| speaker.name.as_str())
+        .collect();
+    if !filtered.is_empty() {
+        log::warn!(
+            "not in the file: the correction filters of {}; a renderer that takes its config from \
+             the file uses its own",
+            filtered.join(", ")
+        );
+    }
+    let binaural = render_cfg.binaural.as_ref();
+    for (what, path) in [
+        ("HRTF", binaural.and_then(|b| b.hrtf_sofa_path.as_ref())),
+        ("BRIR", binaural.and_then(|b| b.brir_sofa_path.as_ref())),
+    ] {
+        if path.is_some() {
+            log::warn!("not in the file: the {what} file the config uses for headphones");
+        }
+    }
 }
 
 /// Whether what a bridge asks for changes the grid `render_cfg` settles on: a
@@ -128,5 +166,37 @@ mod tests {
         assert!(needs(&format!("{sizes}{floor}")));
         assert!(needs(&format!("evaluation_grid: custom\n{mode}{floor}")));
         assert!(!needs(&format!("{sizes}{mode}{floor}")));
+    }
+
+    /// On the grid of the tables, and with nothing of the machine: the paths
+    /// are the ones the config has.
+    #[test]
+    fn the_file_has_the_settings_of_the_config() {
+        let dir = renderer::test_support::TempDir::new("table-file-config");
+        let config = format!(
+            "render_backend: barycenter\ncurrent_layout:\n  speakers:\n\
+             \x20   - {{ name: FL, azimuth: -30, elevation: 0, correction_filter: {0}/fl.wav }}\n\
+             \x20   - {{ name: FR, azimuth: 30, elevation: 0 }}\n\
+             \x20   - {{ name: BC, azimuth: 180, elevation: 0 }}\n\
+             input_pipe: {0}/pipe\nbinaural: {{ hrtf_sofa_path: {0}/ears.sofa }}\n",
+            dir.path().display()
+        );
+        let mut hint = NO_BRIDGE_VBAP_DEFAULTS;
+        (hint.x_size, hint.y_size, hint.z_size) = (4, 5, 3);
+        let config = serde_yaml_ng::from_str(&config).unwrap();
+        let tables = sample_tables(config, None, Ok((hint, RVbapTableMode::Cartesian))).unwrap();
+        let bytes = tables.to_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for said in [
+            r#""evaluation_grid":"custom""#,
+            r#""evaluation_cartesian_x_size":4"#,
+            r#""render_backend":"barycenter""#,
+        ] {
+            assert!(text.contains(said), "{said}");
+        }
+        assert!(!text.contains("table-file-config"), "a path of the machine");
+        // Read back as it was written.
+        let again = GainTables::from_bytes(bytes.clone()).unwrap();
+        assert!(again.to_bytes().unwrap() == bytes);
     }
 }
