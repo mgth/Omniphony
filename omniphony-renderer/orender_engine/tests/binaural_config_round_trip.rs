@@ -3,7 +3,7 @@
 //! version does not know must survive the save untouched.
 
 use orender_engine::renderer_build::{
-    SpatialRendererParams, build_spatial_renderer, seed_runtime_state_from_render_config,
+    HostBuildOptions, build_spatial_renderer, seed_runtime_state_from_render_config,
 };
 use renderer::config::Config;
 use renderer::live_params::HrirUpdateLattice;
@@ -39,7 +39,7 @@ fn binaural_section_survives_boot_and_save() {
 
     // The boot path both hosts share (CLI bootstrap and `Engine::from_paths`).
     let renderer = build_spatial_renderer(
-        &SpatialRendererParams::from_render_config(Some(&render_cfg)),
+        &HostBuildOptions::default(),
         SpeakerLayout::preset("7.1.4").expect("preset layout"),
         48_000,
         bridge_api::RVbapCartesianDefaults {

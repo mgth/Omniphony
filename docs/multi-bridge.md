@@ -1,73 +1,64 @@
-# RFC: several bridges in one host, one bridge per codec family
+# Several bridges in one host, one bridge per codec family
 
-Status: **built**, except step 9 of the plan (packaging and install pages,
-#789), which waits for the harletty-bridge release that ships the family
-plugins. The text below is the proposal as it was accepted (#779) and was not
-rewritten afterwards: its present tense describes the single-bridge host it
-replaced. The pull request of each step is in the plan.
+A host loads every decoder bridge it is given and routes each stream to one
+of them; harletty ships one bridge per codec family. This page is the
+design: how bridges are loaded, what the ABI asks of each, how a stream is
+routed, and where the evaluation grid comes from. It was accepted as an RFC
+(#779) and built in the steps listed under "History".
 
 Paths are under `omniphony-renderer/` unless stated.
 
-## Problem
+## Why
 
-A host loads exactly one bridge library. `render.bridge_path` names one file,
-auto-discovery stops at the first `*_bridge.{so,dll,dylib}` it finds
-(`orender_engine/src/bridge_loader.rs`, `find_bridge_in_dirs`), and everything
-downstream holds one `FormatBridgeBox`.
+A host used to load exactly one bridge library: `render.bridge_path` named
+one file, auto-discovery stopped at the first `*_bridge.{so,dll,dylib}` it
+found, and everything downstream held one `FormatBridgeBox`. A bridge
+therefore had to decode every format a user might play, and harletty
+shipped a single library with every codec family in it, although it already
+built each family as its own crate.
 
-So a bridge has to decode every format a user may play, and harletty ships a
-single library with every codec family in it. harletty-bridge already builds
-each family as its own crate (`bridge-family-dolby`, `-dts`, `-iamf`) and can
-compile any subset into its cdylib. What it cannot do is ship them as separate
-plugins: the host would only ever see one of them.
-
-There is also a latent bug in the loader. `BridgeLibRef::load_from_file` goes
+The loader also had a latent bug: `BridgeLibRef::load_from_file` went
 through abi_stable's `RootModule::load_from`, which caches the first root
-module it loads **for the whole process** (`declare_root_module_statics!`). A
-later load of a different path returns that first module. Two paths hit it
-today:
+module it loads for the whole process (`declare_root_module_statics!`), so a
+later load of a different path returned the first module while the version
+check read the new file's header. A CLI restart from a config whose
+`bridge_path` changed, or mpv creating a second engine with another bridge,
+kept decoding with the old bridge.
 
-- the CLI restarting from a reloaded config whose `bridge_path` changed
-  (`src/cli/decode/session_run.rs`, `reload_config`);
-- mpv creating a second engine for another track with a different bridge in
-  the same process.
+## Overview
 
-`check_bridge_api_version` reads the header of the *new* file, so the check
-passes and the old bridge silently keeps decoding.
-
-## Proposal
-
-1. **The host loads every configured bridge** and routes each stream to one of
-   them. A `BridgeSet` in `orender_engine` owns the bridges and answers the
-   rest of the host exactly as a single bridge does today, so `Engine`,
-   `FramePipeline`, the CLI decoder thread, the live S/PDIF thread and
-   `sync-play` change only in what they hold.
-2. **Each bridge says which packets it decodes** through a new `probe` entry
-   in its root module, and which `input_codec` names it answers to. Detection
+1. **The host loads every configured bridge** and routes each stream to one
+   of them. A `BridgeSet` in `orender_engine` owns the bridges and answers
+   the rest of the host as a single bridge would. `Engine` holds it in a
+   `LoadedBridge`, next to the loaded libraries (`BridgeLibs`); the CLI
+   renderer (`orender render`) and liborender (mpv) both build theirs
+   through `Engine::from_host`, and `FramePipeline` consumes the frames the
+   set decodes.
+2. **Each bridge says which packets it decodes** through a `probe` entry in
+   its root module, and which `input_codec` names it answers to. Detection
    stays in the plugins: the host knows no sync word.
 3. **harletty ships one bridge per codec family**: `harletty_dolby_bridge`,
    `harletty_dts_bridge`, `harletty_iamf_bridge`. The combined
-   `harletty_bridge` library is no longer released.
+   `harletty_bridge` library is no longer built.
 
 ### Loading
 
-- Each library is opened with `lib_header_from_path(path)?.init_root_module()`,
-  which checks the version and the layout exactly as `load_from` does but
-  bypasses abi_stable's process-wide cache. The loader keeps its own map from
-  canonical path to root module, so loading the same file twice reuses it and
-  loading a different file really loads it. This fix lands first, on its own,
-  under the current `bridge_api` 0.5.
-- **Config**: a new `render.bridge_paths: [path, …]`. An existing
-  `render.bridge_path` is read as a one-element list. Save writes one bridge
-  as `bridge_path`, which every build reads, and several as `bridge_paths`
-  (and no `bridge_path`). No key moves, so `CONFIG_SCHEMA_VERSION` stays: an
-  older build keeps `bridge_paths` through a save as an unknown key
-  (`extra`) and auto-discovers its own bridge meanwhile. The list changes
-  what the engine decodes, so it is saved only through Save, as
-  `bridge_path` is today (`docs/persistence-policy.md`).
-- **CLI**: `--bridge-path` becomes repeatable.
-  `ORENDER_BRIDGE_FILE` accepts a list in the platform's path-list syntax
-  (`:` or `;`).
+- Each library is opened with `lib_header_from_path(path)?.init_root_module()`
+  (`load_bridge_library`), which checks the version and the layout as
+  `load_from` does but keeps the root module in that library's own header,
+  not in abi_stable's process-wide slot. The same file opened again is the
+  same library, whose header returns the module it already holds; a
+  different file is really loaded. The host keeps no map of its own.
+- **Config**: `render.bridge_paths: [path, …]`. A `render.bridge_path` is
+  read as a one-element list. Save writes one bridge as `bridge_path`, which
+  every build reads, and several as `bridge_paths` (and no `bridge_path`).
+  No key moved, so `CONFIG_SCHEMA_VERSION` did not change: an older build
+  keeps `bridge_paths` through a save as an unknown key (`extra`) and
+  auto-discovers its own bridge meanwhile. The list changes what the engine
+  decodes, so it is saved only through Save, as `bridge_path` is
+  (`docs/persistence-policy.md`).
+- **CLI**: `--bridge-path` is repeatable. `ORENDER_BRIDGE_FILE` accepts a
+  list in the platform's path-list syntax (`:` or `;`).
 - **Auto-discovery** (no paths configured) loads **every** bridge in the first
   discovery folder that holds at least one **usable** bridge, sorted by file
   name. A candidate is usable when its header passes the version and layout
@@ -78,30 +69,52 @@ passes and the old bridge silently keeps decoding.
   their order are unchanged.
 - **The combined library's path**: a configured path (config, CLI,
   `ORENDER_BRIDGE_FILE`, mpv's `ad-orender-bridge-path`) whose file name is
-  the combined harletty library of 0.5 (`libharletty_bridge.so`,
+  the combined harletty library of `bridge_api` 0.5 (`libharletty_bridge.so`,
   `harletty_bridge.dll`, `libharletty_bridge.dylib`) stands for the family
-  libraries that replace it: the host loads the `harletty_*_bridge` files
-  found in the same folder, whether the old file is still there or not, and
-  logs the substitution. If that folder holds none, it falls back to
-  auto-discovery with a warning. The next Save writes the resolved list.
+  libraries that replaced it (`CombinedFallback` in
+  `orender_engine/src/bridge_loader.rs`): the host loads the
+  `harletty_*_bridge` files found in the same folder, whether the old file
+  is still there or not, in the old library's place in the load order, and
+  logs the substitution. If that folder holds none, the host searches once,
+  with a warning: as auto-discovery does (`ORENDER_BRIDGE_FILE`, then the
+  discovery folders) for a path from the config, the CLI or mpv, and only
+  the discovery folders for one from `ORENDER_BRIDGE_FILE`.
+  For a path from the config, the CLI or mpv, the resolved list is
+  recorded as unsaved state, so the next Save writes it in place of the old
+  path; that includes what the fallback search found when the old path sits
+  among other requested paths. When the combined library is all that was
+  asked for and no family library is beside it, that is plain
+  auto-discovery: the discovered bridges are never recorded, the old path
+  is dropped as unsaved state, and the next Save removes it, so later
+  starts auto-discover. Auto-discovery records nothing, and that includes
+  what `ORENDER_BRIDGE_FILE` resolves, substituted or not.
   This is a transition rule, the only place where the host knows a plugin's
-  file name: it is removed in the minor release after the one that ships
-  the family libraries.
-  Every other path keeps the strict rule: it must exist and load.
+  file name. It was planned to go in the minor release after the one that
+  shipped the family libraries; it stays until saved configs no longer name
+  the old library, that is until such paths are rewritten on save or a
+  release note retires them. Every other path keeps the strict rule: it
+  must exist and load. On Windows, a path on a network share (a UNC or
+  device path, or a mapped network drive: `sys::trust::is_network_path`),
+  the combined library's included, is refused unread, before any
+  substitution; a requested one stays in what a Save writes. Elsewhere no
+  path is recognised as remote, so a mounted share is treated as a local
+  folder.
 - **Partial failure**: a bridge that fails to load (missing file, ABI
   mismatch) is reported in `/omniphony/state/render/bridges` and skipped,
   and a missing path stays in what a Save writes; `bridge_error` is set only
   when no bridge loads, as Studio reads it as "no decoder"; the host runs if at
-  least one bridge loaded. A leftover `libharletty_bridge.so` from 0.5 is
-  therefore refused by name and ignored, not fatal.
+  least one bridge loaded. A leftover `libharletty_bridge.so` from 0.5 in a
+  discovery folder is therefore refused by the `bridge_api` version in its
+  header and skipped, not fatal.
 - **The same family twice**: when two loaded bridges both accept a packet, the
   one earlier in the list wins. This is the documented way to override one
   family with another bridge.
 
 ### ABI: `bridge_api` 0.6
 
-The root module gains two required entries (a layout change, so a minor bump
-under the policy in `BRIDGE_API.md`; `abi-baseline.txt` is regenerated):
+The root module has two required entries for this, added in 0.6 (a layout
+change, so a minor bump under the policy in `BRIDGE_API.md`, recorded in
+`abi-baseline.txt`):
 
 ```rust
 /// Where, if anywhere, a stream this bridge decodes starts in `data`.
@@ -176,29 +189,34 @@ extension of tens of kilobytes) cannot be confirmed by probing and is
 abandoned with a warning, which says nothing about the stream itself. Such a
 stream still plays when its codec is named (`input_codec`, as a player does).
 
-`input_codec`, which the host already sends from mpv's codec name, becomes a
-documented configure key in `BRIDGE_API.md`, with its accepted values.
+`input_codec`, which the host sends from mpv's codec name, is a documented
+configure key in `BRIDGE_API.md`, with its accepted values.
 
-`RVbapCartesianDefaults` gains `z_neg_size`, so a bridge's grid hint is
-complete (today the host fills in 0 below the floor). harletty keeps 0, its
-current effective value, so output does not change. The reference bridge's
-`allow_negative_z` and the doc comment on `BALANCED`, which claims it matches
-harletty's (it does not: harletty allows negative z), are reconciled.
+`RVbapCartesianDefaults` carries `z_neg_size`, so a bridge's grid hint is
+complete (before 0.6 the host filled in 0 below the floor); harletty sends
+0, the value it always had in effect.
 
-`FormatBridge` itself does not change otherwise. Every bridge, the reference bridge
-included, must be rebuilt for 0.6, which the policy already requires for any
-minor bump.
+`FormatBridge` itself did not otherwise change in 0.6. A bridge built for
+another minor of `bridge_api` is refused, as the policy requires.
 
 ### Routing: `BridgeSet`
 
 ```rust
 pub struct BridgeSet {
-    bridges: Vec<Slot>,          // load order; Slot = root module + instance + its declaration
-    active: Option<u8>,          // the bridge decoding the current stream
-    forced_codec: Option<u8>,    // the bridge named by input_codec, kept across resets
-    iec_route: [u8; 32],         // IEC data_type → bridge index, NONE when unknown
+    slots: Vec<Slot>,        // load order: each bridge's instance, probe and input_codecs
+    active: usize,           // the bridge that took the last packet
+    fed: bool,               // whether `active` took a packet since open or reset
+    fed_iec: bool,           // whether that packet was an IEC 61937 burst
+    raw: RawRoute,           // Undecided, Locked(bridge) or Probation(fallback)
+    forced: Option<usize>,   // the bridge input_codec named, kept across resets
+    iec_route: [u8; 256],    // burst type → bridge, unprobed or no bridge
+    undecided: Undecided,    // the undecided raw bytes and each bridge's scan
+    unrouted: Unrouted,      // bytes no bridge took, for the rate-limited warning
 }
 ```
+
+(Abridged from `orender_engine/src/bridge_set.rs`, which documents each
+field.)
 
 - **Raw transport**: raw input is a byte stream, not a packet stream: the
   CLI forwards each read as it comes, so a sync word or header can straddle
@@ -220,7 +238,14 @@ pub struct BridgeSet {
     were split into reads.
   - **Replay**: the chosen bridge receives the buffered bytes from its
     claimed offset in one push, then the live ones. Bytes before it belong
-    to no stream and are dropped, counted in a rate-limited warning.
+    to no stream and are dropped. Each undecided push adds the bytes it
+    drops (those every bridge ruled out, abandoned starts included, or the
+    older half of a buffer that filled undecided) to the stream's count of
+    input no bridge took, which also counts unclaimed IEC 61937 bursts and
+    restarts at `reset`. A rate-limited warning reports it the first time in
+    a stream, then whenever it exceeds twice the count last reported; the
+    push that decides logs the bytes dropped within it plus those before the
+    claimed start.
   - **Bounded work**: each bridge keeps a scan position. A `None` answer
     moves it to the returned offset, so the next probe sees only the new
     bytes plus the bridge's own overlap (at most its longest header). A
@@ -232,14 +257,18 @@ pub struct BridgeSet {
     received byte is thus presented a bounded number of times per bridge,
     whatever the read size.
   - **Overflow**: only a pending start can hold the buffer. If it reaches
-    the bound, that start is abandoned (the bridge's scan position moves past
-    it) with a rate-limited warning, an error in strict mode.
+    the bound, pending starts are abandoned, earliest first, until a claim
+    settles or room is freed (each bridge's scan position moves past its
+    start), with a warning for each, and probing goes on. If the buffer is still full with nothing pending, its first
+    half is dropped, counted with the dropped bytes above, and every bridge
+    scans again. After a reset, a candidate at a push's first byte that
+    reaches the bound is not a start: the held bytes, or that push, go to
+    the fallback bridge, with a warning.
 
-  The route then holds until `reset`, as a bridge's own codec lock does today.
+  The route then holds until `reset`, as a bridge's own codec lock does.
 - **Resume after a seek**: `reset` (which a seek issues) resets the bridges
   but keeps the last route as the **fallback**, without locking it: until a
-  bridge claims a start again, the stream is on probation, as today's
-  `resolve_raw_codec` leaves `raw_codec` unset after its fallback. Each push
+  bridge claims a start again, the stream is on probation. Each push
   is probed **at its first byte only**:
   - a `Claim` at offset 0 locks the route there: the fallback bridge itself
     (TrueHD at its next major sync) or another one (a new stream starting
@@ -253,17 +282,23 @@ pub struct BridgeSet {
     bytes to the fallback bridge. Either way every byte is delivered once,
     in order, to one bridge.
 
-  This is what the bridges do today on their own: harletty's router sniffs
-  only the start of a packet, sends a sync-less packet after a reset to IAMF
-  while its sequence is still configured (temporal units carry no header to
-  probe) and otherwise to TrueHD, and keeps sniffing until a sync locks the
-  codec. Probing only the first byte keeps a sync-like pattern inside the
+  This is what harletty's combined router did on its own before the split:
+  it sniffed only the start of a packet, sent a sync-less packet after a
+  reset to IAMF while its sequence was still configured (temporal units
+  carry no header to probe) and otherwise to TrueHD, and kept sniffing
+  until a sync locked the codec. Probing only the first byte keeps a sync-like pattern inside the
   resumed stream's payload from pulling it to another bridge. A resumed IAMF
-  stream stays on probation, as it does today; the cost is one probe at the
+  stream stays on probation; the cost is one probe at the
   first byte of each push, bounded by the families' header checks. The
   fallback is cleared only when the host loads a new set or the input is
   closed; with no fallback (first stream), the undecided-buffer rule above
   applies.
+- **End of raw input**: an empty raw packet says that the input ends
+  (`BRIDGE_API.md`, "End of raw input"). It goes to the active bridge if the
+  last packet that bridge took since it was opened or reset was raw, otherwise
+  to no bridge. It is never probed, and neither moves nor locks a route. Bytes
+  still held at that point, undecided or on probation, are not delivered: no
+  bridge has claimed them.
 - **IEC 61937**: the bridge for a burst type is found by probing once and
   cached in `iec_route`. When the type moves to a different bridge mid-stream
   (a live input switching from E-AC-3 to DTS), the old bridge is reset, the
@@ -279,10 +314,10 @@ pub struct BridgeSet {
   unclaimed type when the active bridge took no packet yet, took raw bytes
   last, or was only named by `input_codec`.
 - **A single bridge is not probed**: with one bridge loaded, every packet
-  goes to it, as today, whatever `probe` answers. Routing, buffering and
-  probation only exist between several bridges, so a host with one bridge
-  behaves exactly as before, including with a bridge whose probe only looks
-  at offset 0 (harletty's combined bridge until the family plugins ship).
+  goes to it, whatever `probe` answers. Routing, buffering and probation
+  only exist between several bridges, so a host with one bridge behaves as
+  a single-bridge host did, including with a bridge whose probe only looks
+  at offset 0.
 - **One instance per bridge**, created at load and kept. Only the active one
   receives packets; the hot path adds one index lookup per packet, and the
   probe runs only while the route is undecided or on a burst-type change.
@@ -297,34 +332,35 @@ pub struct BridgeSet {
     `Heavy` and `RF`, which configs may hold. `set_drc_mode` is sent to
     every bridge, only when the setting changes (and once at load), and each
     bridge decides from the value; the mode is in force if at least one
-    bridge accepts it, and the host warns only when none does, as today;
+    bridge accepts it, and the host warns only when none does;
   - `configure("log_level")` and `configure("presentation")` go to every
     bridge (each bridge library has its own log state); a family without
     presentations already accepts the default as a no-op;
   - `coordinate_format` is read before the renderer is built; the loaded
     bridges must agree, and the host refuses to start a set that does not
-    (every bridge today answers Cartesian).
+    (every bridge so far answers Cartesian).
 - **Grid hints** (`vbap_cartesian_defaults`, `preferred_vbap_table_mode`) are
   per stream: they are read from the active bridge with its declaration, and
   the evaluation grid follows them unless the user forces one (next section).
-- **Instances for a second consumer** (the PipeWire live sink opens its own
-  instance today): `BridgeSet::instantiate` opens a fresh instance of every
-  bridge from the already-loaded root modules.
+- **More instances**: `LoadedBridge::open` (through `open_bridges` and
+  `BridgeSet::open`) opens a fresh instance of every bridge from libraries
+  already loaded (`BridgeLibs`), so a host that needs another set loads
+  nothing again.
 
 ### Evaluation grid: follow the bridge, or forced
 
 The VBAP gain table is sampled on a grid whose mode and size come from the
 bridge's hints unless the user set them. With several bridges the hints can
-differ from one stream to the next, so where the grid comes from becomes an
+differ from one stream to the next, so where the grid comes from is an
 explicit setting:
 
-- New option `render.evaluation_grid: bridge | custom`, **default `bridge`**
+- `render.evaluation_grid: bridge | custom`, **default `bridge`**
   (also when the key is absent). A registry option: it changes the render,
   so only Save writes it.
 - **`bridge`**: the grid is the active bridge's hint, all of it: evaluation
   mode, Cartesian x / y / z+ / z− sizes, negative z. When a new stream's
   declaration carries hints that differ from the grid in force, the host
-  starts an evaluation-only rebuild, the one a grid edit triggers today
+  starts an evaluation-only rebuild, the one a grid edit triggers
   (`osc/recompute.rs`, band worker at idle priority): the installed table
   keeps rendering until the new one is swapped in, so a codec switch never
   blocks or drops audio; the first frames of the new stream may render on
@@ -343,9 +379,8 @@ explicit setting:
 - **`custom`**: the grid is the user's, fixed whatever the stream: no rebuild
   on a codec switch. Switching from `bridge` to `custom` starts from the grid
   in force, that is the installed table, not a pending one, so nothing moves
-  until the user edits it. `vbap_allow_negative_z`
-  becomes a registry option in this mode (live, Save), so a forced grid is
-  complete; today it can only be set from the config file or the CLI.
+  until the user edits it. `vbap_allow_negative_z` is a registry option
+  (live, Save), so a forced grid is complete.
 - **Existing configs** (no `evaluation_grid` key) are migrated once, when
   the bridges are loaded. Their grid keys may be a deliberate choice or only
   the bridge's defaults that Save pinned: Save writes the sizes whenever
@@ -377,14 +412,13 @@ explicit setting:
   table, so the grid fields are inactive. A forced grid never depends on
   which bridge was active first or at the last restart. In `bridge` the mode
   is the bridge's.
-- **State**: `/omniphony/state/renderer` gains `evaluationGrid` (`bridge` or
-  `custom`) and `evaluationGridBridge` (the hint of the active bridge), next
-  to the effective values it already publishes. While at it,
-  `/state/vbap/allow_negative_z` stops defaulting to `true` when the rebuild
-  parameters are unset; the engine itself defaults to `false`.
+- **State**: `/omniphony/state/renderer` carries `evaluationGrid` (`bridge`
+  or `custom`) and `evaluationGridBridge` (the hint of the active bridge),
+  next to the effective values. `/state/vbap/allow_negative_z` defaults to
+  `false` when the rebuild parameters are unset, as the engine does.
 
-- **As built (step 4b)** — where the implementation settles what the above
-  leaves open, or departs from it:
+- **Implementation details** (step 4b, #790), where the implementation
+  settles what the above leaves open:
   - The grid requests live on the control (`renderer::evaluation_grid`,
     `RendererControl::request_live_grid`). A topology records the grid its
     plan was prepared on and the request generation it answers;
@@ -427,21 +461,19 @@ explicit setting:
 
 ### OSC and Studio
 
-- New state `/omniphony/state/render/bridges`, JSON: `requested`, the paths
+- State `/omniphony/state/render/bridges`, JSON: `requested`, the paths
   asked for, then `bridges`, each bridge loaded (`path`, `families`) and each
-  one that failed (`path`, `error`). The existing
-  `bridge_path` state stays, holding the first entry, for clients that only
-  know it. `CONTRACT_REVISION` is bumped.
-- New control `/omniphony/control/render/bridge_paths` (the full list);
+  one that failed (`path`, `error`). The `bridge_path` state stays, holding
+  the first entry, for clients that only know it.
+- Control `/omniphony/control/render/bridge_paths` (the full list);
   `render/bridge_path` sets a one-element list.
-- Native Studio, Renderer panel: a switch "Follow the bridge" above the grid
-  fields; on, the fields are read-only and show the bridge's values.
-- Native Studio (`omniphony-studio-egui`): the Input panel lists the loaded
-  bridges with their families and status, and edits the list (add with the
-  file picker, remove, reorder). The panel only draws; the list lives in the
-  core, per `ARCHITECTURE.md`. (The Tauri Studio, removed before 0.7.0 —
-  #677 — kept its single field, mapped to the first entry.) The bridge
-  decoding the stream is outlined and tagged. No state carries it: Studio
+- Studio (`omniphony-studio-egui`), Renderer panel: a switch "Follow the
+  bridge" above the grid fields; on, the fields are read-only and show the
+  bridge's values.
+- Studio, Input panel: lists the loaded bridges with their families and
+  status, and edits the list (add with the file picker, remove, reorder).
+  The panel only draws; the list lives in the core, per `ARCHITECTURE.md`.
+  The bridge decoding the stream is outlined and tagged. No state carries it: Studio
   derives it from the playing stream's family (`fixedChannelProcessing`) as
   the first loaded bridge, in load order, that declares that family — the
   bridge the router picks when two claim a stream. Exact while the bridges
@@ -451,45 +483,59 @@ explicit setting:
 
 ### harletty-bridge
 
-- `bridge-common` gets the `FamilyPipeline` trait the step-1 plan sketched,
-  and a generic `PluginBridge<F: FamilyPipeline>` implementing `FormatBridge`
-  around one family. The plugin-level logic the router holds today moves into
-  it once: the panic guard, reset on `AfterPush`, strict handling of an
-  unsupported burst type, `log_level`, `input_codec` and `presentation`.
-- Three thin cdylib crates, each exporting a root module with its family's
-  `probe`, `input_codecs` and `source_families`:
+- `bridge-common` holds the `FamilyPipeline` trait and a generic
+  `PluginBridge<F: FamilyPipeline>` implementing `FormatBridge` around one
+  family. The plugin-level logic lives there once: the panic guard, reset on
+  `AfterPush`, strict handling of an unsupported burst type, `log_level`,
+  `input_codec` and `presentation`.
+- Three thin plugin crates (`harletty-{dolby,dts,iamf}-bridge`, in
+  `plugin-dolby/`, `plugin-dts/`, `plugin-iamf/`), each a cdylib exporting a
+  root module with its family's `probe`, `input_codecs` and
+  `source_families`:
 
   | Library | Family crate | Raw probe | IEC burst types |
   |---|---|---|---|
   | `harletty_dolby_bridge` | `bridge-family-dolby` | TrueHD major sync, E-AC-3/AC-3 sync | 0x01, 0x15, 0x16 |
   | `harletty_dts_bridge` | `bridge-family-dts` | DTS core / substream sync | 0x0B–0x0D, 0x11 |
-  | `harletty_iamf_bridge` | `bridge-family-iamf` | IAMF sequence header | none |
+  | `harletty_iamf_bridge` | `bridge-family-iamf` | IAMF sequence header | 0x1D, Omniphony's private IAMF carrier, not an IEC-assigned type (`docs/iamf-transport-plan.md`) |
 
-- The combined router in `bridge/` stops being a cdylib. It stays an rlib for
-  the fuzz target, the bench and the bit-exactness kit while those move to
-  the per-family plugins; removing it is a follow-up.
+- The combined router is gone. It stopped being a cdylib with the family
+  plugins (harletty/harletty-bridge#136), left the release
+  (harletty/harletty-bridge#137), and stayed an rlib for the bench, the fuzz
+  target and the tests until those moved to the plugins: `bridge_bench` per
+  plugin and the `push_packet` fuzz target in `bridge-testkit`
+  (harletty/harletty-bridge#201), its tests into the plugin crates and
+  `bridge-common` (harletty/harletty-bridge#202). Its crate and its CI
+  feature-matrix steps were then removed (harletty/harletty-bridge#203).
 - `release.yml` packages the three libraries in each platform archive. The
   IAMF library links libopus, which the Linux build takes from the system;
   Windows and macOS build it from source and link it statically.
-- `check-crate-isolation.sh` checks each plugin's crate graph holds only its
-  own family's decoders.
+- `check-crate-isolation.sh` checks each plugin's normal dependencies hold
+  only its own family's decoders, so a shipped plugin library carries no
+  other family's. Tests may cross families through dev-dependencies, as
+  `plugin-iamf`'s `family_probes` test runs all three families' probes.
 
 ### Compatibility
 
-- A 0.6 host refuses a 0.5 bridge, and the reverse, by name, as today.
+- A 0.6 host refuses a 0.5 bridge, and the reverse, by the `bridge_api`
+  version in its header.
 - Configs with `render.bridge_path` keep working, including one that names
   the combined library (see Loading); a Save keeps one bridge as
   `bridge_path` and writes several as `bridge_paths`, which an older build
   keeps through its own saves.
-- Packaging and install: the AUR `harletty-bridge` package, the installers
-  and `scripts/wfbuild.sh` install three libraries and remove the old
-  `libharletty_bridge`. The install pages list the three.
-- mpv needs no code change: it hands its `ad-orender-bridge-path` string (or
-  none) to liborender, which splits an explicit path as a path list, like
-  `ORENDER_BRIDGE_FILE`. Its error text that names `render.bridge_path` is
-  updated with the docs.
+- Packaging and install: the AUR `harletty-bridge` package installs the
+  three libraries and removes the old `libharletty_bridge` on upgrade. The
+  Linux and Windows installers install no bridge (`docs/installer.md`,
+  decision C): they check the bridges installed apart (`orender
+  check-bridges`), and the install pages (`docs/install/`) say how to put
+  the three in place and delete the old library by hand.
+- mpv hands its `ad-orender-bridge-path` string (or none) to liborender,
+  which splits an explicit path as a path list, like
+  `ORENDER_BRIDGE_FILE`.
 
 ### Tests
+
+What the tests hold, by area:
 
 - Loader: two different bridge files in one process return two different
   root modules (the regression test for the cache bug); the same file twice
@@ -554,26 +600,39 @@ explicit setting:
   folders; a refused bridge is reported and skipped.
 - Config: `bridge_path` read as a list; one bridge written as `bridge_path`,
   several as `bridge_paths`; `bridge_paths` wins when both are present.
-- harletty: each plugin's tests run against its own crate alone; the IAMF
-  plugin's crate graph holds no other decoder.
+- harletty: each shipped plugin's normal dependencies hold no other
+  family's decoder (`check-crate-isolation.sh`); dev-dependencies may cross families for tests such as
+  `plugin-iamf`'s `family_probes`.
 
 ### Verification
 
-- **Bit-exactness**: the baseline corpus of the step-1 split (one or more
-  streams per family, raw and IEC 61937), located through
-  `HARLETTY_BASELINE_CORPUS` (a manifest of stream files and expected
-  hashes; not part of the repository), decoded through the host with the
-  three family bridges, against the combined bridge on `main`. Fragmented
-  replays of the same streams (fixed small reads) must give the same hashes.
-  Any difference is a bug.
-- **Hot path**: `bridge_bench` per family through `BridgeSet`; no regression
-  beyond the kit's noise floor.
+How the split was verified when it landed, and how a change to it is:
+
+- **Bit-exactness**: harletty-bridge's `tools/host-baseline` decodes the
+  baseline corpus of the step-1 split (one or more streams per family, raw
+  and IEC 61937) through the host's own loader and `BridgeSet`. The corpus
+  is a manifest named by `HARLETTY_BASELINE_CORPUS`, one
+  `<family> <transport> <path>` line per stream, not part of the
+  repository. The tool prints hashes per stream, and `compare.py` checks
+  two runs against each other: the family plugins against the combined
+  bridge they replaced, and small reads (`--read N`, raw streams only)
+  against the default 64 KiB ones.
+  `pcm_hash`, `frame_hash` and `description_hash` must match whatever the
+  read size; `host_hash` depends on how the pushes are cut and is compared
+  only between runs cut alike (`--per-push`). Any difference is a bug.
+- **Hot path**: `bridge_bench_dolby`, `bridge_bench_dts` and
+  `bridge_bench_iamf` (examples in each plugin, through `bridge-testkit`)
+  time each plugin's decoding on its own, not the routing; no regression
+  beyond the kit's noise floor. `host-baseline`'s `decode_ms` is the wall
+  time of every push, decoding included; the routing's cost is the
+  difference between a run with the three plugins and one with a single
+  library, which is never probed.
 - **Listening**: mpv on one stream per family, and the live S/PDIF input
   switching codec mid-stream.
 
-## Plan
+## History
 
-Each step is one PR, merged before the next is built on it.
+Built one step per pull request, each merged before the next built on it.
 
 | # | Repo | Change | Pull request |
 |---|---|---|---|
@@ -585,11 +644,13 @@ Each step is one PR, merged before the next is built on it.
 | 5 | harletty-bridge | `FamilyPipeline` and `PluginBridge` in `bridge-common`; the combined router built on them; output unchanged. | harletty/harletty-bridge#135 |
 | 6 | harletty-bridge | Three plugin crates on `bridge_api` 0.6; bit-exactness through the host. | harletty/harletty-bridge#136 |
 | 7 | harletty-bridge | Release, build scripts, CI matrix, isolation check per plugin; the combined cdylib leaves the release. | harletty/harletty-bridge#137 |
-| 8 | Omniphony | Studio egui bridge list. | #788 |
-| 9 | Omniphony | Packaging, installers, install pages, `wfbuild.sh`. | #789, open |
+| 8 | Omniphony | Studio bridge list. | #788 |
+| 9 | Omniphony | Packaging, installers, install pages. | #789 |
+| 10 | harletty-bridge | The combined crate removed: bench and fuzz on the plugins, its tests in the plugins and `bridge-common`, then the crate and its CI steps. | harletty/harletty-bridge#201, #202, #203 |
 
-Steps 5 and 8 depend on nothing but their predecessors in the same repo and
-can run alongside 2–4.
+What remains of the transition is the rule for a configured path naming the
+combined library (Loading), which stays until such paths are rewritten on
+save or a release note retires them.
 
 ## Decisions
 

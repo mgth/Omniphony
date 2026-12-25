@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -139,8 +139,9 @@ pub struct RenderConfig {
     pub live_input: Option<LiveInputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_backend: Option<String>,
-    /// Destination for the `file` output backend: `-` (stdout) or a path to a
-    /// regular file or named pipe (FIFO).
+    /// Destination for the `file` output backend: `-` (stdout, as when the key
+    /// is absent) or a path to a regular file or named pipe (FIFO). Empty for
+    /// none: nothing is written until a client names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_file: Option<String>,
     /// Format for the `file` output backend: `raw_f32` or `caf`.
@@ -165,8 +166,27 @@ pub struct RenderConfig {
     /// Embedded current speaker layout (preferred over `speaker_layout` path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_layout: Option<crate::speaker_layout::SpeakerLayout>,
+    /// A gain table file (`orender generate-vbap`) the bands take their tables
+    /// from, `docs/from-file-evaluator-architecture.md`. Read at the start,
+    /// on a profile change, a reload and leaving standby; a save keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_table: Option<PathBuf>,
+    /// Run on the rendering settings `vbap_table` carries instead of this
+    /// section's: the layout, the room, the crossover, the distance model, the
+    /// backend and the evaluation grid. This section's are left as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbap_table_config: Option<bool>,
+    /// The settings changed on this device while it ran on those of the file,
+    /// which win over them. Written by a Save, beside this section's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbap_table_config_changes: Option<crate::gain_tables::file_config::FileConfigChanges>,
+    /// The file of `vbap_table` where it was read before the renderer was
+    /// built, in memory only.
+    #[serde(skip)]
+    pub table_read_ahead: Option<crate::gain_tables::ReadAhead>,
+    /// Set once the settings of the file are in this section, in memory only.
+    #[serde(skip)]
+    pub file_config: Option<Arc<crate::gain_tables::file_config::FileConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_azimuth_resolution: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]

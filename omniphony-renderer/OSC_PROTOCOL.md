@@ -363,7 +363,8 @@ once a later build goes through.
 
 - Speaker gains and mutes apply after VBAP mixing.
 - Object controls address PCM channel indices.
-- Layout recompute requires runtime VBAP support and is not available when using a precomputed VBAP table.
+- Layout recompute works as usual on a renderer started from a gain table file: tables that no longer match the
+  file are computed.
 - room geometry and distance-diffuse settings live in `state/renderer`.
 
 ## Recommended Next Step

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
+use crate::gain_tables::file_config::FileConfig;
 pub use crate::live_cell::LiveCell;
 use crate::render_backend::{EvaluationBuildConfig, PreparedRenderEngine, RenderRequest};
 use crate::spatial_vbap::VbapTableMode;
@@ -36,7 +37,7 @@ pub enum LiveEvaluationMode {
 }
 
 impl LiveEvaluationMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Realtime => "realtime",
@@ -352,18 +353,24 @@ impl OutputChannelMapping {
 
 /// Output rendering path: a multichannel speaker array (VBAP) or an independent
 /// 2-channel headphone (binaural) stage. See [`crate::binaural`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// Classic VBAP render to the configured speaker layout.
-    #[default]
     SpeakerArray,
     /// Independent binaural render to stereo (ITD/ILD/HRTF) for headphones.
     Binaural,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for OutputMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::output_mode
+    }
+}
+
 impl OutputMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::SpeakerArray => "speaker",
             Self::Binaural => "binaural",
@@ -380,11 +387,10 @@ impl OutputMode {
 }
 
 /// How the binaural stage sources its HRTF inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinauralMode {
     /// One HRIR pair per input object — best localisation, cost grows with the
     /// object count.
-    #[default]
     Direct,
     /// Objects are first panned (VBAP) onto a fixed virtual speaker layout,
     /// then each virtual speaker is binauralised as a static source. The
@@ -395,8 +401,15 @@ pub enum BinauralMode {
     Cascaded,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for BinauralMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::binaural_mode
+    }
+}
+
 impl BinauralMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Cascaded => "cascaded",
@@ -456,7 +469,7 @@ pub enum HrirUpdateLattice {
 }
 
 impl HrirUpdateLattice {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Exact => "exact",
             Self::Fine => "fine",
@@ -526,15 +539,19 @@ pub struct BinauralReflections {
     pub wall_cutoff_hz: f32,
 }
 
+/// The options' values from the option registry, which declares them.
 impl Default for BinauralReflections {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            // Off by default (dry headphone output); opt-in like the late
-            // reverb. Room size / level below apply once enabled.
-            enabled: false,
-            room_size_m: [4.0, 5.0, 2.7],
-            level: 0.5,
-            wall_cutoff_hz: 6_000.0,
+            enabled: nested_defaults::reflections_enabled,
+            room_size_m: [
+                nested_defaults::reflections_room_width_m,
+                nested_defaults::reflections_room_depth_m,
+                nested_defaults::reflections_room_height_m,
+            ],
+            level: nested_defaults::reflections_level,
+            wall_cutoff_hz: nested_defaults::reflections_wall_cutoff_hz,
         }
     }
 }
@@ -1262,17 +1279,23 @@ pub fn speaker_live_from_layout(
     let mut speakers = std::collections::HashMap::new();
     for (idx, spk) in layout.speakers.iter().enumerate() {
         if spk.delay_ms != 0.0 || spk.gain_db != 0.0 {
-            speakers.insert(
-                idx,
-                SpeakerLiveParams {
-                    delay_ms: spk.delay_ms.max(0.0),
-                    gain: speaker_gain_linear(spk.gain_db),
-                    ..Default::default()
-                },
-            );
+            speakers.insert(idx, speaker_live_seed(spk));
         }
     }
     speakers
+}
+
+/// The live params a layout's speaker seeds: its delay and output gain,
+/// unmuted. What the snapshot shows for a speaker without a live entry of
+/// its own, and what a Save writes for it; a live entry made for it starts
+/// from these, so that setting one of its params neither resets the others
+/// nor is compared with defaults the snapshot never showed.
+pub fn speaker_live_seed(speaker: &crate::speaker_layout::Speaker) -> SpeakerLiveParams {
+    SpeakerLiveParams {
+        delay_ms: speaker.delay_ms.max(0.0),
+        gain: speaker_gain_linear(speaker.gain_db),
+        ..Default::default()
+    }
 }
 
 /// Quietest output gain a layout stores, in dB: a speaker turned fully down
@@ -1334,6 +1357,22 @@ pub struct PolarEvaluationParams {
     pub distance_max: f32,
 }
 
+impl PolarEvaluationParams {
+    /// The azimuth step of its cells, in whole degrees; `None` without cells.
+    pub(crate) fn azimuth_step_deg(&self) -> Option<i32> {
+        (self.azimuth_values > 0)
+            .then(|| ((360.0f32 / self.azimuth_values as f32).round() as i32).clamp(1, 360))
+    }
+
+    /// The elevation step of its cells over the 180° (`negative_z`) or the
+    /// 90° rendered, in whole degrees; `None` without cells.
+    pub(crate) fn elevation_step_deg(&self, negative_z: bool) -> Option<i32> {
+        let span = if negative_z { 180 } else { 90 };
+        (self.elevation_values > 0)
+            .then(|| ((span as f32 / self.elevation_values as f32).round() as i32).clamp(1, span))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct EvaluationLiveParams {
     pub mode: LiveEvaluationMode,
@@ -1357,39 +1396,7 @@ pub struct EvaluationLiveParams {
     pub bridge_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ExperimentalDistanceLiveParams {
-    pub distance_floor: f32,
-    pub min_active_speakers: usize,
-    pub max_active_speakers: usize,
-    pub position_error_floor: f32,
-    pub position_error_nearest_scale: f32,
-    pub position_error_span_scale: f32,
-}
-
-impl Default for ExperimentalDistanceLiveParams {
-    fn default() -> Self {
-        Self {
-            distance_floor: 0.05,
-            min_active_speakers: 2,
-            max_active_speakers: 8,
-            position_error_floor: 0.08,
-            position_error_nearest_scale: 0.75,
-            position_error_span_scale: 0.3,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BarycenterLiveParams {
-    pub localize: f32,
-}
-
-impl Default for BarycenterLiveParams {
-    fn default() -> Self {
-        Self { localize: 0.0 }
-    }
-}
+pub use crate::render_backend::{BarycenterLiveParams, ExperimentalDistanceLiveParams};
 
 /// Runtime tuning parameters for the hybrid backend, which blends two concrete
 /// backends ("external"/"internal") as a function of normalised distance.
@@ -1410,21 +1417,16 @@ pub struct HybridLiveParams {
     pub metric: crate::spatial_vbap::DistanceMetric,
 }
 
-/// The hybrid backend's default outer leg (blend ratio 1).
-pub const HYBRID_DEFAULT_EXTERNAL_BACKEND_ID: &str = "vbap";
-/// The hybrid backend's default inner leg (blend ratio 0).
-pub const HYBRID_DEFAULT_INTERNAL_BACKEND_ID: &str = "barycenter";
-/// Piecewise-linear by default.
-pub const HYBRID_DEFAULT_CURVE_SMOOTHING: f32 = 0.0;
-
+/// The scalars from the option registry, which declares them.
 impl Default for HybridLiveParams {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            external_backend_id: HYBRID_DEFAULT_EXTERNAL_BACKEND_ID.to_string(),
-            internal_backend_id: HYBRID_DEFAULT_INTERNAL_BACKEND_ID.to_string(),
+            external_backend_id: nested_defaults::hybrid_external_backend.to_string(),
+            internal_backend_id: nested_defaults::hybrid_internal_backend.to_string(),
             curve: vec![[0.0, 0.0], [1.0, 1.0]],
-            curve_smoothing: HYBRID_DEFAULT_CURVE_SMOOTHING,
-            metric: crate::spatial_vbap::DistanceMetric::Chebyshev,
+            curve_smoothing: nested_defaults::hybrid_curve_smoothing,
+            metric: nested_defaults::hybrid_metric,
         }
     }
 }
@@ -1810,7 +1812,7 @@ impl BackendRebuildParams {
 /// The evaluation layer's build config: the request template carries `room`,
 /// the room the topology being planned pans in, so a sampled table reads
 /// its positions in the room its speakers were placed in.
-fn evaluation_build_config_from_live(
+pub(crate) fn evaluation_build_config_from_live(
     live: &LiveParams,
     room: RoomRatios,
     allow_negative_z: bool,
@@ -2067,6 +2069,65 @@ pub struct BridgeStatus {
     pub error: Option<String>,
 }
 
+/// The room a stand-in layout took the stage with: whether its section
+/// stores a room scale, and the room as it then played (its ratios and the
+/// stand-in's radius). The stand-in's radius is not the section's: over a
+/// section that stores no scale, a save writes the room back as the section
+/// stored it, in ratios alone, so the configured layout plays at its own
+/// radius once it loads; unless the user changed the room in metres
+/// meanwhile, a size that is theirs, written in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StandInRoom {
+    /// The section stores a room scale, which the stand-in was fitted to:
+    /// its room is written in metres, as for any layout.
+    pub scaled: bool,
+    pub ratios: [f32; 3],
+    pub rear: f32,
+    pub lower: f32,
+    pub radius_m: f32,
+}
+
+impl StandInRoom {
+    /// Whether a room (ratios at a radius) is this one in metres: width,
+    /// front, height, rear and lower each within a relative 1e-4. The
+    /// Studio's room form re-bases the ratios on the width and sends the
+    /// radius with them, which leaves the metres as they were.
+    pub fn same_metres(&self, ratios: [f32; 3], rear: f32, lower: f32, radius_m: f32) -> bool {
+        let metres = |[w, l, h]: [f32; 3], rear: f32, lower: f32, r: f32| {
+            [2.0 * w * r, l * r, h * r, rear * r, lower * r]
+        };
+        let shown = metres(self.ratios, self.rear, self.lower, self.radius_m);
+        let now = metres(ratios, rear, lower, radius_m);
+        shown
+            .iter()
+            .zip(now)
+            .all(|(a, b)| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1e-3))
+    }
+}
+
+/// The speaker layout a section is configured with, kept while the engine
+/// runs on another one because that one did not load: a runtime that only
+/// exists to report an error (`orender_engine::degraded`) comes up on the
+/// next layout it finds, down to 7.1.4, rather than not at all.
+///
+/// It is a stand-in only where no layout of the section's own plays: the
+/// 7.1.4 shown for a layout file that did not load over a section that
+/// embeds none (a section that embeds a layout plays that one).
+///
+/// While [`RendererControl::layout_substitute`] holds one, the layout in
+/// use is not configuration: whatever writes the live state (a Save, a
+/// profile created from it, the handoff to the next instance) writes `link`
+/// and no embedded layout in its place, so the configured layout is still
+/// the one the next start loads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubstituteLayout {
+    /// The running section's `speaker_layout`, as the runtime found it: the
+    /// file that did not load, or none (the host's own file did not).
+    pub link: Option<std::path::PathBuf>,
+    /// What did not load, and why, for the log.
+    pub reason: String,
+}
+
 pub struct RendererControl {
     /// Transient measurement lease and prepared signals; never persisted.
     pub measurement: crate::measurement::MeasurementControl,
@@ -2270,6 +2331,19 @@ pub struct RendererControl {
     /// Behind a lock because registration happens after construction (the control
     /// is already shared); only read off the audio hot path (topology rebuild).
     backend_registry: RwLock<BackendRegistry>,
+    /// Where the band builds put the gain tables they sample, for a host that
+    /// writes them to a file ([`Self::set_table_recorder`]).
+    table_recorder: RwLock<Option<Arc<crate::gain_tables::TableRecorder>>>,
+    /// The file the band builds take their gain tables from
+    /// ([`Self::set_table_file`]).
+    table_file: RwLock<Option<Arc<crate::gain_tables::TableFile>>>,
+    /// See [`Self::set_file_config`].
+    file_config: RwLock<Option<Arc<FileConfig>>>,
+    /// See [`Self::set_handed_over`].
+    handed_over: Mutex<Option<Box<crate::config::RenderConfig>>>,
+    /// Backends the host was built without, as `(id, why)`
+    /// ([`RendererControl::declare_absent_backend`]).
+    absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
 
     /// Every plugin's host-set parameter values — backends, object generators,
     /// the phantom-extraction stage — keyed by kind, plugin id, then param key
@@ -2313,6 +2387,14 @@ pub struct RendererControl {
     /// `None` until a host sets it: a control nobody seeded runs no profile
     /// of its own ([`RendererControl::running_profile`]).
     profiles_info: Mutex<Option<ProfilesInfo>>,
+    /// Why the layout this host was given explicitly did not load, when a
+    /// runtime came up without it ([`Self::set_host_layout_unavailable`]).
+    host_layout_unavailable: Mutex<Option<String>>,
+    /// Set while the layout in use stands in for the configured one, which
+    /// did not load ([`SubstituteLayout`]).
+    layout_substitute: Mutex<Option<SubstituteLayout>>,
+    /// The room a stand-in took the stage with ([`Self::record_stand_in_room`]).
+    stand_in_room: Mutex<Option<StandInRoom>>,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2446,6 +2528,11 @@ impl RendererControl {
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
+            table_recorder: RwLock::new(None),
+            table_file: RwLock::new(None),
+            file_config: RwLock::new(None),
+            handed_over: Mutex::new(None),
+            absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
             object_generator_listings: RwLock::new(Vec::new()),
@@ -2457,6 +2544,9 @@ impl RendererControl {
                     .to_string(),
             ),
             profiles_info: Mutex::new(None),
+            host_layout_unavailable: Mutex::new(None),
+            layout_substitute: Mutex::new(None),
+            stand_in_room: Mutex::new(None),
             grid: Default::default(),
         })
     }
@@ -2505,6 +2595,23 @@ impl RendererControl {
         self.backend_registry.write().register(factory);
     }
 
+    /// Declare a backend this build leaves out, with the reason a user reads.
+    /// A config that names it is then reported, and a save keeps the name for
+    /// a build that has the backend. Call at startup, where
+    /// [`Self::register_backend`] would have registered it.
+    pub fn declare_absent_backend(&self, id: &'static str, reason: &'static str) {
+        self.absent_backends.write().push((id, reason));
+    }
+
+    /// Why this build has no backend `id`, if it declared so.
+    pub fn absent_backend(&self, id: &str) -> Option<&'static str> {
+        self.absent_backends
+            .read()
+            .iter()
+            .find(|(absent, _)| *absent == id)
+            .map(|(_, reason)| *reason)
+    }
+
     /// Set the object-generator listings (called by the engine from its
     /// registry, so any host-registered out-of-tree generators are included)
     /// and read the values already stored for them in their declared types.
@@ -2550,6 +2657,46 @@ impl RendererControl {
     /// (`null` until the engine sets it).
     pub fn phantom_json(&self) -> String {
         serde_json::to_string(&*self.phantom_listing.read()).unwrap_or_else(|_| "null".to_string())
+    }
+
+    /// Have every band built from now on put the gain table it samples in
+    /// `recorder` too, for a file (`orender generate-vbap`). `None`: no more.
+    pub fn set_table_recorder(&self, recorder: Option<Arc<crate::gain_tables::TableRecorder>>) {
+        *self.table_recorder.write() = recorder;
+    }
+
+    /// Have every band built from now on take its gain table from `file` when
+    /// the file holds the one it would sample (`render.vbap_table`). `None`:
+    /// sample them all.
+    pub fn set_table_file(&self, file: Option<Arc<crate::gain_tables::TableFile>>) {
+        *self.table_file.write() = file;
+    }
+
+    /// The file the band builds take their gain tables from, if any.
+    pub fn table_file(&self) -> Option<Arc<crate::gain_tables::TableFile>> {
+        self.table_file.read().clone()
+    }
+
+    /// The config of a gain table file this renderer runs on, if any: what a
+    /// Save then leaves as the device has it
+    /// ([`crate::gain_tables::file_config::FileConfig::keep_own`]).
+    pub fn set_file_config(&self, config: Option<Arc<FileConfig>>) {
+        *self.file_config.write() = config;
+    }
+
+    /// The section another instance handed over to this one, until it is saved:
+    /// the config file does not have all of it, and what this renderer does not
+    /// play of it is nowhere else.
+    pub fn set_handed_over(&self, section: Option<Box<crate::config::RenderConfig>>) {
+        *self.handed_over.lock() = section;
+    }
+
+    pub fn handed_over(&self) -> Option<Box<crate::config::RenderConfig>> {
+        self.handed_over.lock().clone()
+    }
+
+    pub fn file_config(&self) -> Option<Arc<FileConfig>> {
+        self.file_config.read().clone()
     }
 
     /// The declared parameter `key` of plugin `id`, if the plugin is known
@@ -2795,6 +2942,70 @@ impl RendererControl {
             .store(hz.clamp(1.0, 1000.0).to_bits(), Ordering::Relaxed);
     }
 
+    /// Record that the layout this host was given explicitly did not load
+    /// and that the runtime came up without it (only one that exists to
+    /// report an error does: a real start fails), with the reason. For as
+    /// long as the runtime lives, a profile that has no layout of its own
+    /// plays on a stand-in for that layout, not on a layout to save.
+    pub fn set_host_layout_unavailable(&self, reason: String) {
+        *self.host_layout_unavailable.lock() = Some(reason);
+    }
+
+    /// Why the host's explicit layout is not there, if it did not load.
+    pub fn host_layout_unavailable(&self) -> Option<String> {
+        self.host_layout_unavailable.lock().clone()
+    }
+
+    /// Mark the layout in use as a stand-in for the configured one, which
+    /// did not load, or (`None`) as the configured one again: a layout that
+    /// loaded (a reload, a profile switch).
+    pub fn set_layout_substitute(&self, substitute: Option<SubstituteLayout>) {
+        *self.layout_substitute.lock() = substitute;
+        *self.stand_in_room.lock() = None;
+    }
+
+    /// Record the room the layout in use took the stage with, once the
+    /// section it plays for is in place (its live room seeded, the layout
+    /// fitted): `scaled` says whether that section stores a room scale.
+    /// Nothing when the layout in use is the section's own.
+    pub fn record_stand_in_room(&self, scaled: bool) {
+        let standing_in = self.layout_substitute.lock().is_some();
+        let room = standing_in.then(|| {
+            let radius_m = self.editable_layout.lock().radius_m;
+            let live = self.live.read();
+            StandInRoom {
+                scaled,
+                ratios: live.room_ratio,
+                rear: live.room_ratio_rear,
+                lower: live.room_ratio_lower,
+                radius_m,
+            }
+        });
+        *self.stand_in_room.lock() = room;
+    }
+
+    /// The room the layout in use took the stage with, while it stands in
+    /// for the configured one ([`Self::record_stand_in_room`]).
+    pub fn stand_in_room(&self) -> Option<StandInRoom> {
+        let room = *self.stand_in_room.lock();
+        room.filter(|_| self.layout_substitute.lock().is_some())
+    }
+
+    /// The configured layout the one in use stands in for, if it is a
+    /// stand-in ([`SubstituteLayout`]).
+    pub fn layout_substitute(&self) -> Option<SubstituteLayout> {
+        self.layout_substitute.lock().clone()
+    }
+
+    /// The user made the layout in use their own (an edit of its speakers,
+    /// their trims or filters, another layout put in its place): it is no
+    /// stand-in any more, and is saved like any layout.
+    pub fn adopt_layout_in_use(&self) {
+        if self.layout_substitute.lock().take().is_some() {
+            log::info!("the stand-in speaker layout was edited: it is saved from here on");
+        }
+    }
+
     /// Record this host's fallback cadences, once, at boot.
     ///
     /// See [`seed_cadences_from_config`](Self::seed_cadences_from_config) for
@@ -2889,7 +3100,7 @@ impl RendererControl {
         self.publish_crossover(self.crossover_info.lock(), info);
     }
 
-    /// Reserve both publications before taking a finished band set. A
+    /// Reserve both publications before installing a finished band set. A
     /// control reader can be descheduled while it holds either lock.
     /// On contention leave both facts and the active bank unchanged.
     pub(crate) fn try_band_publication(
@@ -3198,7 +3409,7 @@ impl RendererControl {
         let in_use = live.binaural.output_mode == OutputMode::Binaural
             && matches!(
                 &live.binaural.hrir_source,
-                crate::binaural::HrirSource::Brir(path) if *path == status.path
+                crate::binaural::HrirSource::Brir(path) if **path == *status.path
             );
         in_use.then(|| f(loaded, &live))
     }
@@ -3365,6 +3576,8 @@ impl RendererControl {
             plan.geometry_generation = geometry_generation;
             plan.grid = Some(grid);
             plan.grid_generation = grid_generation;
+            plan.table_recorder = self.table_recorder.read().clone();
+            plan.table_file = self.table_file();
             plan
         })
     }
@@ -3874,5 +4087,39 @@ mod gain_ceiling_tests {
         assert!(speaker_gain_linear(60.0) <= MAX_LINEAR_GAIN);
         assert!(speaker_gain_linear(MAX_GAIN_DB) <= MAX_LINEAR_GAIN);
         assert!((speaker_gain_linear(6.0) - 1.995).abs() < 1e-2);
+    }
+}
+
+#[cfg(test)]
+mod stand_in_room_tests {
+    use super::StandInRoom;
+
+    /// The Studio's room form re-bases the ratios on the width and sends
+    /// the radius with them: the same room in metres. A depth, a height, a
+    /// rear or lower extent, or a radius changed alone is another.
+    #[test]
+    fn a_room_is_compared_in_metres() {
+        let room = StandInRoom {
+            scaled: false,
+            ratios: [2.0, 3.0, 1.0],
+            rear: 1.5,
+            lower: 0.5,
+            radius_m: 1.0,
+        };
+        assert!(room.same_metres([2.0, 3.0, 1.0], 1.5, 0.5, 1.0));
+        assert!(
+            room.same_metres([1.0, 1.5, 0.5], 0.75, 0.25, 2.0),
+            "re-based"
+        );
+        for (what, ratios, rear, lower, radius) in [
+            ("front", [2.0, 4.0, 1.0], 1.5, 0.5, 1.0),
+            ("height", [2.0, 3.0, 1.2], 1.5, 0.5, 1.0),
+            ("rear", [2.0, 3.0, 1.0], 2.0, 0.5, 1.0),
+            ("lower", [2.0, 3.0, 1.0], 1.5, 0.6, 1.0),
+            ("radius", [2.0, 3.0, 1.0], 1.5, 0.5, 1.5),
+            ("width", [1.0, 1.5, 0.5], 0.75, 0.25, 1.0),
+        ] {
+            assert!(!room.same_metres(ratios, rear, lower, radius), "{what}");
+        }
     }
 }

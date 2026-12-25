@@ -43,12 +43,16 @@ pub fn save_live_config(
     refuse_live_state_from_defaults(control, &path)?;
     let (mut config, running) = load_for_write(control, &path)?;
     write_inline_filters(control, &path, &running)?;
-    store_live_into_render(control, host, config.profile_render_or_new(&running));
+    let held = path.exists() && config.profile_render(&running).is_some();
+    let render = config.profile_render_or_new(&running);
+    seed_what_is_not_saved(control, held, render);
+    store_live_into_render(control, host, render);
     // The input plumbing saved is the machine's: where the file has another
     // profile active, its `render` is where the next start reads it.
     config.carry_plumbing_to_active(&running, host.is_some());
     // A deliberate save supersedes any pending live-handoff overlay.
     commit_config(&path, &config)?;
+    control.set_handed_over(None);
     control.mark_clean();
     note_config_written(control);
 
@@ -305,7 +309,13 @@ pub fn save_live_config_to_path(
     // Only a profile the file holds is saved: one it lacks (deleted under
     // the engine, or the file gone) lives in the handoff alone.
     let held = base_path.exists() && config.has_profile(&running);
+    let in_file = base_path.exists() && config.profile_render(&running).is_some();
     config.seat_profile(&running);
+    seed_what_is_not_saved(
+        control,
+        in_file,
+        config.render.get_or_insert_with(Default::default),
+    );
     store_live_into_config(control, host, &mut config);
     // The next instance reads `config_status` from the file, which the user
     // may have fixed meanwhile: tell it this state is still the fallback.
@@ -367,7 +377,94 @@ pub fn store_live_into_config(
 /// live state is written to: the running profile's
 /// ([`renderer::config::Config::profile_render_or_new`]), which the file may
 /// keep under `profiles` rather than in `render`.
+///
+/// A renderer that runs on the config of a gain table file writes what was
+/// changed since beside the keys of the section it loaded, which are the
+/// device's, and nothing else of what it took from the file
+/// ([`renderer::gain_tables::file_config::FileConfig::keep_own`]).
 pub fn store_live_into_render(
+    control: &Arc<RendererControl>,
+    host: Option<&dyn HostControlHandler>,
+    render: &mut RenderConfig,
+) {
+    let from_file = control
+        .file_config()
+        .map(|config| (config, Box::new(render.clone())));
+    store_whole_live_state(control, host, render);
+    if let Some((config, own)) = from_file {
+        config.keep_own(render, &live_section(control), &own, false);
+    }
+}
+
+/// Before the live state is stored in `render`: give it what this renderer
+/// loaded of a section and does not play, where the config file does not have
+/// it. That is what another instance handed over unsaved (the device's own
+/// settings for a renderer on a gain table file, the changes made to such a
+/// file for one that is not), and, for a section that is gone from the file
+/// (`held` is false), the device's own settings.
+fn seed_what_is_not_saved(control: &RendererControl, held: bool, render: &mut RenderConfig) {
+    let handed_over = control.handed_over();
+    match control.file_config() {
+        Some(config) if !held || handed_over.is_some() => config.restore(render),
+        None => {
+            if let Some(section) = handed_over {
+                render.vbap_table_config_changes = section.vbap_table_config_changes;
+            }
+        }
+        Some(_) => {}
+    }
+}
+
+/// [`store_live_into_render`] for the new profile `profile`, which is to play
+/// what is heard: also what the command line gave over the config of a gain
+/// table file, and the measured filters no Save has written yet
+/// ([`store_inline_filters_into`]). On the settings of the section alone, it
+/// does not ask for a file's: that one could not be used.
+pub fn store_heard_into_render(
+    control: &Arc<RendererControl>,
+    config_path: &Path,
+    profile: &str,
+    render: &mut RenderConfig,
+) -> Result<()> {
+    let own = Box::new(render.clone());
+    store_whole_live_state(control, None, render);
+    store_inline_filters_into(control, config_path, profile, render)?;
+    if let Some(config) = control.file_config() {
+        let mut now = live_section(control);
+        now.current_layout = render.current_layout.clone();
+        config.keep_own(render, &now, &own, true);
+    } else {
+        render.vbap_table_config = render.vbap_table_config.filter(|asked| !asked);
+    }
+    Ok(())
+}
+
+/// The live state as a Save writes it over an empty section.
+pub fn live_section(control: &Arc<RendererControl>) -> Box<RenderConfig> {
+    let mut section = Box::<RenderConfig>::default();
+    store_whole_live_state(control, None, &mut section);
+    section
+}
+
+/// Have the Saves of a renderer that has just started, or switched profile, on
+/// `render` leave out what it took from a gain table file. `handed_over`: the
+/// section carries the unsaved state of another instance. `host_layout`: the
+/// host was given a layout, which plays instead of the section's.
+pub fn record_file_config(
+    control: &Arc<RendererControl>,
+    render: Option<&RenderConfig>,
+    handed_over: bool,
+    host_layout: bool,
+) {
+    control.set_handed_over(render.filter(|_| handed_over).cloned().map(Box::new));
+    let config = render.and_then(|render| render.file_config.clone());
+    if let Some(config) = &config {
+        config.set_baseline(live_section(control), host_layout);
+    }
+    control.set_file_config(config);
+}
+
+fn store_whole_live_state(
     control: &Arc<RendererControl>,
     host: Option<&dyn HostControlHandler>,
     render: &mut RenderConfig,
@@ -455,6 +552,41 @@ pub fn store_live_into_render(
     // core never references those fields directly.
     if let Some(h) = host {
         h.amend_saved_config(render);
+    }
+
+    // The layout in use stands in for the configured one, which did not
+    // load (`SubstituteLayout`): the configured one is written, as the
+    // runtime found it, never the stand-in. The room above is written in
+    // metres against the layout in use, as it plays, where the section the
+    // stand-in plays for stores a scale (the stand-in was fitted to it) or
+    // the user changed the room in metres meanwhile (that size is theirs:
+    // the configured layout is fitted to it once it loads). Over a section
+    // that stores none, a room left as it was goes back as the section
+    // stored it, in ratios alone, or the stand-in's radius would become the
+    // scale the configured layout is fitted to (`StandInRoom`).
+    if let Some(configured) = control.layout_substitute() {
+        render.speaker_layout = configured.link;
+        render.current_layout = None;
+        if let Some(room) = control.stand_in_room().filter(|room| !room.scaled) {
+            let radius_m = control.with_editable_layout(|layout| layout.radius_m);
+            let unchanged = {
+                let live = control.live.read();
+                room.same_metres(
+                    live.room_ratio,
+                    live.room_ratio_rear,
+                    live.room_ratio_lower,
+                    radius_m,
+                )
+            };
+            if unchanged {
+                renderer::config_fields::room::store_unscaled(
+                    render,
+                    room.ratios,
+                    room.rear,
+                    room.lower,
+                );
+            }
+        }
     }
 }
 
@@ -604,8 +736,19 @@ pub fn persist_ops(control: &RendererControl, ops: &[PersistOp]) -> bool {
 /// the one the file has active as they were, or renames both alike, so a
 /// file it remakes is the one way it ends a handoff; a file that is there is
 /// not read for this.
+///
+/// A file made again so holds none of the settings a renderer on a gain table
+/// file has and does not play: they are kept for the next Save or handoff.
 pub fn handoff_before_partial_write(control: &RendererControl, path: &Path) -> bool {
-    !path.exists() && live_handoff_wanted(control, path)
+    if path.exists() {
+        return false;
+    }
+    if let Some(config) = control.file_config()
+        && control.handed_over().is_none()
+    {
+        control.set_handed_over(Some(Box::new(config.section().clone())));
+    }
+    live_handoff_wanted(control, path)
 }
 
 /// Whether a write that stores only part of the running state has just

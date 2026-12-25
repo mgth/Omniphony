@@ -1765,8 +1765,6 @@ dependencies = [
  "serde_yaml_ng",
  "spdif",
  "sys",
- "time",
- "vergen-gitcl",
 ]
 
 [[package]]
@@ -2122,6 +2120,7 @@ dependencies = [
  "parking_lot",
  "rayon",
  "realfft",
+ "rtrb",
  "serde",
  "serde_json",
  "serde_yaml_ng",

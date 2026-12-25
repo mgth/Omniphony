@@ -8,11 +8,8 @@ use clap::{
 
 use renderer::live_params::ChannelRenderMode;
 
-pub const VERSION_INFO: &str = concat!(
-    env!("VERGEN_GIT_DESCRIBE"),
-    " Built: ",
-    env!("BUILD_TIMESTAMP")
-);
+/// The build, as the engine stamps it for both hosts.
+pub use runtime_control::CLI_VERSION as VERSION_INFO;
 
 /// What `--version` prints: the build, then what it pairs with, so a
 /// mismatch can be read off before anything plays (`docs/installer.md`,
@@ -96,6 +93,7 @@ impl ParsedCli {
     }
 }
 
+#[derive(Default)]
 pub struct RenderArgSources<'a> {
     matches: Option<&'a ArgMatches>,
 }
@@ -125,7 +123,8 @@ pub enum Commands {
     /// Render the specified input stream to a realtime output backend.
     Render(Box<RenderArgs>),
 
-    /// Generate VBAP gain table from speaker layout configuration
+    /// Sample the gain tables of a speaker layout, crossover bands included, and
+    /// write them to a file
     GenerateVbap(GenerateVbapArgs),
 
     /// Load the decoder bridges the way `render` would and report each one;
@@ -308,11 +307,19 @@ pub struct RenderArgs {
     #[arg(long, value_name = "LAYOUT")]
     pub speaker_layout: Option<PathBuf>,
 
-    /// Load pre-computed VBAP gain table from binary file (faster initialization)
-    /// If specified, --vbap-azimuth-resolution, --vbap-elevation-resolution,
-    /// and --vbap-distance-res are ignored
+    /// Start from the gain tables in FILE, made by `orender generate-vbap` with
+    /// this config, instead of computing them. A table that does not match the
+    /// config is computed, with a warning; a file that cannot be read is an
+    /// error
     #[arg(long, value_name = "FILE")]
     pub vbap_table: Option<PathBuf>,
+
+    /// Use the rendering settings stored in the gain table file (layout, room,
+    /// crossover, distance model, backend, evaluation grid) instead of those of
+    /// the config, which is not modified. Flags given here still win. The
+    /// output, the network and every path stay those of this machine
+    #[arg(long)]
+    pub vbap_table_config: bool,
 
     /// VBAP spreading coefficient (0.0 = point source, 1.0 = maximum spread)
     /// Deprecated: Use --vbap-distance-res instead for dynamic per-object spread
@@ -358,7 +365,9 @@ pub struct RenderArgs {
     #[arg(
         long,
         value_name = "DB",
-        default_value_t = renderer::config_fields::master_gain::DEFAULT,
+        default_value_t = renderer::dsp::db::linear_to_db(
+            renderer::options::nested_defaults::master_gain
+        ),
         allow_hyphen_values = true
     )]
     pub master_gain: f32,
@@ -468,26 +477,28 @@ pub struct WrapIec61937Args {
 
 #[derive(Debug, Clone, Args)]
 pub struct GenerateVbapArgs {
-    /// Speaker layout configuration file (YAML)
+    /// Speaker layout file (YAML) to sample the tables for, instead of the
+    /// config's layout
     #[arg(long, value_name = "LAYOUT")]
-    pub speaker_layout: PathBuf,
+    pub speaker_layout: Option<PathBuf>,
 
-    /// Output path for binary VBAP gain table
+    /// File to write the gain tables to
     #[arg(long, short = 'o', value_name = "FILE")]
     pub output: PathBuf,
 
-    /// VBAP azimuth resolution in degrees (1-10)
-    #[arg(long, value_name = "DEG", default_value_t = 1)]
-    pub az_res: i32,
+    /// Decoder bridge the tables will be used with, instead of the configured
+    /// or discovered ones: it says which grid they are on, unless the config
+    /// does. Of several, the first one's grid is used
+    #[arg(long = "bridge-path", value_name = "FILE")]
+    pub bridge_paths: Vec<PathBuf>,
 
-    /// VBAP elevation resolution in degrees (1-10)
-    #[arg(long, value_name = "DEG", default_value_t = 1)]
-    pub el_res: i32,
-
-    /// VBAP spread resolution (step between pre-computed spread tables)
-    /// Use 0.0 for single table with spread=0, or e.g. 0.25 for dynamic spread support
-    #[arg(long, value_name = "RESOLUTION", default_value_t = 0.25)]
-    pub spread_res: f32,
+    // Of the format before crossover bands: refused, with what replaces them.
+    #[arg(long, hide = true)]
+    pub az_res: Option<i32>,
+    #[arg(long, hide = true)]
+    pub el_res: Option<i32>,
+    #[arg(long, hide = true)]
+    pub spread_res: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]

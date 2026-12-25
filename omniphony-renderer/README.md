@@ -97,7 +97,8 @@ the smallest example for writing your own bridge ([BRIDGE_API.md](BRIDGE_API.md)
 `orender` currently exposes these commands:
 
 - default command: render an input stream to a realtime backend
-- `generate-vbap`: generate a binary VBAP table from a speaker layout
+- `generate-vbap`: compute the gain tables of a config, crossover bands included,
+  and write them to a file for `--vbap-table` ([QUICKSTART.md](QUICKSTART.md))
 - `check-bridges`: load the decoder bridges the way a run would (`--bridge-path`,
   else the config's, else the discovered ones) and report each one; it fails,
   with the reason, when none loads
