@@ -30,6 +30,7 @@ use std::fmt::Display;
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, Crc, read::ZlibDecoder, write::ZlibEncoder};
@@ -399,10 +400,8 @@ impl GainTables {
         Ok(())
     }
 
-    /// Put the rendering settings the file carries over those of `render`,
-    /// but for what was changed on the device since. `path` is the file's,
-    /// `flags` what the command line asked for.
-    pub fn config_over(
+    /// See [`TableFile::config_over`].
+    fn config_over(
         &self,
         path: &Path,
         render: &mut RenderConfig,
@@ -540,6 +539,38 @@ impl TableRecorder {
     }
 }
 
+/// A gain table file read before there is a renderer to take its tables, to
+/// check it or for the config it carries: a file can be large, and is read once
+/// per start. The first renderer built from the section it is in, or from a copy
+/// of that section, takes it out ([`TableFile::of`]); no copy holds it longer.
+#[derive(Clone)]
+pub struct ReadAhead(Arc<Mutex<Option<TableFile>>>);
+
+impl ReadAhead {
+    pub fn new(file: TableFile) -> Self {
+        Self(Arc::new(Mutex::new(Some(file))))
+    }
+}
+
+impl std::fmt::Debug for ReadAhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadAhead")
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many gain table files `run` reads on this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn files_read_by(run: impl FnOnce()) -> usize {
+    let before = READS.get();
+    run();
+    READS.get() - before
+}
+
 /// A file a renderer takes its tables from, on its control
 /// ([`crate::live_params::RendererControl::set_table_file`]).
 pub struct TableFile {
@@ -551,13 +582,38 @@ pub struct TableFile {
 }
 
 impl TableFile {
+    /// The file `render` names (`vbap_table`), if it names one: the one read
+    /// ahead for that section, or else read now.
+    pub fn of(render: &RenderConfig) -> Option<Result<Self>> {
+        let path = render.vbap_table.as_deref()?;
+        let ahead = render.table_read_ahead.as_ref();
+        let ahead = ahead.and_then(|ahead| ahead.0.lock().take());
+        Some(match ahead.filter(|file| file.path == path) {
+            Some(file) => Ok(file),
+            None => Self::read(path),
+        })
+    }
+
+    /// Put the rendering settings the file carries over those of `render`,
+    /// but for what was changed on the device since. `flags` is what the
+    /// command line asked for.
+    pub fn config_over(&self, render: &mut RenderConfig, flags: &TableKeys) -> Result<FileConfig> {
+        self.tables.config_over(&self.path, render, flags)
+    }
+
     /// Read the file at `path` ([`GainTables::read`]).
     pub fn read(path: &Path) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        READS.with(|reads| reads.set(reads.get() + 1));
         Ok(Self {
             path: path.to_path_buf(),
             tables: GainTables::read(path)?,
             said: Mutex::default(),
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn len(&self) -> usize {

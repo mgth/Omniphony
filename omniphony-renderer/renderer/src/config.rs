@@ -180,6 +180,10 @@ pub struct RenderConfig {
     /// which win over them. Written by a Save, beside this section's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_table_config_changes: Option<crate::gain_tables::file_config::FileConfigChanges>,
+    /// The file of `vbap_table` where it was read before the renderer was
+    /// built, in memory only.
+    #[serde(skip)]
+    pub table_read_ahead: Option<crate::gain_tables::ReadAhead>,
     /// Set once the settings of the file are in this section, in memory only.
     #[serde(skip)]
     pub file_config: Option<Arc<crate::gain_tables::file_config::FileConfig>>,

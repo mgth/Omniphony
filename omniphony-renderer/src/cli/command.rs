@@ -93,6 +93,7 @@ impl ParsedCli {
     }
 }
 
+#[derive(Default)]
 pub struct RenderArgSources<'a> {
     matches: Option<&'a ArgMatches>,
 }

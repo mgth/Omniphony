@@ -234,6 +234,8 @@ fn save_config_writes_nothing_of_the_file() {
     let forced = ["--vbap-table", "room.vbap", "--vbap-table-config"];
     let (status, log) = room.orender_alone(&[&["--save-config", "render"], &forced[..]].concat());
     assert!(status.success(), "{log}");
+    // No flag gave a setting: the layout is the one of the link.
+    assert!(!log.contains("not those just saved"), "{log}");
     let saved = renderer::config::Config::load(&room.path("config.yaml")).expect("a config");
     let render = saved.render.expect("a section");
     assert_eq!(render.vbap_table, Some("room.vbap".into()));
@@ -248,7 +250,22 @@ fn save_config_writes_nothing_of_the_file() {
     let args = [&["--save-config", "render"], &forced[..], &flag].concat();
     let (status, log) = room.orender_alone(&args);
     assert!(status.success(), "{log}");
-    assert!(log.contains("not those just saved"), "{log}");
+    let warning = |log: &str| {
+        let line = log
+            .lines()
+            .find(|line| line.contains("not those just saved"));
+        line.unwrap_or_else(|| panic!("{log}")).to_string()
+    };
+    assert!(warning(&log).ends_with(": backend"), "{log}");
+
+    // The layout a flag puts in the place of a link, one that leads nowhere
+    // included.
+    for link in ["device.yaml", "gone.yaml"] {
+        room.configure(&format!("{keys}  speaker_layout: {link}\n"));
+        let (status, log) = room.orender(&[&["--save-config", "render"], &forced[..]].concat());
+        assert!(status.success(), "{log}");
+        assert!(warning(&log).ends_with(": layout"), "{log}");
+    }
 }
 
 #[test]

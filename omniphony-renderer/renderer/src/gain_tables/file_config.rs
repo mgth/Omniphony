@@ -148,7 +148,7 @@ classify! {
         osc osc_metering osc_rx_port osc_host osc_bind osc_port remote_control_port
         remote_control_bind meter_rate diag_rate
         // The file itself.
-        vbap_table vbap_table_config vbap_table_config_changes file_config
+        vbap_table vbap_table_config vbap_table_config_changes table_read_ahead file_config
         // What is played and how loud, not how the room is rendered.
         master_gain bed_conform channel_render_mode object_generator_params generator_params
         phantom_enabled phantom_params phantom_extract_params virtual_bed placement

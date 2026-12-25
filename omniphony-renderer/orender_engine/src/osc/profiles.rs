@@ -151,6 +151,8 @@ pub(crate) fn handle_profile_message(
         return true;
     }
 
+    // The gain table file of a switch's target, read for the preflight.
+    let mut table_read_ahead = None;
     if is_switch {
         // Switching to the running profile must be a true no-op: the full
         // switch path would wipe runtime speaker gains/mutes and force a
@@ -170,6 +172,7 @@ pub(crate) fn handle_profile_message(
             section.normalize_room_meters();
             // The switch itself says why, if the file cannot be used.
             let _ = crate::table_file::try_file_config(section, &TableKeys::default());
+            table_read_ahead = section.table_read_ahead.clone();
         }
         if let Err(e) = check_incoming(incoming.as_ref()) {
             let message = format!("profile switch '{name}' refused: {e}");
@@ -344,6 +347,9 @@ pub(crate) fn handle_profile_message(
     }
 
     if is_switch {
+        if let Some(render) = config.render.as_mut() {
+            render.table_read_ahead = table_read_ahead;
+        }
         if let Err(e) = apply_switched_profile(
             &config,
             true,

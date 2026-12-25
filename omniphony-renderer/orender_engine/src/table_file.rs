@@ -11,7 +11,7 @@ use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use renderer::config::RenderConfig;
 use renderer::evaluation_grid::{EvaluationGrid, EvaluationGridSource, settle_config};
 use renderer::gain_tables::file_config::TableKeys;
-use renderer::gain_tables::{GainTables, TableRecorder};
+use renderer::gain_tables::{GainTables, ReadAhead, TableFile, TableRecorder};
 use renderer::live_params::LiveEvaluationMode;
 use std::path::Path;
 use std::sync::Arc;
@@ -167,14 +167,22 @@ pub fn try_file_config(render: &mut RenderConfig, flags: &TableKeys) -> Result<(
     if render.vbap_table_config != Some(true) {
         return Ok(());
     }
-    let path = render.vbap_table.clone().context(
+    let file = TableFile::of(render).context(
         "there is no gain table file to take the config from: name one with --vbap-table or \
          `render.vbap_table`",
-    )?;
-    let config = GainTables::read(&path)?.config_over(&path, &mut taken, flags)?;
-    crate::renderer_build::check_render_config(&taken)
-        .with_context(|| format!("the config of gain table file '{}'", path.display()))?;
+    )??;
+    let config = file.config_over(&mut taken, flags);
+    // For the renderer built from this section, on either config.
+    render.table_read_ahead = Some(ReadAhead::new(file));
+    let config = config?;
+    crate::renderer_build::check_render_config(&taken).with_context(|| {
+        format!(
+            "the config of gain table file '{}'",
+            config.path().display()
+        )
+    })?;
     flags.put_over(&mut taken);
+    taken.table_read_ahead = render.table_read_ahead.take();
     taken.file_config = Some(Arc::new(config));
     *render = *taken;
     Ok(())

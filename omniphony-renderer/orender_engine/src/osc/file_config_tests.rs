@@ -9,6 +9,7 @@ use crate::degraded::{NO_BRIDGE_PREFERRED_MODE, NO_BRIDGE_VBAP_DEFAULTS};
 use crate::{NoBridgeRuntime, NoBridgeSetup};
 use renderer::config::{Config, RenderConfig};
 use renderer::gain_tables::file_config::TableKeys;
+use renderer::gain_tables::{GainTables, files_read_by};
 use renderer::live_params::RendererControl;
 use renderer::speaker_layout::SpeakerLayout;
 use renderer::test_support::TempDir;
@@ -403,6 +404,61 @@ fn a_profile_runs_on_the_file_only_if_it_says_so() {
     assert_eq!(threshold(&control), 0.75);
     save(&control);
     assert_eq!(differing(&main, &device.section("Main")), [""; 0]);
+}
+
+/// The file can be tens of megabytes on a slow card: what checks it, takes its
+/// config and builds on its tables reads it once between them, and a reload
+/// reads the one that is there then.
+#[test]
+fn the_file_is_read_once_each_time_it_is_needed() {
+    let device = Device::new("reads");
+    let mut config = Config::load(&device.path).unwrap();
+    let mut tables_alone = config.render.clone().unwrap();
+    tables_alone.vbap_table_config = None;
+    config.profiles.insert("tables".into(), tables_alone);
+    config.save(&device.path).unwrap();
+
+    let mut runtime = None;
+    let reads = files_read_by(|| runtime = Some(device.start()));
+    assert_eq!(reads, 1, "a start");
+    let control = runtime.as_ref().unwrap().control();
+    let held = |tables: usize| {
+        let file = control.table_file();
+        assert_eq!(file.map_or(0, |file| file.len()), tables);
+    };
+    held(1);
+    for (profile, reads, tables) in [("plain", 0, 0), ("Main", 1, 1), ("tables", 1, 1)] {
+        let read = files_read_by(|| device.switch(&control, profile));
+        assert_eq!(read, reads, "a switch to {profile}");
+        held(tables);
+    }
+    device.switch(&control, "Main");
+    device.make_file("");
+    let (socket, clients, cache) = wire();
+    let before = control.table_file().unwrap();
+    let read = files_read_by(|| {
+        reload_config_in_place(&control, None, &socket, &clients, &cache);
+    });
+    assert_eq!(read, 1, "a reload");
+    assert!(!Arc::ptr_eq(&before, &control.table_file().unwrap()));
+
+    let forced = files_read_by(|| drop(device.start_forced()));
+    assert_eq!(forced, 1, "a start on the command line's flags");
+}
+
+/// A file whose config cannot be taken still has its tables, and is not read
+/// again for them.
+#[test]
+fn a_file_without_a_config_is_read_once() {
+    let device = Device::new("reads-no-config");
+    let bytes = GainTables::default().to_bytes().unwrap();
+    std::fs::write(device.dir.join("room.vbap"), bytes).unwrap();
+    let read = files_read_by(|| {
+        let control = device.start().control();
+        assert!(control.file_config().is_none());
+        assert!(control.table_file().is_some());
+    });
+    assert_eq!(read, 1);
 }
 
 /// The layout the profile names itself is not played: that it is gone is no
