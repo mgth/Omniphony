@@ -970,7 +970,8 @@ impl Engine {
     /// Constant DSP latency of the rendered output, in samples at the engine
     /// sample rate (see [`SpatialRenderer::output_latency_samples`]). 0 for
     /// the default filters; non-zero when the linear-phase FIR crossover sits
-    /// on the rendered path. May change mid-stream (live option / output-mode
+    /// on the rendered path, and in headphones (some 4 ms, more with a BRIR
+    /// room). May change mid-stream (live option / output-mode
     /// switch); meaningful after the first processed packet. The host uses it
     /// to shift output timestamps for A/V sync.
     pub fn output_latency_samples(&self) -> u64 {

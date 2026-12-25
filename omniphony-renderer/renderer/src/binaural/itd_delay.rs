@@ -16,10 +16,11 @@
 //! [`TAPS`] taps instead, flat within 0.1 dB up to 18 kHz at 48 kHz for any
 //! fraction. The kernel is centred [`LOOKAHEAD`] samples late, so both ears
 //! carry that much extra delay: the interaural difference is what the ITD
-//! asks for, and the binaural path as a whole is [`LOOKAHEAD`] samples later
-//! than the input (about 0.1 ms at 48 kHz). An integer delay — the near ear,
-//! whose ITD is zero, and every source in the median plane — reads one
-//! sample with no arithmetic, exactly as before.
+//! asks for, and the [`LOOKAHEAD`] samples (about 0.1 ms at 48 kHz) are part
+//! of the binaural path's latency
+//! ([`super::BinauralRenderer::latency_samples`]). An integer delay — the
+//! near ear, whose ITD is zero, and every source in the median plane — reads
+//! one sample with no arithmetic, exactly as before.
 //!
 //! The kernels are tabulated once per process at [`PHASES`] fractions, and
 //! the fraction in between is read by blending the two neighbouring kernels

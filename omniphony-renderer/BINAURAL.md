@@ -31,13 +31,13 @@ The ITD is a fraction of a sample almost everywhere off the median plane.
 The per-ear delay reads that fraction through a 12-tap Kaiser-windowed sinc
 (flat within 0.1 dB to 18 kHz at 48 kHz), not by linear interpolation, which
 low-passed the shadowed ear by 1 dB at 8 kHz and up to 6 dB at 16 kHz,
-varying with direction (#891). The interpolator looks 5 samples ahead, so the
-HRTF paths are 5 samples (~0.1 ms at 48 kHz) behind their input; the
-reflections keep their place behind the direct sound, the direct
-(`spatialize: false`) feed is delayed by the same 5 samples, and the delay is
-reported to the host with the rest of the output latency. The kernels are
-tabulated at 1/256 sample and blended between neighbours, so the output is
-continuous in the delay.
+varying with direction (#891). The interpolator looks 5 samples ahead
+(~0.1 ms at 48 kHz); the reflections keep their place behind the direct sound,
+and a dry direct (`spatialize: false`) feed is delayed by the same 5 samples.
+They are part of the 4 ms the HRTF paths are behind their input, the time the
+LFE's low-pass takes (below), which is reported to the host with the rest of
+the output latency. The kernels are tabulated at 1/256 sample and blended
+between neighbours, so the output is continuous in the delay.
 
 Measured cost: ~0.09 ms per 40-sample block for a 16-channel Atmos stream
 (~11 % of the realtime budget), reflections included.
@@ -66,8 +66,23 @@ tried, equalised or not); above that the low-pass's slope takes it down,
 Like a subwoofer, the feed is **low-passed at 120 Hz** (4th-order
 Linkwitz-Riley: −0.5 dB at 60 Hz, −6 dB at 120 Hz, −24 dB per octave above),
 before the gain: the +10 dB is the LFE band's, not a boost of whatever the
-channel carries above it. The filter adds the low-pass's phase lag to the
-LFE (a few milliseconds of group delay in the band), as a subwoofer's does.
+channel carries above it.
+
+The filter plays the LFE late: by 3.8 ms at 20 Hz, 4.0 ms at 60 Hz, 4.2 ms at
+100 Hz. A mix often has the same bass in the LFE and in the mains, and with the
+LFE alone late the two partly cancel: in one film scene nearly 10 dB were lost
+at 40–60 Hz. So **everything else waits for it**: the other channels are played
+4.0 ms late too (193 samples at 48 kHz), which keeps the LFE within 2.5° of its
+phase in the mix from 20 to 60 Hz, and within 7.5° up to 120 Hz. The wait is
+the same whether or not the programme has an LFE, and is reported to the host
+with the rest of the output latency. On the HRTF paths it comes after the
+HRTFs, so a head turn is heard 4 ms later too; a BRIR room waits ahead of its
+convolution, which follows the head without it.
+
+Changing how the headphones are rendered (`direct` or `cascaded`, a BRIR room
+or not) fades the old render out over 5 ms before the new one is taken up. The
+new one starts from silence, so its latency is heard as a short gap before it
+fades in.
 
 That is a level a hot LFE can clip at: a full-scale LFE comes out some 10 dB
 over full scale. The engine has no limiter; `auto_gain`
@@ -347,9 +362,13 @@ How it renders:
   referenced to unity (the set is normalised to unit direct-sound energy,
   the engine's scale for a loudspeaker): the mains carry their measured
   room's bass, modes and all, so in a BRIR room the LFE's balance with them
-  is the room's. A 22.2 room plays it through its measured LFE loudspeakers,
-  low-passed and leveled the same way. Another direct bus (a fixed bed
-  speaker) goes to both ears dry, at constant power.
+  is the room's. So is its timing: the direct feed is in step with the
+  loudspeakers' direct sound, and where their own bass comes after it (it
+  peaks 17 ms later at 40–80 Hz and 5 ms later at 60–120 Hz on System G) the
+  two add up in one band and cancel in another. A 22.2 room plays the LFE
+  through its measured LFE loudspeakers, low-passed and leveled the same way.
+  Another direct bus (a fixed bed speaker) goes to both ears dry, at constant
+  power.
 - **Room level** (`brir_room_level_db`, default `0`): a measured listening
   room is wetter than the synthetic one. The direct-to-reverberant ratio of
   the centre loudspeaker, direct sound taken as the first 2.7 ms, is 4.4 dB
@@ -393,7 +412,8 @@ How it renders:
   one orientation of it (a 12-loudspeaker set at 2° steps over 360° and
   half a second of response is some 400 MB resident with tracking, a few MB
   without).
-- **Latency**: the convolution adds 127 samples (2.6 ms at 48 kHz),
+- **Latency**: the convolution adds 127 samples (2.6 ms at 48 kHz) to the
+  wait for the LFE's low-pass (4.0 ms, as on the HRTF paths), both
   reported to the host with the crossover's for A/V sync. Only the head of
   a response is convolved on blocks that short; the tail runs on blocks of
   512, 2048 and 8192 samples placed late enough in the response to cost no

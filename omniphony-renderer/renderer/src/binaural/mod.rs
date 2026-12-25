@@ -56,6 +56,7 @@ pub use tracking::{
 
 use std::sync::Arc;
 
+use crate::delay_line::IntegerDelay;
 use itd_delay::ItdDelay;
 
 /// Gain of a dry direct feed into each ear: constant power, the binaural
@@ -344,17 +345,18 @@ struct DirectionInputs {
 struct ChannelDsp {
     delay_l: ItdDelay,
     delay_r: ItdDelay,
-    /// The direct (non-spatialized) feed's own delay of
-    /// [`itd_delay::LOOKAHEAD`] samples, so it stays aligned with the
-    /// spatialized channels, which the ITD lines delay that much.
+    /// The dry direct feed's own delay of [`itd_delay::LOOKAHEAD`] samples,
+    /// so it stays aligned with the spatialized channels, which the ITD
+    /// lines delay that much. The LFE's feed has none: its low-pass is what
+    /// the others wait for (see [`lfe`]).
     direct_ring: [f32; itd_delay::LOOKAHEAD],
     direct_pos: usize,
     /// Samples still in `direct_ring` that the output has not had yet: the
-    /// whole ring after a direct block. When the channel leaves direct
-    /// routing they are played out on schedule by the spatialized path,
+    /// whole ring after a dry direct block. When the channel leaves that
+    /// feed they are played out on schedule ([`Self::play_out_direct`]),
     /// so the ring holds nothing to replay if it comes back.
     direct_pending: usize,
-    /// The direct feed's low-pass (see [`lfe`]).
+    /// The LFE feed's low-pass (see [`lfe`]).
     lfe_lp: lfe::LfeFilter,
     /// The spatialized path has run on this state since it last entered
     /// direct routing: its ITD, convolver and reflection histories may hold
@@ -424,6 +426,24 @@ impl ChannelDsp {
         self.direct_pending = 0;
         self.lfe_lp.reset();
         self.clear_spatial_history();
+    }
+
+    /// The channel has left the dry direct feed: play into `out`
+    /// (interleaved stereo, `span` frames) what its lookahead ring still
+    /// holds, at the times it was due, oldest first, and leave the ring
+    /// silent.
+    fn play_out_direct(&mut self, span: usize, out: &mut [f32]) {
+        let n = self.direct_pending.min(span);
+        for s in 0..n {
+            let v = std::mem::take(&mut self.direct_ring[self.direct_pos]);
+            self.direct_pos += 1;
+            if self.direct_pos == itd_delay::LOOKAHEAD {
+                self.direct_pos = 0;
+            }
+            out[s * 2] += v;
+            out[s * 2 + 1] += v;
+        }
+        self.direct_pending -= n;
     }
 
     /// Zero the spatialized path's histories (ITD lines, convolver windows,
@@ -718,6 +738,12 @@ pub struct BinauralRenderer {
     refl_hp: [crate::dsp::iir::Biquad; 2],
     /// The direct (LFE) feed's level over the set's bass (see [`lfe`]).
     lfe_gain: lfe::LfeGain,
+    /// The LFE's feed, one sample per frame, alike in both ears (reused):
+    /// kept out of the mix the others are delayed in.
+    lfe_bus: Vec<f32>,
+    /// Per ear, holds back the mix of everything but the LFE until the LFE
+    /// is through its low-pass (see [`lfe::delay_samples`]).
+    lfe_wait: [IntegerDelay; 2],
 }
 
 impl BinauralRenderer {
@@ -802,7 +828,22 @@ impl BinauralRenderer {
             refl_bus_r: Vec::with_capacity(REVERB_BUS_CAPACITY),
             refl_hp: [reflections::highpass(sample_rate); 2],
             lfe_gain: lfe::LfeGain::default(),
+            lfe_bus: Vec::with_capacity(REVERB_BUS_CAPACITY),
+            // The ITD lines' lookahead is part of the wait.
+            lfe_wait: std::array::from_fn(|_| {
+                IntegerDelay::new(
+                    lfe::delay_samples(sample_rate).saturating_sub(itd_delay::LOOKAHEAD),
+                )
+            }),
         }
+    }
+
+    /// Samples the rendered output is behind its input: the ITD lines'
+    /// lookahead and the wait for the LFE's low-pass, together what that
+    /// filter delays the LFE by ([`lfe::delay_samples`]). The same whether or
+    /// not a channel carries an LFE.
+    pub fn latency_samples(&self) -> usize {
+        itd_delay::LOOKAHEAD + self.lfe_wait[0].delay()
     }
 
     /// What one sample on a direct (LFE) channel weighs in each ear, past
@@ -840,10 +881,10 @@ impl BinauralRenderer {
     }
 
     /// Silence every history in place: each channel's ITD lines, convolver
-    /// windows, reflection ring and air filter, the extra source's, and the
-    /// late-reverb network. Kernels and parameters stay. What a seek needs:
-    /// the room of what played before must not ring on into what plays next.
-    /// Nothing allocates.
+    /// windows, reflection ring and air filter, the extra source's, the
+    /// late-reverb network and what waits for the LFE. Kernels and
+    /// parameters stay. What a seek needs: the room of what played before
+    /// must not ring on into what plays next. Nothing allocates.
     pub fn clear_history(&mut self) {
         for dsp in self.channels.iter_mut().flatten() {
             dsp.clear_history();
@@ -853,6 +894,9 @@ impl BinauralRenderer {
         self.fdn_live = false;
         for hp in &mut self.refl_hp {
             hp.reset();
+        }
+        for wait in &mut self.lfe_wait {
+            wait.clear();
         }
     }
 
@@ -1228,6 +1272,8 @@ impl BinauralRenderer {
         // own bass (see [`lfe`]). Once per frame.
         let lfe_ear_gain = self.lfe_gain.linear() * self.hrir.set.bass_gain();
         let lfe_settle = lfe::settle_samples(self.sample_rate);
+        self.lfe_bus.clear();
+        self.lfe_bus.resize(sample_length, 0.0);
 
         for c in 0..source_count {
             // Past the input channels sits the extra source (the object test).
@@ -1295,9 +1341,11 @@ impl BinauralRenderer {
             };
             if feed.is_direct() {
                 let lfe = feed == ChannelFeed::Lfe;
-                // Delayed by the ITD lines' lookahead, like every spatialized
-                // channel, so a bed's LFE lands with the rest of it (and the
-                // output latency the renderer reports holds for it too).
+                // The dry feed is delayed by the ITD lines' lookahead, like
+                // every spatialized channel; the LFE goes to its own bus,
+                // and the rest waits for its low-pass at the end of the
+                // frame. Either way a bed lands with the rest of the mix, at
+                // the output latency the renderer reports.
                 // Preallocated up to PREALLOC_CHANNELS, like the path below.
                 let rate = self.sample_rate;
                 let dsp = self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate));
@@ -1321,20 +1369,29 @@ impl BinauralRenderer {
                     dsp.clear_spatial_history();
                     dsp.flush = dsp.direct_pending as u32;
                 }
-                // Once silent, the LFE's low-pass rings on past the lookahead
-                // ring: the drain runs both out.
+                // Once silent, the LFE's low-pass rings on, and the dry feed
+                // has its lookahead ring left: the drain runs them out.
                 dsp.flush = if silent {
                     dsp.flush.saturating_sub(span as u32)
                 } else if lfe {
-                    itd_delay::LOOKAHEAD as u32 + lfe_settle
+                    lfe_settle
                 } else {
                     itd_delay::LOOKAHEAD as u32
                 };
-                let ear_gain = if lfe { lfe_ear_gain } else { DIRECT_EAR_GAIN };
+                if lfe {
+                    // If the channel's feed was dry until now, its ring
+                    // plays out first.
+                    dsp.play_out_direct(span, out);
+                    for (s, bus) in self.lfe_bus[..span].iter_mut().enumerate() {
+                        let g = gain.start + gain.step * s as f32;
+                        let x = src_pcm[s * src_stride + src_offset] * g;
+                        *bus += dsp.lfe_lp.process(x) * lfe_ear_gain;
+                    }
+                    continue;
+                }
                 for s in 0..span {
                     let g = gain.start + gain.step * s as f32;
-                    let x = src_pcm[s * src_stride + src_offset] * g;
-                    let v = if lfe { dsp.lfe_lp.process(x) } else { x } * ear_gain;
+                    let v = src_pcm[s * src_stride + src_offset] * g * DIRECT_EAR_GAIN;
                     let delayed = std::mem::replace(&mut dsp.direct_ring[dsp.direct_pos], v);
                     dsp.direct_pos += 1;
                     if dsp.direct_pos == itd_delay::LOOKAHEAD {
@@ -1384,23 +1441,10 @@ impl BinauralRenderer {
                 // first use (an allocation on this thread, once per slot).
                 self.channels[c].get_or_insert_with(|| ChannelDsp::new(rate))
             };
-            // The channel was routed direct until now: what its lookahead
-            // ring still holds comes out at the times it was due, oldest
-            // first, and leaves the ring silent.
             dsp.spatial_live = true;
-            if dsp.direct_pending > 0 {
-                let n = dsp.direct_pending.min(span);
-                for s in 0..n {
-                    let v = std::mem::take(&mut dsp.direct_ring[dsp.direct_pos]);
-                    dsp.direct_pos += 1;
-                    if dsp.direct_pos == itd_delay::LOOKAHEAD {
-                        dsp.direct_pos = 0;
-                    }
-                    out[s * 2] += v;
-                    out[s * 2 + 1] += v;
-                }
-                dsp.direct_pending -= n;
-            }
+            // If the channel's feed was dry until now, its ring plays out
+            // first.
+            dsp.play_out_direct(span, out);
             // History clears retain the delay targets and kernels. A hit
             // skips only target calculation: the existing ramps, fades
             // and distance-dependent cues still advance normally.
@@ -1682,6 +1726,14 @@ impl BinauralRenderer {
             self.fdn
                 .process_block(&self.reverb_bus_l, &self.reverb_bus_r, reverb.level, out);
         }
+
+        // All of that waits for the LFE, which its low-pass plays late (see
+        // [`lfe`]).
+        let [wait_l, wait_r] = &mut self.lfe_wait;
+        for (pair, &lfe) in out.as_chunks_mut::<2>().0.iter_mut().zip(&self.lfe_bus) {
+            pair[0] = wait_l.push(pair[0]) + lfe;
+            pair[1] = wait_r.push(pair[1]) + lfe;
+        }
     }
 }
 
@@ -1808,12 +1860,10 @@ mod tests {
     /// tenth of a second, then unmuted on silence. The output is the
     /// impulse's whole low-passed feed, as if nothing had been muted, and
     /// nothing after it. Without the drain, the channel stopped with the
-    /// lookahead ring: the ring cut the tail short and the filter resumed it
-    /// on unmute.
+    /// mute, and the filter resumed the tail on unmute.
     #[test]
     fn a_muted_lfe_rings_out_and_keeps_nothing() {
         let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
         let mut r = BinauralRenderer::new(48_000);
         let feed = lfe_impulse_feed(&r, 48_000);
         let mut out = Vec::new();
@@ -1842,7 +1892,7 @@ mod tests {
             block(&vec![0.0; n], 1.0);
         }
         for (t, f) in out.as_chunks::<2>().0.iter().enumerate() {
-            let want = t.checked_sub(latency).map_or(0.0, |k| feed[k]);
+            let want = feed[t];
             assert!(
                 (f[0] - want).abs() < 1e-9 && f[0] == f[1],
                 "sample {t}: {f:?}, {want} expected"
@@ -1851,14 +1901,15 @@ mod tests {
     }
 
     /// A dry direct channel (a fixed bed speaker, not the LFE) plays an
-    /// impulse whole, full band, at constant power in both ears, after the
-    /// lookahead; muted, it drains that ring and keeps nothing; switched to
-    /// the LFE on silence it brings nothing of an LFE low-pass with it.
+    /// impulse whole, full band, at constant power in both ears, at the
+    /// renderer's latency; muted, it drains its ring and keeps nothing;
+    /// switched to the LFE on silence it brings nothing of an LFE low-pass
+    /// with it.
     #[test]
     fn a_dry_direct_channel_plays_full_band_and_drains() {
         let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
         let mut r = BinauralRenderer::new(48_000);
+        let latency = r.latency_samples();
         let mut out = Vec::new();
         let mut block = |input: &[f32], gain: f32, feed: ChannelFeed| {
             let mut o = vec![0.0f32; input.len() * 2];
@@ -1893,14 +1944,14 @@ mod tests {
         }
     }
 
-    /// A seek (`clear_history`) leaves nothing of the LFE's low-pass to
-    /// ring on into what plays next: an impulse on the LFE, a clear, then
-    /// silence comes out silent, as from a fresh renderer.
+    /// A seek (`clear_history`) leaves nothing of the LFE's low-pass, nor of
+    /// what waits for it, to ring on into what plays next: an impulse on the
+    /// LFE, on a dry channel or on a placed one, a clear, then silence comes
+    /// out silent, as from a fresh renderer.
     #[test]
-    fn clearing_the_history_silences_the_lfe_low_pass() {
+    fn clearing_the_history_silences_the_lfe_and_what_waits_for_it() {
         let n = 64;
-        let mut r = BinauralRenderer::new(48_000);
-        let block = |r: &mut BinauralRenderer, input: &[f32]| -> Vec<f32> {
+        let block = |r: &mut BinauralRenderer, input: &[f32], feed: ChannelFeed| -> Vec<f32> {
             let mut o = vec![0.0f32; input.len() * 2];
             r.render_frame(
                 input,
@@ -1909,7 +1960,7 @@ mod tests {
                 &dry_params(),
                 &[[0.0, 1.0, 0.0]],
                 &[ChannelGain::flat(1.0)],
-                &[ChannelFeed::Lfe],
+                &[feed],
                 None,
                 &mut o,
             );
@@ -1917,10 +1968,18 @@ mod tests {
         };
         let mut impulse = vec![0.0f32; n];
         impulse[0] = 1.0;
-        let _ = block(&mut r, &impulse);
-        r.clear_history();
-        let after = block(&mut r, &vec![0.0; n]);
-        assert!(after.iter().all(|&v| v == 0.0), "rang on: {after:?}");
+        for feed in [ChannelFeed::Lfe, ChannelFeed::Dry, ChannelFeed::Spatialized] {
+            let mut r = BinauralRenderer::new(48_000);
+            let _ = block(&mut r, &impulse, feed);
+            r.clear_history();
+            for _ in 0..r.latency_samples().div_ceil(n) + 1 {
+                let after = block(&mut r, &vec![0.0; n], feed);
+                assert!(
+                    after.iter().all(|&v| v == 0.0),
+                    "{feed:?} rang on: {after:?}"
+                );
+            }
+        }
     }
 
     /// Above its band the LFE is cut like a subwoofer's low-pass cuts it:
@@ -2607,7 +2666,8 @@ mod tests {
     #[test]
     fn hrir_source_switch_lands_asynchronously_without_blocking_render() {
         let mut r = BinauralRenderer::new(48_000);
-        let n = 128;
+        // Longer than the latency: a frame carries its own impulse's sound.
+        let n = 512;
         let mut input = vec![0.0f32; n];
         input[0] = 1.0;
         let pos = [[0.5, 1.0, 0.0]];
@@ -2673,7 +2733,10 @@ mod tests {
         let mut input = vec![0.0f32; n];
         input[0] = 1.0;
         let pos = [[0.0, 2.0, 0.0]];
-        let tail = |out: &[f32]| -> f32 { out[250 * 2..].iter().map(|x| x * x).sum::<f32>() };
+        let tail = |out: &[f32]| -> f32 {
+            let late = &out[(lfe_wait() + 250) * 2..];
+            late.iter().map(|x| x * x).sum::<f32>()
+        };
 
         let mut dry = vec![0.0f32; n * 2];
         let mut r = BinauralRenderer::new(48_000);
@@ -2816,35 +2879,38 @@ mod tests {
         }
     }
 
-    /// The direct feed (the LFE) is delayed by the ITD lines' lookahead like
-    /// every spatialized channel: a bed's LFE impulse and the same impulse
-    /// straight ahead (zero ITD) start on the same sample, the one the
-    /// reported latency names — also when the frame is shorter than the
-    /// lookahead. Before, the direct feed came out that many samples early.
+    /// The dry direct feed (a "fixed bed" speaker) is delayed like every
+    /// spatialized channel: its impulse and the same impulse straight ahead
+    /// (zero ITD) come out on the same sample, the one the reported latency
+    /// names, which is the delay of the LFE's low-pass; the LFE starts that
+    /// low-pass at once. Also when the frame is shorter than either delay.
+    /// Before, the LFE started its low-pass with the others' impulse, and
+    /// its bass came out behind theirs by all of that delay.
     #[test]
-    fn the_direct_feed_lands_with_the_spatialized_channels() {
-        let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
-        // Channel 0 straight ahead, channel 1 direct; an impulse on both.
-        let mut input = vec![0.0f32; n * 2];
-        input[0] = 1.0;
-        input[1] = 1.0;
-        let pos = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
-        let direct = [ChannelFeed::Spatialized, ChannelFeed::Lfe];
-        let render = |gains: [f32; 2], block: usize| -> Vec<f32> {
-            let gains = gains.map(ChannelGain::flat);
+    fn the_direct_feeds_land_with_the_spatialized_channels() {
+        let n = 256;
+        let latency = lfe::delay_samples(48_000);
+        assert_eq!(BinauralRenderer::new(48_000).latency_samples(), latency);
+        // Channel 0 straight ahead, 1 the LFE, 2 dry; an impulse on each.
+        let mut input = vec![0.0f32; n * 3];
+        input[..3].fill(1.0);
+        let pos = [[0.0, 1.0, 0.0]; 3];
+        let feeds = [ChannelFeed::Spatialized, ChannelFeed::Lfe, ChannelFeed::Dry];
+        let render = |heard: usize, block: usize| -> Vec<f32> {
+            let gains: [ChannelGain; 3] =
+                std::array::from_fn(|c| ChannelGain::flat(if c == heard { 1.0 } else { 0.0 }));
             let mut r = BinauralRenderer::new(48_000);
             let mut out = vec![0.0f32; n * 2];
             for start in (0..n).step_by(block) {
                 let len = block.min(n - start);
                 r.render_frame(
-                    &input[start * 2..(start + len) * 2],
-                    2,
+                    &input[start * 3..(start + len) * 3],
+                    3,
                     len,
                     &dry_params(),
                     &pos,
                     &gains,
-                    &direct,
+                    &feeds,
                     None,
                     &mut out[start * 2..(start + len) * 2],
                 );
@@ -2854,33 +2920,34 @@ mod tests {
         let onset = |out: &[f32]| out.iter().position(|v| v.abs() > 1e-6).map(|i| i / 2);
         let feed = lfe_impulse_feed(&BinauralRenderer::new(48_000), n);
         for block in [n, 3] {
-            let spatial = render([1.0, 0.0], block);
-            let lfe = render([0.0, 1.0], block);
+            let spatial = render(0, block);
             assert_eq!(onset(&spatial), Some(latency), "spatial, block {block}");
-            // The direct feed is the impulse's low-pass, both ears alike,
-            // from the latency on and not a sample before.
-            for (t, f) in lfe.as_chunks::<2>().0.iter().enumerate() {
-                let want = t.checked_sub(latency).map_or(0.0, |k| feed[k]);
-                assert_eq!(*f, [want, want], "direct, block {block}, sample {t}");
+            for (t, f) in render(1, block).as_chunks::<2>().0.iter().enumerate() {
+                assert_eq!(*f, [feed[t]; 2], "LFE, block {block}, sample {t}");
+            }
+            for (t, f) in render(2, block).as_chunks::<2>().0.iter().enumerate() {
+                let want = if t == latency { DIRECT_EAR_GAIN } else { 0.0 };
+                assert_eq!(*f, [want; 2], "dry, block {block}, sample {t}");
             }
         }
     }
 
-    /// A channel that leaves direct routing plays out what its lookahead
-    /// ring holds on schedule, and does not replay it when it comes back:
-    /// direct with an impulse on the last sample, spatialized on silence,
-    /// direct on silence. Before, the ring froze while spatialized and the
-    /// impulse came out again in the third block. And back: the spatialized
-    /// tail is dropped when the channel goes direct, not replayed when it
-    /// returns.
+    /// A channel that leaves the dry direct feed, for a place or for the
+    /// LFE's, plays out what its lookahead ring holds on schedule, and does
+    /// not replay it when it comes back: dry with an impulse on the last
+    /// sample, the other feed on silence, dry on silence. Before, the ring
+    /// froze while spatialized and the impulse came out again in the third
+    /// block. And back: the spatialized tail is dropped when the channel
+    /// goes direct, not replayed when it returns.
     #[test]
     fn leaving_direct_routing_drains_the_lookahead() {
-        let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
+        let n = 256;
         let mut r = BinauralRenderer::new(48_000);
+        let latency = r.latency_samples();
+        assert!(latency < n, "the impulse is due in the second block");
         let pos = [[0.0, 1.0, 0.0]];
         let gains = [ChannelGain::flat(1.0)];
-        let mut block = |input: &[f32], direct: bool| -> Vec<f32> {
+        let mut block = |input: &[f32], feed: ChannelFeed| -> Vec<f32> {
             let mut out = vec![0.0f32; n * 2];
             r.render_frame(
                 input,
@@ -2889,11 +2956,7 @@ mod tests {
                 &dry_params(),
                 &pos,
                 &gains,
-                &[if direct {
-                    ChannelFeed::Lfe
-                } else {
-                    ChannelFeed::Spatialized
-                }],
+                &[feed],
                 None,
                 &mut out,
             );
@@ -2902,48 +2965,65 @@ mod tests {
         let mut impulse = vec![0.0f32; n];
         impulse[n - 1] = 1.0;
         let silence = vec![0.0f32; n];
-        let first = block(&impulse, true);
-        let second = block(&silence, false);
-        let third = block(&silence, true);
-        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
-        // Due `latency` samples after the last frame of the first block:
-        // the first sample of its low-pass, the only one that entered the
-        // ring before the channel left direct routing.
-        let at = (latency - 1) * 2;
-        let v0 = lfe_impulse_feed(&BinauralRenderer::new(48_000), 1)[0];
-        assert_eq!(second[at], v0);
-        assert_eq!(second[at + 1], v0);
-        let rest: f32 = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * v0;
-        assert!(rest.abs() < 1e-6, "second: {rest}");
-        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+        for next in [ChannelFeed::Spatialized, ChannelFeed::Lfe] {
+            let first = block(&impulse, ChannelFeed::Dry);
+            let second = block(&silence, next);
+            let third = block(&silence, ChannelFeed::Dry);
+            assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+            // Due `latency` samples after the last frame of the first block.
+            let at = (latency - 1) * 2;
+            assert_eq!(second[at..at + 2], [DIRECT_EAR_GAIN; 2], "{next:?}");
+            let rest = second.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(rest.abs() < 1e-6, "second, {next:?}: {rest}");
+            assert!(
+                third.iter().all(|&v| v == 0.0),
+                "replayed after {next:?}: {third:?}"
+            );
+        }
 
         // The reverse: spatialized with an impulse on the last sample, direct
         // on silence, spatialized on silence. The spatial tail is dropped at
         // the switch, not frozen and replayed when the channel comes back.
-        let first = block(&impulse, false);
-        let second = block(&silence, true);
-        let third = block(&silence, false);
-        assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
-        assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
-        assert!(third.iter().all(|&v| v == 0.0), "replayed: {third:?}");
+        for direct in [ChannelFeed::Dry, ChannelFeed::Lfe] {
+            let first = block(&impulse, ChannelFeed::Spatialized);
+            let second = block(&silence, direct);
+            let third = block(&silence, ChannelFeed::Spatialized);
+            assert!(first.iter().all(|&v| v == 0.0), "first: {first:?}");
+            assert!(second.iter().all(|&v| v == 0.0), "second: {second:?}");
+            assert!(
+                third.iter().all(|&v| v == 0.0),
+                "replayed after {direct:?}: {third:?}"
+            );
+        }
+
+        // And the LFE's low-pass: what it held when the channel was placed is
+        // not played when the channel is the LFE's again.
+        block(&impulse, ChannelFeed::Lfe);
+        block(&silence, ChannelFeed::Spatialized);
+        let third = block(&silence, ChannelFeed::Lfe);
+        assert!(third.iter().all(|&v| v == 0.0), "low-pass: {third:?}");
     }
 
-    /// A muted channel that switches back to direct routing before its
-    /// lookahead ring has drained still plays the rest out on schedule:
-    /// direct with an impulse on the last sample, one muted spatialized
-    /// sample, then muted direct, then direct at unity on silence. Before,
-    /// entering direct routing reset the drain counter, the muted channel
-    /// was skipped with the impulse still in the ring, and it came out on
-    /// unmute — 64 samples late.
+    /// A muted channel that switches back to the dry direct feed before its
+    /// lookahead ring has drained still plays the rest out on schedule: dry
+    /// with an impulse on the last sample, a few muted samples of another
+    /// feed, then muted dry, then dry at unity on silence. Before, entering
+    /// direct routing reset the drain counter, the muted channel was skipped
+    /// with the impulse still in the ring, and it came out on unmute — a
+    /// block late.
     #[test]
     fn switching_back_mid_drain_keeps_the_direct_schedule() {
-        let n = 64;
-        let latency = itd_delay::LOOKAHEAD;
-        for spatial_len in 1..latency {
+        let n = 256;
+        let others = [ChannelFeed::Spatialized, ChannelFeed::Lfe];
+        for (other, other_len) in others
+            .into_iter()
+            .flat_map(|f| (1..itd_delay::LOOKAHEAD).map(move |len| (f, len)))
+        {
             let mut r = BinauralRenderer::new(48_000);
+            let latency = r.latency_samples();
             let pos = [[0.0, 1.0, 0.0]];
             let mut out = Vec::new();
-            let mut block = |input: &[f32], direct: bool, gain: f32| {
+            let mut block = |input: &[f32], feed: ChannelFeed, gain: f32| {
                 let mut o = vec![0.0f32; input.len() * 2];
                 r.render_frame(
                     input,
@@ -2952,11 +3032,7 @@ mod tests {
                     &dry_params(),
                     &pos,
                     &[ChannelGain::flat(gain)],
-                    &[if direct {
-                        ChannelFeed::Lfe
-                    } else {
-                        ChannelFeed::Spatialized
-                    }],
+                    &[feed],
                     None,
                     &mut o,
                 );
@@ -2964,20 +3040,16 @@ mod tests {
             };
             let mut impulse = vec![0.0f32; n];
             impulse[n - 1] = 1.0;
-            block(&impulse, true, 1.0);
-            block(&vec![0.0; spatial_len], false, 0.0);
-            block(&[0.0], true, 0.0);
-            block(&vec![0.0; n], true, 0.0);
-            block(&vec![0.0; n], true, 1.0);
+            block(&impulse, ChannelFeed::Dry, 1.0);
+            block(&vec![0.0; other_len], other, 0.0);
+            block(&[0.0], ChannelFeed::Dry, 0.0);
+            block(&vec![0.0; n], ChannelFeed::Dry, 0.0);
+            block(&vec![0.0; n], ChannelFeed::Dry, 1.0);
             let at = (n - 1 + latency) * 2;
-            let v0 = lfe_impulse_feed(&BinauralRenderer::new(48_000), 1)[0];
-            assert_eq!(out[at], v0, "after {spatial_len} spatial");
-            assert_eq!(out[at + 1], v0, "after {spatial_len} spatial");
-            let rest: f32 = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * v0;
-            assert!(
-                rest.abs() < 1e-6,
-                "after {spatial_len} spatial: replayed {rest}"
-            );
+            let after = format!("after {other_len} {other:?}");
+            assert_eq!(out[at..at + 2], [DIRECT_EAR_GAIN; 2], "{after}");
+            let rest = out.iter().map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
+            assert!(rest.abs() < 1e-6, "{after}: replayed {rest}");
         }
     }
 
@@ -3088,13 +3160,19 @@ mod tests {
             .expect("no reflections at all");
         // 0.7 m of extra path = 98 samples, minus the smoothing of the
         // tap gain ramping up over the first block, behind the direct
-        // sound's ITD interpolator lookahead.
-        let la = itd_delay::LOOKAHEAD;
+        // sound, which lands with the LFE's low-pass.
+        let la = lfe::delay_samples(48_000);
         assert!(
             (80 + la..=100 + la).contains(&first_diff),
             "nearest reflection lands at sample {first_diff}, expected ≈ {} (0.7 m)",
             98 + la
         );
+    }
+
+    /// Samples the wait for the LFE puts in front of a 48 kHz render: the
+    /// timings the tests measure are those of what comes after it.
+    fn lfe_wait() -> usize {
+        lfe::delay_samples(48_000) - itd_delay::LOOKAHEAD
     }
 
     /// Energy of an impulse render split at `split` samples: the direct
@@ -3141,7 +3219,7 @@ mod tests {
             // The nearest image (front wall) of the 2.4 m source is 0.2 m
             // beyond it: 28 samples. Split after the direct HRIR but before
             // that: 20 samples — the direct kernel's head holds its energy.
-            let (direct, refl) = head_tail_energy(&out, 20);
+            let (direct, refl) = head_tail_energy(&out, lfe_wait() + 20);
             refl / direct
         };
         let (near, far) = (ratio(1.0), ratio(2.4));
@@ -3231,7 +3309,7 @@ mod tests {
                 None,
                 &mut out,
             );
-            head_tail_energy(&out, 4_000).1
+            head_tail_energy(&out, lfe_wait() + 4_000).1
         };
         let centre = tail([0.0, 1.0, 0.0]);
         let ratios: Vec<f32> = [[1.0, 1.0, 0.0], [-1.0, -1.0, 0.0], [1.0, 1.0, 1.0]]
@@ -3293,7 +3371,7 @@ mod tests {
                 .find(|&s| (wet[s * 2 + ear] - dry[s * 2 + ear]).abs() > 1e-5)
                 .expect("no reflection energy at all")
         };
-        let (l, r) = (onset(0), onset(1));
+        let (l, r) = (onset(0) - lfe_wait(), onset(1) - lfe_wait());
         assert!((210..250).contains(&r), "right-ear first reflection at {r}");
         let itd = l as i64 - r as i64;
         assert!(
@@ -3663,6 +3741,21 @@ mod tests {
             None,
             &mut ramped,
         );
+        // Heard after the wait for the LFE, on into the next block.
+        let mut next = vec![0.0f32; n * 2];
+        r.render_frame(
+            &input,
+            1,
+            n,
+            &dry_params(),
+            &pos,
+            &[ChannelGain::flat(1.0)],
+            &[],
+            None,
+            &mut next,
+        );
+        ramped.extend(next);
+        let ramped = &ramped[lfe_wait() * 2..][..n * 2];
         // The pre-convolution signal is s/n; after the settled front kernel
         // (unity-ish DC gain) the output must grow across the block, with
         // its first quarter well below its last quarter.
@@ -3692,7 +3785,7 @@ mod tests {
     #[test]
     fn muted_channel_is_silent() {
         let mut r = BinauralRenderer::new(48_000);
-        let n = 64;
+        let n = 2 * r.latency_samples();
         let input = vec![1.0f32; n];
         let mut out = vec![0.0f32; n * 2];
         r.render_frame(

@@ -130,6 +130,34 @@ fn the_stage_that_takes_over_from_a_lost_room_starts_from_silence() {
     assert_eq!(loudest, 0.0, "silence in, the old sound out");
 }
 
+/// And it fades in from where its sound starts, rather than at full level.
+#[test]
+fn the_stage_that_takes_over_from_a_lost_room_fades_in() {
+    let mut r = offline_renderer();
+    enter_room(&mut r);
+    let mut placed = false;
+    let steady = |blocks: usize| vec![0.5f32; blocks * BLOCK];
+    render(&mut r, &steady(60), &mut placed);
+    select(&r, HrirSource::Brir(UNREADABLE.into()));
+    let out = render(&mut r, &steady(200), &mut placed);
+    assert!(!r.brir.is_ready());
+    // Per sample, both ears.
+    let level: Vec<f32> = out
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[l, r]| l.abs().max(r.abs()))
+        .collect();
+    let settled = level[level.len() - 1];
+    assert!(settled > 0.05, "silent at {settled}");
+    // The first tenth of the 5 ms ramp, from where the sound starts.
+    let sound = r.output_latency_samples();
+    let start = level[..sound + 24].iter().fold(0.0f32, |m, v| m.max(*v));
+    assert!(start < 0.15 * settled, "starts at {start} of {settled}");
+    let end = level[sound + 480..].iter().fold(f32::MAX, |m, v| m.min(*v));
+    assert!(end > 0.9 * settled, "{end} of {settled} after the ramp");
+}
+
 /// A room still loaded behind an HRTF source is given up without a cut: the
 /// HRTF stage was playing already, and what it holds is the sound going on.
 #[test]
