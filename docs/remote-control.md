@@ -236,10 +236,10 @@ by, keeps its listener and relays its clients to the player's engine (*Standby
 and the relay* below): remote control is the service's throughout. An engine
 started with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR`
 for an engine a player embeds) has its own identity and its own clients,
-paired separately, unless it plays while another engine stands by and relays:
-it then opens no listener, whatever its config says, and serves the standby's
-clients. Those paired with it cannot connect until it takes a port nobody
-relays from, and `orender pair` asked of it pairs with the standby.
+paired separately, except when the engine it took the control port from
+stands by and relays: it then opens no listener, whatever its config says,
+and serves the standby's clients. Those paired with it cannot connect
+meanwhile, and `orender pair` asked of it pairs with the standby.
 
 **Standby and the relay.** An engine that yields the control port to a
 player's embedded engine (`--osc-yield`, the standby handover) keeps its
