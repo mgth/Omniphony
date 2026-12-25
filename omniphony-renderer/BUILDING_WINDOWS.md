@@ -4,7 +4,7 @@ This page is only for the optional `saf_vbap` feature. The default Windows build
 needs none of it: see [QUICKSTART.md](QUICKSTART.md#windows).
 
 This guide documents how to build `omniphony-renderer` with the `saf_vbap` feature on Windows,
-enabling runtime VBAP gain table generation via the `generate-vbap` command.
+which computes the VBAP gains with SAF.
 
 Important naming note:
 
@@ -203,7 +203,7 @@ orender.exe --help
 # Should show "generate-vbap" and "list-asio-devices" in the commands list
 
 orender.exe generate-vbap --speaker-layout ..\\layouts\\7.1.4.yaml --output test.vbap
-# Should generate a VBAP gain table file
+# Should write the gain tables of the layout to test.vbap
 ```
 
 ## Optimization benchmarks

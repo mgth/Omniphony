@@ -13,8 +13,6 @@ fn main() -> Result<()> {
     #[cfg(not(feature = "saf_vbap"))]
     {
         eprintln!("Note: Building renderer without SAF VBAP support (feature 'saf_vbap' disabled)");
-        eprintln!("      Runtime VBAP table generation will not be available.");
-        eprintln!("      Use pre-generated .vbap files with --vbap-table option.");
     }
 
     Ok(())
