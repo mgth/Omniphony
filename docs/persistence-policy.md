@@ -248,6 +248,46 @@ does, the embedded one has none and leaves the file's). An input mode only a
 newer build knows, kept in the file's active section, stays there unless the
 saving host chose another mode, as every save keeps it.
 
+### The config of a gain table file
+
+A renderer told to (`render.vbap_table_config`, or `--vbap-table-config`) runs
+on the rendering settings its gain table file carries (`render.vbap_table`,
+`docs/from-file-evaluator-architecture.md`): the speaker layout, the room, the
+crossover, the distance model, the backend and its parameters, and the
+evaluation grid. They are not the device's, so nothing writes them into its
+config: a start on them is not unsaved, and a Save leaves the section's own keys
+as they are.
+
+What is changed from there is the device's. A Save, and the handoff sidecar,
+compare the live state with what it was when the renderer had just started, one
+group of settings at a time (`layout`, `room`, `crossover`, `distance`,
+`backend`, `grid`: the keys of a group only mean something together). A group
+that differs is written whole in `render.vbap_table_config_changes`, beside the
+section's own keys and never over them: without the file, the device runs on what
+it had. It wins over the file at the next start, until it is brought back to what
+the file asks for. The changes name the config they were made to; on another
+file's they are left unused, and kept until a change to that one replaces them.
+
+What one host hands over and the next does not play is kept, and saved with the
+rest: an unsaved edit of the device's own settings through a host on the file,
+the changes made to the file through a host that is not on it.
+
+The two keys are the profile's, like the rest of its section: a switch to a
+profile without them runs that profile on its own settings, and a Save there
+writes them whole. Given as flags they are not saved, and hold until a switch or
+a reload in place, a resume from standby included. A profile created from the
+live state names the file, whatever asked for it, and has what other flags put
+over it, so it plays what was heard; made while the file cannot be used, it does
+not ask for it. `--save-config` writes the flags, and nothing of the file; it
+warns of those the file will win over. On the command line a restart and a Reload
+begin again with the flags, whichever profile runs.
+
+The correction filters are the device's, by speaker name: one measured while the
+file plays is saved in the device's own layout, and with the changed layout for a
+speaker the device's does not have. A section without a layout that no longer
+runs on the file goes to the built-in one, as a start would: the file's is not
+kept playing, nor saved. A layout the host was given plays on.
+
 A control no host seeded (no profiles view set) runs no profile of its own:
 its writes follow the file's active one. A file that names its active profile
 without a `render:` section is read, at every load, as that profile's
@@ -404,6 +444,10 @@ Written rules drift; these fail the build instead:
   profile running and another active in the file, the Save, the handoff,
   each `PersistOp` and each profile operation write the running profile and
   leave the other as it was.
+- `osc::file_config_tests` (in `orender_engine`): on the config of a gain table
+  file, what a Save, a handoff, a profile switch, a reload and a created profile
+  write. A new config key does not compile until it is listed as carried by a
+  file or as the device's own (`renderer/src/gain_tables/file_config.rs`).
 - `live_options_conformance::every_option_dirties_on_a_change_and_only_then`
   — every registry option lights the Save button on a real change and never
   on a re-send of the current value.

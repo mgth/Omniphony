@@ -134,6 +134,13 @@ jobs:
       - name: Check every copy of the release version agrees
         run: python3 scripts/release_version.py check
 
+      # The engine, the Studio and the head-tracker helper are workspaces of
+      # their own, each with its lockfile: what they share (the SOFA reader,
+      # OSC, TLS) must be locked at one version, or the difference recorded in
+      # the script.
+      - name: Check the lockfiles agree on the shared dependencies
+        run: python3 scripts/check_shared_pins.py
+
       # ── Platform dependencies ─────────────────────────────────────────────
       # What the renderer workspace links: PipeWire for the output and input
       # backends, ALSA, xkbcommon and Wayland, and libclang for the bindgen

@@ -166,7 +166,7 @@ impl ExperimentalDistanceBackend {
         _speaker_layout: &SpeakerLayout,
     ) -> Result<()> {
         Err(anyhow::anyhow!(
-            "Saving a precomputed table is only supported for the VBAP backend"
+            "the experimental-distance backend holds no table: `orender generate-vbap` exports them"
         ))
     }
 }

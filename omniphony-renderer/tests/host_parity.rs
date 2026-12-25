@@ -6,13 +6,14 @@
 //! Runs with the reference bridge, which the dev-dependency builds, and the
 //! demo in the repository: no external media.
 
+mod common;
+#[path = "common/process.rs"]
+mod process;
+
+use common::reference_bridge_path;
 use orender_engine::Engine;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// Far above what the 2.5 s demo takes even in a debug build.
-const EXIT_DEADLINE: Duration = Duration::from_secs(60);
+use std::process::Command;
 
 /// What the CLI reads a file in (`decoder_thread`): the engine is fed the same
 /// chunks, so the bridge cuts both streams into the same frames.
@@ -33,23 +34,6 @@ fn layout() -> PathBuf {
     manifest_dir().join("../layouts/7.1.4.yaml")
 }
 
-/// The reference bridge cdylib, which the dev-dependency on
-/// `reference_bridge` builds into `deps/` beside the binary.
-fn reference_bridge_path() -> PathBuf {
-    let dir = Path::new(env!("CARGO_BIN_EXE_orender"))
-        .parent()
-        .expect("binary directory");
-    let name = format!(
-        "{}reference_bridge{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    [dir.join("deps").join(&name), dir.join(&name)]
-        .into_iter()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("reference bridge {name} not built in {}", dir.display()))
-}
-
 /// A fresh work directory `name`, holding `config` as `config/config.yaml`.
 fn work_dir(name: &str, config: &str) -> PathBuf {
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -65,8 +49,8 @@ fn render_with_cli(work: &Path) -> Vec<f32> {
     let output = work.join(format!("{name}.f32"));
     let log = work.join(format!("{name}-stderr.log"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_orender"));
-    command.arg("render");
-    let mut child = command
+    command
+        .arg("render")
         .arg(demo_input())
         .arg("--bridge-path")
         .arg(reference_bridge_path())
@@ -76,32 +60,9 @@ fn render_with_cli(work: &Path) -> Vec<f32> {
         .arg(&output)
         .args(["--output-file-format", "raw-f32"])
         .args(["--no-osc", "--loglevel", "warn"])
-        .env("OMNIPHONY_CONFIG_DIR", work.join("config"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
-        .spawn()
-        .expect("spawn orender");
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait on orender") {
-            break status;
-        }
-        if started.elapsed() > EXIT_DEADLINE {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "orender still running {EXIT_DEADLINE:?} after start\n{}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(
-        status.success(),
-        "orender exited with {status}\n{}",
-        std::fs::read_to_string(&log).unwrap_or_default()
-    );
+        .env("OMNIPHONY_CONFIG_DIR", work.join("config"));
+    let (status, log) = process::run(&mut command, &log);
+    assert!(status.success(), "orender exited with {status}\n{log}");
     std::fs::read(&output)
         .unwrap()
         .as_chunks::<4>()

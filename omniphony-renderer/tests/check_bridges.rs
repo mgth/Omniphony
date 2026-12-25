@@ -2,25 +2,11 @@
 //! decoder bridges loaded the way `render` loads them, without a renderer
 //! (`docs/installer.md`, step 4).
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-/// The reference bridge cdylib, which the dev-dependency on
-/// `reference_bridge` builds into `deps/` beside the binary.
-fn reference_bridge_path() -> PathBuf {
-    let dir = Path::new(env!("CARGO_BIN_EXE_orender"))
-        .parent()
-        .expect("binary directory");
-    let name = format!(
-        "{}reference_bridge{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    [dir.join("deps").join(&name), dir.join(&name)]
-        .into_iter()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("reference bridge {name} not built in {}", dir.display()))
-}
+use common::reference_bridge_path;
+use std::path::Path;
+use std::process::{Command, Output};
 
 /// `orender <args>` with an empty config of its own, so that neither the
 /// config nor the bridge variables of the machine running the test are read.

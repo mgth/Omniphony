@@ -41,20 +41,18 @@
 //! loudspeaker, and the mode is implied by the source — a room response only
 //! knows its loudspeakers, so it is the virtual room whatever `mode` says.
 
-use std::sync::Arc;
-
 use crate::binaural::brir::{BrirLoadOptions, OrientationSelection};
 use crate::live_params::{BinauralLiveParams, RenderTopology};
 
 use super::ChannelState;
 use super::speaker_stage::{SpeakerRenderStage, SpeakerStageDiagnostics, SpeakerStageFrame};
 
-/// Binaural input geometry + bus scratch for the cascaded mode, derived from
-/// the speaker layout the main stage's bands were built for. Cheap to rebuild
-/// (no engines — the mode reuses the main [`SpeakerRenderStage`]).
-pub(super) struct CascadeStage {
-    /// Identity of the topology this geometry was derived from.
-    pub(super) topology_identity: usize,
+/// Binaural input geometry of the cascaded mode: the virtual speakers of the
+/// topology a band set is built for. Made with the set and installed with it
+/// ([`SpeakerRenderStage::virtual_speakers`]), so that they always stand
+/// where the gains feeding them place them, and the render thread makes none.
+#[derive(Default)]
+pub(super) struct VirtualSpeakers {
     /// One entry per speaker of the app layout. Non-spatialized entries are
     /// fed direct: both ears, no HRTF (issue #156). The speaker the LFE
     /// labels map to is low-passed and at the LFE level (#891, see
@@ -66,29 +64,15 @@ pub(super) struct CascadeStage {
     /// ([`RenderTopology::brir_layout`]): the editable layout's per-speaker
     /// rows index other speakers, so none applies.
     pub(super) brir_layout: bool,
-    /// Interleaved virtual-speaker bus the binaural stage consumes as its PCM
-    /// input. Reused every frame; exposed to the host for virtual metering
-    /// (see `SpatialRenderer::virtual_bus`).
-    pub(super) bus: Vec<f32>,
 }
 
-impl CascadeStage {
-    /// Total virtual buses (= the app layout's speaker count).
-    #[inline]
-    pub(super) fn num_buses(&self) -> usize {
-        self.bin_pos.len()
-    }
-
+impl VirtualSpeakers {
     /// The virtual speakers of `topology`, padded to the stage's `width`:
     /// the main stage mixes onto all its channels, and a layout narrower
     /// than the width it was opened with (a BRIR set's loudspeakers, an
     /// edited layout) leaves the last ones silent. They are direct buses,
     /// so no convolver is spent on them.
-    pub(super) fn from_topology(
-        topology: &RenderTopology,
-        topology_identity: usize,
-        width: usize,
-    ) -> Self {
+    pub(super) fn of_topology(topology: &RenderTopology, width: usize) -> Self {
         let speakers = &topology.speaker_layout.speakers;
         let total = width.max(speakers.len());
         // Where the stage pans onto each speaker, so the binaural stages
@@ -128,32 +112,12 @@ impl CascadeStage {
         bin_pos.resize(total, [0.0, 1.0, 0.0]);
         bin_direct.resize(total, crate::binaural::ChannelFeed::Dry);
         Self {
-            topology_identity,
             bin_pos,
             // Per-channel level shaping happens in the virtual mix (including
             // the per-speaker rows); the binaural stage sees unity buses.
             bin_gain: vec![crate::binaural::ChannelGain::flat(1.0); total],
             bin_direct,
             brir_layout: topology.brir_layout,
-            bus: Vec::new(),
-        }
-    }
-}
-
-impl CascadeStage {
-    /// Keep the cascade geometry in `slot` in step with `topology`: the one
-    /// the main stage's installed bands were built for
-    /// ([`SpeakerRenderStage::installed_topology`]), which the published one
-    /// only becomes once the stage's worker has built its bands. Called from
-    /// `render_frame` *before* the live snapshot is taken. Infallible and
-    /// cheap — just position/flag vectors off the layout.
-    pub(super) fn follow(slot: &mut Option<Self>, topology: &Arc<RenderTopology>, width: usize) {
-        let topology_identity = Arc::as_ptr(topology) as usize;
-        let up_to_date = slot
-            .as_ref()
-            .is_some_and(|c| c.topology_identity == topology_identity);
-        if !up_to_date {
-            *slot = Some(Self::from_topology(topology, topology_identity, width));
         }
     }
 }
@@ -197,10 +161,11 @@ pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
 }
 
 /// Run the virtual pipeline for one frame: the MAIN speaker stage mixes onto
-/// the cascade buses, the output stage applies the per-speaker live params
-/// (the same rows that drive physical speakers), then the binaural stage —
-/// or the BRIR stage when `brir` is given — renders the fixed virtual
-/// sources into `output` (interleaved stereo).
+/// the virtual `bus` (interleaved, kept by the caller), the output stage
+/// applies the per-speaker live params (the same rows that drive physical
+/// speakers), then the binaural stage — or the BRIR stage when `brir` is
+/// given — renders the fixed virtual sources into `output` (interleaved
+/// stereo).
 /// Returns the mix diagnostics — valid for the app layout, so object meters
 /// keep working in cascade mode.
 ///
@@ -209,7 +174,7 @@ pub(super) fn brir_load_options(b: &BinauralLiveParams) -> BrirLoadOptions {
 /// fields for the whole frame.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_cascade_frame(
-    cascade: &mut CascadeStage,
+    bus: &mut Vec<f32>,
     stage: &mut SpeakerRenderStage,
     channel_states: &mut Vec<ChannelState>,
     binaural: &mut crate::binaural::BinauralRenderer,
@@ -221,25 +186,20 @@ pub(super) fn render_cascade_frame(
     object_test_block: Option<&crate::object_test::ObjectTestBlock<'_>>,
     output: &mut [f32],
 ) -> SpeakerStageDiagnostics {
-    let total = cascade.num_buses();
-    debug_assert_eq!(total, stage.num_speakers);
+    let total = stage.num_speakers;
+    debug_assert_eq!(total, stage.virtual_speakers.bin_pos.len());
     let sample_length = frame.sample_length;
-    cascade.bus.clear();
-    cascade.bus.resize(sample_length * total, 0.0);
+    bus.clear();
+    bus.resize(sample_length * total, 0.0);
 
     let render_params = frame.ramp_context.render_params();
-    let diag = stage.mix_channels(frame, channel_states, &mut cascade.bus);
+    let diag = stage.mix_channels(frame, channel_states, bus);
     // The object test pans onto the virtual layout exactly where a real object
     // would, and is then binauralised with it — so cascaded mode needs no
     // separate binaural source, and hears the virtual room rather than bypassing
     // it. Placed before `finalize_output` for the same reason as on the physical
     // path: the per-speaker rows must apply to it too.
-    stage.inject_object_test(
-        object_test,
-        object_test_block,
-        render_params,
-        &mut cascade.bus,
-    );
+    stage.inject_object_test(object_test, object_test_block, render_params, bus);
     // Per-speaker rows apply to the virtual speakers; unity total gain —
     // master gain applies once, on the final stereo. The returned peak is
     // ignored: clip handling watches the stereo output, and auto-gain must
@@ -248,42 +208,37 @@ pub(super) fn render_cascade_frame(
     // On a BRIR set's own loudspeakers there are no rows: the measurement
     // carries the room's levels and delays, and the editable layout's rows
     // index other speakers.
-    let speaker_params = if cascade.brir_layout {
+    let speaker_params = if stage.virtual_speakers.brir_layout {
         &[]
     } else {
         speaker_params
     };
-    let _ = stage.finalize_output(speaker_params, 1.0, &mut cascade.bus);
+    let _ = stage.finalize_output(speaker_params, 1.0, bus);
 
+    let speakers = &stage.virtual_speakers;
     match brir {
         // The buses are the BRIR stage's input: one measured pair per
         // virtual speaker, the head following the set's orientations.
         Some(brir) => {
             brir.configure_buses(
-                &cascade.bin_pos,
-                &cascade.bin_direct,
-                cascade.topology_identity,
+                &speakers.bin_pos,
+                &speakers.bin_direct,
+                stage.layout_serial(),
             );
-            brir.render_frame(
-                &cascade.bus,
-                total,
-                sample_length,
-                binaural_params.head_pose,
-                output,
-            );
+            brir.render_frame(bus, total, sample_length, binaural_params.head_pose, output);
         }
         // The buses are the binaural stage's PCM input; the virtual speakers
         // are its fixed sources. With a static head the per-source HRIR
         // update no-ops and only `total` convolver pairs run, whatever the
         // object count.
         None => binaural.render_frame(
-            &cascade.bus,
+            bus,
             total,
             sample_length,
             binaural_params,
-            &cascade.bin_pos,
-            &cascade.bin_gain,
-            &cascade.bin_direct,
+            &speakers.bin_pos,
+            &speakers.bin_gain,
+            &speakers.bin_direct,
             // No extra source: the test is already on the buses above.
             None,
             output,

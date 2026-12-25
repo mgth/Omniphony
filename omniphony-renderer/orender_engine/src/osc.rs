@@ -13,6 +13,8 @@ mod client_registry;
 pub(crate) mod decode;
 mod dispatch;
 mod export;
+#[cfg(test)]
+mod file_config_tests;
 mod gaintable;
 mod guard;
 #[cfg(test)]

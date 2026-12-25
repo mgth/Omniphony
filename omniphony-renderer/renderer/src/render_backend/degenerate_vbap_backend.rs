@@ -199,10 +199,8 @@ impl DegenerateVbapBackend {
         speaker_layout: &SpeakerLayout,
     ) -> Result<()> {
         let _ = (path, speaker_layout);
-        // Geometry-only, like VbapBackend: precomputed tables are exported from the
-        // evaluation layer, not from the backend.
         anyhow::bail!(
-            "degenerate-VBAP backend is geometry-only; export the precomputed table via the evaluator"
+            "the degenerate-VBAP backend holds no table: `orender generate-vbap` exports them"
         )
     }
 }
