@@ -429,3 +429,38 @@ fn a_file_is_read_by_its_path_and_named_in_the_error() {
     let huge = GainTables::read(&path).err().expect("too large");
     assert!(format!("{huge:#}").contains("larger than 256 MiB"));
 }
+
+#[test]
+fn a_file_read_ahead_is_used_once_and_only_for_its_path() {
+    let dir = crate::test_support::TempDir::new("gain-table-ahead");
+    let bytes = two_bands().0.to_bytes().unwrap();
+    for name in ["room.vbap", "other.vbap"] {
+        std::fs::write(dir.join(name), &bytes).unwrap();
+    }
+    let of = |render: &RenderConfig| TableFile::of(render).expect("a path").expect("a file");
+    let ahead = || {
+        Some(ReadAhead::new(
+            TableFile::read(&dir.join("room.vbap")).unwrap(),
+        ))
+    };
+    let mut render = RenderConfig {
+        vbap_table: Some(dir.join("room.vbap")),
+        table_read_ahead: ahead(),
+        ..RenderConfig::default()
+    };
+    let copy = render.clone();
+    assert_eq!(files_read_by(|| drop(of(&copy))), 0);
+    assert_eq!(
+        files_read_by(|| drop(of(&render))),
+        1,
+        "the copy has used it"
+    );
+
+    render.table_read_ahead = ahead();
+    render.vbap_table = Some(dir.join("other.vbap"));
+    let mut path = None;
+    let read = files_read_by(|| path = Some(of(&render).path().to_path_buf()));
+    assert_eq!((read, path), (1, render.vbap_table.clone()));
+    render.vbap_table = None;
+    assert!(TableFile::of(&render).is_none());
+}

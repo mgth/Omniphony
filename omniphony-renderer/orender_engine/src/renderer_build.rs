@@ -147,17 +147,18 @@ fn construct(
 /// in the middle of a film: the tables are computed, as without it. `orender
 /// render --vbap-table` checks its file before it gets here.
 pub(crate) fn seed_table_file(control: &RendererControl, render_cfg: Option<&RenderConfig>) {
-    let path = render_cfg.and_then(|render| render.vbap_table.as_deref());
-    let file = path.and_then(|path| match TableFile::read(path) {
-        Ok(file) => {
-            log::info!("{}: {} gain table(s)", path.display(), file.len());
-            Some(Arc::new(file))
-        }
-        Err(error) => {
-            log::warn!("{error:#}; the gain tables are computed instead");
-            None
-        }
-    });
+    let file = render_cfg
+        .and_then(TableFile::of)
+        .and_then(|file| match file {
+            Ok(file) => {
+                log::info!("{}: {} gain table(s)", file.path().display(), file.len());
+                Some(Arc::new(file))
+            }
+            Err(error) => {
+                log::warn!("{error:#}; the gain tables are computed instead");
+                None
+            }
+        });
     control.set_table_file(file);
 }
 

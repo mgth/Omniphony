@@ -1,19 +1,27 @@
-//! The rendering config a gain table file carries beside its tables: the
-//! settings that make them, for a renderer to run on.
+//! The rendering config a gain table file carries, for a renderer told to run
+//! on it (`render.vbap_table_config`), and what that renderer keeps of its own
+//! config (`docs/persistence-policy.md`).
 //!
 //! What is carried is a list, of the keys that say how the room is rendered. A
 //! key off the list is neither written into a file nor taken from one: a file
 //! can be handed to someone else, and cannot open a port or name a path.
 
+use super::Difference;
 use crate::backend_registry::BackendRegistry;
 use crate::config::RenderConfig;
 use crate::evaluation_grid::EvaluationGrid;
 use crate::live_params::{LiveEvaluationMode, RoomRatios, evaluation_build_config_from_live};
 use crate::options::{DeclaredOptionsConfig, construction_live_params};
 use crate::render_backend::{EvaluationBuildConfig, MAX_EVALUATION_TABLE_BYTES};
+use crate::speaker_layout::SpeakerLayout;
 use anyhow::{Context, Result, bail, ensure};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_yaml_ng::Mapping;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Keys that only mean something together: they come from the file, or are the
 /// device's own, as one.
@@ -51,6 +59,16 @@ macro_rules! classify {
                     $(Self::$group => {
                         $(to.$field = from.$field.clone();)*
                         $(to.options.$option = from.options.$option.clone();)*
+                    })*
+                }
+            }
+
+            fn same(self, a: &RenderConfig, b: &RenderConfig) -> bool {
+                match self {
+                    $(Self::$group => {
+                        true
+                            $(&& a.$field == b.$field)*
+                            $(&& a.options.$option == b.options.$option)*
                     })*
                 }
             }
@@ -130,7 +148,7 @@ classify! {
         osc osc_metering osc_rx_port osc_host osc_bind osc_port remote_control_port
         remote_control_bind meter_rate diag_rate
         // The file itself.
-        vbap_table
+        vbap_table vbap_table_config vbap_table_config_changes table_read_ahead file_config
         // What is played and how loud, not how the room is rendered.
         master_gain bed_conform channel_render_mode object_generator_params generator_params
         phantom_enabled phantom_params phantom_extract_params virtual_bed placement
@@ -147,6 +165,35 @@ classify! {
 
 /// The key of a carried group that no file holds.
 const CARRIED_AS_ABSENT: &str = "speaker_layout";
+
+impl Group {
+    /// Its name in [`FileConfigChanges::groups`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Layout => "layout",
+            Self::Room => "room",
+            Self::Crossover => "crossover",
+            Self::Distance => "distance",
+            Self::Backend => "backend",
+            Self::Grid => "grid",
+        }
+    }
+
+    /// [`Self::same`], a backend parameter that is absent being its default,
+    /// and the correction filters, which are the device's, apart.
+    fn alike(self, a: &RenderConfig, b: &RenderConfig) -> bool {
+        if !matches!(self, Self::Backend | Self::Layout) {
+            return self.same(a, b);
+        }
+        let [mut one, mut other] = [Box::<RenderConfig>::default(), Default::default()];
+        for (from, to) in [(a, &mut one), (b, &mut other)] {
+            self.copy(from, to);
+            drop_default_params(to);
+            drop_filters(to);
+        }
+        self.same(&one, &other)
+    }
+}
 
 /// The section of a file for `render`, a config as a Save writes it.
 pub(super) fn to_value(render: &RenderConfig) -> Result<Value> {
@@ -236,6 +283,67 @@ fn keep_declared_params(render: &mut RenderConfig) {
     });
 }
 
+/// Which gain table file to use, and whether to run on its config: the two
+/// keys of a section, or the flags that go over them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableKeys {
+    pub table: Option<PathBuf>,
+    pub config: Option<bool>,
+}
+
+impl TableKeys {
+    /// Put the keys that are given over those of `render`.
+    pub fn put_over(&self, render: &mut RenderConfig) {
+        if self.table.is_some() {
+            render.vbap_table = self.table.clone();
+        }
+        if self.config.is_some() {
+            render.vbap_table_config = self.config;
+        }
+    }
+}
+
+/// `render.vbap_table_config_changes`: the settings changed on a device that
+/// runs on the config of a gain table file. They are kept apart from the
+/// section's own keys, which are what the device runs on without the file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FileConfigChanges {
+    /// The config they were made to ([`config_id`]): they say nothing of
+    /// another one.
+    #[serde(default)]
+    pub config: String,
+    /// The groups changed ([`Group::name`]).
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// Their keys, all of them.
+    #[serde(default)]
+    pub settings: Box<RenderConfig>,
+    #[serde(flatten, default, skip_serializing_if = "Mapping::is_empty")]
+    pub extra: Mapping,
+}
+
+impl FileConfigChanges {
+    /// The groups to take from here, for the config called `id`.
+    fn groups_for(&self, id: &str) -> Vec<Group> {
+        // A value this build has no name for: of a newer one, which wrote it.
+        if self.config != id || !self.settings.extra.is_empty() {
+            return Vec::new();
+        }
+        Group::ALL
+            .iter()
+            .copied()
+            .filter(|group| self.groups.iter().any(|name| name == group.name()))
+            .filter(|group| *group != Group::Layout || self.settings.current_layout.is_some())
+            .collect()
+    }
+}
+
+/// What a config is called by the changes made to it: a checksum, to tell one
+/// file's from another's.
+fn config_id(section: &Value) -> String {
+    format!("{:08x}", super::crc(section.to_string().as_bytes()))
+}
+
 /// Most speakers in the layout of a file, far above any room: the panners'
 /// cost grows much faster than their number.
 const MAX_SPEAKERS: usize = 256;
@@ -315,6 +423,366 @@ fn gains_per_cell(bands: &[usize], speakers: usize, size_steps: usize) -> usize 
     });
     let merged = bands.iter().all(|band| *band > 0 && steps(band) == 1);
     own.max(if merged { bands.len() * speakers } else { 0 })
+}
+
+/// Drop the parameters that are at the default their backend declares.
+fn drop_default_params(render: &mut RenderConfig) {
+    let listings = BackendRegistry::builtin().listings();
+    render.backend_params.retain(|id, params| {
+        let listing = listings.iter().find(|listing| listing.id == id);
+        params.retain(|key, value| {
+            let spec = listing.and_then(|listing| listing.spec(key));
+            !spec.is_some_and(|spec| spec.coerce(value) == spec.coerce(&spec.default))
+        });
+        !params.is_empty()
+    });
+}
+
+/// The config of a file a renderer runs on, and what of it is the device's.
+#[derive(Debug)]
+pub struct FileConfig {
+    path: PathBuf,
+    id: String,
+    /// What the file asks for, with what a file leaves to the device (the
+    /// correction filters, the parameters of other backends).
+    wanted: Box<RenderConfig>,
+    /// The groups changed on the device, and saved.
+    own: Vec<Group>,
+    /// The section as it was loaded, a handed-over one included.
+    device: Box<RenderConfig>,
+    /// What the renderer runs on: the two together.
+    taken: Box<RenderConfig>,
+    /// What there is to say of the start.
+    notes: Vec<String>,
+    /// What the command line asked for over it.
+    flags: TableKeys,
+    /// The live state as a Save would have written it when the renderer had
+    /// just started.
+    baseline: OnceLock<Box<RenderConfig>>,
+    /// The layout that plays is the file's, or the one changed over it, and not
+    /// one the host was given.
+    plays_its_layout: OnceLock<bool>,
+}
+
+impl FileConfig {
+    /// The file, as an absolute path where there is one.
+    pub fn path(&self) -> PathBuf {
+        std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone())
+    }
+
+    /// The flags of the command line that led to this file.
+    pub fn flags(&self) -> &TableKeys {
+        &self.flags
+    }
+
+    /// Put the `section` of the file at `path`, and what was changed over it on
+    /// this device, over `render`, the section as it was loaded.
+    pub(super) fn over(
+        section: &Value,
+        path: &Path,
+        render: &mut RenderConfig,
+        flags: &TableKeys,
+    ) -> Result<Self> {
+        let (mut wanted, ignored) = from_value(section)?;
+        let mut notes = Vec::new();
+        if !ignored.is_empty() {
+            let names: Vec<String> = ignored.iter().map(|key| super::shown(key)).collect();
+            notes.push(format!(
+                "ignored in it, which may not set them: {}",
+                names.join(", ")
+            ));
+        }
+        lend_device_parts(render, &mut wanted);
+        let id = config_id(section);
+        let device = Box::new(render.clone());
+        let mut own = Vec::new();
+        if let Some(changes) = &device.vbap_table_config_changes {
+            own = changes.groups_for(&id);
+            if own.is_empty() {
+                notes.push(
+                    "`vbap_table_config_changes` is not used, it was made to another config"
+                        .to_string(),
+                );
+            }
+        }
+        for group in Group::ALL.iter().filter(|group| !own.contains(group)) {
+            group.copy(&wanted, render);
+        }
+        let replaced = differences(&values(&device), &values(render));
+        notes.extend(replaced.iter().map(Difference::to_string));
+        if let Some(changes) = &device.vbap_table_config_changes {
+            let mut changed = changes.settings.clone();
+            lend_filters(device.current_layout.as_ref(), &mut changed);
+            for group in &own {
+                group.copy(&changed, render);
+            }
+        }
+        if !own.is_empty() {
+            let names: Vec<&str> = own.iter().map(|group| group.name()).collect();
+            notes.push(format!(
+                "changed on this device since, and kept: {}",
+                names.join(", ")
+            ));
+        }
+        // As a load does it, for the room just put there.
+        render.normalize_room_meters();
+        let config = Self {
+            path: path.to_path_buf(),
+            id,
+            wanted,
+            own,
+            device,
+            taken: Box::new(render.clone()),
+            notes,
+            flags: flags.clone(),
+            baseline: OnceLock::new(),
+            plays_its_layout: OnceLock::new(),
+        };
+        Ok(config)
+    }
+
+    /// What there is to say of the start: the settings replaced, and those that
+    /// were not.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// Record what a Save would write now, right after the start, and whether
+    /// the host has a layout of its own, which then plays.
+    pub fn set_baseline(&self, now: Box<RenderConfig>, host_layout: bool) {
+        let _ = self.plays_its_layout.set(!host_layout);
+        let _ = self.baseline.set(now);
+    }
+
+    /// The section this renderer loaded, without what it took from the file.
+    pub fn section(&self) -> &RenderConfig {
+        &self.device
+    }
+
+    /// Whether a renderer that leaves the file still has its layout playing.
+    pub fn plays_its_layout(&self) -> bool {
+        self.plays_its_layout.get().is_some_and(|plays| *plays)
+    }
+
+    /// Give `render`, a section the config file does not have, what this
+    /// renderer loaded as its own.
+    pub fn restore(&self, render: &mut RenderConfig) {
+        for group in Group::ALL {
+            group.copy(&self.device, render);
+        }
+        render.vbap_table = self.device.vbap_table.clone();
+        render.vbap_table_config = self.device.vbap_table_config;
+        render.vbap_table_config_changes = self.device.vbap_table_config_changes.clone();
+    }
+
+    /// `render` is about to be saved with the live state written over `own`, the
+    /// section it is saved in; `now` is that live state alone. Give it back the
+    /// carried keys of that section, and put what was changed since the start
+    /// beside them.
+    ///
+    /// `as_heard`: for a profile made from what is heard. What the flags of the
+    /// command line gave counts as changed then, though a Save leaves it out,
+    /// and the profile names the file whatever asked for it.
+    pub fn keep_own(
+        &self,
+        render: &mut RenderConfig,
+        now: &RenderConfig,
+        own: &RenderConfig,
+        as_heard: bool,
+    ) {
+        // Where no bridge settled the grid the store leaves its size out
+        // (`RendererControl::keep_grid_as_loaded`): it is the one loaded.
+        let whole = |section: &RenderConfig| {
+            let mut section = Box::new(section.clone());
+            if section.evaluation_grid.is_none() {
+                complete_grid(&mut section, &self.taken);
+            }
+            section
+        };
+        let now = whole(now);
+        let baseline = self.baseline.get().map(|baseline| whole(baseline));
+        for group in Group::ALL {
+            group.copy(own, render);
+        }
+        let homeless = self.store_filters(render, &now, baseline.as_deref());
+        let baseline = baseline.filter(|_| !as_heard);
+        let mut settings = Box::<RenderConfig>::default();
+        let mut groups = Vec::new();
+        for group in Group::ALL.iter().copied() {
+            let as_started = baseline
+                .as_ref()
+                .is_some_and(|baseline| group.alike(&now, baseline));
+            // What was saved before stays as it was: what plays in its place is
+            // the command line's, or a layout the host was given.
+            let kept = self
+                .device
+                .vbap_table_config_changes
+                .as_ref()
+                .filter(|_| as_started && self.own.contains(&group));
+            let filter = group == Group::Layout && homeless;
+            let changed = !as_started && !group.alike(&now, &self.wanted);
+            let from = match kept {
+                Some(changes) if !filter => &changes.settings,
+                _ if changed || filter => &now,
+                _ => continue,
+            };
+            group.copy(from, &mut settings);
+            groups.push(group.name().to_string());
+        }
+        // A load derives the ratios from a room in metres: they are not what
+        // the section holds.
+        for render in [&mut *render, &mut *settings] {
+            if render.room_width_m.is_some_and(f32::is_finite) {
+                render.room_ratio = None;
+                render.room_ratio_rear = None;
+                render.room_ratio_lower = None;
+            }
+        }
+        if as_heard {
+            render.vbap_table = Some(self.path());
+            render.vbap_table_config = Some(true);
+        }
+        let changes = &mut render.vbap_table_config_changes;
+        if !groups.is_empty() {
+            *changes = Some(FileConfigChanges {
+                config: self.id.clone(),
+                groups,
+                settings,
+                extra: Mapping::new(),
+            });
+        } else if changes
+            .as_ref()
+            .is_some_and(|changes| !changes.groups_for(&self.id).is_empty())
+        {
+            *changes = None;
+        }
+    }
+
+    /// Give the device's own layout in `render` the correction filters changed
+    /// since the start, whatever the file. Returns whether one has no speaker of
+    /// its name there: it goes with the changed layout then.
+    fn store_filters(
+        &self,
+        render: &mut RenderConfig,
+        now: &RenderConfig,
+        baseline: Option<&RenderConfig>,
+    ) -> bool {
+        let baseline = baseline.map(filters).unwrap_or_default();
+        let lent = filters(&self.wanted);
+        let mut homeless = false;
+        for (name, filter) in filters(now) {
+            let own = render
+                .current_layout
+                .iter_mut()
+                .flat_map(|layout| &mut layout.speakers)
+                .find(|speaker| speaker.name == name);
+            match own {
+                Some(own) if baseline.get(name) != Some(&filter) => {
+                    own.correction_filter = filter.map(str::to_string);
+                }
+                Some(_) => {}
+                None => homeless |= filter != lent.get(name).copied().flatten(),
+            }
+        }
+        homeless
+    }
+}
+
+/// The correction filter of every speaker, by name.
+fn filters(render: &RenderConfig) -> BTreeMap<&str, Option<&str>> {
+    render
+        .current_layout
+        .iter()
+        .flat_map(|layout| &layout.speakers)
+        .map(|speaker| (speaker.name.as_str(), speaker.correction_filter.as_deref()))
+        .collect()
+}
+
+/// Give the speakers of `to` the correction filters they have in the device's
+/// `layout`, where it has them.
+fn lend_filters(layout: Option<&SpeakerLayout>, to: &mut RenderConfig) {
+    for speaker in to.current_layout.iter_mut().flat_map(|l| &mut l.speakers) {
+        let own = layout
+            .into_iter()
+            .flat_map(|layout| &layout.speakers)
+            .find(|own| own.name == speaker.name);
+        if let Some(own) = own {
+            speaker.correction_filter = own.correction_filter.clone();
+        }
+    }
+}
+
+/// Give the grid of `to` the keys it lacks, as `from` has them.
+fn complete_grid(to: &mut RenderConfig, from: &RenderConfig) {
+    let mut grid = Box::<RenderConfig>::default();
+    Group::Grid.copy(from, &mut grid);
+    macro_rules! over {
+        ($($key:ident)*) => {
+            $(if to.$key.is_some() { grid.$key = to.$key; })*
+        };
+    }
+    over!(
+        render_evaluation_position_interpolation evaluation_object_size_intervals
+        vbap_allow_negative_z vbap_azimuth_resolution vbap_elevation_resolution
+        vbap_distance_res vbap_distance_max
+    );
+    Group::Grid.copy(&grid, to);
+}
+
+/// The names of the carried groups on which two sections differ.
+pub fn differing_groups(a: &RenderConfig, b: &RenderConfig) -> Vec<&'static str> {
+    let groups = Group::ALL.iter().filter(|group| !group.alike(a, b));
+    groups.map(|group| group.name()).collect()
+}
+
+/// Give `wanted` what a file never holds and its groups have a place for: the
+/// correction filters of the device's speakers, by name, and the parameters of
+/// the backends that are not the renderer's own.
+fn lend_device_parts(device: &RenderConfig, wanted: &mut RenderConfig) {
+    let linked = match (&device.current_layout, &device.speaker_layout) {
+        (None, Some(link)) => SpeakerLayout::from_file(link)
+            .inspect_err(|error| {
+                log::warn!("the correction filters of the device's layout are not used: {error:#}")
+            })
+            .ok(),
+        _ => None,
+    };
+    let device_layout = device.current_layout.as_ref().or(linked.as_ref());
+    // Every speaker's: a filter the file names is not opened.
+    drop_filters(wanted);
+    lend_filters(device_layout, wanted);
+    let builtin = BackendRegistry::builtin();
+    for (id, params) in &device.backend_params {
+        if builtin.get(id).is_none() {
+            wanted.backend_params.insert(id.clone(), params.clone());
+        }
+    }
+}
+
+/// The carried keys of `render` and their values, for the log.
+fn values(render: &RenderConfig) -> BTreeMap<String, String> {
+    let mut carried = Box::<RenderConfig>::default();
+    for group in Group::ALL {
+        group.copy(render, &mut carried);
+    }
+    let Ok(Value::Object(keys)) = serde_json::to_value(&*carried) else {
+        return BTreeMap::new();
+    };
+    keys.into_iter()
+        .map(|(key, value)| (key, value.to_string()))
+        .collect()
+}
+
+fn differences(own: &BTreeMap<String, String>, file: &BTreeMap<String, String>) -> Vec<Difference> {
+    let keys: std::collections::BTreeSet<&String> = own.keys().chain(file.keys()).collect();
+    keys.into_iter()
+        .filter(|key| own.get(*key) != file.get(*key))
+        .map(|key| Difference {
+            name: key.clone(),
+            wanted: own.get(key).cloned(),
+            stored: file.get(key).cloned(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -6,11 +6,12 @@ use crate::degraded::{NO_BRIDGE_PREFERRED_MODE, NO_BRIDGE_VBAP_DEFAULTS};
 use crate::renderer_build::{
     HostBuildOptions, build_spatial_renderer, seed_runtime_state_from_render_config,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
 use renderer::config::RenderConfig;
 use renderer::evaluation_grid::{EvaluationGrid, EvaluationGridSource, settle_config};
-use renderer::gain_tables::{GainTables, TableRecorder};
+use renderer::gain_tables::file_config::TableKeys;
+use renderer::gain_tables::{GainTables, ReadAhead, TableFile, TableRecorder};
 use renderer::live_params::LiveEvaluationMode;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,7 +46,10 @@ pub fn sample_tables(
     hint: Result<BridgeGridHint>,
 ) -> Result<GainTables> {
     // Sampled here, whatever file the config starts from.
+    // For the config given, too, not for one another file carries.
     render_cfg.vbap_table = None;
+    render_cfg.vbap_table_config = None;
+    render_cfg.vbap_table_config_changes = None;
     if layout.is_none()
         && render_cfg.current_layout.is_some()
         && let Some(link) = &render_cfg.speaker_layout
@@ -129,6 +133,66 @@ fn say_what_is_left_out(render_cfg: &RenderConfig, config: &RenderConfig) {
         if path.is_some() {
             log::warn!("not in the file: the {what} file the config uses for headphones");
         }
+    }
+}
+
+/// Where the config asks for it (`vbap_table_config`), put the rendering
+/// settings its gain table file carries in the place of its own
+/// ([`renderer::gain_tables::file_config`]). Once: a section a host has already
+/// done this to is left as it is, with the flags it folded in since.
+///
+/// `flags`: what the command line says over the two keys of the section. They
+/// are put there in any case, and are not this device's to save.
+pub fn take_file_config(render: &mut RenderConfig, flags: &TableKeys) -> Result<()> {
+    if render.file_config.is_some() {
+        return Ok(());
+    }
+    try_file_config(render, flags)?;
+    if let Some(config) = &render.file_config {
+        log::info!("{}: its config is used", config.path().display());
+        for note in config.notes() {
+            log::info!("  {note}");
+        }
+    }
+    Ok(())
+}
+
+/// [`take_file_config`] for a check: nothing is logged.
+pub fn try_file_config(render: &mut RenderConfig, flags: &TableKeys) -> Result<()> {
+    if render.file_config.is_some() {
+        return Ok(());
+    }
+    let mut taken = Box::new(render.clone());
+    flags.put_over(render);
+    if render.vbap_table_config != Some(true) {
+        return Ok(());
+    }
+    let file = TableFile::of(render).context(
+        "there is no gain table file to take the config from: name one with --vbap-table or \
+         `render.vbap_table`",
+    )??;
+    let config = file.config_over(&mut taken, flags);
+    // For the renderer built from this section, on either config.
+    render.table_read_ahead = Some(ReadAhead::new(file));
+    let config = config?;
+    crate::renderer_build::check_render_config(&taken).with_context(|| {
+        format!(
+            "the config of gain table file '{}'",
+            config.path().display()
+        )
+    })?;
+    flags.put_over(&mut taken);
+    taken.table_read_ahead = render.table_read_ahead.take();
+    taken.file_config = Some(Arc::new(config));
+    *render = *taken;
+    Ok(())
+}
+
+/// [`take_file_config`] for a host that goes on without: a player, or a
+/// renderer that is already running.
+pub fn take_file_config_or_own(render: &mut RenderConfig, flags: &TableKeys) {
+    if let Err(error) = take_file_config(render, flags) {
+        log::warn!("{error:#}; the config of this device is used instead");
     }
 }
 
