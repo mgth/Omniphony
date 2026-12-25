@@ -53,12 +53,29 @@ impl Default for PairingPanel {
 }
 
 impl PairingPanel {
-    /// The panel of a Studio launched to pair a device, or not.
-    pub fn launched_to_pair(launched_for: bool) -> Self {
+    /// The panel of a Studio starting, launched to pair a device or not: if
+    /// it is, the section opens on the first frame, and is scrolled to.
+    pub fn at_launch(ctx: &egui::Context, launched_for: bool) -> Self {
+        if launched_for {
+            crate::ui::section::request_open(ctx, SECTION_ID);
+        }
         Self {
             launched_for,
             ..Self::default()
         }
+    }
+
+    /// The section, when it shows, and whether it is open: with an engine on
+    /// this machine, or launched to pair. At most one intent.
+    fn section(&mut self, ui: &mut Ui, snapshot: &cmd::Snapshot) -> (bool, Option<cmd::Action>) {
+        if !snapshot.local && !self.launched_for {
+            return (false, None);
+        }
+        let shown = Section::new(SECTION_ID, "pairing.title")
+            .icon(&crate::ui::icons::SECTION_PAIRING)
+            .info("pairing")
+            .show(ui, |ui| self.show(ui, snapshot));
+        (shown.is_some(), shown.flatten())
     }
 }
 
@@ -66,15 +83,7 @@ impl StudioSpike {
     pub(crate) fn pairing_section(&mut self, ui: &mut Ui) {
         let now = Instant::now();
         let snapshot = cmd::Snapshot::read(&self.host, now);
-        if !snapshot.local && !self.pairing.launched_for {
-            return;
-        }
-        let shown = Section::new(SECTION_ID, "pairing.title")
-            .icon(&crate::ui::icons::SECTION_PAIRING)
-            .info("pairing")
-            .show(ui, |ui| self.pairing.show(ui, &snapshot));
-        let shown_open = shown.is_some();
-        let action = shown.flatten();
+        let (shown_open, action) = self.pairing.section(ui, &snapshot);
         if let Some(action) = action {
             cmd::apply(&self.host, action);
         }
@@ -993,15 +1002,86 @@ mod tests {
         assert!(!text.contains(t("pairing.withdraw")), "{text}");
     }
 
-    /// Launched to pair with no engine on this machine: the section says so
-    /// and asks nothing; otherwise it does not show.
+    /// The left panel of a Studio starting, short, with the section below
+    /// what it shows: the text in view once the scroll has settled, and the
+    /// intents on the way.
+    fn first_frames(launched: bool, snapshot: &cmd::Snapshot) -> (String, Vec<cmd::Action>) {
+        let ctx = egui::Context::default();
+        let mut panel = PairingPanel::at_launch(&ctx, launched);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        let (mut text, mut intents) = (String::new(), Vec::new());
+        for frame in 0..60 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame) / 30.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(600.0);
+                    intents.extend(panel.section(ui, snapshot).1);
+                    ui.add_space(600.0);
+                });
+            });
+            output.textures_delta.clear();
+            text.clear();
+            for clipped in &output.shapes {
+                let seen = clipped.clip_rect.intersect(screen);
+                if seen.intersects(clipped.shape.visual_bounding_rect()) {
+                    collect_text(&clipped.shape, &mut text);
+                }
+            }
+        }
+        (text, intents)
+    }
+
+    /// Launched to pair, the section opens and comes into view from below
+    /// the panel's fold: with no engine on this machine it says so and asks
+    /// nothing, with one it asks it.
     #[test]
-    fn launched_to_pair_without_an_engine_asks_nothing() {
-        let mut panel = PairingPanel::launched_to_pair(true);
-        let (intent, text) = drawn(&mut panel, &cmd::Snapshot::default());
-        assert_eq!(intent, None);
+    fn launched_to_pair_the_section_opens_in_view() {
+        let (text, intents) = first_frames(true, &cmd::Snapshot::default());
+        assert!(text.contains(t("pairing.title")), "{text}");
         assert!(text.contains(t("pairing.notLocal")), "{text}");
         assert!(!text.contains(t("pairing.asking")), "{text}");
+        assert!(intents.is_empty(), "{intents:?}");
+
+        let mut local = snapshot(cmd::Listener::On);
+        local.stale = true;
+        let (text, intents) = first_frames(true, &local);
+        assert!(text.contains(t("pairing.title")), "{text}");
+        assert!(!text.contains(t("pairing.notLocal")), "{text}");
+        assert!(intents.contains(&cmd::Action::Refresh), "{intents:?}");
+    }
+
+    /// Launched otherwise, nothing moves: the section stays folded where it
+    /// is with an engine on this machine, and does not show without one.
+    #[test]
+    fn launched_otherwise_the_section_stays_where_it_is() {
+        let mut local = snapshot(cmd::Listener::On);
+        local.stale = true;
+        let away = cmd::Snapshot::default();
+        for shown in [&away, &local] {
+            let (text, intents) = first_frames(false, shown);
+            assert_eq!(text, "");
+            assert!(intents.is_empty(), "{intents:?}");
+        }
+        // In view, only the engine's presence shows it.
+        for (shown, there) in [(&away, false), (&local, true)] {
+            let ctx = egui::Context::default();
+            let mut panel = PairingPanel::at_launch(&ctx, false);
+            let mut open = true;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                open = panel.section(ui, shown).0;
+            });
+            output.textures_delta.clear();
+            let mut text = String::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut text);
+            }
+            assert_eq!(text.contains(t("pairing.title")), there, "{text}");
+            assert!(!open);
+        }
     }
 
     /// No address in the config: what to set, in the reader's language.

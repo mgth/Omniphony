@@ -96,6 +96,58 @@ impl OverlayLayout {
         s.collapsed = !s.collapsed;
         self.clamp_all(viewport_width);
     }
+
+    /// Open the left panel for this launch only, when `asked` and it is
+    /// collapsed. Whether it was: [`OverlayLayout::keep`] then keeps it as
+    /// the user left it.
+    pub fn lend_left(&mut self, asked: bool) -> bool {
+        let lent = asked && self.left.collapsed;
+        if lent {
+            self.left.collapsed = false;
+        }
+        lent
+    }
+
+    /// Bring the kept layout (`self`, what the preferences hold) up to date
+    /// with a frame: `start` is the layout the frame began with, clamped to
+    /// the window, and `drawn` what the user made of it.
+    ///
+    /// The two are the same, unless the left panel is `lent`: open for this
+    /// launch while the user keeps it collapsed. Then only what the user did
+    /// is kept, a toggle or a new width, and nothing the open panel causes:
+    /// neither that it is open, nor the room it takes from the other one.
+    /// Collapsing it ends the loan, and gives that room back.
+    pub fn keep(
+        &mut self,
+        lent: &mut bool,
+        start: &OverlayLayout,
+        drawn: &mut OverlayLayout,
+        viewport_width: f32,
+    ) {
+        if !*lent {
+            *self = *drawn;
+            return;
+        }
+        let toggled = [Side::Left, Side::Right]
+            .into_iter()
+            .any(|side| start.side(side).collapsed != drawn.side(side).collapsed);
+        if toggled {
+            // The widths a toggle changes, it changes to make room.
+            self.right.collapsed = drawn.right.collapsed;
+        } else {
+            for side in [Side::Left, Side::Right] {
+                let width = drawn.side(side).width;
+                if width != start.side(side).width {
+                    self.side_mut(side).width = width;
+                }
+            }
+        }
+        self.clamp_all(viewport_width);
+        if drawn.left.collapsed {
+            *lent = false;
+            *drawn = *self;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -127,5 +179,115 @@ mod tests {
         layout.toggle_collapsed(Side::Right, 1400.0);
         let after = layout.clamp_width(f32::MAX, Side::Left, 1400.0);
         assert!(after > before);
+    }
+
+    /// A Studio launched with its left panel lent (or not), frame by frame
+    /// as the app runs it.
+    struct Launch {
+        kept: OverlayLayout,
+        drawn: OverlayLayout,
+        lent: bool,
+        window: f32,
+    }
+
+    impl Launch {
+        /// The left panel saved collapsed, the right one 500 points wide.
+        fn new(asked: bool, window: f32) -> Self {
+            let mut kept = OverlayLayout::default();
+            kept.left.collapsed = true;
+            kept.right.width = 500.0;
+            kept.clamp_all(window);
+            let mut drawn = kept;
+            let lent = drawn.lend_left(asked);
+            Self {
+                kept,
+                drawn,
+                lent,
+                window,
+            }
+        }
+
+        fn frame(&mut self, act: impl FnOnce(&mut OverlayLayout, f32)) {
+            let mut start = self.drawn;
+            start.clamp_all(self.window);
+            let mut drawn = start;
+            act(&mut drawn, self.window);
+            self.kept
+                .keep(&mut self.lent, &start, &mut drawn, self.window);
+            self.drawn = drawn;
+        }
+
+        fn kept(&self) -> (bool, f32, bool, f32) {
+            let (left, right) = (self.kept.left, self.kept.right);
+            (left.collapsed, left.width, right.collapsed, right.width)
+        }
+    }
+
+    /// In a window too narrow for both, the left panel opened for this
+    /// launch squeezes the right one: neither is kept.
+    #[test]
+    fn a_lent_panel_is_not_kept_nor_the_room_it_takes() {
+        let mut launch = Launch::new(true, 800.0);
+        let before = launch.kept();
+        launch.frame(|_, _| {});
+        launch.frame(|_, _| {});
+        assert!(!launch.drawn.left.collapsed, "open for this launch");
+        assert!(launch.drawn.right.width < 500.0, "squeezed");
+        assert_eq!(launch.kept(), before);
+    }
+
+    /// What the user does to the right panel is kept as they did it, and
+    /// the left one stays kept collapsed.
+    #[test]
+    fn the_right_panel_is_kept_beside_a_lent_one() {
+        let mut launch = Launch::new(true, 800.0);
+        let left = launch.kept.left.width;
+        launch.frame(|l, w| l.toggle_collapsed(Side::Right, w));
+        assert_eq!(launch.kept(), (true, left, true, 500.0));
+        // Opened again, squeezed: its own width is kept.
+        launch.frame(|l, w| l.toggle_collapsed(Side::Right, w));
+        assert!(launch.drawn.right.width < 500.0, "squeezed");
+        assert_eq!(launch.kept(), (true, left, false, 500.0));
+        launch.frame(|l, w| l.set_width(Side::Right, 300.0, w));
+        assert_eq!(launch.kept(), (true, left, false, 300.0));
+    }
+
+    /// Collapsing the lent panel ends the loan and gives the right one its
+    /// room back; opened again, it is the user's, and kept open.
+    #[test]
+    fn the_loan_ends_when_the_user_collapses_the_panel() {
+        let mut launch = Launch::new(true, 800.0);
+        let before = launch.kept();
+        launch.frame(|_, _| {});
+        launch.frame(|l, w| l.toggle_collapsed(Side::Left, w));
+        assert!(!launch.lent);
+        assert_eq!(launch.kept(), before);
+        assert_eq!(launch.drawn.right.width, 500.0, "the room is back");
+        launch.frame(|_, _| {});
+        assert_eq!(launch.kept(), before);
+        launch.frame(|l, w| l.toggle_collapsed(Side::Left, w));
+        assert!(!launch.kept.left.collapsed, "opened by the user");
+    }
+
+    /// The lent panel resized: its width is kept, for when the user opens
+    /// it, and it is still kept collapsed.
+    #[test]
+    fn a_lent_panel_keeps_the_width_the_user_gives_it() {
+        let mut launch = Launch::new(true, 1000.0);
+        launch.frame(|l, w| l.set_width(Side::Left, 300.0, w));
+        assert_eq!(launch.kept(), (true, 300.0, false, 500.0));
+        assert!(launch.lent);
+    }
+
+    /// Not launched to pair, or the panel open already: nothing is lent, and
+    /// what is drawn is what is kept.
+    #[test]
+    fn without_a_loan_what_is_drawn_is_kept() {
+        let mut launch = Launch::new(false, 800.0);
+        assert!(!launch.lent && launch.drawn.left.collapsed);
+        launch.frame(|l, w| l.toggle_collapsed(Side::Left, w));
+        assert!(!launch.kept.left.collapsed);
+        assert_eq!(launch.kept.right.width, launch.drawn.right.width);
+        assert!(!OverlayLayout::default().lend_left(true));
     }
 }
