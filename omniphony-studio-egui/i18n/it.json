@@ -233,6 +233,7 @@
   "pairing.revokeHover": "Dimentica questo dispositivo e chiudi le sue connessioni",
   "pairing.revokeConfirm": "Revocalo",
   "pairing.cancel": "Annulla",
+  "pairing.notLocal": "Studio non è collegato a nessun motore su questa macchina. L'abbinamento si fa lì: avvia il renderer su questa macchina, o collega Studio a esso, e questa sezione offrirà un codice.",
   "pairing.withdraw": "Ritira il codice",
   "pairing.withdrawHover": "Il motore dimentica questo codice: nessuno può più abbinarsi con esso",
   "pairing.doneHover": "Non mostrare più il codice. Resta valido finché non viene usato o scade.",
