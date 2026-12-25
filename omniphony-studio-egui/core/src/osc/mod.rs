@@ -1357,6 +1357,10 @@ fn reset_connection_model(model: &mut Live) {
     fresh.resampling.restart();
     fresh.resample_wanted = model.resample_wanted;
     fresh.log = std::mem::take(&mut model.log);
+    if let Some(step) = model.profile_step.take() {
+        let message = step.given_up("another renderer answers, or the same one started again");
+        fresh.push_log("warn", "studio", message);
+    }
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
     fresh.announced_profile = model.announced_profile.take();

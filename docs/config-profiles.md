@@ -239,6 +239,8 @@ output-mode combo pattern: change → core command
 the state echo, never trusted locally. `core/src/model/app_state.rs` mirrors
 `{activeProfile, profileNames}` (camelCase renames), fed from
 `/omniphony/state/profiles`. Create prompts for a name, then sends
-`create` + `switch`. All labels through i18n, 8-locale parity gated by
-the Studio core's i18n tests
+`create`, and `switch` once the state shows the profile; Delete switches to
+another profile, then sends `delete` once the state shows that one active
+(`core/src/host/services/profile_steps.rs`). All labels through i18n,
+8-locale parity gated by the Studio core's i18n tests
 (`cargo test -p omniphony-studio-core i18n`, from `omniphony-studio-egui/`).

@@ -18,6 +18,7 @@ pub mod mpv_config;
 pub mod object_test;
 pub mod operations;
 pub mod overlay;
+pub mod profile_steps;
 pub mod speaker_test;
 pub mod updates;
 pub mod virtual_bed;
@@ -77,6 +78,7 @@ impl Services {
             self.overlay.tick(state, now),
             self.object_test.tick(state, now),
             self.virtual_bed.tick(state, now),
+            profile_steps::tick(state, now),
             crate::host::commands::pairing_desk::tick(state, now),
         ] {
             changed |= tick.changed;
