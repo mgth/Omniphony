@@ -479,85 +479,88 @@ fn a_headphone_stage_taken_up_again_replays_nothing() {
 #[test]
 fn a_change_of_headphone_render_is_faded_not_cut() {
     use crate::binaural::HrirSource;
-    use crate::live_params::BinauralMode;
+    use crate::live_params::{BinauralMode, CrossoverType};
     const BLOCK: usize = 48;
-    // Changed near a peak of the tone. The gap allowed is two ramps and the
-    // longest latency, about.
-    let check = |setup: &str, change: usize, gap: usize| {
-        for (from, to) in [
-            ("direct", "cascaded"),
-            ("cascaded", "direct"),
-            ("direct", "brir"),
-            ("brir", "direct"),
-            ("cascaded", "brir"),
-            ("brir", "cascaded"),
-        ] {
-            // The room with the user's layout, or on its own loudspeakers.
-            let mut r = match setup {
-                "the user's layout" => headphone_renderer("brir"),
-                "bass limits, FIR crossover" => {
-                    let r = brir_layout_test_renderer_on(layout_from_80_hz(), true);
-                    r.control.live.write().options.crossover_type =
-                        crate::live_params::CrossoverType::Fir;
-                    r
-                }
-                _ => brir_layout_test_renderer(true),
-            };
-            let is_bed = setup.starts_with("a bed");
-            if is_bed {
-                r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::L)]);
+    // Every render after every other one.
+    const RENDERS: [&str; 7] = [
+        "direct", "cascaded", "brir", "cascaded", "direct", "brir", "direct",
+    ];
+    // Blocks between two changes, tens of them so that each comes at the same
+    // point of the tone, near a peak; and the gap allowed, about two ramps
+    // and the longest latency.
+    for (setup, first, every, gap) in [
+        ("the user's layout", 63, 40, 480),
+        ("the room's layout", 68, 40, 480),
+        ("a bed, the room's layout", 68, 40, 480),
+        ("bass limits, FIR crossover", 203, 200, 6_000),
+    ] {
+        // The room with the user's layout, or on its own loudspeakers.
+        let mut r = match setup {
+            "the user's layout" => headphone_renderer("brir"),
+            "bass limits, FIR crossover" => {
+                let r = brir_layout_test_renderer_on(layout_from_80_hz(), true);
+                r.control.live.write().options.crossover_type = CrossoverType::Fir;
+                r
             }
-            let channels = if setup == "the user's layout" { 2 } else { 1 };
-            let room = r.control.live.read().binaural.hrir_source.clone();
-            let choose = |r: &SpatialRenderer, render: &str| {
-                let mut live = r.control.live.write();
-                live.binaural.hrir_source = match render {
-                    "brir" => room.clone(),
-                    _ => HrirSource::Synthetic,
-                };
-                live.binaural.mode = match render {
-                    "direct" => BinauralMode::Direct,
-                    _ => BinauralMode::Cascaded,
-                };
+            _ => brir_layout_test_renderer(true),
+        };
+        r.set_synchronous_stage_builds(true);
+        let is_bed = setup.starts_with("a bed");
+        if is_bed {
+            r.configure_channel_routing(&[ChannelRoute::Direct(bridge_api::RChannelLabel::L)]);
+        }
+        let channels = if setup == "the user's layout" { 2 } else { 1 };
+        let room = r.control.live.read().binaural.hrir_source.clone();
+        let choose = |r: &SpatialRenderer, render: &str| {
+            let mut live = r.control.live.write();
+            live.binaural.hrir_source = match render {
+                "brir" => room.clone(),
+                _ => HrirSource::Synthetic,
             };
-            choose(&r, from);
-            let mut t = 0usize;
-            let mut out: Vec<f32> = Vec::new();
-            for block in 0..3 * change {
-                if block == change {
-                    choose(&r, to);
-                }
-                let mut pcm = vec![0.0f32; channels * BLOCK];
-                for frame in pcm.chunks_mut(channels) {
-                    frame[channels - 1] = 0.5 * (std::f32::consts::TAU * t as f32 / 480.0).sin();
-                    t += 1;
-                }
-                let event = [SpatialChannelEvent {
-                    channel_idx: channels - 1,
-                    is_bed,
-                    gain_db: Some(0.0),
-                    ramp_length: Some(0),
-                    size: (!is_bed).then_some([0.0, 0.0, 0.0]),
-                    position: (!is_bed).then_some([-0.7, 0.7, 0.0]),
-                    sample_pos: Some(0),
-                    object_id: None,
-                }];
-                let events = if block == 0 { &event[..] } else { &[] };
-                let frame = r
-                    .render_frame(&pcm, channels, events, Vec::new(), false)
-                    .unwrap();
-                out.extend(frame.samples.iter().step_by(2));
+            live.binaural.mode = match render {
+                "direct" => BinauralMode::Direct,
+                _ => BinauralMode::Cascaded,
+            };
+        };
+        choose(&r, RENDERS[0]);
+        let mut out: Vec<f32> = Vec::new();
+        for block in 0..first + every * (RENDERS.len() - 1) {
+            if block >= first && (block - first).is_multiple_of(every) {
+                choose(&r, RENDERS[1 + (block - first) / every]);
             }
-            let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let what = format!("{from} to {to}, {setup}, block {change}");
-            let at = change * BLOCK;
-            let before = peak(&out[at - 960..at]);
-            let after = peak(&out[out.len() - 960..]);
+            let mut pcm = vec![0.0f32; channels * BLOCK];
+            for (i, frame) in pcm.chunks_mut(channels).enumerate() {
+                let t = (block * BLOCK + i) as f32;
+                frame[channels - 1] = 0.5 * (std::f32::consts::TAU * t / 480.0).sin();
+            }
+            let event = [SpatialChannelEvent {
+                channel_idx: channels - 1,
+                is_bed,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: (!is_bed).then_some([0.0, 0.0, 0.0]),
+                position: (!is_bed).then_some([-0.7, 0.7, 0.0]),
+                sample_pos: Some(0),
+                object_id: None,
+            }];
+            let events = if block == 0 { &event[..] } else { &[] };
+            let frame = r
+                .render_frame(&pcm, channels, events, Vec::new(), false)
+                .unwrap();
+            out.extend(frame.samples.iter().step_by(2));
+        }
+        let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (change, renders) in RENDERS.windows(2).enumerate() {
+            let what = format!("{} to {}, {setup}", renders[0], renders[1]);
+            let at = (first + change * every) * BLOCK;
+            let sound = &out[at - 960..at + every * BLOCK];
+            let before = peak(&sound[..960]);
+            let after = peak(&sound[sound.len() - 960..]);
             assert!(before > 0.01 && after > 0.01, "{what}: {before}, {after}");
             // A cut is a corner of the order of the level itself. A 5 ms
             // ramp's is 4e-3 of it, and up to 6e-2 where the response of the
             // head or of the room sets in some samples into the ramp.
-            let corner = out[at - 960..]
+            let corner = sound
                 .windows(3)
                 .fold(0.0f32, |m, w| m.max((w[0] - 2.0 * w[1] + w[2]).abs()));
             assert!(
@@ -566,23 +569,13 @@ fn a_change_of_headphone_render_is_faded_not_cut() {
             );
             // And not for longer than two ramps and the longest latency.
             let (mut run, mut longest) = (0usize, 0usize);
-            for v in &out[at..] {
+            for v in &sound[960..] {
                 run = if v.abs() < 1e-6 { run + 1 } else { 0 };
                 longest = longest.max(run);
             }
             assert!(longest < gap, "{what}: silent for {longest} samples");
         }
-    };
-    std::thread::scope(|cases| {
-        for (setup, change, gap) in [
-            ("the user's layout", 63, 480),
-            ("the room's layout", 68, 480),
-            ("a bed, the room's layout", 68, 480),
-            ("bass limits, FIR crossover", 203, 6_000),
-        ] {
-            cases.spawn(move || check(setup, change, gap));
-        }
-    });
+    }
 }
 
 /// The speakers chosen at any point of a change of headphone render: what is
@@ -592,50 +585,57 @@ fn a_change_of_headphone_render_is_faded_not_cut() {
 fn leaving_the_headphones_during_a_change_of_render_cuts_nothing() {
     use crate::live_params::OutputMode;
     const BLOCK: usize = 48;
-    let check = |wait: usize| {
-        let mut r = settled_headphones("cascaded");
-        let room = headphone_renderer("brir");
-        let source = room.control.live.read().binaural.hrir_source.clone();
-        r.brir = room.brir;
-        let mut t = 0usize;
+    // The block the room is chosen in, near a peak of the tone.
+    const CHANGE: usize = 63;
+    let mut r = settled_headphones("cascaded");
+    r.set_synchronous_stage_builds(true);
+    let hrtf = r.control.live.read().binaural.hrir_source.clone();
+    let with_room = headphone_renderer("brir");
+    let room = with_room.control.live.read().binaural.hrir_source.clone();
+    r.brir = with_room.brir;
+    for wait in 0..16 {
+        // Back on the headphones, without the room.
+        {
+            let mut live = r.control.live.write();
+            live.binaural.hrir_source = hrtf.clone();
+            live.binaural.output_mode = OutputMode::Binaural;
+        }
         let mut left: Vec<f32> = Vec::new();
-        for block in 0..200 {
-            if block == 103 {
-                r.control.live.write().binaural.hrir_source = source.clone();
+        let mut speakers = false;
+        for block in 0..CHANGE + 50 {
+            if block == CHANGE {
+                r.control.live.write().binaural.hrir_source = room.clone();
             }
-            if block == 103 + wait {
+            if block == CHANGE + wait {
                 r.control.live.write().binaural.output_mode = OutputMode::SpeakerArray;
             }
             let mut pcm = [0.0f32; 2 * BLOCK];
-            for frame in pcm.as_chunks_mut::<2>().0 {
-                frame[1] = 0.5 * (std::f32::consts::TAU * t as f32 / 480.0).sin();
-                t += 1;
+            for (i, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let t = (block * BLOCK + i) as f32;
+                frame[1] = 0.5 * (std::f32::consts::TAU * t / 480.0).sin();
             }
             let out = r.render_frame(&pcm, 2, &[], Vec::new(), false).unwrap();
-            if out.samples.len() != pcm.len() {
+            speakers = out.samples.len() != pcm.len();
+            if speakers && block >= CHANGE {
                 break;
             }
-            left.extend(out.samples.iter().step_by(2));
+            if block >= CHANGE - 20 {
+                left.extend(out.samples.iter().step_by(2));
+            }
         }
-        assert!(left.len() < 150 * BLOCK, "wait {wait}: still on headphones");
+        assert!(speakers, "wait {wait}: still on headphones");
         // Silent where it ends, as the speakers take over.
         left.extend([0.0; 2]);
-        let played = &left[80 * BLOCK..];
-        let peak = played.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let peak = left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak > 0.05, "wait {wait}: {peak}");
-        let corner = played
+        let corner = left
             .windows(3)
             .fold(0.0f32, |m, w| m.max((w[0] - 2.0 * w[1] + w[2]).abs()));
         assert!(
             corner < 0.1 * peak,
             "wait {wait}: a corner of {corner} in a tone of {peak}"
         );
-    };
-    std::thread::scope(|lanes| {
-        for lane in 0..4 {
-            lanes.spawn(move || (lane..16).step_by(4).for_each(check));
-        }
-    });
+    }
 }
 
 /// Headphones to speakers and back before the fade-out is over: the headphone
