@@ -38,6 +38,13 @@ fn failing_packet_in(frames: u16, layout: u8) -> [u8; 5] {
     [lo, hi, ms, layout, 2]
 }
 
+/// [`packet_in`] on which the bridge reports that it started over (a stream
+/// lost and found again).
+fn resync_packet_in(frames: u16, layout: u8) -> [u8; 5] {
+    let [lo, hi, ms] = packet(frames, 0);
+    [lo, hi, ms, layout, 4]
+}
+
 /// A packet whose frame the bridge holds back until the input ends.
 fn held_packet(frames: u16) -> [u8; 5] {
     let [lo, hi, ms] = packet(frames, 0);
@@ -145,7 +152,7 @@ impl FormatBridge for ScriptedBridge {
             } else {
                 ""
             }),
-            did_reset: false,
+            did_reset: data.get(4) == Some(&4),
         }
     }
     fn reset(&mut self) {}
@@ -1060,6 +1067,62 @@ fn host_pcm_is_rendered_by_its_labels() {
         declaration_reads.lock().unwrap().is_empty(),
         "the bridge is not asked about a stream it never saw"
     );
+}
+
+/// What the correction filters still hold where the stream changes. After a
+/// seek, or a bridge that started over, it is not played: the sound broke
+/// off there. Into a new segment it is: the sound goes on, and a filter that
+/// delays it by 40 ms must not leave a gap as long.
+#[test]
+fn the_output_correction_drops_its_sound_on_a_seek_and_not_on_a_new_segment() {
+    use renderer::output_correction::{FilterSamples, FilterSource, OutputFilters, settled_key};
+    use std::sync::atomic::Ordering;
+    const DELAY: usize = 1920;
+    const FRAMES: u16 = 480;
+    let after = |change: &dyn Fn(&mut Engine) -> Vec<RenderedAudio>| -> Vec<f32> {
+        let (mut engine, _, control) = engine_with_control();
+        let mut taps = vec![0.0; DELAY + 1];
+        taps[DELAY] = 1.0;
+        let samples = Arc::new(FilterSamples::new(48_000, taps, 48_000).unwrap());
+        let filters = OutputFilters::new(vec![Some(FilterSource::Samples(samples)); 2]);
+        let settled = settled_key(filters.generation, true);
+        control.live.write().output_filters = filters;
+        let plain = packet_in(FRAMES, 0, false);
+        // Until the filters are resident, then a full level behind them.
+        let since = std::time::Instant::now();
+        while control.output_correction_settled.load(Ordering::Acquire) != settled {
+            assert!(since.elapsed() < Duration::from_secs(600));
+            engine.process_raw(&plain).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..40 {
+            engine.process_raw(&plain).unwrap();
+        }
+        let width = engine.channel_count() as usize;
+        let mut out: Vec<f32> = Vec::new();
+        for block in change(&mut engine) {
+            out.extend(block.samples.chunks_exact(width).map(|f| f[0]));
+        }
+        while out.len() < DELAY {
+            for block in engine.process_raw(&plain).unwrap() {
+                out.extend(block.samples.chunks_exact(width).map(|f| f[0]));
+            }
+        }
+        out.truncate(DELAY);
+        out
+    };
+    let segment = after(&|engine| engine.process_raw(&packet_in(FRAMES, 0, true)).unwrap());
+    assert!(
+        segment.iter().all(|v| v.abs() > 0.05),
+        "a gap in a stream that goes on"
+    );
+    let seek = after(&|engine| {
+        engine.reset();
+        Vec::new()
+    });
+    assert!(seek.iter().all(|&v| v == 0.0), "the sound before the seek");
+    let resync = after(&|engine| engine.process_raw(&resync_packet_in(FRAMES, 0)).unwrap());
+    assert!(resync.iter().all(|&v| v == 0.0), "the stream that was lost");
 }
 
 #[test]
