@@ -833,6 +833,12 @@ impl BinauralRenderer {
         self.worker.set_synchronous_builds(on);
     }
 
+    /// See [`StageWorker::hold_builds`].
+    #[cfg(test)]
+    pub(crate) fn hold_builds(&self) -> impl Drop + use<> {
+        self.worker.hold_builds()
+    }
+
     /// Silence every history in place: each channel's ITD lines, convolver
     /// windows, reflection ring and air filter, the extra source's, and the
     /// late-reverb network. Kernels and parameters stay. What a seek needs:
@@ -2383,8 +2389,11 @@ mod tests {
             })
         });
         let mut queue = queue.expect("the queue");
-        // A grid of the worker's, not taken yet.
+        // A grid of the worker's, not taken yet: held, or the call that asks
+        // for it could take it.
+        let held = r.hold_builds();
         r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
+        drop(held);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         while !r.worker.has_landed() {
             assert!(std::time::Instant::now() < deadline, "never landed");
@@ -2544,8 +2553,10 @@ mod tests {
         r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         r.set_synchronous_builds(false);
         let g0 = r.hrir_grid_id();
+        let held = r.hold_builds();
         r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
         assert!(r.rebuild_pending(), "the old grid is still live");
+        drop(held);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while r.rebuild_pending() {
             assert!(std::time::Instant::now() < deadline, "rebuild never landed");
@@ -2589,9 +2600,10 @@ mod tests {
         assert_ne!(g_large, g_small);
     }
 
-    /// A source switch must not stall rendering: the frame right after the
-    /// request still uses the old grid (and produces audio), and the new grid
-    /// lands asynchronously within a bounded delay (issue #153).
+    /// A source switch must not stall rendering: while the new grid is being
+    /// built the request returns and frames use the old one (and produce
+    /// audio), and once it is built it lands (issue #153). The build is held
+    /// here, so neither depends on how fast the worker is.
     #[test]
     fn hrir_source_switch_lands_asynchronously_without_blocking_render() {
         let mut r = BinauralRenderer::new(48_000);
@@ -2616,11 +2628,14 @@ mod tests {
         };
 
         let initial_grid = r.hrir_grid_id();
-        r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
-        // Immediately after the request the old grid must still be active and
-        // rendering must work (the build happens on the worker).
-        assert_eq!(r.hrir_grid_id(), initial_grid, "swap must be asynchronous");
-        assert!(render(&mut r) > 1e-9, "render stalled during rebuild");
+        let held = r.hold_builds();
+        for _ in 0..3 {
+            r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
+            assert_eq!(r.hrir_grid_id(), initial_grid, "swap must be asynchronous");
+            assert!(r.rebuild_pending());
+            assert!(render(&mut r) > 1e-9, "render stalled during rebuild");
+        }
+        drop(held);
 
         // The new grid must land within a bounded delay.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
