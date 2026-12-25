@@ -44,6 +44,12 @@ impl Jobs {
         Ok(())
     }
 
+    /// Whether Studio is closing: it waits for the work under way, which
+    /// then has nothing to wait for.
+    pub(crate) fn closing(&self) -> bool {
+        self.0.lock().unwrap().closing
+    }
+
     pub fn shutdown(&self) {
         let workers = {
             let mut state = self.0.lock().unwrap();

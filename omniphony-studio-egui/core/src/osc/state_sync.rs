@@ -31,7 +31,24 @@ pub struct StateSync {
     pending: Option<PendingSnapshot>,
     /// Something went missing since the last whole snapshot.
     stale: bool,
+    /// The model shows something the engine did not say.
+    refetch: Refetch,
     last_request: Option<Instant>,
+}
+
+/// Whether the whole state is wanted again though none of it went missing: an
+/// edit is shown at once, and when it is not applied only the engine knows
+/// what stands instead.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Refetch {
+    #[default]
+    No,
+    /// Once the snapshot still arriving is in: part of it may have been
+    /// applied before the edit, and would not correct it.
+    AfterSnapshot,
+    Due,
+    /// Until a snapshot follows, since the request or its reply can be lost.
+    Asked,
 }
 
 #[derive(Debug)]
@@ -103,9 +120,40 @@ impl StateSync {
         }
     }
 
+    /// An edit shown by the model was not applied: the state is wanted again,
+    /// from a snapshot asked for after it. `complete`: whether one is in, as
+    /// opposed to still arriving.
+    pub fn refetch(&mut self, complete: bool) {
+        self.refetch = if complete {
+            Refetch::Due
+        } else {
+            Refetch::AfterSnapshot
+        };
+    }
+
+    /// Whether the state is wanted again and was not asked for yet.
+    pub fn refetch_due(&self) -> bool {
+        self.refetch == Refetch::Due
+    }
+
+    /// The end of a snapshot.
+    pub fn on_snapshot_complete(&mut self) {
+        self.refetch = match self.refetch {
+            Refetch::AfterSnapshot | Refetch::Due => Refetch::Due,
+            Refetch::No | Refetch::Asked => Refetch::No,
+        };
+    }
+
+    /// Whether the engine counts its state: one that does not knows no
+    /// refresh either, and sends its state on a registration only.
+    pub fn is_counted(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// Whether to ask for the snapshot now, recording that it was.
     pub fn refresh_due(&mut self, now: Instant) -> bool {
-        if !self.stale
+        let wanted = self.stale || matches!(self.refetch, Refetch::Due | Refetch::Asked);
+        if !wanted
             || self
                 .last_request
                 .is_some_and(|last| now.duration_since(last) < REFRESH_RETRY)
@@ -113,6 +161,11 @@ impl StateSync {
             return false;
         }
         self.last_request = Some(now);
+        if self.refetch == Refetch::Due {
+            self.refetch = Refetch::Asked;
+            // What is still arriving was sent before.
+            self.abandon_pending();
+        }
         true
     }
 
@@ -130,6 +183,48 @@ impl StateSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refetch_waits_for_the_snapshot_arriving_and_repeats_until_answered() {
+        let now = Instant::now();
+        let mut sync = StateSync::default();
+        sync.refetch(false);
+        assert!(!sync.refresh_due(now), "the first snapshot is arriving");
+        sync.on_snapshot_complete();
+        assert!(sync.refresh_due(now), "its first part may predate the edit");
+        assert!(!sync.refresh_due(now), "asked");
+        let later = now + REFRESH_RETRY;
+        assert!(sync.refresh_due(later), "the reply was lost");
+        sync.on_snapshot_complete();
+        assert!(!sync.refresh_due(later + REFRESH_RETRY));
+        assert!(!sync.is_stale());
+    }
+
+    /// A drag that goes on is one request a second, not one per movement.
+    #[test]
+    fn refetches_keep_the_pace_of_refreshes() {
+        let now = Instant::now();
+        let mut sync = synced(7);
+        sync.refetch(true);
+        assert!(sync.refresh_due(now));
+        sync.refetch(true);
+        assert!(!sync.refresh_due(now + REFRESH_RETRY / 2));
+        assert!(sync.refresh_due(now + REFRESH_RETRY));
+    }
+
+    /// The first half of a snapshot came before the edit, the second after:
+    /// it does not count as the answer.
+    #[test]
+    fn a_snapshot_cut_by_the_edit_is_asked_again() {
+        let now = Instant::now();
+        let mut sync = synced(7);
+        sync.on_snapshot_part(7, 0, 2);
+        sync.refetch(true);
+        assert!(sync.refresh_due(now));
+        sync.on_snapshot_part(7, 1, 2);
+        sync.on_snapshot_complete();
+        assert!(sync.refresh_due(now + REFRESH_RETRY));
+    }
 
     fn synced(generation: i32) -> StateSync {
         let mut sync = StateSync::default();

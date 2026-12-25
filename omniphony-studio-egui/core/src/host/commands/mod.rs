@@ -221,6 +221,12 @@ impl SharedState {
         self.config.shutdown()
     }
 
+    /// Whether the renderer has said what it is, so that a command given now
+    /// can be sent. What Studio sends by itself waits until it has.
+    pub fn renderer_known(&self) -> bool {
+        self.osc_tx.issued() != crate::osc::issued::Issued::Unknown
+    }
+
     /// Read the model. Writing it is a command's job.
     pub fn read(&self) -> ModelRead<'_> {
         ModelRead(self.inner.lock().unwrap())
@@ -368,16 +374,16 @@ pub(crate) mod tests {
 
     /// The same, keeping the other end of the control channel, for a test
     /// whose contract is what gets sent.
-    pub(crate) fn state_with_outbox(
-        waker: crate::osc::Waker,
-    ) -> (SharedState, std::sync::mpsc::Receiver<crate::osc::Control>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    pub(crate) fn state_with_outbox(waker: crate::osc::Waker) -> (SharedState, crate::osc::Outbox) {
+        let mut live =
+            crate::osc::dispatch::Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        // A renderer that is known, unless the test says otherwise.
+        live.said.capabilities(Some(0));
+        let (tx, rx) = crate::osc::control_queue(&live);
         let state = SharedState {
             jobs: Default::default(),
             config: crate::host::config::RuntimeConfig::memory(),
-            inner: Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
-                crate::model::app_state::AppState::new(Vec::new()),
-            ))),
+            inner: Arc::new(Mutex::new(live)),
             osc_tx: tx,
             config_dir: std::path::PathBuf::from("/nonexistent"),
             listen_port: Arc::new(Mutex::new(0)),
@@ -393,10 +399,19 @@ pub(crate) mod tests {
         (state, rx)
     }
 
+    /// The renderer has not said what it is.
+    pub(crate) fn announce_nothing(state: &SharedState) {
+        let mut live = state.inner.lock().unwrap();
+        live.said = live.said.of_next_renderer();
+    }
+
+    /// The renderer has said what it is.
+    pub(crate) fn announce(state: &SharedState) {
+        state.inner.lock().unwrap().said.capabilities(Some(0));
+    }
+
     /// The addresses of every message sent so far, in order.
-    pub(crate) fn sent_addresses(
-        rx: &std::sync::mpsc::Receiver<crate::osc::Control>,
-    ) -> Vec<String> {
+    pub(crate) fn sent_addresses(rx: &crate::osc::Outbox) -> Vec<String> {
         rx.try_iter()
             .filter_map(|control| match control {
                 crate::osc::Control::Send { address, .. } => Some(address),

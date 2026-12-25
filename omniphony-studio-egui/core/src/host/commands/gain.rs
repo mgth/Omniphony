@@ -6,6 +6,8 @@
 
 use super::OscControlMsg;
 use super::{SharedState, send_control, send_json_control};
+use crate::host::services::test_stops::{self, Test};
+use crate::osc::dispatch::Live;
 use crate::osc_contract;
 use std::sync::atomic::Ordering;
 
@@ -158,7 +160,8 @@ pub fn control_speaker_test_idle_feed(state: &SharedState, enable: bool) {
     );
 }
 
-/// Place (or stop) the object test signal.
+/// Place (or stop) the object test signal. Whether the message is sent now:
+/// if not, a start is lost, and anything else waits for the renderer.
 ///
 /// Sent once per pointer move while the user drags the object across a face, so
 /// it stays a plain fire-and-forget message: the renderer ramps to the new
@@ -167,7 +170,7 @@ pub fn control_speaker_test_idle_feed(state: &SharedState, enable: bool) {
 #[allow(clippy::too_many_arguments)]
 pub fn control_object_test(
     state: &SharedState,
-    on: bool,
+    ask: TestAsk,
     x: f32,
     y: f32,
     z: f32,
@@ -175,25 +178,20 @@ pub fn control_object_test(
     size: f32,
     isolation: String,
     signal: String,
-) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OBJECT_TEST.to_string(),
-            args: vec![
-                rosc::OscType::Int(i32::from(on)),
-                // Clamped here as well as renderer-side, same reasoning as the
-                // speaker test: a stray UI value must not reach the audio path.
-                rosc::OscType::Float(x.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(y.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(z.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(level.clamp(0.0, 1.0)),
-                rosc::OscType::Float(size.clamp(0.0, 1.0)),
-                rosc::OscType::String(isolation),
-                rosc::OscType::String(signal),
-            ],
-        },
-    );
+) -> bool {
+    let args = vec![
+        rosc::OscType::Int(i32::from(ask != TestAsk::Stop)),
+        // Clamped here as well as renderer-side, same reasoning as the
+        // speaker test: a stray UI value must not reach the audio path.
+        rosc::OscType::Float(x.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(y.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(z.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(level.clamp(0.0, 1.0)),
+        rosc::OscType::Float(size.clamp(0.0, 1.0)),
+        rosc::OscType::String(isolation),
+        rosc::OscType::String(signal),
+    ];
+    control_test(state, Test::Object, ask, args)
 }
 
 /// Set the object test's orbit.
@@ -209,19 +207,14 @@ pub fn control_object_test_rotation(
     azimuth: f32,
     elevation: f32,
 ) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OBJECT_TEST_ROTATION.to_string(),
-            args: vec![
-                rosc::OscType::String(axis),
-                rosc::OscType::Float(radius.clamp(0.0, 4.0)),
-                rosc::OscType::Float(period.clamp(0.05, 600.0)),
-                rosc::OscType::Float(azimuth),
-                rosc::OscType::Float(elevation),
-            ],
-        },
-    );
+    let args = vec![
+        rosc::OscType::String(axis),
+        rosc::OscType::Float(radius.clamp(0.0, 4.0)),
+        rosc::OscType::Float(period.clamp(0.05, 600.0)),
+        rosc::OscType::Float(azimuth),
+        rosc::OscType::Float(elevation),
+    ];
+    control_test(state, Test::Orbit, TestAsk::Change, args);
 }
 
 /// Choose (or clear, with an empty path) the WAV file the `clip` signal plays.
@@ -241,19 +234,59 @@ pub fn control_object_test_clip(state: &SharedState, path: String) {
 }
 
 pub fn control_speaker_test(state: &SharedState, id: i32, level: f32, isolation: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_SPEAKER_TEST.to_string(),
-            args: vec![
-                rosc::OscType::Int(id),
-                // Clamped here as well as renderer-side: this drives a speaker,
-                // and a stray value from the UI must not reach the audio path.
-                rosc::OscType::Float(level.clamp(0.0, 1.0)),
-                rosc::OscType::String(isolation),
-            ],
-        },
+    let given = give_speaker_test(
+        state,
+        &mut state.inner.lock().unwrap(),
+        id,
+        level,
+        isolation,
     );
+    if !given {
+        (state.waker)();
+    }
+}
+
+/// [`control_speaker_test`] with the model held, for a start to be recorded
+/// with it. Whether it is sent.
+pub(crate) fn give_speaker_test(
+    state: &SharedState,
+    live: &mut Live,
+    id: i32,
+    level: f32,
+    isolation: String,
+) -> bool {
+    let args = vec![
+        rosc::OscType::Int(id),
+        // Clamped here as well as renderer-side: this drives a speaker,
+        // and a stray value from the UI must not reach the audio path.
+        rosc::OscType::Float(level.clamp(0.0, 1.0)),
+        rosc::OscType::String(isolation),
+    ];
+    let ask = if id >= 0 {
+        TestAsk::Start
+    } else {
+        TestAsk::Stop
+    };
+    test_stops::give(state, live, Test::Speaker, ask, args)
+}
+
+/// What a test's message asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestAsk {
+    Start,
+    /// Go on as now shown.
+    Change,
+    Stop,
+}
+
+/// Give a test's message, which waits for a renderer that is not known unless
+/// it starts the test. Whether it is sent now.
+fn control_test(state: &SharedState, test: Test, ask: TestAsk, args: Vec<rosc::OscType>) -> bool {
+    let given = test_stops::give(state, &mut state.inner.lock().unwrap(), test, ask, args);
+    if !given {
+        (state.waker)();
+    }
+    given
 }
 
 #[cfg(test)]

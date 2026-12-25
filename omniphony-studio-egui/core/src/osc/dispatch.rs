@@ -174,6 +174,10 @@ pub struct Live {
     pub peak_hold_db: HashMap<String, f64>,
     /// Log ring shown by the log overlay (`src/log.js`, 120 entries).
     pub log: VecDeque<LogLine>,
+    /// What the renderer has said it is: what commands are issued under.
+    pub(crate) said: crate::osc::issued::Said,
+    /// The stops of a test signal, until they are known to have been applied.
+    pub(crate) test_stops: crate::host::services::test_stops::TestStops,
     /// Whether the state held is the engine's, by its state generation.
     pub state_sync: crate::osc::state_sync::StateSync,
     /// The last control refusal logged, so a control re-sent on a timer is
@@ -582,6 +586,42 @@ impl Live {
         self.latency_window.stats(now_ms, LATENCY_RAW_WINDOW_MS)
     }
 
+    /// What is shown may not be the renderer's: before its next state, forget
+    /// what that would not correct. A layout equal to the last one received is
+    /// skipped, an object's mute is announced only while it is on, and what an
+    /// edit is waited for is not the renderer's to say.
+    pub(crate) fn distrust(&mut self) {
+        self.nothing_awaited();
+        // A list that was sent differs from the one loaded, which shows by
+        // itself that a restart is due.
+        self.app.render_bridges_edited = false;
+        self.app.last_layout_state_hash = None;
+        // The test source is Studio's own.
+        let own = crate::host::services::object_test::SOURCE_ID;
+        self.app.object_mutes.retain(|id, _| id == own);
+    }
+
+    /// No recompute is to be expected of a renderer that was sent nothing.
+    pub(crate) fn nothing_awaited(&mut self) {
+        self.recompute_deadline = None;
+        self.recompute_timed_out = false;
+        if self.app.vbap_recomputing == Some(true) {
+            self.app.vbap_recomputing = Some(false);
+        }
+    }
+
+    /// [`StateSync::refresh_due`], for an edit that was not applied too.
+    ///
+    /// [`StateSync::refresh_due`]: crate::osc::state_sync::StateSync::refresh_due
+    pub(crate) fn refresh_due(&mut self, now: Instant) -> bool {
+        let not_applied = self.state_sync.refetch_due();
+        let due = self.state_sync.refresh_due(now);
+        if due && not_applied {
+            self.distrust();
+        }
+        due
+    }
+
     /// `pushLog`: drop empty messages, coerce the level, keep the newest 120.
     pub fn push_log(&mut self, level: &str, target: &str, message: impl Into<String>) {
         let message: String = message.into();
@@ -603,6 +643,8 @@ impl Live {
     pub fn new(app: AppState) -> Self {
         Self {
             app,
+            said: Default::default(),
+            test_stops: Default::default(),
             state_sync: Default::default(),
             last_control_error: None,
             master_reported: false,
@@ -1060,6 +1102,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 live.locality_probe = crate::host::commands::engine_files::locality_probe(&caps);
             }
             live.app.producer_capabilities = Some(caps);
+            live.said.capabilities(live.app.engine_contract_revision());
             snapshot_if(changed)
         }
         OscEvent::StateSession { value } => {
@@ -1175,6 +1218,8 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         }
         OscEvent::StateSnapshotComplete => {
             live.app.osc_snapshot_ready = true;
+            live.said.snapshot_complete(live.state_sync.is_counted());
+            live.state_sync.on_snapshot_complete();
             Change::Snapshot
         }
         OscEvent::StateGeneration {

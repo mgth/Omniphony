@@ -105,7 +105,7 @@ mod tests {
     use crate::osc::Control;
     use crate::osc::apply::apply_audio_domain_state;
 
-    fn sent(rx: &std::sync::mpsc::Receiver<Control>) -> Vec<(String, Vec<rosc::OscType>)> {
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, Vec<rosc::OscType>)> {
         rx.try_iter()
             .filter_map(|control| match control {
                 Control::Send { address, args } => Some((address, args)),

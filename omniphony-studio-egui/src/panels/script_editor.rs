@@ -926,16 +926,12 @@ mod tests {
         assert!(editor.dirty());
     }
 
-    fn test_host() -> (
-        SharedState,
-        crate::osc::SharedLive,
-        std::sync::mpsc::Receiver<crate::osc::Control>,
-    ) {
+    fn test_host() -> (SharedState, crate::osc::SharedLive, crate::osc::Outbox) {
         use std::sync::{Arc, Mutex};
         let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::osc::control_queue(&live.lock().unwrap());
         let host = SharedState::new(
             live.clone(),
             tx,

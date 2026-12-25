@@ -13,6 +13,7 @@
 
 pub mod apply;
 pub mod dispatch;
+pub(crate) mod issued;
 mod link;
 pub mod pairing_desk;
 pub(crate) use link::LOST_PAIRING;
@@ -24,7 +25,6 @@ pub mod state_sync;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder
 
 use crate::host::runtime::{StopToken, Worker};
 use dispatch::{Change, Live, apply_event};
+use issued::Queued;
+pub use issued::{ControlTx, Outbox, control_queue};
 use link::{Backoff, Link, Received};
 use parser::{CoordinateFormat, HeartbeatResponse, is_heartbeat_address, parse_osc_message};
 use playout::{Offer, Playout};
@@ -601,8 +603,8 @@ pub struct ListenerConfig {
 /// subscriptions of the energy volumes.
 #[derive(Debug, Clone)]
 pub enum Control {
-    /// One OSC message to the registered renderer (dropped when there is no
-    /// target). Every `control_*` command of the host ends up here.
+    /// One OSC message to the registered renderer, if that is known (see
+    /// [`issued`]). Every `control_*` command of the host ends up here.
     Send {
         address: String,
         args: Vec<OscType>,
@@ -649,8 +651,6 @@ pub enum Control {
         release: Vec<SocketAddr>,
     },
 }
-
-pub type ControlTx = Sender<Control>;
 
 /// What the listener does with [`Control::Forgotten`]: the holds go.
 pub(crate) fn forgotten(stats: &OscStats, release: &[SocketAddr]) {
@@ -712,7 +712,11 @@ pub fn spawn_listener(
     let port = socket.local_addr()?.port();
     socket.set_read_timeout(Some(READ_TIMEOUT))?;
     stats.listen_port.store(u64::from(port), Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx, shown) = {
+        let model = live.lock().unwrap();
+        let (tx, rx) = control_queue(&model);
+        (tx, rx, model.said.shown())
+    };
     let worker = Worker::spawn("osc-listener", move |stop| {
         listener_loop(
             socket,
@@ -724,6 +728,7 @@ pub fn spawn_listener(
             cfg.metering,
             cfg.playout_sync,
             rx,
+            shown,
             stop,
         )
     })?;
@@ -740,7 +745,8 @@ fn listener_loop(
     register: Option<SocketAddr>,
     metering: bool,
     playout_sync: bool,
-    control: Receiver<Control>,
+    control: Outbox,
+    shown: Arc<issued::Shown>,
     stop: StopToken,
 ) {
     let mut buf = vec![0u8; RECV_BUF];
@@ -775,6 +781,8 @@ fn listener_loop(
     // the turns since one was sent from.
     let mut control_backlog = false;
     let mut turns_without_control = 0u32;
+    // Something not applied is shown: the state is to be asked for again.
+    let mut refetch = false;
 
     if let Some(addr) = register {
         register_with(
@@ -806,6 +814,7 @@ fn listener_loop(
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
                 stats.registered.store(false, Ordering::Relaxed);
+                link_lost(&mut live.lock().unwrap());
                 repaint_pending = true;
                 if let Some(addr) = register {
                     register_with(
@@ -858,7 +867,8 @@ fn listener_loop(
                             // Asked here, where the model is locked anyway:
                             // packets keep coming (meters, the heartbeat
                             // acks), so a lost reply is asked again soon.
-                            outcome.refresh = model.state_sync.refresh_due(Instant::now());
+                            outcome.refresh = model.refresh_due(Instant::now());
+                            outcome.counted = model.state_sync.is_counted();
                         }
                         // A state update went missing: the snapshot again,
                         // and nothing else.
@@ -866,12 +876,13 @@ fn listener_loop(
                             && let Some(addr) = register
                         {
                             log::debug!("[osc] state generation fell behind, asking for a refresh");
-                            send_int(
+                            ask_for_state(
                                 &mut link,
                                 &socket,
                                 addr,
-                                crate::osc_contract::CONTROL_STATE_REFRESH,
-                                i32::from(port),
+                                port,
+                                metering,
+                                outcome.counted,
                             );
                         }
                         if outcome.reregister
@@ -973,14 +984,19 @@ fn listener_loop(
         let mut next_control = if send_now {
             turns_without_control = 0;
             control_backlog = false;
-            control.try_recv().ok()
+            control.next()
         } else {
             turns_without_control += 1;
             None
         };
-        while let Some(msg) = next_control.take() {
+        while let Some(Queued {
+            issued,
+            control: msg,
+        }) = next_control.take()
+        {
             match msg {
                 Control::Reconnect { target, request } => {
+                    let same_address = register == Some(target);
                     // What follows is for the engine now chosen.
                     drop_queued_sends = false;
                     // An upload does not go on across a registration.
@@ -995,7 +1011,12 @@ fn listener_loop(
                     playout.reset();
                     {
                         let mut model = live.lock().unwrap();
+                        let stops = std::mem::take(&mut model.test_stops);
                         apply_connection_reset(&mut model, request);
+                        if same_address {
+                            // A test it plays is still ours to stop.
+                            model.test_stops = stops;
+                        }
                     }
                     repaint_pending = true;
                     // Another renderer: its own stream, if it serves one.
@@ -1039,7 +1060,11 @@ fn listener_loop(
                     upload_on = None;
                     if let Some(addr) = register {
                         stats.registered.store(false, Ordering::Relaxed);
-                        live.lock().unwrap().app.osc_snapshot_ready = false;
+                        {
+                            let mut model = live.lock().unwrap();
+                            link_lost(&mut model);
+                            model.app.osc_snapshot_ready = false;
+                        }
                         last_snapshot_request = Instant::now();
                         repaint_pending = true;
                         link.close();
@@ -1055,9 +1080,27 @@ fn listener_loop(
                         );
                     }
                 }
+                // The queue of a revoked stream (see `drop_queued_sends`).
+                Control::Send { .. } if drop_queued_sends => {}
                 Control::Send { address, args } => {
-                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
-                        send_args(&mut link, &socket, addr, &address, args);
+                    let now = shown.issued();
+                    match (register, issued::is_sent(issued, now, &address)) {
+                        (Some(addr), true) => {
+                            send_args(&mut link, &socket, addr, &address, args);
+                        }
+                        (None, true) => {}
+                        (_, false) => {
+                            let mut model = live.lock().unwrap();
+                            let ready = model.app.osc_snapshot_ready;
+                            model.state_sync.refetch(ready);
+                            model.test_stops.not_sent(&address, &args);
+                            model.nothing_awaited();
+                            if model.said.first_unsent() {
+                                model.push_log("warn", "control", unsent(issued, &address));
+                            }
+                            refetch = true;
+                            repaint_pending = true;
+                        }
                     }
                 }
                 Control::SendUpload {
@@ -1069,7 +1112,9 @@ fn listener_loop(
                 } => {
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
-                    let sent = match register.filter(|_| !drop_queued_sends) {
+                    let now = shown.issued();
+                    let known = issued::is_sent(issued, now, &address);
+                    let sent = match register.filter(|_| known && !drop_queued_sends) {
                         // Nothing of a transfer another one has replaced.
                         Some(addr) if stats.upload_link.is_current(transfer) => {
                             let here = (transfer, link.id(), addr);
@@ -1131,7 +1176,7 @@ fn listener_loop(
                 control_backlog = true;
                 break;
             }
-            next_control = control.try_recv().ok();
+            next_control = control.next();
         }
         if control_backlog && read_timeout > CONTROL_YIELD {
             match socket.set_read_timeout(Some(CONTROL_YIELD)) {
@@ -1141,6 +1186,19 @@ fn listener_loop(
         }
         // The queue as it was when the revoked stream closed is gone.
         drop_queued_sends = false;
+        // Now rather than with the next packet, which may be seconds away.
+        // Not while a snapshot is arriving: its end is a packet.
+        if refetch && let Some(addr) = register {
+            let (due, counted) = {
+                let mut model = live.lock().unwrap();
+                let due = model.state_sync.refetch_due() && model.refresh_due(Instant::now());
+                refetch = model.state_sync.refetch_due();
+                (due, model.state_sync.is_counted())
+            };
+            if due {
+                ask_for_state(&mut link, &socket, addr, port, metering, counted);
+            }
+        }
 
         stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
         // Closing with messages left by a turn bounded before it knew: one
@@ -1206,6 +1264,7 @@ fn listener_loop(
                 {
                     log::warn!("[osc] heartbeat timeout, re-registering");
                     stats.registered.store(false, Ordering::Relaxed);
+                    link_lost(&mut live.lock().unwrap());
                     repaint_pending = true;
                     // A stream that stopped answering is dead too.
                     link.close();
@@ -1316,6 +1375,27 @@ fn decode_datagram(datagram: &[u8]) -> Result<OscPacket, OscError> {
     decoder::decode_udp(datagram).map(|(_, packet)| packet)
 }
 
+/// The renderer stopped answering, or does not know this client: what is there
+/// next may be another one. If it has to say again what it is before commands
+/// are sent to it (`Said::link_lost`), its state is asked for until it has. And
+/// what was given since the loss, which is noticed late, went nowhere.
+fn link_lost(model: &mut Live) {
+    if model.said.link_lost() {
+        model.app.osc_snapshot_ready = false;
+        model.distrust();
+        model.test_stops.link_lost(Instant::now());
+    }
+}
+
+/// What the log says of a command that is not sent.
+fn unsent(issued: issued::Issued, address: &str) -> String {
+    let reason = match issued {
+        issued::Issued::Unknown => "the renderer has not said yet what it is",
+        _ => "the renderer stopped answering",
+    };
+    format!("{address} not sent: {reason}; its own settings are shown when they arrive")
+}
+
 fn apply_connection_reset(model: &mut Live, request: u64) {
     reset_connection_model(model);
     if model.queued_connection_request == Some(request) {
@@ -1332,6 +1412,7 @@ fn reset_connection_model(model: &mut Live) {
         crate::model::app_state::AppState::new(Vec::new()),
     );
     let mut fresh = Live::new(app);
+    fresh.said = model.said.of_next_renderer();
     // Terminal outcomes must survive until the view consumes them, even if
     // several producers come and go while the window is hidden.
     fresh.backend_file_error = model
@@ -1380,8 +1461,11 @@ struct PacketOutcome {
     lost_registration: bool,
     /// Another renderer answers now: nothing held is about its stream.
     producer_changed: bool,
-    /// The state generation fell behind: ask for the snapshot.
+    /// The state generation fell behind, or an edit shown was not applied:
+    /// ask for the snapshot.
     refresh: bool,
+    /// The engine counts its state, so it knows a refresh.
+    counted: bool,
 }
 
 impl Default for Change {
@@ -1421,6 +1505,7 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
         // After the registration is dropped: the watchdog it wakes must find
         // the link down.
         stats.goodbye.heard(Instant::now());
+        link_lost(live);
         live.app.osc_snapshot_ready = false;
         out.change = out.change.max(Change::Snapshot);
         return;
@@ -1467,6 +1552,7 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
             // Remember whether this reply ends a registered episode, so the
             // loop logs the transition once and the retries at `debug`.
             out.lost_registration = stats.registered.swap(false, Ordering::Relaxed);
+            link_lost(live);
             out.reregister = true;
             out.change = out.change.max(Change::Snapshot);
             return;
@@ -1545,6 +1631,29 @@ fn send_register(
     // `info` this line alone streams for as long as no renderer answers - the
     // normal standalone state.
     log::debug!("[osc] register sent to {to} (listen_port={listen_port}, metering={metering})");
+}
+
+/// Ask for the whole state again. `counted`: the engine counts its state, and
+/// so knows a refresh; an older one sends its state on a registration only.
+fn ask_for_state(
+    link: &mut Link,
+    socket: &UdpSocket,
+    to: SocketAddr,
+    listen_port: u16,
+    metering: bool,
+    counted: bool,
+) {
+    if counted {
+        send_int(
+            link,
+            socket,
+            to,
+            crate::osc_contract::CONTROL_STATE_REFRESH,
+            i32::from(listen_port),
+        );
+    } else {
+        send_register(link, socket, to, listen_port, metering);
+    }
 }
 
 fn send_int(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, value: i32) {
@@ -1720,6 +1829,8 @@ pub fn spawn_synthetic(
 
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+mod issued_tests;
 #[cfg(test)]
 mod nesting_tests;
 #[cfg(test)]
