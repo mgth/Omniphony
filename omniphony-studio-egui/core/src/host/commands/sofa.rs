@@ -1174,6 +1174,17 @@ mod tests {
                 },
             )
             .unwrap();
+            // The listener names its renderer on its own thread. An upload
+            // chosen before that is chosen for no renderer, and refused once
+            // there is one.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while *stats.target.lock().unwrap() != Some(renderer.addr()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the listener names its renderer"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let state = Arc::new(SharedState::new(
                 live,
                 tx,
