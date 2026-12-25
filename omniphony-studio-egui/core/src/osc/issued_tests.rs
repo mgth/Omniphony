@@ -363,6 +363,51 @@ fn what_was_sent_into_a_lost_link_does_not_stay_shown() {
     assert!(bench.log().iter().all(|line| !line.contains("not sent")));
 }
 
+/// Two marks the renderer's state does not carry: a recompute to come, and a
+/// bridge list that waits for a restart. Neither is to come of an edit that
+/// was not sent, or was sent as the link was being lost.
+#[test]
+fn an_edit_that_went_nowhere_is_not_waited_for() {
+    use crate::host::commands::{bridges, render};
+    for lost_first in [true, false] {
+        let mut bench = Bench::new();
+        bench.say(vec![capabilities(), complete()]);
+        bench.until_known();
+        let mut state = crate::host::commands::tests::state();
+        state.inner = bench.live.clone();
+        state.osc_tx = bench.tx.clone();
+        let edit = || {
+            render::mark_recompute_pending(&state);
+            bridges::set_render_bridge_paths(&state, vec!["/a.so".into()]);
+        };
+        let waits = |live: &Live| {
+            live.recompute_deadline.is_some()
+                || live.recompute_timed_out
+                || live.app.vbap_recomputing == Some(true)
+        };
+        if !lost_first {
+            edit();
+            plain(bench.next(PATIENCE));
+            let live = bench.live.lock().unwrap();
+            assert!(waits(&live) && live.app.render_bridges_edited);
+        }
+        bench.say(vec![message(contract::HEARTBEAT_UNKNOWN, vec![])]);
+        bench.until("lost", |live| live.said.issued() == Issued::Unknown);
+        if lost_first {
+            edit();
+        }
+        // At once, not when the renderer is back.
+        bench.until("nothing is awaited", |live| !waits(live));
+        let asked = bench.asked_by_now();
+        bench.say(vec![capabilities(), complete()]);
+        bench.until_known();
+        if lost_first {
+            bench.asked_again(asked, "the edit was not sent");
+        }
+        bench.until("no restart is due", |live| !live.app.render_bridges_edited);
+    }
+}
+
 /// A stop still queued when the renderer was lost, and one sent before the
 /// loss was noticed: the renderer plays on, so each is given again.
 #[test]

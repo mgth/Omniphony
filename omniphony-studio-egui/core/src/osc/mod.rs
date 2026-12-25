@@ -1094,6 +1094,7 @@ fn listener_loop(
                             let ready = model.app.osc_snapshot_ready;
                             model.state_sync.refetch(ready);
                             model.test_stops.not_sent(&address, &args);
+                            model.nothing_awaited();
                             if model.said.first_unsent() {
                                 model.push_log("warn", "control", unsent(issued, &address));
                             }

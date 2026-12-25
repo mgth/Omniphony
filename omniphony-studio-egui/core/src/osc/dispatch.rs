@@ -588,12 +588,26 @@ impl Live {
 
     /// What is shown may not be the renderer's: before its next state, forget
     /// what that would not correct. A layout equal to the last one received is
-    /// skipped, and an object's mute is announced only while it is on.
+    /// skipped, an object's mute is announced only while it is on, and what an
+    /// edit is waited for is not the renderer's to say.
     pub(crate) fn distrust(&mut self) {
+        self.nothing_awaited();
+        // A list that was sent differs from the one loaded, which shows by
+        // itself that a restart is due.
+        self.app.render_bridges_edited = false;
         self.app.last_layout_state_hash = None;
         // The test source is Studio's own.
         let own = crate::host::services::object_test::SOURCE_ID;
         self.app.object_mutes.retain(|id, _| id == own);
+    }
+
+    /// No recompute is to be expected of a renderer that was sent nothing.
+    pub(crate) fn nothing_awaited(&mut self) {
+        self.recompute_deadline = None;
+        self.recompute_timed_out = false;
+        if self.app.vbap_recomputing == Some(true) {
+            self.app.vbap_recomputing = Some(false);
+        }
     }
 
     /// [`StateSync::refresh_due`], for an edit that was not applied too.
