@@ -28,7 +28,8 @@
 //! not move under the listener, which is what an A/B comparison needs). Only
 //! the first filter, the last one going away, a change of output count or a
 //! filter longer than the streams were sized for rebuild the streams, which
-//! restarts the outputs from silence for one block.
+//! restarts the outputs from silence for one block. A seek silences them in
+//! place ([`OutputCorrectionStage::clear_history`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -996,6 +997,31 @@ impl OutputCorrectionStage {
         }
     }
 
+    /// Silence the stage in place, as new streams start: every output's
+    /// history, every tail segment and the output block. The filters stay,
+    /// and so does the latency. What a seek needs: the end of what played
+    /// before must not come out ahead of what plays next. Nothing allocates.
+    pub fn clear_history(&mut self) {
+        let Some(bank) = self.bank.as_ref() else {
+            return;
+        };
+        for input in &mut self.streams.inputs {
+            input.reset();
+        }
+        for tail in &mut self.streams.tails {
+            tail.reset();
+        }
+        for banks in &mut self.streams.tail_banks {
+            banks.restart_on(bank, |old| self.worker.retire(Retired::Bank(old)));
+        }
+        if let Some(old) = self.fade_from.take() {
+            self.worker.retire(Retired::Bank(old));
+        }
+        self.scratch.clear();
+        self.streams.fifo.fill(0.0);
+        self.read_pos = 0;
+    }
+
     /// Filter the interleaved speaker feeds in `out` (`outputs` per sample)
     /// in place. Does nothing while the stage is inactive or prepared for
     /// another output count.
@@ -1684,6 +1710,49 @@ mod tests {
         let queued = std::iter::from_fn(|| queue.try_recv()).count();
         let filled = crate::stage_worker::RETIRE_CAPACITY - RETIRE_RESERVE;
         assert_eq!(queued - filled, 12);
+    }
+
+    /// Cleared, the stage plays what a new one on the same filters does, to
+    /// the bit: also with a swap under way in the head and in every tail
+    /// segment, and with only the reserve free in the reclaimer's queue.
+    #[test]
+    fn a_cleared_stage_plays_like_a_new_one() {
+        let samples = FilterSamples::new(RATE, filter(40_000, 3), RATE).unwrap();
+        let filters = OutputFilters::new(vec![Some(FilterSource::Samples(Arc::new(samples)))]);
+        let (mut s, mut queue) = unreclaimed_stage();
+        s.clear_history();
+        assert!(!s.is_active(), "nothing to clear");
+        let mut on = false;
+        // One switch per block and one more: every segment ramps, and so
+        // will the head.
+        let mut before = noise(3 * 8192, 31);
+        for block in before.chunks_mut(CORRECTION_BLOCK) {
+            on = !on;
+            s.ensure(&filters, on, 1);
+            s.process(block, 1);
+            while queue.try_recv().is_some() {}
+        }
+        // Stop inside a block.
+        s.process(&mut [0.5; CORRECTION_BLOCK / 3], 1);
+        s.ensure(&filters, !on, 1);
+        while queue.try_recv().is_some() {}
+        assert!(s.fade_from.is_some());
+        assert!(s.streams.tail_banks.iter().all(TailBanks::blends));
+        let spare = Arc::clone(s.bank.as_ref().unwrap());
+        while s.worker.has_room() {
+            s.worker.retire(Retired::Bank(Arc::clone(&spare)));
+        }
+
+        let latency = s.latency_samples();
+        s.clear_history();
+        assert_eq!(s.worker.leaked(), 0);
+        assert_eq!(s.latency_samples(), latency);
+        while queue.try_recv().is_some() {}
+
+        let after = noise(60_000, 32);
+        let got = run(&mut s, &filters, !on, &after, 1, 480);
+        let mut fresh = stage(&CORRECTION_LADDER);
+        assert_eq!(got, run(&mut fresh, &filters, !on, &after, 1, 480));
     }
 
     #[test]

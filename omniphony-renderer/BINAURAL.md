@@ -431,7 +431,8 @@ How it renders:
 - **While the file loads, or if it cannot be read**, the virtual room is
   binauralised by the HRTF stage on the embedded KEMAR set instead, and the
   load status (file, shape, or the error) is published to the control
-  surface.
+  surface. A room already playing plays on while another one loads, and is
+  given up if that one cannot be read: what is heard is what the status says.
 - **What still applies**: the head tracking, the headphone ear gains and the
   BRIR options above. The diffuse-field EQ, head radius, update lattice,
   distance scale, air absorption, reflections and reverb shape the HRTF

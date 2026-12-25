@@ -247,10 +247,16 @@ impl Streams {
 
 /// A loaded set with everything the audio thread needs to start on it.
 struct Loaded {
-    key: LoadKey,
     set: Arc<BrirSet>,
     bank: Arc<KernelBank>,
     streams: Streams,
+}
+
+/// How the load of `key` ended.
+struct LoadOutcome {
+    key: LoadKey,
+    /// `None` when the file cannot be used: the stage then has no set.
+    loaded: Option<Loaded>,
 }
 
 /// What the stage asks its worker for.
@@ -265,21 +271,21 @@ enum Request {
     },
 }
 
-/// What has been built and not adopted yet: the last set loaded and the last
-/// orientation bank, each on its own. The set is adopted at the start of a
+/// What has been built and not adopted yet: how the last load ended and the
+/// last orientation bank, each on its own. The set is adopted at the start of a
 /// frame and the bank on a block, so either may still wait when the other is
 /// taken.
 #[derive(Default)]
 struct Built {
-    set: Option<Loaded>,
+    load: Option<LoadOutcome>,
     bank: Option<Arc<KernelBank>>,
 }
 
 impl Built {
     /// Replace what `newer` brings, and leave in it what it replaced.
     fn update(&mut self, newer: &mut Self) {
-        if newer.set.is_some() {
-            std::mem::swap(&mut self.set, &mut newer.set);
+        if newer.load.is_some() {
+            std::mem::swap(&mut self.load, &mut newer.load);
         }
         if newer.bank.is_some() {
             std::mem::swap(&mut self.bank, &mut newer.bank);
@@ -295,8 +301,9 @@ impl Built {
 /// [`crate::stage_worker::RETIRE_RESERVE`]:
 ///
 /// - a frame's [`BrirStage::ensure_loaded`]: seven at most, the key a change
-///   replaces, an outcome's box, and for a set it adopts the previous set,
-///   bank and streams, the bank of an interrupted fade and the set's key;
+///   replaces, an outcome's box and key, and, for a set it adopts or a
+///   failure that leaves it none, the previous set, bank and streams and the
+///   bank of an interrupted fade;
 /// - a block: the box, a bank for a set no longer resident or the one a
 ///   swap fades out, and two banks per tail level (three levels) until the
 ///   last swap has reached them all. New streams start with none of these;
@@ -333,15 +340,15 @@ impl StageBuilder for Builder {
     ) -> Option<Built> {
         match request {
             Request::Load { key, buses } => {
-                BrirStage::load_ready(&self.plan, key, buses, self.sample_rate, sink, stores).map(
-                    |loaded| Built {
-                        set: Some(loaded),
-                        bank: None,
-                    },
-                )
+                let loaded =
+                    BrirStage::load_ready(&self.plan, &key, buses, self.sample_rate, sink, stores);
+                Some(Built {
+                    load: Some(LoadOutcome { key, loaded }),
+                    bank: None,
+                })
             }
             Request::Bank { set, orientation } => Some(Built {
-                set: None,
+                load: None,
                 bank: Some(Arc::new(build_bank(&self.plan, &set, orientation))),
             }),
         }
@@ -410,6 +417,9 @@ pub struct BrirStage {
     read_pos: usize,
     /// Bumped on every set swap.
     set_generation: u64,
+    /// See [`Self::install_set`].
+    #[cfg(test)]
+    pinned: bool,
 }
 
 impl BrirStage {
@@ -469,6 +479,8 @@ impl BrirStage {
             fifo: vec![0.0; 2 * BRIR_BLOCK],
             read_pos: 0,
             set_generation: 0,
+            #[cfg(test)]
+            pinned: false,
         }
     }
 
@@ -492,13 +504,13 @@ impl BrirStage {
     /// `sink`. `None` when the file cannot be used.
     fn load_ready(
         plan: &NonUniformPlan,
-        key: LoadKey,
+        key: &LoadKey,
         buses: usize,
         sample_rate: u32,
         sink: &BrirStatusSink,
         stores: &crate::managed_files::StoreRoot,
     ) -> Option<Loaded> {
-        match Self::load(&key, sample_rate, stores) {
+        match Self::load(key, sample_rate, stores) {
             Ok(set) => {
                 let set = Arc::new(set);
                 let (yaw, pitch) = (0.0, 0.0);
@@ -511,12 +523,7 @@ impl BrirStage {
                     loaded: Some(BrirSummary::of(&set)),
                     error: None,
                 });
-                Some(Loaded {
-                    key,
-                    set,
-                    bank,
-                    streams,
-                })
+                Some(Loaded { set, bank, streams })
             }
             Err(e) => {
                 log::warn!(
@@ -609,7 +616,10 @@ impl BrirStage {
     /// audio thread. Steady state is one compare. A change sends a load
     /// request to the worker; the stage keeps its current set until the new
     /// one lands, then swaps (and the streams of `buses` buses come pre-built
-    /// with it).
+    /// with it). A file that cannot be used leaves it without a set: the one
+    /// before it is no longer the room asked for, and the status says that
+    /// none is loaded.
+    ///
     /// With [`Self::set_synchronous_builds`] on, the load runs here instead
     /// and the new set is live on this frame.
     ///
@@ -623,6 +633,10 @@ impl BrirStage {
         file_generation: u64,
         buses: usize,
     ) {
+        #[cfg(test)]
+        if self.pinned {
+            return;
+        }
         if !self.may_take() {
             return;
         }
@@ -651,18 +665,44 @@ impl BrirStage {
             });
         }
         self.collect();
-        if let Some(loaded) = self.landed.set.take() {
-            if self.key.as_ref() == Some(&loaded.key) {
-                self.adopt(loaded);
-            } else {
-                self.discard(loaded);
-            }
+        let Some(LoadOutcome { key, loaded }) = self.landed.load.take() else {
+            return;
+        };
+        let wanted = self.key.as_ref() == Some(&key);
+        // Equal to the stage's own, but not always the same string.
+        self.worker.retire(Retired::Key(key));
+        match loaded {
+            Some(loaded) if wanted => self.adopt(loaded),
+            Some(loaded) => self.discard(loaded),
+            None if wanted => self.unload(),
+            // The failure of a load no longer wanted: the one that is may
+            // still land, and the set plays until then.
+            None => {}
         }
+    }
+
+    /// Give up the resident set, if any: the stage is unready until the next
+    /// one lands.
+    fn unload(&mut self) {
+        let Some(set) = self.set.take() else {
+            return;
+        };
+        self.worker.retire(Retired::Set(set));
+        if let Some(old) = self.bank.take() {
+            self.worker.retire(Retired::Bank(old));
+        }
+        if let Some(old) = self.fade_from.take() {
+            self.worker.retire(Retired::Bank(old));
+        }
+        let old = std::mem::replace(&mut self.streams, Streams::empty());
+        if !old.inputs.is_empty() {
+            self.worker.retire(Retired::Streams(old));
+        }
+        self.pending_orientation = None;
     }
 
     /// Retire a set that is no longer wanted.
     fn discard(&mut self, loaded: Loaded) {
-        self.worker.retire(Retired::Key(loaded.key));
         self.worker.retire(Retired::Set(loaded.set));
         self.worker.retire(Retired::Bank(loaded.bank));
         self.worker.retire(Retired::Streams(loaded.streams));
@@ -670,8 +710,6 @@ impl BrirStage {
 
     /// Swap a freshly loaded set in, retiring the previous one.
     fn adopt(&mut self, loaded: Loaded) {
-        // Equal to the stage's own, but not always the same string.
-        self.worker.retire(Retired::Key(loaded.key));
         if let Some(old) = self.set.replace(loaded.set) {
             self.worker.retire(Retired::Set(old));
         }
@@ -695,23 +733,22 @@ impl BrirStage {
         self.set_generation += 1;
     }
 
-    /// Install a set directly (tests): the front bank is built on the
-    /// calling thread and the stage is ready on return.
+    /// Install a set (tests), which plays whatever file is asked for from
+    /// then on: [`Self::ensure_loaded`] loads nothing.
     #[cfg(test)]
     pub(crate) fn install_set(&mut self, set: Arc<BrirSet>, buses: usize) {
+        self.swap_set_in(set, buses);
+        self.pinned = true;
+    }
+
+    /// Swap a set in directly (tests): the front bank is built on the
+    /// calling thread and the stage is ready on return.
+    #[cfg(test)]
+    fn swap_set_in(&mut self, set: Arc<BrirSet>, buses: usize) {
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
         let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses, self.lfe_wait);
-        self.adopt(Loaded {
-            key: LoadKey {
-                path: "".into(),
-                opts: BrirLoadOptions::default(),
-                file_generation: 0,
-            },
-            set,
-            bank,
-            streams,
-        });
+        self.adopt(Loaded { set, bank, streams });
     }
 
     /// Install a set as the load of `path` with `opts` would (tests): the
@@ -738,13 +775,8 @@ impl BrirStage {
             loaded: Some(BrirSummary::of(&set)),
             error: None,
         });
-        self.key = Some(key.clone());
-        self.adopt(Loaded {
-            key,
-            set,
-            bank,
-            streams,
-        });
+        self.key = Some(key);
+        self.adopt(Loaded { set, bank, streams });
     }
 
     /// Map the virtual speakers onto the set's emitters and size the
@@ -1327,7 +1359,7 @@ mod tests {
         direct: &[ChannelFeed],
     ) -> BrirStage {
         let mut stage = BrirStage::with_ladder(48000, Arc::new(|_| {}), ladder);
-        stage.install_set(Arc::clone(set), positions.len());
+        stage.swap_set_in(Arc::clone(set), positions.len());
         stage.configure_buses(positions, direct, 1);
         assert!(stage.is_ready());
         stage
@@ -1393,7 +1425,7 @@ mod tests {
 
     fn ready_stage(set: &Arc<BrirSet>) -> BrirStage {
         let mut stage = BrirStage::new(48000);
-        stage.install_set(Arc::clone(set), 3);
+        stage.swap_set_in(Arc::clone(set), 3);
         let (pos, direct) = buses();
         stage.configure_buses(&pos, &direct, 1);
         stage
@@ -1991,7 +2023,7 @@ mod tests {
             let head = HeadPose::identity();
             let mut out = render(&mut stage, &noise(3 * 40_000, 47), 3, 100, head);
             let generation = stage.set_generation();
-            stage.install_set(Arc::clone(&second), 3);
+            stage.swap_set_in(Arc::clone(&second), 3);
             stage.configure_buses(&positions, &direct, 1);
             assert_eq!(stage.set_generation(), generation + 1);
             let next = render(&mut stage, &noise(3 * 20_000, 53), 3, 100, head);
@@ -2123,7 +2155,7 @@ mod tests {
         let b = synth_set(&[0.0], &[0.0], 300);
         let mut stage = ready_stage(&a);
         let g = stage.set_generation();
-        stage.install_set(Arc::clone(&b), 3);
+        stage.swap_set_in(Arc::clone(&b), 3);
         let (pos, direct) = buses();
         stage.configure_buses(&pos, &direct, 1);
         assert_eq!(stage.set_generation(), g + 1);
@@ -2143,23 +2175,34 @@ mod tests {
         }
     }
 
-    fn loaded_as(plan: &NonUniformPlan, path: &str, set: &Arc<BrirSet>, buses: usize) -> Loaded {
+    fn key_of(path: &str) -> LoadKey {
+        LoadKey {
+            path: path.into(),
+            opts: BrirLoadOptions::default(),
+            file_generation: 0,
+        }
+    }
+
+    fn loaded_as(
+        plan: &NonUniformPlan,
+        path: &str,
+        set: &Arc<BrirSet>,
+        buses: usize,
+    ) -> LoadOutcome {
         let bank = Arc::new(build_bank(plan, set, 0));
-        Loaded {
-            key: LoadKey {
-                path: path.into(),
-                opts: BrirLoadOptions::default(),
-                file_generation: 0,
-            },
-            streams: Streams::new(
-                plan,
-                set.max_taps(),
-                &bank,
-                buses,
-                lfe::delay_samples(48_000),
-            ),
-            set: Arc::clone(set),
-            bank,
+        LoadOutcome {
+            key: key_of(path),
+            loaded: Some(Loaded {
+                streams: Streams::new(
+                    plan,
+                    set.max_taps(),
+                    &bank,
+                    buses,
+                    lfe::delay_samples(48_000),
+                ),
+                set: Arc::clone(set),
+                bank,
+            }),
         }
     }
 
@@ -2171,16 +2214,23 @@ mod tests {
         let plan = NonUniformPlan::new(&SMALL_LADDER);
         let set = synth_set(&[30.0, -30.0], &[0.0, 20.0], 400);
         let a_set = |path: &str| Built {
-            set: Some(loaded_as(&plan, path, &set, 3)),
+            load: Some(loaded_as(&plan, path, &set, 3)),
+            bank: None,
+        };
+        let a_failure = |path: &str| Built {
+            load: Some(LoadOutcome {
+                key: key_of(path),
+                loaded: None,
+            }),
             bank: None,
         };
         let a_bank = |orientation| Built {
-            set: None,
+            load: None,
             bank: Some(Arc::new(build_bank(&plan, &set, orientation))),
         };
         let held = |built: &Built| {
             (
-                built.set.as_ref().map(|s| s.key.path.to_string()),
+                built.load.as_ref().map(|l| l.key.path.to_string()),
                 built.bank.as_ref().map(|b| b.orientation),
             )
         };
@@ -2190,9 +2240,12 @@ mod tests {
         assert_eq!(held(&newer_bank), (Some("a".into()), Some(1)));
         let newer_set = Builder::merge(newer_bank, a_set("b"));
         assert_eq!(held(&newer_set), (Some("b".into()), Some(1)));
+        let failure = Builder::merge(newer_set, a_failure("c"));
+        assert_eq!(held(&failure), (Some("c".into()), Some(1)));
+        assert!(failure.load.unwrap().loaded.is_none(), "the newer outcome");
 
         let load = |path: &str| Request::Load {
-            key: loaded_as(&plan, path, &set, 3).key,
+            key: key_of(path),
             buses: 3,
         };
         let bank = |orientation| Request::Bank {
@@ -2217,9 +2270,10 @@ mod tests {
         let b = synth_set(&[0.0], &[0.0], 300);
         let mut stage = ready_stage(&a);
         let path: Arc<str> = "/nonexistent.sofa".into();
-        stage.ensure_loaded(&path, &BrirLoadOptions::default(), 0, 3);
+        // As asked for already, with nothing under way.
+        stage.key = Some(key_of(&path));
         let generation = stage.set_generation();
-        stage.landed.set = Some(loaded_as(&stage.plan, &path, &b, 3));
+        stage.landed.load = Some(loaded_as(&stage.plan, &path, &b, 3));
         let silence = vec![0.0f32; 3 * BRIR_BLOCK];
         let _ = run(&mut stage, &silence, BRIR_BLOCK, HeadPose::identity());
         assert_eq!(stage.set_generation(), generation);
@@ -2240,8 +2294,11 @@ mod tests {
         let path: Arc<str> = "/nonexistent.sofa".into();
         let opts = BrirLoadOptions::default();
         let wanted = |stage: &BrirStage| loaded_as(&stage.plan, &path, &b, 3);
-        // The load asked for here fails: nothing lands but what is put there.
-        stage.ensure_loaded(&path, &opts, 1, 3);
+        // As asked for already: nothing lands but what is put there.
+        stage.key = Some(LoadKey {
+            file_generation: 1,
+            ..key_of(&path)
+        });
         let generation = stage.set_generation();
 
         let mut other_file = loaded_as(&stage.plan, "/other.sofa", &b, 3);
@@ -2251,20 +2308,72 @@ mod tests {
         other_options.key.opts.max_length_s = opts.max_length_s + 1.0;
         let other_reading = wanted(&stage);
         assert_eq!(other_reading.key.file_generation, 0);
-        for stale in [other_file, other_options, other_reading] {
-            stage.landed.set = Some(stale);
+        // Nor is the failure of a load given up since the end of the set.
+        let other_failure = LoadOutcome {
+            key: key_of("/other.sofa"),
+            loaded: None,
+        };
+        for stale in [other_file, other_options, other_reading, other_failure] {
+            stage.landed.load = Some(stale);
             stage.ensure_loaded(&path, &opts, 1, 3);
-            assert!(stage.landed.set.is_none(), "not left for later either");
+            assert!(stage.landed.load.is_none(), "not left for later either");
             assert_eq!(stage.set_generation(), generation);
             assert!(Arc::ptr_eq(stage.set().unwrap(), &a));
         }
 
         let mut right = wanted(&stage);
         right.key.file_generation = 1;
-        stage.landed.set = Some(right);
+        stage.landed.load = Some(right);
         stage.ensure_loaded(&path, &opts, 1, 3);
         assert_eq!(stage.set_generation(), generation + 1);
         assert!(Arc::ptr_eq(stage.set().unwrap(), &b));
+    }
+
+    /// A file that cannot be used leaves the stage without a set, as the
+    /// status says, whether the load runs here or on the worker; the next
+    /// set that lands plays, and the head is followed again, also when it
+    /// had asked for an orientation behind the load that failed.
+    #[test]
+    fn a_failed_load_gives_up_the_resident_set() {
+        let set = synth_set(&[30.0, -30.0], &[-20.0, 0.0, 20.0], 400);
+        let opts = BrirLoadOptions::default();
+        let path: Arc<str> = "/nonexistent.sofa".into();
+        let silence = vec![0.0f32; 3 * BRIR_BLOCK];
+        let head = HeadPose::from_euler_deg(18.0, 0.0, 0.0);
+        for synchronous in [true, false] {
+            let mut stage = ready_stage(&set);
+            stage.set_synchronous_builds(synchronous);
+            let since = std::time::Instant::now();
+            loop {
+                stage.ensure_loaded(&path, &opts, 0, 3);
+                if !stage.is_ready() {
+                    break;
+                }
+                assert!(!synchronous, "lost on the frame that asks");
+                assert!(since.elapsed() < std::time::Duration::from_secs(600));
+                if stage.pending_orientation.is_none() {
+                    let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!stage.is_ready());
+            assert!(stage.set().is_none() && stage.bank_orientation().is_none());
+            assert_eq!(stage.pending_orientation, None);
+            // Nothing more is asked.
+            stage.ensure_loaded(&path, &opts, 0, 3);
+            assert!(!stage.load_due && !stage.is_ready());
+            let (l, r) = run(&mut stage, &impulse_on(0, 512), BRIR_BLOCK, head);
+            assert!(l.iter().chain(&r).all(|&v| v == 0.0), "it plays nothing");
+
+            stage.swap_set_in(Arc::clone(&set), 3);
+            let (pos, direct) = buses();
+            stage.configure_buses(&pos, &direct, 1);
+            while stage.bank_orientation() != Some(2) {
+                assert!(since.elapsed() < std::time::Duration::from_secs(600));
+                let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 
     /// A bank whose set is gone is never taken for one of a set made since,
@@ -2282,7 +2391,8 @@ mod tests {
     }
 
     /// Requests the full queue refuses, with the worker held up: the load
-    /// and the orientation last wanted are asked again, and end up served.
+    /// and the orientation last wanted are asked again, and end up served
+    /// (the load by failing, which ends the set).
     #[test]
     fn refused_requests_are_asked_again() {
         let gate = Arc::new(std::sync::Mutex::new(()));
@@ -2299,7 +2409,7 @@ mod tests {
         };
         let mut stage = BrirStage::with_status_sink(48000, sink);
         let set = synth_set(&[30.0, -30.0], &[-20.0, 0.0, 20.0], 400);
-        stage.install_set(Arc::clone(&set), 3);
+        stage.swap_set_in(Arc::clone(&set), 3);
         let (pos, direct) = buses();
         stage.configure_buses(&pos, &direct, 1);
         let opts = BrirLoadOptions::default();
@@ -2327,15 +2437,26 @@ mod tests {
 
         let last = |path: &str| seen.lock().unwrap().last().is_some_and(|p| p == path);
         let since = std::time::Instant::now();
-        while !last(&path) || stage.bank_orientation() != Some(2) {
+        while stage.load_due {
             assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            // Its outcome does not land before the call is over.
+            let held = gate.lock().unwrap();
             stage.ensure_loaded(&path, &opts, 0, 3);
-            if last(&path) {
-                let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
-            }
+            assert!(stage.is_ready());
+            drop(held);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(!stage.load_due);
+        wait_for("the last load", || last(&path));
+        while stage.bank_orientation() != Some(2) {
+            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        while stage.is_ready() {
+            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            stage.ensure_loaded(&path, &opts, 0, 3);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // The load under way, the last one queued, the last one wanted: the
         // full queue is all one build merges.
         let queued = crate::stage_worker::REQUEST_CAPACITY - 1;
@@ -2358,15 +2479,21 @@ mod tests {
         use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
         let (positions, direct) = ring_buses(2, &[]);
         let set = noise_set(&positions, &[30_000; 2], &[0.0, 20.0], 61);
+        // Holds up the worker as it reports a load, before its outcome lands.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let sink: BrirStatusSink = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move |_| drop(gate.lock().unwrap()))
+        };
         let mut queue = None;
         let mut stage = BrirStage::on_worker(48000, &BRIR_LADDER, |builder| {
-            StageWorker::with_reclaimer(builder, Arc::new(|_| {}), |rx| {
+            StageWorker::with_reclaimer(builder, sink, |rx| {
                 queue = Some(rx);
                 std::thread::current()
             })
         });
         let mut queue = queue.expect("the queue");
-        stage.install_set(Arc::clone(&set), 2);
+        stage.swap_set_in(Arc::clone(&set), 2);
         stage.configure_buses(&positions, &direct, 1);
         assert_eq!(stage.streams.tail_banks.len(), BRIR_LADDER.len() - 1);
         let signal = noise(2 * BRIR_BLOCK, 67);
@@ -2447,9 +2574,11 @@ mod tests {
         );
 
         // A set, taken on the reserve too: a change of key, what it adopts.
+        // The loads these changes ask for land nothing meanwhile.
+        let held = gate.lock().unwrap();
         fill(&mut stage);
         drop(queue.try_recv());
-        stage.landed.set = Some(loaded_as(&stage.plan, "/nonexistent.sofa", &set, 2));
+        stage.landed.load = Some(loaded_as(&stage.plan, "/nonexistent.sofa", &set, 2));
         let generation = stage.set_generation();
         let (opts, path) = (BrirLoadOptions::default(), "/nonexistent.sofa".into());
         stage.key = Some(LoadKey {
@@ -2462,6 +2591,27 @@ mod tests {
         let retired = std::iter::from_fn(|| queue.try_recv()).count() - filled;
         assert_eq!(retired, 5, "two keys, the set, its bank, its streams");
 
+        // The same change ending in a failure, a swap under way: no more.
+        fill(&mut stage);
+        drop(queue.try_recv());
+        stage.fade_from = Some(Arc::clone(&banks[0]));
+        stage.landed.load = Some(LoadOutcome {
+            key: key_of("/nonexistent.sofa"),
+            loaded: None,
+        });
+        stage.key = Some(key_of("before.sofa"));
+        stage.ensure_loaded(&path, &opts, 0, 2);
+        assert!(!stage.is_ready());
+        assert_eq!(stage.worker.leaked(), 0);
+        let retired = std::iter::from_fn(|| queue.try_recv()).count() - filled;
+        assert_eq!(
+            retired, 6,
+            "two keys, the set, its bank and the one fading out, its streams"
+        );
+        stage.swap_set_in(Arc::clone(&set), 2);
+        stage.configure_buses(&positions, &direct, 1);
+
+        drop(held);
         settle(&mut stage);
 
         // Offline: no room at all, and the head turns all the same.

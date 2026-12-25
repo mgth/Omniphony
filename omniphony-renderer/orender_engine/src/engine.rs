@@ -1310,6 +1310,7 @@ impl Engine {
             // the content generation, force a full object re-emit and clear the
             // overlay so OSC clients and the overlay purge the pre-seek objects
             // instead of leaving them behind as stale duplicates.
+            self.renderer.reset_runtime_state();
             self.begin_segment();
         }
 
