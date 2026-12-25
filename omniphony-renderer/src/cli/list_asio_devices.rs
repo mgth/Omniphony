@@ -1,19 +1,17 @@
-//! List the realtime output devices (Windows only): ASIO, or WASAPI when
-//! output falls back to it.
+//! List the realtime output devices (Windows only): the ASIO drivers and the
+//! WASAPI endpoints.
 
 use anyhow::Result;
 
 /// Execute the list-asio-devices command
 ///
-/// Lists the output devices of the host realtime output opens: the ASIO
-/// devices, or, when ASIO has none, the WASAPI ones output falls back to.
+/// Lists every output device realtime output can open, as Studio lists them:
+/// the ASIO drivers, and the WASAPI endpoints, which play in shared mode. The
+/// output host line is the host an output with no device named plays on.
 pub fn cmd_list_asio_devices() -> Result<()> {
     let host = audio_output::sync_output::output_host_label()
         .ok_or_else(|| anyhow::anyhow!("no audio output host could be opened"))?;
-    let devices: Vec<String> = audio_output::sync_output::list_output_devices()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
+    let devices = audio_output::sync_output::list_output_devices();
     let fallback = host != audio_output::host_choice::HostChoice::Asio.label();
 
     println!();
@@ -35,16 +33,18 @@ pub fn cmd_list_asio_devices() -> Result<()> {
     if devices.is_empty() {
         println!("  No output devices found.");
     } else {
-        println!(
-            "Available {} devices:",
-            if fallback { "WASAPI" } else { "ASIO" }
-        );
+        println!("Available devices:");
         println!();
-        for (idx, device) in devices.iter().enumerate() {
-            println!("  {}. {}", idx + 1, device);
+        for (idx, (_, label)) in devices.iter().enumerate() {
+            println!("  {}. {label}", idx + 1);
         }
         println!();
         println!("Use --output-device with the exact device name to select a device.");
+        if devices.iter().any(|(name, label)| name != label) {
+            println!("Where a line ends with its host (\" — ASIO\", \" — WASAPI\"), the name is");
+            println!("what comes before it. A WASAPI device plays in shared mode, through the");
+            println!("Windows mixer.");
+        }
     }
 
     println!();

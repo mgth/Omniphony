@@ -63,6 +63,9 @@ pub struct StudioSpike {
     pub(crate) head_rotation: Quat,
     /// Side-panel widths and collapsed flags, persisted with the prefs.
     pub(crate) layout: OverlayLayout,
+    /// The left panel is open for this launch only (`--pair-device`): the
+    /// prefs still hold it collapsed.
+    left_lent: bool,
     pub(crate) prefs: Prefs,
     pub(crate) prefs_dirty: bool,
     pub(crate) prefs_writer: crate::host::json_store::Writer<Prefs>,
@@ -357,6 +360,10 @@ impl StudioSpike {
         let mut layout = prefs.side_panels;
         layout.clamp_all(cc.egui_ctx.content_rect().width().max(800.0));
         prefs.side_panels = layout;
+        // Launched to pair a device: the panel that holds the section shows,
+        // for this launch. The prefs keep the panel as the user left it,
+        // until they toggle it themselves (`OverlayLayout::keep`).
+        let left_lent = layout.lend_left(args.pair_device);
         // The OSC form starts from the same file the Tauri Studio wrote, so a
         // user coming from it keeps pointing at the same renderer.
         let (osc_host, osc_port) = startup
@@ -376,6 +383,11 @@ impl StudioSpike {
         if args.no_trails {
             settings.trails.enabled = false;
         }
+        // Asked for on this launch: the section opens and scrolls into view
+        // on the first frame, with a note while there is no engine on this
+        // machine to pair with.
+        let pairing =
+            crate::panels::pairing::PairingPanel::at_launch(&cc.egui_ctx, args.pair_device);
         if object_field {
             volume_settings.object_field_enabled = true;
         }
@@ -438,6 +450,7 @@ impl StudioSpike {
             head_loaded,
             head_rotation: Quat::IDENTITY,
             layout,
+            left_lent,
             prefs,
             prefs_dirty: false,
             prefs_writer,
@@ -470,7 +483,7 @@ impl StudioSpike {
             file_picker: None,
             layout_transfer: Default::default(),
             profiles: Default::default(),
-            pairing: Default::default(),
+            pairing,
             delay_tool_confirm: None,
             placement_reset_confirm: None,
             object_test_playing: false,
@@ -824,6 +837,7 @@ impl StudioSpike {
         // borrow `self`, then write back what the chrome changed.
         let mut layout = self.layout;
         layout.clamp_all(ctx.content_rect().width());
+        let layout_at_start = layout;
         crate::ui::overlay::show(ctx, Side::Left, &mut layout, |ui| {
             self.brand_row(ui);
             self.connection_line(ui);
@@ -918,9 +932,16 @@ impl StudioSpike {
         self.script_editor_modal(ctx);
         self.unsaved_quit_modal(ctx);
         self.reload_confirm_modal(ctx);
-        if !layout_eq(&layout, &self.layout) {
-            self.layout = layout;
-            self.prefs.side_panels = layout;
+        let mut kept = self.prefs.side_panels;
+        kept.keep(
+            &mut self.left_lent,
+            &layout_at_start,
+            &mut layout,
+            ctx.content_rect().width(),
+        );
+        self.layout = layout;
+        if !layout_eq(&kept, &self.prefs.side_panels) {
+            self.prefs.side_panels = kept;
             self.prefs_dirty = true;
         }
         // The web writes its display prefs to `localStorage` on every change;
