@@ -132,7 +132,7 @@ fn settle(r: &mut SpatialRenderer, pcm: &[f32]) {
 }
 
 /// Builder shared by the cascaded-binaural tests: 7.1.4 main layout, same
-/// arguments as the other binaural tests in this file, evaluation mode
+/// arguments as the other binaural tests in this folder, evaluation mode
 /// selectable (the equivalence test needs `Realtime` so VBAP is exactly
 /// one-hot at a virtual speaker direction, without table interpolation).
 ///
