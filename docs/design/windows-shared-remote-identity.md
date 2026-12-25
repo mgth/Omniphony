@@ -163,7 +163,10 @@ arguments.
   (absent: none). Older engines read the first argument only.
 - An engine that took the control port from a relaying yielder does not
   open an authenticated listener of its own. It could not bind the port,
-  and on Windows it could not read the files anyway.
+  and on Windows it could not read the files anyway. That holds for an engine
+  with a config directory, an identity and a port of its own too: while the
+  standby relays, it serves the standby's clients, and those paired with it
+  cannot connect.
 - Pairing requests (`/omniphony/pair/{begin,list,revoke,withdraw}`) that reach
   that engine are forwarded to the yielder's standby socket, off the
   dispatcher thread, and its answer is sent back. Each client's requests
@@ -252,6 +255,7 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Player's engine of revision 15 to 17 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
 | Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
+| The player's engine has its own config directory, with remote control on | It opens no listener while the standby relays: it serves the standby's clients, and its pairing requests go to the standby. Clients paired with it cannot connect meanwhile | PR 2 (documented) |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
 | Both engines at once: service started while a player holds the port | The service runs without a control port, as today (its log says so); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
 | Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions, and the player's engine drops what they queued | PR 2 |
