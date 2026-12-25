@@ -976,8 +976,8 @@ pub fn remember_hrir_file(
 ) {
     use crate::binaural::HrirSource;
     match source {
-        HrirSource::Sofa(p) if !p.is_empty() => bin.last_sofa_path.clone_from(p),
-        HrirSource::Brir(p) if !p.is_empty() => bin.last_brir_path.clone_from(p),
+        HrirSource::Sofa(p) if !p.is_empty() => bin.last_sofa_path = p.to_string(),
+        HrirSource::Brir(p) if !p.is_empty() => bin.last_brir_path = p.to_string(),
         _ => {}
     }
 }
@@ -2278,13 +2278,15 @@ mod tests {
             set(&mut live, "brir").as_deref(),
             Some("brir:/rooms/g.sofa")
         );
-        assert!(matches!(&live.binaural.hrir_source, HrirSource::Brir(p) if p == "/rooms/g.sofa"));
+        assert!(
+            matches!(&live.binaural.hrir_source, HrirSource::Brir(p) if &**p == "/rooms/g.sofa")
+        );
         assert_eq!(
             set(&mut live, "sofa").as_deref(),
             Some("sofa:/hrtf/pp12.sofa")
         );
         // The file in use wins over the one last named when they differ.
-        live.binaural.hrir_source = HrirSource::Brir("/rooms/h.sofa".to_owned());
+        live.binaural.hrir_source = HrirSource::Brir("/rooms/h.sofa".into());
         let mut render = RenderConfig::default();
         (spec.config_store)(&mut render, &live, &env);
         assert_eq!(

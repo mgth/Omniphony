@@ -1,0 +1,41 @@
+name: Cache Cargo dependencies
+description: >
+  Restore the dependencies' build trees of the given Cargo workspaces, and save
+  them at the end of a run on main.
+
+# Dependencies only: the cache drops this repository's own crates and the
+# incremental state before saving, which a run rebuilds anyway, so an entry is
+# a fraction of the whole build tree. Whole trees made each entry 1.5-2.5 GB,
+# the repository's 10 GB went over, and the caches evicted one another, so runs
+# built cold at random. Keyed by the job, the lockfiles, the toolchains (the
+# native Studio's pin included) and the CARGO_* environment. Saved from main
+# only: a pull request restores main's entries and would only push them out
+# with its own.
+#
+# A caller that builds dates its checkout after this step (see "Date the
+# checkout after the restored build trees" in ci.yml's build-and-test).
+
+inputs:
+  workspaces:
+    description: Cargo workspaces to cache, one per line.
+    required: true
+  env-vars:
+    description: >
+      Extra environment variables for the cache key, separated by spaces: the
+      toolchain a job installs after the restore, which the key cannot see.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Cargo dependencies
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # Caching is an optimization, not a correctness step: a crash of the
+      # cache action must never fail the build.
+      continue-on-error: true
+      with:
+        workspaces: ${{ inputs.workspaces }}
+        env-vars: ${{ inputs.env-vars }}
+        cache-bin: false
+        save-if: ${{ github.ref == 'refs/heads/main' }}

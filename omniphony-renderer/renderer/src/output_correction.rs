@@ -35,7 +35,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
+use crate::dsp::gcd;
+use crate::partitioned_conv::nonuniform::{
+    NonUniformKernel, NonUniformPlan, TailBanks, TailStreams,
+};
 use crate::partitioned_conv::{InputHistory, OutputScratch, PartitionedKernel};
 use crate::stage_worker::{StageBuilder, StageWorker, StatusSink};
 
@@ -341,7 +344,7 @@ pub fn max_source_taps(source_rate: u32) -> usize {
 
 /// [`load_filter`] on a WAV file's bytes.
 fn filter_from_wav(bytes: &[u8], sample_rate: u32) -> Result<LoadedFilter, String> {
-    let wav = crate::object_test::clip::parse_wav(bytes)?;
+    let wav = crate::wav::parse_wav(bytes)?;
     if wav.channels != 1 {
         return Err(format!(
             "the file has {} channels; a correction filter is one mono impulse response",
@@ -493,6 +496,7 @@ fn resample_filter(taps: &[f32], from: u32, to: u32) -> (Vec<f32>, usize) {
 }
 
 /// Modified Bessel function of the first kind, order 0 (the Kaiser window's).
+/// Differs from `crossover::fir`'s in its last bits: see the note there.
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
@@ -506,10 +510,6 @@ fn bessel_i0(x: f64) -> f64 {
         }
     }
     sum
-}
-
-fn gcd(a: u32, b: u32) -> u32 {
-    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// What the stage is asked for: the filter set, whether the correction is
@@ -541,14 +541,6 @@ struct Bank {
     kernels: Vec<Option<NonUniformKernel>>,
 }
 
-/// The banks a tail segment convolves: its blocks are computed a period
-/// ahead, so it follows the stage's bank at its own period starts (as the
-/// BRIR stage's do).
-struct TailBanks {
-    current: Arc<Bank>,
-    outgoing: Option<Arc<Bank>>,
-}
-
 /// The streaming state of every output, sized for one [`Geometry`], with the
 /// buffers the stage writes its output into: everything the audio thread
 /// needs to start on new streams, built on the worker.
@@ -559,7 +551,7 @@ struct Streams {
     /// One tail per output: output `o` is fed by input `o` alone.
     tails: Vec<TailStreams>,
     /// One entry per tail segment.
-    tail_banks: Vec<TailBanks>,
+    tail_banks: Vec<TailBanks<Bank>>,
     /// Per output: the block being produced.
     blocks: Vec<Vec<f32>>,
     /// Interleaved output of the last completed block.
@@ -594,12 +586,7 @@ impl Streams {
             tails: (0..outputs)
                 .map(|_| plan.make_tails(levels, taps, 1, 1))
                 .collect(),
-            tail_banks: (1..levels)
-                .map(|_| TailBanks {
-                    current: Arc::clone(bank),
-                    outgoing: None,
-                })
-                .collect(),
+            tail_banks: TailBanks::for_levels(levels, bank),
             blocks: vec![vec![0.0; CORRECTION_BLOCK]; outputs],
             fifo: vec![0.0; outputs * CORRECTION_BLOCK],
         }
@@ -1074,25 +1061,15 @@ impl OutputCorrectionStage {
             // Every output's tail was built and fed together: their periods
             // start on the same head block.
             if tails[0].period_starts(segment) {
-                if let Some(old) = banks.outgoing.take() {
-                    self.worker.retire(Retired::Bank(old));
-                }
-                if !Arc::ptr_eq(&banks.current, bank) {
-                    banks.outgoing = Some(std::mem::replace(&mut banks.current, Arc::clone(bank)));
-                }
+                banks.start_period(bank, |old| self.worker.retire(Retired::Bank(old)));
             }
-            let current = &*banks.current;
-            let outgoing = banks.outgoing.as_deref();
             for (o, (tail, out)) in tails.iter_mut().zip(blocks.iter_mut()).enumerate() {
                 tail.run(
                     segment,
-                    outgoing.is_some(),
+                    banks.blends(),
                     |pass, _, _| {
-                        let bank = match outgoing {
-                            Some(outgoing) if pass == 0 => outgoing,
-                            _ => current,
-                        };
-                        bank.kernels[o].as_ref().map(|k| k.tail(segment))
+                        let kernel = banks.of_pass(pass).kernels[o].as_ref();
+                        kernel.map(|k| k.tail(segment))
                     },
                     std::slice::from_mut(out),
                 );
@@ -1106,9 +1083,7 @@ impl OutputCorrectionStage {
         // the block after the one every segment first runs on it.
         if !self.settled_published
             && let Some(key) = self.resident
-            && tail_banks
-                .iter()
-                .all(|b| b.outgoing.is_none() && Arc::ptr_eq(&b.current, bank))
+            && tail_banks.iter().all(|banks| banks.runs_alone(bank))
         {
             if self.settle_seen {
                 self.settled
@@ -1684,7 +1659,7 @@ mod tests {
             while queue.try_recv().is_some() {}
         }
         assert_eq!(s.streams.tail_banks.len(), 3);
-        assert!(s.streams.tail_banks.iter().all(|b| b.outgoing.is_some()));
+        assert!(s.streams.tail_banks.iter().all(TailBanks::blends));
         // A swap whose fade the next one interrupts.
         switch(&mut s);
         assert!(s.fade_from.is_some());

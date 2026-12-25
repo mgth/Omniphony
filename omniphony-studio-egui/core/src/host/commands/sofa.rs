@@ -618,6 +618,10 @@ pub fn upload_to_renderer(
             // The listener settles on its new link first.
             std::thread::sleep(UPLOAD_RETRY_PAUSE);
         }
+        // Not begun on a renderer or under a profile it was not chosen for.
+        if !ticket.still_here(state) {
+            return Err(super::engine_files::SUPERSEDED.to_string());
+        }
         let Some(transfer) = link.begin_as(ticket.raw()) else {
             return Err(SUPERSEDED.to_string());
         };
@@ -650,12 +654,19 @@ pub fn upload_to_renderer(
             Err(_) => continue,
         };
         let mut stalled = false;
+        let mut moved = false;
         let seq = send_upload_chunks(
             &data,
             || on_stream,
             |seq, chunk| {
                 // The rest of a transfer the link was lost for is not sent.
                 if !link.steady(transfer) {
+                    return false;
+                }
+                // Nor, once the renderer or its profile changed, any of it:
+                // this engine activates the file on its `end`.
+                if !ticket.still_here(state) {
+                    moved = true;
                     return false;
                 }
                 // Wait for the listener to have sent enough of what is
@@ -676,6 +687,17 @@ pub fn upload_to_renderer(
         );
         if stalled {
             return Err(STALLED.to_string());
+        }
+        if moved || !ticket.still_here(state) {
+            // A count the engine cannot accept: it drops the transfer rather
+            // than hold what it got of it.
+            queue(
+                false,
+                osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END,
+                vec![OscType::Int(-1)],
+                0,
+            );
+            return Err(super::engine_files::SUPERSEDED.to_string());
         }
         if let Some(seq) = seq {
             queue(
@@ -950,6 +972,70 @@ mod tests {
         assert_eq!(uploader.join().unwrap(), Ok(chunks as u32));
     }
 
+    /// An engine that activates the file on its `end` gets none once the
+    /// profile changed: it is told to drop what it holds.
+    #[test]
+    fn an_upload_to_an_old_engine_ends_with_the_profile_it_was_chosen_in() {
+        use crate::osc::{Control, dispatch::apply_event, parser::OscEvent};
+        use std::sync::{Arc, atomic::Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.sofa");
+        std::fs::write(&file, vec![7u8; crate::osc::SEND_WINDOW_BYTES * 2]).unwrap();
+        let (state, rx) = crate::host::commands::tests::state_with_outbox(Arc::new(|| {}));
+        state.stats.stream_link.store(true, Ordering::Relaxed);
+        let announce = |profile: &str| {
+            let value = format!(r#"{{"active":"{profile}"}}"#);
+            apply_event(
+                &mut state.inner.lock().unwrap(),
+                OscEvent::StateProfiles { value },
+            );
+        };
+        announce("A");
+        let ticket =
+            crate::host::commands::engine_files::upload_ticket(&state, crate::osc::Setting::Hrir);
+        let mut last = None;
+        let result = std::thread::scope(|scope| {
+            let uploader = scope.spawn(|| upload_to_renderer(&state, dir.path(), &file, ticket));
+            let mut chunks = 0;
+            while !uploader.is_finished() || last.is_none() {
+                let Ok(Control::SendUpload {
+                    transfer,
+                    address,
+                    args,
+                    bytes,
+                    ..
+                }) = rx.recv_timeout(std::time::Duration::from_millis(50))
+                else {
+                    continue;
+                };
+                state.stats.upload_link.handled(transfer, true, true);
+                chunks += usize::from(bytes > 0);
+                if chunks == 2 {
+                    // Its window is full by now or soon: the rest waits.
+                    announce("B");
+                }
+                state.stats.send_window.release(bytes);
+                last = Some((address, args));
+            }
+            uploader.join().unwrap()
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            crate::host::commands::engine_files::SUPERSEDED
+        );
+        for control in rx.try_iter() {
+            if let Control::SendUpload { address, args, .. } = control {
+                last = Some((address, args));
+            }
+        }
+        let (address, args) = last.unwrap();
+        assert_eq!(address, osc_contract::CONTROL_BINAURAL_HRTF_UPLOAD_END);
+        assert_eq!(args, [OscType::Int(-1)], "dropped, not activated");
+        // Nor is it begun again there.
+        assert!(upload_to_renderer(&state, dir.path(), &file, ticket).is_err());
+        assert!(rx.try_iter().next().is_none());
+    }
+
     /// A renderer on this machine, as a test holds one: its datagram socket
     /// and, once `serve_stream` is called, its stream transport on the same
     /// port number.
@@ -965,24 +1051,13 @@ mod tests {
         /// On a port whose TCP side is free too, and not listening yet: a
         /// Studio that tries the stream is refused and uses datagrams.
         fn datagrams_only() -> Self {
-            for _ in 0..64 {
-                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let tcp = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::STREAM,
-                    Some(socket2::Protocol::TCP),
-                )
+            let (udp, tcp) = crate::osc::test_ports::datagram_renderer();
+            udp.set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .unwrap();
-                if tcp.bind(&udp.local_addr().unwrap().into()).is_ok() {
-                    udp.set_read_timeout(Some(std::time::Duration::from_millis(50)))
-                        .unwrap();
-                    return Self {
-                        udp,
-                        tcp: Some(tcp),
-                    };
-                }
+            Self {
+                udp,
+                tcp: Some(tcp),
             }
-            panic!("no port free over both UDP and TCP");
         }
 
         fn addr(&self) -> std::net::SocketAddr {
@@ -1099,6 +1174,17 @@ mod tests {
                 },
             )
             .unwrap();
+            // The listener names its renderer on its own thread. An upload
+            // chosen before that is chosen for no renderer, and refused once
+            // there is one.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while *stats.target.lock().unwrap() != Some(renderer.addr()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the listener names its renderer"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let state = Arc::new(SharedState::new(
                 live,
                 tx,
@@ -1224,6 +1310,20 @@ mod tests {
         messages.iter().map(|m| m.addr.as_str()).collect()
     }
 
+    /// Upload messages with the number each carries (a chunk's sequence
+    /// number, the count an `end` announces), for a failure's log to say
+    /// which are missing: `begin, chunk 0, chunk 2, end 3`.
+    fn outline(messages: &[rosc::OscMessage]) -> String {
+        let one = |m: &rosc::OscMessage| {
+            let name = m.addr.rsplit('/').next().unwrap_or_default();
+            match m.args.first() {
+                Some(OscType::Int(n)) => format!("{name} {n}"),
+                _ => name.to_string(),
+            }
+        };
+        messages.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
     /// The real uploader and the real listener, against a renderer on this
     /// machine whose stream transport comes up while a transfer begun over
     /// datagrams waits for the send window. The listener moves to the
@@ -1308,11 +1408,11 @@ mod tests {
         let over_datagrams = renderer.upload_datagrams(Duration::from_secs(10), |seen| {
             received_file(seen).is_some()
         });
-        assert_eq!(
-            received_file(&over_datagrams),
-            Some(("set.sofa".to_string(), studio.data.clone())),
-            "the renderer holds the whole file, from one sender: {:?}",
-            addresses(&over_datagrams)
+        // Not `assert_eq!`: the file's bytes would bury the outline.
+        assert!(
+            received_file(&over_datagrams) == Some(("set.sofa".to_string(), studio.data.clone())),
+            "the renderer does not hold the whole file, from one sender: {}",
+            outline(&over_datagrams)
         );
         assert_eq!(
             over_datagrams[0].addr,

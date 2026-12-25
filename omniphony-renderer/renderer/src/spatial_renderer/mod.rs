@@ -331,11 +331,11 @@ pub struct SpatialRenderer {
     /// change, which rebuilds them, carries it over.
     synchronous_stage_builds: bool,
 
-    /// Cascaded binaural geometry (`binaural.mode == Cascaded`): binaural
-    /// input positions/flags derived from the app layout + the virtual bus
-    /// scratch. Derived lazily the first frame the mode is active, re-derived
-    /// when the topology identity changes. `None` while unused.
-    cascade: Option<cascade::CascadeStage>,
+    /// Interleaved virtual-speaker bus of the cascaded binaural mode
+    /// (`binaural.mode == Cascaded`), which the binaural stage consumes as its
+    /// PCM input. Reused every frame; exposed to the host for virtual metering
+    /// ([`Self::virtual_bus`]). Empty until the mode is used.
+    virtual_bus: Vec<f32>,
 
     /// Speaker width of the stage that ran the previous frame's mix pass.
     /// `RampMode::Interp` caches layout-sized gains in the shared
@@ -524,11 +524,12 @@ impl SpatialRenderer {
         self.speaker_stage.hold_band_switch = self.has_rendered_frame
             && self.active_output_mode != self.control.live.read().binaural.output_mode;
         // Here, unlike a frame, the build may hold the caller.
-        let synchronous = std::mem::replace(&mut self.speaker_stage.synchronous_builds, true);
+        let synchronous = self.speaker_stage.builds_synchronously();
+        self.speaker_stage.set_synchronous_builds(true);
         let refreshed = self
             .speaker_stage
             .refresh_for_topology(&self.control, &topology);
-        self.speaker_stage.synchronous_builds = synchronous;
+        self.speaker_stage.set_synchronous_builds(synchronous);
         if refreshed? {
             self.speaker_stage_builds += 1;
         }
@@ -640,6 +641,14 @@ impl SpatialRenderer {
         self.binaural.rebuild_pending()
     }
 
+    /// Index, in the resident BRIR set, of the head orientation whose
+    /// responses are being convolved; `None` without a set. For the tests
+    /// that wait for a bank to land.
+    #[doc(hidden)]
+    pub fn brir_bank_orientation(&self) -> Option<usize> {
+        self.brir.bank_orientation()
+    }
+
     /// Build the binaural stages' data (the HRIR grid, the BRIR set and its
     /// orientation banks) on the render thread, so a change takes effect on
     /// the frame that asks for it rather than whenever a worker finishes.
@@ -651,7 +660,7 @@ impl SpatialRenderer {
     /// nothing per frame either way. Set it before the first frame.
     pub fn set_synchronous_stage_builds(&mut self, on: bool) {
         self.synchronous_stage_builds = on;
-        self.speaker_stage.synchronous_builds = on;
+        self.speaker_stage.set_synchronous_builds(on);
         self.binaural.set_synchronous_builds(on);
         self.brir.set_synchronous_builds(on);
         self.output_correction.set_synchronous_builds(on);
@@ -1068,6 +1077,14 @@ impl SpatialRenderer {
         self.speaker_stage.hold_band_switch = requested_output_mode != self.active_output_mode;
         let topology_guard = self.control.active_topology();
         let topology = &*topology_guard;
+        self.speaker_stage.note_input(
+            &self.channel_routing.load(),
+            input_channel_count,
+            input_pcm
+                .len()
+                .checked_div(input_channel_count)
+                .unwrap_or(0),
+        );
         if self
             .speaker_stage
             .refresh_for_topology(&self.control, &topology_guard)?
@@ -1084,23 +1101,6 @@ impl SpatialRenderer {
             .installed_topology()
             .map_or(topology, |installed| &**installed)
             .distance;
-        // Cascaded binaural geometry: derived from the topology the installed
-        // bands were built for, not the published one. The virtual speakers
-        // must stand where the gains feeding them place them, so they move
-        // with the band set: a few blocks after a publish, and not at all if
-        // the set could not be built. Kept in sync only while the mode is
-        // active. Must run before the live snapshot below, which borrows
-        // `self` fields for the rest of the frame.
-        if binaural_active
-            && cascade_active
-            && let Some(installed) = self.speaker_stage.installed_topology()
-        {
-            cascade::CascadeStage::follow(
-                &mut self.cascade,
-                installed,
-                self.speaker_stage.num_speakers,
-            );
-        }
 
         // Bands built for a BRIR set's virtual loudspeakers, or for the
         // virtual room without the speakers' bass limits, are only ever
@@ -1176,7 +1176,7 @@ impl SpatialRenderer {
         // what it played when it was last in use are not this programme's.
         let headphone_stage = if !binaural_active {
             None
-        } else if brir_in_use && cascade_active && self.cascade.is_some() {
+        } else if brir_in_use && cascade_active {
             Some(HeadphoneStage::Brir)
         } else {
             Some(HeadphoneStage::Hrtf)
@@ -1198,8 +1198,7 @@ impl SpatialRenderer {
         // correction its own on the speaker path. Cached for
         // [`Self::output_latency_samples`].
         let hrtf_stage_latency = self.binaural.latency_samples();
-        self.last_output_latency = if binaural_active && !(cascade_active && self.cascade.is_some())
-        {
+        self.last_output_latency = if binaural_active && !cascade_active {
             hrtf_stage_latency
         } else {
             self.speaker_stage
@@ -1390,8 +1389,7 @@ impl SpatialRenderer {
         if binaural_active {
             let (binaural_params, ears, reads_on_sphere) = {
                 let g = self.control.live.read();
-                // Compare against the live source in place: no per-frame clone
-                // (the `Sofa` variant carries a heap path), and any rebuild is
+                // Compare against the live source in place; any rebuild is
                 // pushed to the worker inside `ensure_source`.
                 self.binaural.ensure_source(
                     &g.binaural.hrir_source,
@@ -1475,7 +1473,7 @@ impl SpatialRenderer {
             // the virtual room's speakers pan inside the room, the direct path
             // hears a circle as a circle, past the walls and on the sphere
             // too (#892).
-            let orbit_frame = if cascade_active && self.cascade.is_some() {
+            let orbit_frame = if cascade_active {
                 crate::live_params::OrbitFrame::Room
             } else if reads_on_sphere {
                 crate::live_params::OrbitFrame::Sphere
@@ -1495,12 +1493,10 @@ impl SpatialRenderer {
                 .as_ref()
                 .map(|b| (b.peak_dbfs, b.rms_dbfs));
             let mut cascade_diag = None;
-            if cascade_active && self.cascade.is_some() {
+            if cascade_active {
                 // Cascaded mode: the MAIN speaker stage renders the app layout
                 // as a virtual room, then the fixed virtual speakers are
-                // binauralised. Taken/put back so the free function can borrow
-                // the other renderer fields it needs.
-                let mut geometry = self.cascade.take().expect("checked is_some above");
+                // binauralised.
                 cascade::reseed_interp_on_width_change(
                     &mut self.channel_states,
                     &mut self.last_mix_num_speakers,
@@ -1510,7 +1506,7 @@ impl SpatialRenderer {
                     .first_render
                     .swap(false, std::sync::atomic::Ordering::Relaxed);
                 let diag = cascade::render_cascade_frame(
-                    &mut geometry,
+                    &mut self.virtual_bus,
                     &mut self.speaker_stage,
                     &mut self.channel_states,
                     &mut self.binaural,
@@ -1541,7 +1537,6 @@ impl SpatialRenderer {
                     &mut output,
                 );
                 cascade_diag = Some(diag);
-                self.cascade = Some(geometry);
             } else {
                 // The ramps advance below, without the speaker stage.
                 self.speaker_stage.drop_gain_carries();
@@ -2078,10 +2073,8 @@ impl SpatialRenderer {
         if !active {
             return None;
         }
-        self.cascade
-            .as_ref()
-            .filter(|c| !c.bus.is_empty())
-            .map(|c| (c.bus.as_slice(), c.num_buses()))
+        (!self.virtual_bus.is_empty())
+            .then_some((self.virtual_bus.as_slice(), self.speaker_stage.num_speakers))
     }
 
     /// Auto-gain: fold the attenuation that brings `peak` down to

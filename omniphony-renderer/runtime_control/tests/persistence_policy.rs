@@ -35,6 +35,7 @@ const WRITERS: &[&str] = &[
     "commit_config(",
     "write_inline_filters(",
     "store_inline_filters_into(",
+    "store_heard_into_render(",
 ];
 
 /// Where they may be called from, outside `persist.rs` itself.
