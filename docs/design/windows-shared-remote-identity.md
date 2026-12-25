@@ -94,6 +94,13 @@ dispatcher routes it:
 - pairing addresses are refused (pairing is asked from the engine's
   machine);
 - head-tracking packets and bundles are refused to a viewer;
+- a guarded bundle (`/omniphony/control/guard`, #928) is checked control by
+  control, as the engine dispatches it: the ones the role may not send are
+  taken out and each refused, the others go on behind the guard, which only
+  the player's engine can compare with its instance and profile. The guard
+  goes on even alone, so a stale one is still said; a bundle that is not
+  well formed is refused whole, as the engine refuses it. Any other bundle
+  goes on only when all it holds may, and is dropped otherwise;
 - an undecodable packet is not forwarded: it is answered as the engine
   answers one (`/omniphony/state/control_error "" undecodable <reason>`),
   at the engine's rate (one answer each 5 s, over every relayed session),
@@ -168,6 +175,18 @@ arguments.
   client must pin and reach. If the yielder has gone meanwhile (the
   service was stopped), the forwarded request is answered with that,
   after two seconds at most.
+- Two players may ask before the port is free: the standby advertises one
+  resume port per handover, so whichever takes the control port reaches it.
+- A player that takes the port between two owners (the one before it left,
+  the standby has not bound it yet) asks nobody, and is told nothing. The
+  standby cannot see who holds the port, only that it is held: while it is,
+  it sends its yield reply to the control port, from its resume socket, at
+  each probe (2 s) and as soon as a resume has failed. An engine without a
+  pairing desk takes that as the answer to a yield request of its own; one
+  that has a desk, or forwards already, ignores it. It is taken only from
+  the loopback socket it names, so no remote client, and no program
+  speaking for another's socket, redirects pairing. An engine that displaced
+  another standby still resumes that one.
 - Studio's pairing panel (#1075, which landed first and took contract
   revision 16; guarded bundles took 17, so this forwarding is revision 18) adds
   `/omniphony/pair/withdraw` and lets any pairing request end with
@@ -239,7 +258,8 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |
 | A relayed client stops reading | Let go after 20 seconds of a blocked write | PR 2 |
 | A client revoked just after its relayed session ended | The engine is still told (15 s, the last 16 sessions of each client), unless the port changed hands since; only the engine that numbered the session acts on the word, which names its instance (session numbers count per process) | PR 1, PR 2 |
-| Player A quits, player B takes the port before the service binds it again | B finds the port free and asks nothing: the service's resume fails and it stands by again relaying to A's address. With a service on every address and A and B on different loopback addresses, the relayed sessions end until the next handover | PR 2 (documented) |
+| Player A quits, player B takes the port before the service binds it again | B finds the port free and asks nothing: the service's resume fails and it stands by again relaying to A's address, and says there that it relays: B, on that address, serves the relayed sessions and forwards pairing from then on (section 4). With a service on every address and A and B on different loopback addresses, B hears nothing and the relayed sessions end until the next handover | PR 2 |
+| Players A and B both ask for the port before it is free | Both are told the same resume port; the winner reaches the standby. A standby on every address relays to the address of the last to ask | PR 2 |
 | Upgrade or install with files the player made | Handed to the service | PR 4 |
 | Service removed | Files handed back to the removing account | PR 4 |
 | A relay hello that is not the first packet, or on the authenticated listener | Ignored and not answered: the connection stays as it was | PR 1 |

@@ -631,11 +631,22 @@ fn a_viewer_watches_and_an_operator_keeps_to_the_live_controls() {
 impl<S: Read + Write> Wire<S> {
     /// These controls, guarded for what `bench` runs.
     fn send_guarded(&mut self, bench: &Bench, controls: Vec<(&str, Vec<OscType>)>) {
+        self.send_guarded_for(&bench.control, 0, controls);
+    }
+
+    /// These controls, guarded for what the engine of `control` runs, its
+    /// profile generation moved by `stale`.
+    fn send_guarded_for(
+        &mut self,
+        control: &renderer::live_params::RendererControl,
+        stale: i32,
+        controls: Vec<(&str, Vec<OscType>)>,
+    ) {
         let guard = (
             osc_contract::CONTROL_GUARD,
             vec![
-                OscType::Int(bench.control.instance_epoch()),
-                OscType::Int(bench.control.profile_generation() as i32),
+                OscType::Int(control.instance_epoch()),
+                OscType::Int(control.profile_generation() as i32 + stale),
             ],
         );
         let content = std::iter::once(guard).chain(controls);
@@ -1805,6 +1816,78 @@ fn the_relay_keeps_what_a_role_may_not_send_from_the_engine() {
     drop(bench);
 }
 
+/// A guarded bundle gets through the relay what it gets from the engine
+/// directly: the controls the client may send are applied, each other one is
+/// refused and never reaches the engine, and a guard that is no longer
+/// current is said, with nothing applied.
+#[test]
+fn a_guarded_bundle_is_relayed_less_what_the_client_may_not_send() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bench = Bench::new("relay-guarded");
+    let (_, token, rport, fingerprint) = bench.pair("phone", "operator");
+    let gain = |value: f32| (osc_contract::CONTROL_GAIN, vec![OscType::Float(value)]);
+    let save = (osc_contract::CONTROL_SAVE_CONFIG, vec![]);
+    let bridge = (
+        osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+        vec![s("/usr/lib/evil.so")],
+    );
+    let answer = |addr: &str, code: &str| (addr.to_string(), code.to_string());
+    let not_allowed = osc_contract::CONTROL_ERROR_NOT_ALLOWED;
+    bench.sender.enter_standby();
+    let (player, player_control) = player_on(bench.port);
+
+    let mut operator = authed(rport, &fingerprint, &token);
+    operator.send_guarded_for(&player_control, 0, vec![gain(0.25)]);
+    assert!(refusals(&mut operator).is_empty());
+    assert_eq!(player_control.live.read().master_gain, 0.25);
+    let mixed = vec![bridge.clone(), gain(0.5), save.clone()];
+    operator.send_guarded_for(&player_control, 0, mixed);
+    assert_eq!(
+        refusals(&mut operator),
+        [
+            answer(osc_contract::CONTROL_RENDER_BRIDGE_PATH, not_allowed),
+            answer(osc_contract::CONTROL_SAVE_CONFIG, not_allowed),
+        ]
+    );
+    assert_eq!(player_control.live.read().master_gain, 0.5);
+    // Validated for another profile: nothing is applied, and it is said,
+    // whatever the relay took out.
+    operator.send_guarded_for(&player_control, 1, vec![gain(0.75), save.clone()]);
+    assert_eq!(
+        refusals(&mut operator),
+        [
+            answer(
+                osc_contract::CONTROL_GUARD,
+                osc_contract::CONTROL_ERROR_STALE_DESTINATION
+            ),
+            answer(osc_contract::CONTROL_SAVE_CONFIG, not_allowed),
+        ]
+    );
+    assert_eq!(player_control.live.read().master_gain, 0.5);
+    drop(player);
+    assert!(operator.is_disconnected());
+
+    // What reaches the engine on the port.
+    let engine = stand_in_engine(bench.port, Some(vec![s("operator")]));
+    let mut operator = authed(rport, &fingerprint, &token);
+    operator.send_guarded_for(&player_control, 0, vec![bridge, gain(0.5), save]);
+    assert_eq!(refusals(&mut operator).len(), 2);
+    drop(operator);
+    let seen = engine.join().unwrap();
+    assert_eq!(
+        on_connection(&seen, 0),
+        [
+            osc_contract::RELAY_SESSION,
+            osc_contract::CONTROL_GUARD,
+            osc_contract::CONTROL_GAIN
+        ],
+        "only what the operator may send, behind its guard"
+    );
+    bench.sender.resume().unwrap();
+    let _ = sys::shutdown::take_resume_request();
+    drop(bench);
+}
+
 /// An engine on the port that does not answer the relay's first packet with
 /// the role asked for (one that predates the relay, and would treat the
 /// connection as local) is sent nothing more, and the client is let go.
@@ -2395,7 +2478,8 @@ fn the_relay_answers_in_the_order_the_client_sent() {
 
 /// Puts back, as the test ends, passed or not, the process-wide state a
 /// handover leaves: the standby and resume requests, whether this process
-/// yields, and the resume socket a yield handler made.
+/// yields, the resume socket a yield handler made, and what a standby said of
+/// itself.
 struct HandoverReset;
 
 impl Drop for HandoverReset {
@@ -2406,16 +2490,19 @@ impl Drop for HandoverReset {
         *super::RESUME_SOCKET
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        for told in [&super::RESUME_TARGET, &super::RELAYED_BY] {
+            *told.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
 /// A yield request asked again (the requester resends it halfway through
 /// its wait) and answered after the engine's loop took the first one: the
-/// engine stands by once, on the resume socket advertised last, the one the
-/// requester resumes it on; no second standby is left asked for, which
+/// engine stands by once, on the resume socket both answers advertised, the
+/// one the requester resumes it on; no second standby is left asked for, which
 /// would stand it by again, with nobody to relay to, once it resumes.
 #[test]
-fn a_yield_asked_twice_stands_the_engine_by_once_on_the_last_socket() {
+fn a_yield_asked_twice_stands_the_engine_by_once_on_the_same_socket() {
     use std::net::UdpSocket;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = HandoverReset;
@@ -2456,7 +2543,7 @@ fn a_yield_asked_twice_stands_the_engine_by_once_on_the_last_socket() {
     let first = ask();
     standing_by();
     let last = ask();
-    assert_ne!(first, last);
+    assert_eq!(first, last, "one resume port per handover");
     // The handler asked again, before the listener stopped.
     bench.sender.enter_standby();
     // Held, so only `resume` brings the engine back, not its port probe.
@@ -2465,10 +2552,6 @@ fn a_yield_asked_twice_stands_the_engine_by_once_on_the_last_socket() {
     assert!(
         !sys::shutdown::take_standby_request(),
         "no standby left asked for"
-    );
-    assert!(
-        UdpSocket::bind(("127.0.0.1", first)).is_ok(),
-        "the first socket is gone"
     );
     let resume = rosc::encoder::encode(&OscPacket::Message(OscMessage {
         addr: osc_contract::CONTROL_RESUME.to_string(),
@@ -2480,7 +2563,7 @@ fn a_yield_asked_twice_stands_the_engine_by_once_on_the_last_socket() {
     while !sys::shutdown::take_resume_request() {
         assert!(
             std::time::Instant::now() < deadline,
-            "resumed on the socket advertised last"
+            "resumed on the socket it advertised"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2488,6 +2571,201 @@ fn a_yield_asked_twice_stands_the_engine_by_once_on_the_last_socket() {
     bench.sender.resume().unwrap();
     assert!(bench.sender.is_listening());
     drop(bench);
+}
+
+/// Two players ask for the port before it is free (review remark 12): each
+/// is told the resume port the standby then listens on, so whichever of them
+/// takes the control port reaches the pairing desk through it, and resumes
+/// the standby.
+#[test]
+fn whichever_of_two_requesters_takes_the_port_reaches_the_standby() {
+    use std::net::UdpSocket;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HandoverReset;
+    sys::shutdown::set_yieldable(true);
+    let _ = sys::shutdown::take_standby_request();
+    let mut bench = Bench::new("yield-two-players");
+    let request = rosc::encoder::encode(&OscPacket::Message(OscMessage {
+        addr: osc_contract::CONTROL_YIELD_PORT.to_string(),
+        args: vec![],
+    }))
+    .unwrap();
+    let told: Vec<(u16, Option<u16>)> = (0..2)
+        .map(|_| {
+            let player = UdpSocket::bind("127.0.0.1:0").unwrap();
+            player
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            player.send_to(&request, ("127.0.0.1", bench.port)).unwrap();
+            let mut buf = [0u8; 256];
+            let (len, _) = player.recv_from(&mut buf).expect("the yield is answered");
+            match super::decode::decode_datagram(&buf[..len]) {
+                Ok((_, OscPacket::Message(reply))) => super::yield_reply(&reply).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    bench.sender.enter_standby();
+    let holder = UdpSocket::bind(("127.0.0.1", bench.port)).unwrap();
+    for (player, (resume, relay)) in told.into_iter().enumerate() {
+        assert!(relay.is_some(), "the standby relays");
+        let list = OscMessage {
+            addr: osc_contract::PAIR_LIST.into(),
+            args: vec![],
+        };
+        let reply = super::keeper::forward_pairing(&list, resume)
+            .unwrap_or_else(|e| panic!("player {player}: {e}"));
+        assert_eq!(super::answer_as(&reply, 1)["ok"], true, "player {player}");
+    }
+    drop(holder);
+    bench.sender.resume().unwrap();
+    drop(bench);
+}
+
+/// Player A quits and player B takes the port before the standby does
+/// (review remark 13). B was told nothing, and its own authenticated listener
+/// finds the port held; the standby's resume fails, and it says to B, as it
+/// stands by again, that it relays and where: B's pairing requests then reach
+/// it, a revocation ends the relayed client, and B resumes it as it leaves.
+#[test]
+fn a_player_that_took_the_port_between_owners_is_told_who_keeps_pairing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HandoverReset;
+    let mut bench = Bench::new("announced");
+    let (_, token, rport, fingerprint) = bench.pair("tablet", "operator");
+    // Yielded to A, which has left; B finds the port free.
+    super::prepare_standby_resume_port(None).unwrap();
+    bench.sender.enter_standby();
+    let player_dir = std::env::temp_dir().join(format!(
+        "remote-tests-announced-player-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&player_dir);
+    std::fs::create_dir_all(&player_dir).unwrap();
+    let mut player = test_sender();
+    player.attach_renderer_control(fixture_control());
+    player.set_remote_control(Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, rport)));
+    player.set_remote_control_dir(player_dir.clone());
+    player.start_listener(bench.port, false).unwrap();
+    assert!(player.is_listening() && player.stream_bound_at_start());
+    let mut studio = local_to(bench.port);
+    let reply = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["listener"], "failed", "{reply}");
+
+    // In another process: the resume does not reach B's listener directly.
+    let release = super::LOCAL_RX_RELEASE.lock().unwrap().take();
+    bench.sender.resume().unwrap();
+    assert!(!bench.sender.is_listening(), "B holds the port");
+    *super::LOCAL_RX_RELEASE.lock().unwrap() = release;
+    bench.sender.enter_standby();
+    let standing_by = std::time::Instant::now();
+    let listed = loop {
+        let reply = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+        if reply["ok"] == true {
+            break reply;
+        }
+        assert!(
+            standing_by.elapsed() < Duration::from_millis(1500),
+            "told as the standby starts again, before its first probe: {reply}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(listed["clients"][0]["name"], "tablet", "{listed}");
+    assert_eq!(listed["instance"], player.instance_epoch, "{listed}");
+
+    let mut tablet = authed(rport, &fingerprint, &token);
+    assert!(!tablet.is_disconnected(), "relayed to B");
+    let revoked = ask_on(&mut studio, osc_contract::PAIR_REVOKE, vec![s("tablet")]);
+    assert_eq!(revoked["ok"], true, "{revoked}");
+    assert!(tablet.is_disconnected_soon(), "revoked through B");
+
+    drop(studio);
+    let _ = sys::shutdown::take_resume_request();
+    drop(player);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while !sys::shutdown::take_resume_request() {
+        assert!(std::time::Instant::now() < deadline, "B resumes it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bench.sender.resume().unwrap();
+    assert!(bench.sender.is_listening());
+    drop(bench);
+    let _ = std::fs::remove_dir_all(player_dir);
+}
+
+/// Player A crashes and player B takes the port before the standby's probe
+/// finds it free: the probe that finds it held tells B, with no resume asked.
+#[test]
+fn a_player_that_took_the_port_after_a_crash_is_told_by_the_probe() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HandoverReset;
+    let mut bench = Bench::new("announced-probe");
+    let _ = bench.pair("tablet", "operator");
+    // Yielded to A, which has crashed; B finds the port free.
+    super::prepare_standby_resume_port(None).unwrap();
+    bench.sender.enter_standby();
+    let (player, _) = player_on(bench.port);
+    let mut studio = local_to(bench.port);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let listed = loop {
+        let reply = ask_on(&mut studio, osc_contract::PAIR_LIST, vec![]);
+        if reply["ok"] == true {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(listed["clients"][0]["name"], "tablet", "{listed}");
+    drop(studio);
+    drop(player);
+    bench.sender.resume().unwrap();
+    drop(bench);
+}
+
+/// Who may tell an engine where its pairing requests go, and when it
+/// listens: only the socket the word names, on loopback, and only an engine
+/// with no pairing desk; the standby an engine displaced itself stays the
+/// one it resumes.
+#[test]
+fn a_standbys_word_is_taken_from_that_standby_alone() {
+    use super::peer::Peer;
+    use super::{ListenerOff, Pairing, RELAYED_BY, RESUME_TARGET, standby_announced};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HandoverReset;
+    let word = |args: Vec<OscType>| OscMessage {
+        addr: osc_contract::YIELD_RESUME_PORT.into(),
+        args,
+    };
+    let relays = word(vec![OscType::Int(40001), OscType::Int(9031)]);
+    let from = |addr: &str| Peer::Udp(addr.parse().unwrap());
+    let standby = from("127.0.0.1:40001");
+    let off = || {
+        Pairing::Off(ListenerOff {
+            unconfigured: false,
+            why: String::new(),
+        })
+    };
+    let targets = || (*RESUME_TARGET.lock().unwrap(), *RELAYED_BY.lock().unwrap());
+    *RESUME_TARGET.lock().unwrap() = None;
+    *RELAYED_BY.lock().unwrap() = None;
+
+    for stranger in ["127.0.0.1:40002", "192.168.1.5:40001"] {
+        assert_eq!(standby_announced(&relays, &from(stranger), &off()), None);
+    }
+    let relays_nothing = word(vec![OscType::Int(40001)]);
+    assert_eq!(standby_announced(&relays_nothing, &standby, &off()), None);
+    let forwarding = Pairing::Forward { standby: 40009 };
+    assert_eq!(standby_announced(&relays, &standby, &forwarding), None);
+    assert_eq!(targets(), (None, None), "nothing recorded");
+
+    assert_eq!(standby_announced(&relays, &standby, &off()), Some(40001));
+    assert_eq!(targets(), (Some(40001), Some(9031)));
+
+    // Another standby, displaced by this engine, is still resumed by it.
+    *RESUME_TARGET.lock().unwrap() = Some(40007);
+    *RELAYED_BY.lock().unwrap() = None;
+    assert_eq!(standby_announced(&relays, &standby, &off()), Some(40001));
+    assert_eq!(targets(), (Some(40007), None));
 }
 
 /// A pairing request forwarded to the standby is answered whatever the

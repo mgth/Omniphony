@@ -860,6 +860,12 @@ pub const TIMESTAMP: &str = "/omniphony/timestamp";
 /// listener of its own, and sends the pairing requests it is asked
 /// ([`PAIR_BEGIN`], [`PAIR_LIST`], [`PAIR_REVOKE`], [`PAIR_WITHDRAW`]) to
 /// `port`, where the standby answers them with [`PAIR_REPLY`].
+///
+/// A relaying standby also sends it, with both ports and from `port`, to the
+/// control port while another engine holds that: one that took it from an
+/// engine that left was never answered a yield request. An engine with no
+/// authenticated listener takes it as such an answer; it is ignored from
+/// anywhere but the loopback socket it names.
 pub const YIELD_RESUME_PORT: &str = "/omniphony/yield/resume_port";
 
 // ── Address catalogues (handy for clients / tests) ──────────────────────────

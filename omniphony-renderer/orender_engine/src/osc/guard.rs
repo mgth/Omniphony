@@ -98,13 +98,23 @@ pub(crate) fn controls(
         ),
         OscPacket::Message(msg) => Ok(vec![msg]),
         OscPacket::Bundle(_) => {
-            let mut messages = messages(datagram).map_err(ControlOutcome::Invalid)?;
-            let (epoch, generation) = well_formed(&messages).map_err(ControlOutcome::Invalid)?;
+            let (mut messages, (epoch, generation)) =
+                guarded_messages(datagram).map_err(ControlOutcome::Invalid)?;
             still_current(epoch, generation, current).map_err(ControlOutcome::Stale)?;
             messages.remove(0);
             Ok(messages)
         }
     }
+}
+
+/// The messages of the guarded bundle in `datagram`, its guard first, with
+/// that guard's epoch and generation; `Err` is why it is not well formed.
+/// What the relay (`super::relay`) reads such a bundle with too, so that it
+/// checks the very controls the engine it relays to would dispatch.
+pub(crate) fn guarded_messages(datagram: &[u8]) -> Result<(Vec<OscMessage>, (i32, i32)), String> {
+    let messages = messages(datagram)?;
+    let guard = well_formed(&messages)?;
+    Ok((messages, guard))
 }
 
 /// Every message of the guarded bundle in `datagram`, which must be framed

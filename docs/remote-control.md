@@ -259,7 +259,8 @@ holds the port (the last 16 of each client: a client that reconnects
 faster than that keeps only its latest 16 covered). Re-pairing a name ends its sessions the same way, even
 when the new client leaves before it is admitted. The relay
 answers what it refuses in the order the client sent it, after the engine's
-answers to what came before, as the engine would, and drops unanswered what
+answers to what came before, as the engine would (what it takes out of a
+guarded bundle, after the engine's answers to the rest of it), and drops unanswered what
 the engine would ignore; a client that stops reading for 20 seconds, or
 leaves over 1024 answers (8 MiB at most) waiting, is let go. The TLS session ends at the
 relay: the engine holding the loopback control port serves it, as it serves
@@ -278,7 +279,17 @@ engine says so; its remote clients went with it, and the engines the player
 starts from then on decide afresh. A resume that finds the port still held
 (one sent early, or by another program) leaves the standby standing by,
 relaying, on the same resume port, and the sessions relayed to the player
-go on. A player whose engine predates contract revision 18 does not read
+go on. A player that took the port as another one left it, before the
+standby could, asked nobody to yield and was told nothing: its own listener
+finds the authenticated port held. While the port is held, the standby
+therefore repeats its yield reply to the control port, every two seconds and
+as soon as a resume has failed. An engine with no listener of its own takes
+it as the answer to its own request, from then on forwards pairing, and
+resumes the standby when it leaves; until that word comes (a resume that
+fails takes five seconds) its pairing requests are refused with the reason.
+It is only taken from the loopback socket it names. Two players that ask for
+the port at once are told the same resume port, so whichever takes it
+reaches the standby. A player whose engine predates contract revision 18 does not read
 the relay port in the yield reply: it opens a listener of its own, which
 finds the authenticated port held, so pairing and revoking from its control
 port are off while it plays. From revision 15 on, it still takes the
