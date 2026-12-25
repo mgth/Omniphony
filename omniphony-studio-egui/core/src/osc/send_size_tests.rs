@@ -45,12 +45,25 @@ fn a_large_send_buffer_is_left_alone() {
 
 #[test]
 fn a_maximum_size_backend_file_put_leaves_the_listener_socket() {
+    a_maximum_size_backend_file_put_leaves(crate::osc_contract::GUARD_SINCE_REVISION - 1);
+}
+
+/// With its guard before it, it is still one datagram.
+#[test]
+fn a_guarded_maximum_size_backend_file_put_leaves_the_listener_socket() {
+    a_maximum_size_backend_file_put_leaves(crate::osc_contract::GUARD_SINCE_REVISION);
+}
+
+fn a_maximum_size_backend_file_put_leaves(revision: u32) {
     let (renderer, _tcp) = super::test_ports::datagram_renderer();
     renderer
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-    live.said.capabilities(Some(0));
+    live.said.capabilities(Some(revision));
+    live.said
+        .profiles(r#"{"generation":4294967295,"instance_epoch":-1}"#);
+    let guarded = matches!(live.said.issued(), issued::Issued::Guarded(_));
     let live = Arc::new(Mutex::new(live));
     let (_, tx, mut worker) = spawn_listener(
         live,
@@ -83,9 +96,15 @@ fn a_maximum_size_backend_file_put_leaves_the_listener_socket() {
     let mut sent = None;
     // The registration messages come first.
     while let Ok(len) = renderer.recv(&mut buf) {
-        if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buf[..len])
-            && message.addr == crate::osc_contract::CONTROL_BACKEND_FILE_PUT
-        {
+        let message = match decoder::decode_udp(&buf[..len]) {
+            Ok((_, OscPacket::Message(message))) if !guarded => message,
+            Ok((_, OscPacket::Bundle(mut bundle))) if guarded => match bundle.content.pop() {
+                Some(OscPacket::Message(message)) => message,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if message.addr == crate::osc_contract::CONTROL_BACKEND_FILE_PUT {
             sent = Some(message);
             break;
         }

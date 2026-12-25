@@ -48,6 +48,8 @@ pub fn set_overlay_prefs(state: &SharedState, prefs: OverlayPrefs) {
 pub struct MpvOverlay {
     pushed: Option<OverlayPrefs>,
     pushed_epoch: Option<u64>,
+    /// What it was pushed under, to push it again if that was refused.
+    pushed_at: Option<crate::osc::issued::Mark>,
 }
 
 impl MpvOverlay {
@@ -65,7 +67,10 @@ impl MpvOverlay {
         let Some(wanted) = wanted else {
             return Tick::idle();
         };
-        let previous = if self.pushed_epoch == Some(epoch) {
+        let refused = self
+            .pushed_at
+            .is_some_and(|mark| state.osc_tx.refused_since(mark));
+        let previous = if self.pushed_epoch == Some(epoch) && !refused {
             self.pushed.as_ref()
         } else {
             None
@@ -108,6 +113,9 @@ impl MpvOverlay {
                 if wanted.trail_line { "line" } else { "diffuse" }.to_owned(),
                 wanted.teleport_threshold,
             );
+        }
+        if self.pushed_epoch != Some(epoch) || refused || self.pushed.as_ref() != Some(&wanted) {
+            self.pushed_at = Some(state.osc_tx.mark());
         }
         self.pushed = Some(wanted);
         self.pushed_epoch = Some(epoch);
@@ -171,5 +179,27 @@ mod tests {
         announce(&state);
         assert_eq!(pushed(), 7);
         assert_eq!(pushed(), 0);
+    }
+
+    #[test]
+    fn a_refused_set_is_pushed_again() {
+        use crate::host::commands::tests::{announce_guarding, refuse_as_stale, state_with_outbox};
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        state.stats.registered.store(true, Ordering::Relaxed);
+        let mut service = MpvOverlay::default();
+        set_overlay_prefs(&state, OverlayPrefs::default());
+        let mut pushed = || {
+            service.tick(&state, Instant::now());
+            rx.try_iter().count()
+        };
+        assert_eq!(pushed(), 7);
+        refuse_as_stale(&state);
+        assert_eq!(pushed(), 0, "it would be refused again");
+        announce_guarding(&state, 1, 2);
+        assert_eq!(pushed(), 7);
+        assert_eq!(pushed(), 0);
+        announce_guarding(&state, 1, 3);
+        assert_eq!(pushed(), 0, "a profile change alone refuses nothing");
     }
 }

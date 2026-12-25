@@ -1178,6 +1178,12 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         OscEvent::StateProfiles { value } => {
             let before = live.app.active_profile.clone();
             let applied = apply_profiles_domain_state(&mut live.app, &value);
+            // Another engine, heard before its heartbeat acknowledgement
+            // resets the model: what is being edited was the other one's.
+            if live.said.profiles(&value) {
+                live.test_stops = Default::default();
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+            }
             // Another profile is another editing context, and stays one when
             // the first comes back before a frame was drawn in between: its
             // values were loaded again. A repeated announcement is neither.
@@ -1252,6 +1258,15 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 live.upload_refusals
                     .push_back((live.upload_refusal_seq, message.clone()));
             }
+            // Issued for a renderer or a profile that is not the current one.
+            // It was shown when it was given, so the state is asked for again;
+            // and what must not be lost is sent again by its service, which
+            // the change wakes even if the log line does not repeat.
+            let stale = code == crate::osc_contract::CONTROL_ERROR_STALE_DESTINATION;
+            if stale {
+                live.said.refused();
+                live.state_sync.refetch(live.app.osc_snapshot_ready);
+            }
             // In the log rather than a dialog: a control that does nothing is
             // what this replaces, and the log line says which and why.
             let now = Instant::now();
@@ -1269,7 +1284,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             }
             live.last_control_error = Some((address.clone(), code.clone(), now));
             if repeated {
-                return if rolled_back {
+                return if rolled_back || stale {
                     Change::Scene
                 } else {
                     Change::None
@@ -1281,6 +1296,15 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 address.as_str()
             };
             log::warn!("[osc] control not applied: {address}: {message} ({code})");
+            if stale {
+                live.push_log(
+                    "warn",
+                    "control",
+                    "a change was not applied: the renderer or its profile changed \
+                     before it arrived",
+                );
+                return Change::Snapshot;
+            }
             live.push_log(
                 "warn",
                 "control",

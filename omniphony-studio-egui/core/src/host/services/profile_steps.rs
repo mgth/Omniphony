@@ -100,6 +100,14 @@ pub fn tick(state: &SharedState, now: Instant) -> Tick {
                 next: Some(pending.until),
             };
         }
+        // The profile it waited for came after this pass began: issued for the
+        // one before, the step would be refused, and it is sent once.
+        if live.said.issued() != state.osc_tx.issued() {
+            return Tick {
+                changed: false,
+                next: Some(now),
+            };
+        }
         // Nothing is sent to a renderer that is not known.
         if !state.renderer_known() {
             return Tick {
@@ -179,6 +187,34 @@ mod tests {
         crate::host::commands::tests::announce(&state);
         tick(&state, now);
         assert_eq!(sent(&rx), [message(CONTROL_PROFILE_SWITCH, "C")]);
+    }
+
+    /// The announcement it waits for arrives as the clock's pass has begun:
+    /// issued for the profile before, it would be refused, and is sent once.
+    #[test]
+    fn a_step_is_not_issued_for_the_profile_before_its_announcement() {
+        use crate::host::commands::tests::announce_guarding;
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        apply(&state, create("B"));
+        assert_eq!(sent(&rx), [message(CONTROL_PROFILE_CREATE, "B")]);
+        let now = Instant::now();
+        let created = r#"{"active":"A","names":["A","B"],"generation":2,"instance_epoch":1}"#;
+        let again = state.pinned(|| {
+            apply_event(
+                &mut state.inner.lock().unwrap(),
+                OscEvent::StateProfiles {
+                    value: created.into(),
+                },
+            );
+            tick(&state, now).next
+        });
+        assert!(sent(&rx).is_empty());
+        assert_eq!(again, Some(now), "in a pass of its own, at once");
+        tick(&state, now);
+        let step = rx.next().expect("the switch");
+        assert_eq!(step.issued, state.osc_tx.issued());
+        assert!(tick(&state, now).next.is_none());
     }
 
     fn message(address: &str, name: &str) -> (String, String) {

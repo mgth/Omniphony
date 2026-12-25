@@ -32,8 +32,8 @@ use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder
 
 use crate::host::runtime::{StopToken, Worker};
 use dispatch::{Change, Live, apply_event};
-use issued::Queued;
 pub use issued::{ControlTx, Outbox, control_queue};
+use issued::{Encoder, Queued, Sending};
 use link::{Backoff, Link, Received};
 use parser::{CoordinateFormat, HeartbeatResponse, is_heartbeat_address, parse_osc_message};
 use playout::{Offer, Playout};
@@ -603,8 +603,9 @@ pub struct ListenerConfig {
 /// subscriptions of the energy volumes.
 #[derive(Debug, Clone)]
 pub enum Control {
-    /// One OSC message to the registered renderer, if that is known (see
-    /// [`issued`]). Every `control_*` command of the host ends up here.
+    /// One OSC message to the registered renderer, sent for the owner it was
+    /// issued under (see [`issued`]), or not sent. Every `control_*` command of
+    /// the host ends up here.
     Send {
         address: String,
         args: Vec<OscType>,
@@ -781,6 +782,7 @@ fn listener_loop(
     // the turns since one was sent from.
     let mut control_backlog = false;
     let mut turns_without_control = 0u32;
+    let mut encoder = Encoder::default();
     // Something not applied is shown: the state is to be asked for again.
     let mut refetch = false;
 
@@ -1084,12 +1086,16 @@ fn listener_loop(
                 Control::Send { .. } if drop_queued_sends => {}
                 Control::Send { address, args } => {
                     let now = shown.issued();
-                    match (register, issued::is_sent(issued, now, &address)) {
-                        (Some(addr), true) => {
-                            send_args(&mut link, &socket, addr, &address, args);
+                    match (register, issued::route(issued, now, &address)) {
+                        (Some(addr), Some(sending)) => {
+                            let message = OscPacket::Message(OscMessage {
+                                addr: address,
+                                args,
+                            });
+                            send_control(&mut link, &socket, addr, &mut encoder, sending, &message);
                         }
-                        (None, true) => {}
-                        (_, false) => {
+                        (None, Some(_)) => {}
+                        (_, None) => {
                             let mut model = live.lock().unwrap();
                             let ready = model.app.osc_snapshot_ready;
                             model.state_sync.refetch(ready);
@@ -1113,10 +1119,10 @@ fn listener_loop(
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
                     let now = shown.issued();
-                    let known = issued::is_sent(issued, now, &address);
-                    let sent = match register.filter(|_| known && !drop_queued_sends) {
+                    let sending = issued::route(issued, now, &address);
+                    let sent = match register.filter(|_| !drop_queued_sends).zip(sending) {
                         // Nothing of a transfer another one has replaced.
-                        Some(addr) if stats.upload_link.is_current(transfer) => {
+                        Some((addr, sending)) if stats.upload_link.is_current(transfer) => {
                             let here = (transfer, link.id(), addr);
                             if first {
                                 upload_on = Some(here);
@@ -1124,7 +1130,18 @@ fn listener_loop(
                             // Not on another link than its `begin`: the
                             // renderer would take it for another sender's.
                             let sent = upload_on == Some(here) && {
-                                let taken = send_args(&mut link, &socket, addr, &address, args);
+                                let message = OscPacket::Message(OscMessage {
+                                    addr: address,
+                                    args,
+                                });
+                                let taken = send_control(
+                                    &mut link,
+                                    &socket,
+                                    addr,
+                                    &mut encoder,
+                                    sending,
+                                    &message,
+                                );
                                 refused_by_stream = on_stream && !taken;
                                 taken
                             };
@@ -1391,7 +1408,7 @@ fn link_lost(model: &mut Live) {
 fn unsent(issued: issued::Issued, address: &str) -> String {
     let reason = match issued {
         issued::Issued::Unknown => "the renderer has not said yet what it is",
-        _ => "the renderer stopped answering",
+        _ => "it was given for the renderer that was there before",
     };
     format!("{address} not sent: {reason}; its own settings are shown when they arrive")
 }
@@ -1670,6 +1687,29 @@ fn send_ints(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, va
     );
 }
 
+/// Send one command as `sending` says, and say whether the link took it, as
+/// [`send_args`] does for the listener's own requests.
+fn send_control(
+    link: &mut Link,
+    socket: &UdpSocket,
+    to: SocketAddr,
+    encoder: &mut Encoder,
+    sending: Sending,
+    message: &OscPacket,
+) -> bool {
+    match link.send(socket, to, encoder.encode(sending, message)) {
+        Ok(()) => true,
+        Err(e) => {
+            let addr = match message {
+                OscPacket::Message(message) => message.addr.as_str(),
+                OscPacket::Bundle(_) => "a bundle",
+            };
+            log::warn!("[osc] send {addr} to {to} failed: {e}");
+            false
+        }
+    }
+}
+
 /// Send one message, and say whether the link took it (which, for a
 /// datagram, is not whether it arrived).
 fn send_args(
@@ -1829,6 +1869,8 @@ pub fn spawn_synthetic(
 
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+mod guarded_tests;
 #[cfg(test)]
 mod issued_tests;
 #[cfg(test)]
