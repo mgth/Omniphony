@@ -27,7 +27,7 @@ fn resolve(argv: &[&str]) -> (ParsedCli, ResolvedRun) {
         unreachable!("render subcommand")
     };
     let sources = parsed.render_sources();
-    let run = resolve_effective_decode_args(args, &parsed.cli, &sources).expect("resolved");
+    let run = resolve_effective_decode_args(args, &parsed.cli, &sources, None).expect("resolved");
     (parsed, run)
 }
 

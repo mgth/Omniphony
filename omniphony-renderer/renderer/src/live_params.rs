@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
+use crate::gain_tables::file_config::FileConfig;
 pub use crate::live_cell::LiveCell;
 use crate::render_backend::{EvaluationBuildConfig, PreparedRenderEngine, RenderRequest};
 use crate::spatial_vbap::VbapTableMode;
@@ -36,7 +37,7 @@ pub enum LiveEvaluationMode {
 }
 
 impl LiveEvaluationMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Realtime => "realtime",
@@ -352,18 +353,24 @@ impl OutputChannelMapping {
 
 /// Output rendering path: a multichannel speaker array (VBAP) or an independent
 /// 2-channel headphone (binaural) stage. See [`crate::binaural`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// Classic VBAP render to the configured speaker layout.
-    #[default]
     SpeakerArray,
     /// Independent binaural render to stereo (ITD/ILD/HRTF) for headphones.
     Binaural,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for OutputMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::output_mode
+    }
+}
+
 impl OutputMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::SpeakerArray => "speaker",
             Self::Binaural => "binaural",
@@ -380,11 +387,10 @@ impl OutputMode {
 }
 
 /// How the binaural stage sources its HRTF inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinauralMode {
     /// One HRIR pair per input object — best localisation, cost grows with the
     /// object count.
-    #[default]
     Direct,
     /// Objects are first panned (VBAP) onto a fixed virtual speaker layout,
     /// then each virtual speaker is binauralised as a static source. The
@@ -395,8 +401,15 @@ pub enum BinauralMode {
     Cascaded,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for BinauralMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::binaural_mode
+    }
+}
+
 impl BinauralMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Cascaded => "cascaded",
@@ -456,7 +469,7 @@ pub enum HrirUpdateLattice {
 }
 
 impl HrirUpdateLattice {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Exact => "exact",
             Self::Fine => "fine",
@@ -526,15 +539,19 @@ pub struct BinauralReflections {
     pub wall_cutoff_hz: f32,
 }
 
+/// The options' values from the option registry, which declares them.
 impl Default for BinauralReflections {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            // Off by default (dry headphone output); opt-in like the late
-            // reverb. Room size / level below apply once enabled.
-            enabled: false,
-            room_size_m: [4.0, 5.0, 2.7],
-            level: 0.5,
-            wall_cutoff_hz: 6_000.0,
+            enabled: nested_defaults::reflections_enabled,
+            room_size_m: [
+                nested_defaults::reflections_room_width_m,
+                nested_defaults::reflections_room_depth_m,
+                nested_defaults::reflections_room_height_m,
+            ],
+            level: nested_defaults::reflections_level,
+            wall_cutoff_hz: nested_defaults::reflections_wall_cutoff_hz,
         }
     }
 }
@@ -1340,6 +1357,22 @@ pub struct PolarEvaluationParams {
     pub distance_max: f32,
 }
 
+impl PolarEvaluationParams {
+    /// The azimuth step of its cells, in whole degrees; `None` without cells.
+    pub(crate) fn azimuth_step_deg(&self) -> Option<i32> {
+        (self.azimuth_values > 0)
+            .then(|| ((360.0f32 / self.azimuth_values as f32).round() as i32).clamp(1, 360))
+    }
+
+    /// The elevation step of its cells over the 180° (`negative_z`) or the
+    /// 90° rendered, in whole degrees; `None` without cells.
+    pub(crate) fn elevation_step_deg(&self, negative_z: bool) -> Option<i32> {
+        let span = if negative_z { 180 } else { 90 };
+        (self.elevation_values > 0)
+            .then(|| ((span as f32 / self.elevation_values as f32).round() as i32).clamp(1, span))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct EvaluationLiveParams {
     pub mode: LiveEvaluationMode,
@@ -1363,39 +1396,7 @@ pub struct EvaluationLiveParams {
     pub bridge_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ExperimentalDistanceLiveParams {
-    pub distance_floor: f32,
-    pub min_active_speakers: usize,
-    pub max_active_speakers: usize,
-    pub position_error_floor: f32,
-    pub position_error_nearest_scale: f32,
-    pub position_error_span_scale: f32,
-}
-
-impl Default for ExperimentalDistanceLiveParams {
-    fn default() -> Self {
-        Self {
-            distance_floor: 0.05,
-            min_active_speakers: 2,
-            max_active_speakers: 8,
-            position_error_floor: 0.08,
-            position_error_nearest_scale: 0.75,
-            position_error_span_scale: 0.3,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BarycenterLiveParams {
-    pub localize: f32,
-}
-
-impl Default for BarycenterLiveParams {
-    fn default() -> Self {
-        Self { localize: 0.0 }
-    }
-}
+pub use crate::render_backend::{BarycenterLiveParams, ExperimentalDistanceLiveParams};
 
 /// Runtime tuning parameters for the hybrid backend, which blends two concrete
 /// backends ("external"/"internal") as a function of normalised distance.
@@ -1416,21 +1417,16 @@ pub struct HybridLiveParams {
     pub metric: crate::spatial_vbap::DistanceMetric,
 }
 
-/// The hybrid backend's default outer leg (blend ratio 1).
-pub const HYBRID_DEFAULT_EXTERNAL_BACKEND_ID: &str = "vbap";
-/// The hybrid backend's default inner leg (blend ratio 0).
-pub const HYBRID_DEFAULT_INTERNAL_BACKEND_ID: &str = "barycenter";
-/// Piecewise-linear by default.
-pub const HYBRID_DEFAULT_CURVE_SMOOTHING: f32 = 0.0;
-
+/// The scalars from the option registry, which declares them.
 impl Default for HybridLiveParams {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            external_backend_id: HYBRID_DEFAULT_EXTERNAL_BACKEND_ID.to_string(),
-            internal_backend_id: HYBRID_DEFAULT_INTERNAL_BACKEND_ID.to_string(),
+            external_backend_id: nested_defaults::hybrid_external_backend.to_string(),
+            internal_backend_id: nested_defaults::hybrid_internal_backend.to_string(),
             curve: vec![[0.0, 0.0], [1.0, 1.0]],
-            curve_smoothing: HYBRID_DEFAULT_CURVE_SMOOTHING,
-            metric: crate::spatial_vbap::DistanceMetric::Chebyshev,
+            curve_smoothing: nested_defaults::hybrid_curve_smoothing,
+            metric: nested_defaults::hybrid_metric,
         }
     }
 }
@@ -1816,7 +1812,7 @@ impl BackendRebuildParams {
 /// The evaluation layer's build config: the request template carries `room`,
 /// the room the topology being planned pans in, so a sampled table reads
 /// its positions in the room its speakers were placed in.
-fn evaluation_build_config_from_live(
+pub(crate) fn evaluation_build_config_from_live(
     live: &LiveParams,
     room: RoomRatios,
     allow_negative_z: bool,
@@ -2335,6 +2331,19 @@ pub struct RendererControl {
     /// Behind a lock because registration happens after construction (the control
     /// is already shared); only read off the audio hot path (topology rebuild).
     backend_registry: RwLock<BackendRegistry>,
+    /// Where the band builds put the gain tables they sample, for a host that
+    /// writes them to a file ([`Self::set_table_recorder`]).
+    table_recorder: RwLock<Option<Arc<crate::gain_tables::TableRecorder>>>,
+    /// The file the band builds take their gain tables from
+    /// ([`Self::set_table_file`]).
+    table_file: RwLock<Option<Arc<crate::gain_tables::TableFile>>>,
+    /// See [`Self::set_file_config`].
+    file_config: RwLock<Option<Arc<FileConfig>>>,
+    /// See [`Self::set_handed_over`].
+    handed_over: Mutex<Option<Box<crate::config::RenderConfig>>>,
+    /// Backends the host was built without, as `(id, why)`
+    /// ([`RendererControl::declare_absent_backend`]).
+    absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
 
     /// Every plugin's host-set parameter values — backends, object generators,
     /// the phantom-extraction stage — keyed by kind, plugin id, then param key
@@ -2519,6 +2528,11 @@ impl RendererControl {
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
+            table_recorder: RwLock::new(None),
+            table_file: RwLock::new(None),
+            file_config: RwLock::new(None),
+            handed_over: Mutex::new(None),
+            absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
             object_generator_listings: RwLock::new(Vec::new()),
@@ -2581,6 +2595,23 @@ impl RendererControl {
         self.backend_registry.write().register(factory);
     }
 
+    /// Declare a backend this build leaves out, with the reason a user reads.
+    /// A config that names it is then reported, and a save keeps the name for
+    /// a build that has the backend. Call at startup, where
+    /// [`Self::register_backend`] would have registered it.
+    pub fn declare_absent_backend(&self, id: &'static str, reason: &'static str) {
+        self.absent_backends.write().push((id, reason));
+    }
+
+    /// Why this build has no backend `id`, if it declared so.
+    pub fn absent_backend(&self, id: &str) -> Option<&'static str> {
+        self.absent_backends
+            .read()
+            .iter()
+            .find(|(absent, _)| *absent == id)
+            .map(|(_, reason)| *reason)
+    }
+
     /// Set the object-generator listings (called by the engine from its
     /// registry, so any host-registered out-of-tree generators are included)
     /// and read the values already stored for them in their declared types.
@@ -2626,6 +2657,46 @@ impl RendererControl {
     /// (`null` until the engine sets it).
     pub fn phantom_json(&self) -> String {
         serde_json::to_string(&*self.phantom_listing.read()).unwrap_or_else(|_| "null".to_string())
+    }
+
+    /// Have every band built from now on put the gain table it samples in
+    /// `recorder` too, for a file (`orender generate-vbap`). `None`: no more.
+    pub fn set_table_recorder(&self, recorder: Option<Arc<crate::gain_tables::TableRecorder>>) {
+        *self.table_recorder.write() = recorder;
+    }
+
+    /// Have every band built from now on take its gain table from `file` when
+    /// the file holds the one it would sample (`render.vbap_table`). `None`:
+    /// sample them all.
+    pub fn set_table_file(&self, file: Option<Arc<crate::gain_tables::TableFile>>) {
+        *self.table_file.write() = file;
+    }
+
+    /// The file the band builds take their gain tables from, if any.
+    pub fn table_file(&self) -> Option<Arc<crate::gain_tables::TableFile>> {
+        self.table_file.read().clone()
+    }
+
+    /// The config of a gain table file this renderer runs on, if any: what a
+    /// Save then leaves as the device has it
+    /// ([`crate::gain_tables::file_config::FileConfig::keep_own`]).
+    pub fn set_file_config(&self, config: Option<Arc<FileConfig>>) {
+        *self.file_config.write() = config;
+    }
+
+    /// The section another instance handed over to this one, until it is saved:
+    /// the config file does not have all of it, and what this renderer does not
+    /// play of it is nowhere else.
+    pub fn set_handed_over(&self, section: Option<Box<crate::config::RenderConfig>>) {
+        *self.handed_over.lock() = section;
+    }
+
+    pub fn handed_over(&self) -> Option<Box<crate::config::RenderConfig>> {
+        self.handed_over.lock().clone()
+    }
+
+    pub fn file_config(&self) -> Option<Arc<FileConfig>> {
+        self.file_config.read().clone()
     }
 
     /// The declared parameter `key` of plugin `id`, if the plugin is known
@@ -3029,7 +3100,7 @@ impl RendererControl {
         self.publish_crossover(self.crossover_info.lock(), info);
     }
 
-    /// Reserve both publications before taking a finished band set. A
+    /// Reserve both publications before installing a finished band set. A
     /// control reader can be descheduled while it holds either lock.
     /// On contention leave both facts and the active bank unchanged.
     pub(crate) fn try_band_publication(
@@ -3338,7 +3409,7 @@ impl RendererControl {
         let in_use = live.binaural.output_mode == OutputMode::Binaural
             && matches!(
                 &live.binaural.hrir_source,
-                crate::binaural::HrirSource::Brir(path) if *path == status.path
+                crate::binaural::HrirSource::Brir(path) if **path == *status.path
             );
         in_use.then(|| f(loaded, &live))
     }
@@ -3505,6 +3576,8 @@ impl RendererControl {
             plan.geometry_generation = geometry_generation;
             plan.grid = Some(grid);
             plan.grid_generation = grid_generation;
+            plan.table_recorder = self.table_recorder.read().clone();
+            plan.table_file = self.table_file();
             plan
         })
     }

@@ -10,6 +10,8 @@
   "backend.file.editor.discardPrompt": "Scartare queste modifiche? Una richiesta in attesa del renderer potrebbe ancora essere completata.",
   "backend.file.editor.keepEditing": "Continua a modificare",
   "backend.file.editor.discard": "Scarta e continua",
+  "backend.file.editor.saveHerePrompt": "{name} è stato aperto da un'altra sessione del renderer o da un altro profilo. Salvarlo comunque qui? Sostituirà qualsiasi file con lo stesso nome e il profilo attuale lo userà.",
+  "backend.file.editor.saveHere": "Salva qui",
   "common.valueRequired": "È necessario un valore.",
   "backend.file.editor.waitCancelled": "Attesa annullata; le modifiche sono state mantenute. Il renderer potrebbe ancora completare la richiesta.",
   "backend.file.editor.cancelWait": "Annulla attesa",

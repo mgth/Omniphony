@@ -72,13 +72,8 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Setup Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 20
-
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
         with:
           components: rustfmt
 
@@ -97,26 +92,14 @@ jobs:
           mkdir -p .cargo
           printf '[profile.dev.package.renderer]\nopt-level = 1\n' > .cargo/config.toml
 
-      # Dependencies only: the cache drops this repository's own crates and
-      # the incremental state before saving, which a run rebuilds anyway, so an
-      # entry is a fraction of the whole build tree. Whole trees made each
-      # entry 1.5-2.5 GB, the repository's 10 GB went over, and the caches
-      # evicted one another, so runs built cold at random. Keyed by the
-      # lockfiles, the toolchains (the native Studio's pin included) and the
-      # CARGO_* environment. Saved from main only: a pull request restores
-      # main's entries and would only push them out with its own.
+      # Dependencies only, and saved from main only: the action says why.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        # Caching is an optimization, not a correctness step: a crash of the
-        # cache action must never fail the build.
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-renderer
             osc-contract
             omniphony-tracker
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # A restored build tree can be newer than this checkout: a run on main
       # that finished after this one checked out saved it. Cargo then sees
@@ -151,6 +134,13 @@ jobs:
       - name: Check every copy of the release version agrees
         run: python3 scripts/release_version.py check
 
+      # The engine, the Studio and the head-tracker helper are workspaces of
+      # their own, each with its lockfile: what they share (the SOFA reader,
+      # OSC, TLS) must be locked at one version, or the difference recorded in
+      # the script.
+      - name: Check the lockfiles agree on the shared dependencies
+        run: python3 scripts/check_shared_pins.py
+
       # ── Platform dependencies ─────────────────────────────────────────────
       # What the renderer workspace links: PipeWire for the output and input
       # backends, ALSA, xkbcommon and Wayland, and libclang for the bindgen
@@ -158,52 +148,20 @@ jobs:
       # helper's Bluetooth source (btleplug, through libdbus-sys). All from
       # Ubuntu's own archive.
       - name: Install Linux system dependencies
-        run: |
-          # `apt-get update` can hang rather than fail when a mirror is
-          # unwell, so it is bounded: a retry loop is useless against a
-          # command that never returns.
-          #
-          # The install is NOT capped, deliberately. The archive mirror is
-          # often merely slow — a 27 MB package crawling at a few hundred
-          # kB/s is not a stall, and a per-command cap turns a slow run into a
-          # failed one (it did: exit 124 mid-download). `timeout-minutes` on
-          # the job is the right backstop for a genuine stall; here we only
-          # retry, so a dropped download gets another go.
-          for attempt in 1 2 3; do
-            if sudo timeout 180 apt-get update; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "apt-get update failed after $attempt attempts" >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          for attempt in 1 2 3; do
-            if sudo apt-get install -y \
-              dbus-daemon \
-              libpipewire-0.3-dev \
-              libasound2-dev \
-              libxkbcommon-dev \
-              libwayland-dev \
-              libclang-dev \
-              clang \
-              libdbus-1-dev \
-              pkg-config; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "apt-get install failed after $attempt attempts" >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          installed="$(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
-          if ! dpkg --compare-versions "$installed" ge 0.3.65; then
-            echo "libpipewire-0.3-dev $installed installed; Omniphony supports >= 0.3.65" >&2
-            exit 1
-          fi
-          echo "libpipewire-0.3-dev $installed"
+        uses: ./.github/actions/install-linux-deps
+        with:
+          mode: archive
+          pipewire: require
+          packages: |
+            dbus-daemon
+            libpipewire-0.3-dev
+            libasound2-dev
+            libxkbcommon-dev
+            libwayland-dev
+            libclang-dev
+            clang
+            libdbus-1-dev
+            pkg-config
 
       # ── Rust: build + test (strict gate) ──────────────────────────────────
       # Every cargo invocation below passes --locked. Two things follow from it:
@@ -242,6 +200,13 @@ jobs:
           cd omniphony-renderer
           ORENDER_PREVIOUS_RELEASE_BRIDGE="$target/debug/libreference_bridge.so" \
             cargo test --locked -p orender_engine --test previous_release_bridge -- --ignored --nocapture
+
+      # The engine without its Lua backend, for constrained targets. The step
+      # above has just compiled it so: `-p orender_engine` alone turns none of
+      # its features on, where a workspace build has the hosts' defaults.
+      - name: Test the engine without the script backend
+        working-directory: omniphony-renderer
+        run: cargo test --locked -p orender_engine --test script_backend_feature
 
       # The renderer's unit tests, optimised. Its hot loops have CPU-specific
       # builds picked at run time (AVX2 today, wider where a CPU has it), each
@@ -369,19 +334,6 @@ jobs:
           gcc -std=c11 -Wall -Wextra -pedantic -Werror -fsyntax-only -I. "$RUNNER_TEMP/orender_h.c"
           g++ -std=c++17 -Wall -Wextra -pedantic -Werror -fsyntax-only -I. "$RUNNER_TEMP/orender_h.cpp"
 
-      # Options-schema contract: the renderer dumps its declared live options
-      # (registry rows); every option must resolve its Studio i18n keys. Hard
-      # gate — an option declared engine-side but invisible to the UI is the
-      # silent-omission class the registry exists to kill.
-      - name: Check options-schema ↔ Studio contract
-        run: |
-          cargo run -q -p renderer --example dump_options_schema --locked \
-            --manifest-path omniphony-renderer/Cargo.toml > /tmp/options-schema.json
-          node omniphony-studio-egui/scripts/check-options-schema.mjs /tmp/options-schema.json
-          cargo run -q -p host_audio --example dump_host_options_schema --locked \
-            --manifest-path omniphony-renderer/Cargo.toml > /tmp/host-options-schema.json
-          node omniphony-studio-egui/scripts/check-options-schema.mjs /tmp/host-options-schema.json
-
   # Which jobs a pull request concerns. Only `studio` is optional: on a pull
   # request whose files it builds nothing of, it is skipped, and GitHub
   # counts a skipped job as passing a required check. Read from the pull
@@ -419,8 +371,9 @@ jobs:
           # The native Studio and the path dependencies it builds (core and
           # scene take the OSC contract and omniphony_geometry), its i18n check,
           # and what the version-bump step resolves: every manifest and
-          # lockfile, and the script itself. This workflow too.
-          studio_paths='^(omniphony-studio-egui/|osc-contract/|omniphony-renderer/omniphony_geometry/|scripts/release_version\.py$|\.github/workflows/ci\.yml$)|(^|/)Cargo\.(toml|lock)$'
+          # lockfile, and the script itself. This workflow and the actions it
+          # uses too.
+          studio_paths='^(omniphony-studio-egui/|osc-contract/|omniphony-renderer/omniphony_geometry/|scripts/release_version\.py$|\.github/(workflows/ci\.yml$|actions/))|(^|/)Cargo\.(toml|lock)$'
           # A here-string, not a pipe: `grep -q` stops at its first match,
           # and under pipefail the writer it leaves behind dies of SIGPIPE
           # and turns a match into a miss on a long list.
@@ -452,29 +405,22 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Setup Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 20
 
       # Stable for the version bump; the native Studio's pinned toolchain is
       # installed below.
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
 
-      # Dependencies only, saved from main only: see build-and-test. The
+      # Dependencies only, saved from main only: see the action. The
       # renderer is listed for its registry entries alone, which the version
       # bump resolves offline; this job does not build it.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-studio-egui
             omniphony-renderer
             omniphony-tracker
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Dated after the restore, for the reason given in build-and-test.
       - name: Date the checkout after the restored build trees
@@ -582,11 +528,14 @@ jobs:
 
       # Catalogue diagnostics, including a heuristic for English leftovers.
       # Missing/orphaned keys and placeholder mismatches already fail the
-      # core's i18n tests above. This script also emits ::warning:: annotations
-      # on the PR. A plain node script, no npm install.
+      # core's i18n tests above. This one reports, with ::warning::
+      # annotations on the PR, and only fails under I18N_STRICT. By the
+      # test's name over the whole workspace: `-p` or `--test` would resolve
+      # other features and compile the core's dependencies again.
       - name: Check i18n parity (warn-only)
         continue-on-error: true
-        run: node omniphony-studio-egui/scripts/check-i18n.mjs
+        working-directory: omniphony-studio-egui
+        run: cargo test --workspace --locked report_what_the_catalogues_leave_untranslated -- --nocapture
 
   build-macos:
     # Not on a draft, and under another name then (see the top of this file).
@@ -611,7 +560,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
         with:
           components: rustfmt
 
@@ -622,18 +571,15 @@ jobs:
           mkdir -p .cargo
           printf '[profile.dev.package.renderer]\nopt-level = 1\n' > .cargo/config.toml
 
-      # Dependencies only, saved from main only: see build-and-test.
+      # Dependencies only, saved from main only: see the action.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-renderer
             omniphony-studio-egui
             osc-contract
             omniphony-tracker
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # A restored build tree can be newer than this checkout: a run on main
       # that finished after this one checked out saved it. Cargo then sees
@@ -719,8 +665,8 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'build-windows (draft, not run)' || 'build-windows' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     # Windows x64 build and test gate. On Windows cpal always pulls its ASIO backend
-    # (audio_output enables the feature per-target; the workspace `asio` feature
-    # is a legacy no-op alias), so this is the only job that exercises asio-sys:
+    # (audio_output enables the feature per-target; no feature of the workspace
+    # selects it), so this is the only job that exercises asio-sys:
     # fetching the SDK, running bindgen over asio.h, compiling the SDK's C++ into
     # libasio.a, and linking it. Until this job existed, that whole path was only
     # ever built by the tag-triggered release.yml — a broken SDK setup surfaced at
@@ -736,7 +682,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
       # Opt-level 1 for the renderer crate in debug builds, as in build-and-test.
       - name: Build the renderer crate at opt-level 1 in debug builds
         shell: bash
@@ -744,18 +690,15 @@ jobs:
           mkdir -p .cargo
           printf '[profile.dev.package.renderer]\nopt-level = 1\n' > .cargo/config.toml
 
-      # Dependencies only, saved from main only: see build-and-test.
+      # Dependencies only, saved from main only: see the action.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-renderer
             omniphony-studio-egui
             osc-contract
             omniphony-tracker
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # A restored build tree can be newer than this checkout: a run on main
       # that finished after this one checked out saved it. Cargo then sees
@@ -866,7 +809,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
       # Opt-level 1 for the renderer crate in debug builds, as in build-and-test.
       - name: Build the renderer crate at opt-level 1 in debug builds
         shell: bash
@@ -874,17 +817,14 @@ jobs:
           mkdir -p .cargo
           printf '[profile.dev.package.renderer]\nopt-level = 1\n' > .cargo/config.toml
 
-      # Dependencies only, saved from main only: see build-and-test.
+      # Dependencies only, saved from main only: see the action.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-renderer
             osc-contract
             omniphony-tracker
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # See the x64 job: a restored build tree can be newer than this checkout.
       - name: Date the checkout after the restored build trees
@@ -893,22 +833,14 @@ jobs:
 
       # PipeWire for the output and input backends; libclang for the
       # bindgen run in pipewire-sys and libspa-sys; D-Bus for the head-tracker
-      # helper's Bluetooth source. Bounded and retried for the same reasons
-      # as the x64 job's install.
+      # helper's Bluetooth source. Bounded and retried: the action's install.sh
+      # says why.
       - name: Install Linux system dependencies
-        run: |
-          for attempt in 1 2 3; do
-            if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang libdbus-1-dev dbus-daemon pkg-config; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "apt-get failed after $attempt attempts" >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          echo "libpipewire-0.3-dev $(dpkg-query -W -f='${Version}' libpipewire-0.3-dev)"
+        uses: ./.github/actions/install-linux-deps
+        with:
+          mode: archive-joint
+          pipewire: print
+          packages: libpipewire-0.3-dev libclang-dev clang libdbus-1-dev dbus-daemon pkg-config
 
       - name: Build renderer workspace (Linux arm64)
         working-directory: omniphony-renderer
@@ -957,18 +889,15 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-linux-android
 
-      # Dependencies only, saved from main only: see build-and-test.
+      # Dependencies only, saved from main only: see the action.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: omniphony-renderer
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # See the x64 job: a restored build tree can be newer than this checkout.
       - name: Date the checkout after the restored build trees
@@ -1079,16 +1008,13 @@ jobs:
         run: |
           echo "CLIPPY_TOOLCHAIN=$(sed -n 's/^# toolchain: *//p' omniphony-renderer/clippy-baseline.txt)" >> "$GITHUB_ENV"
 
-      # Dependencies only, saved from main only: see build-and-test.
+      # Dependencies only, saved from main only: see the action.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-renderer
           env-vars: CLIPPY_TOOLCHAIN
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Dated after the restore, for the reason given in build-and-test.
       - name: Date the checkout after the restored build trees
@@ -1096,21 +1022,13 @@ jobs:
         run: git ls-files -z | xargs -0 touch -c
 
       # PipeWire for the output and input backends; libclang for the bindgen
-      # run in pipewire-sys and libspa-sys. Bounded and retried for the same
-      # reasons as build-and-test's install.
+      # run in pipewire-sys and libspa-sys. Bounded and retried: the action's
+      # install.sh says why.
       - name: Install Linux system dependencies
-        run: |
-          for attempt in 1 2 3; do
-            if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang pkg-config; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "apt-get failed after $attempt attempts" >&2
-              exit 1
-            fi
-            sleep 10
-          done
+        uses: ./.github/actions/install-linux-deps
+        with:
+          mode: archive-joint
+          packages: libpipewire-0.3-dev libclang-dev clang pkg-config
 
       # Warnings per crate and lint may only go down: a crate absent from
       # omniphony-renderer/clippy-baseline.txt is held at zero, any other
@@ -1149,16 +1067,13 @@ jobs:
         run: |
           echo "MSRV_TOOLCHAIN=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' omniphony-renderer/Cargo.toml)" >> "$GITHUB_ENV"
 
-      # Dependencies only, saved from main only: see build-and-test.
+      # Dependencies only, saved from main only: see the action.
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        continue-on-error: true
+        uses: ./.github/actions/cache-cargo
         with:
           workspaces: |
             omniphony-renderer
           env-vars: MSRV_TOOLCHAIN
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Dated after the restore, for the reason given in build-and-test.
       - name: Date the checkout after the restored build trees
@@ -1167,18 +1082,10 @@ jobs:
 
       # As in the lint job: stock PipeWire on 24.04, no PPA.
       - name: Install Linux system dependencies
-        run: |
-          for attempt in 1 2 3; do
-            if sudo timeout 180 apt-get update \
-              && sudo apt-get install -y libpipewire-0.3-dev libclang-dev clang pkg-config; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "apt-get failed after $attempt attempts" >&2
-              exit 1
-            fi
-            sleep 10
-          done
+        uses: ./.github/actions/install-linux-deps
+        with:
+          mode: archive-joint
+          packages: libpipewire-0.3-dev libclang-dev clang pkg-config
 
       - name: Check the renderer workspace on its MSRV
         working-directory: omniphony-renderer

@@ -169,6 +169,18 @@ pub fn push_log(state: &SharedState, level: &str, target: &str, message: String)
     state.inner.lock().unwrap().push_log(level, target, message);
 }
 
+/// Said in the log: a question that goes away by itself, or a yes that does
+/// nothing, would look like a fault.
+pub fn log_question_withdrawn(state: &SharedState) {
+    push_log(
+        state,
+        "warn",
+        "studio",
+        "Question withdrawn: the renderer session or profile changed, or a connection is under way"
+            .to_owned(),
+    );
+}
+
 /// Empty the log ring the overlay shows.
 pub fn clear_log(state: &SharedState) {
     state.inner.lock().unwrap().log.clear();

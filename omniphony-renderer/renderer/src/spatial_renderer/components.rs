@@ -7,11 +7,7 @@ use super::schedule::EventSchedule;
 use crate::crossover::FreqBand;
 use crate::live_params::{RenderTopology, RendererControl};
 use crate::ramp_strategy::ChannelRampState;
-use crate::render_backend::{
-    BandGains, CartesianEvaluationConfig, EvaluationBuildConfig, GainScratch,
-    PolarEvaluationConfig, PreparedRenderEngine, RenderRequest,
-};
-use crate::spatial_vbap::VbapTableMode;
+use crate::render_backend::{BandGains, GainScratch, PreparedRenderEngine};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -75,63 +71,6 @@ pub struct RenderedFrame {
     /// directly comparable to the frame budget. Only advances while metering
     /// collects the breakdown; holds its last value otherwise.
     pub crossover_time_ms: f32,
-}
-
-pub(super) fn evaluation_build_config(
-    request_template: RenderRequest,
-    position_interpolation: bool,
-    table_mode: VbapTableMode,
-    azimuth_resolution: i32,
-    elevation_resolution: i32,
-    distance_step: f32,
-    distance_max: f32,
-    allow_negative_z: bool,
-) -> EvaluationBuildConfig {
-    let cartesian = match table_mode {
-        VbapTableMode::Cartesian {
-            x_size,
-            y_size,
-            z_size,
-            z_neg_size,
-        } => CartesianEvaluationConfig {
-            x_size,
-            y_size,
-            z_size,
-            z_neg_size,
-        },
-        VbapTableMode::Polar => CartesianEvaluationConfig {
-            x_size: 2,
-            y_size: 2,
-            z_size: 2,
-            z_neg_size: usize::from(allow_negative_z),
-        },
-    };
-    let azimuth_values = (360 / azimuth_resolution.max(1)).max(2) as usize;
-    let elevation_span = if allow_negative_z { 180 } else { 90 };
-    let elevation_values = (elevation_span / elevation_resolution.max(1)).max(2) as usize;
-    let distance_values =
-        ((distance_max.max(0.01) / distance_step.max(0.01)).round() as usize).max(1) + 1;
-    EvaluationBuildConfig {
-        request_template,
-        position_interpolation,
-        cartesian,
-        polar: PolarEvaluationConfig {
-            azimuth_values,
-            elevation_values,
-            distance_values,
-            distance_max,
-            allow_negative_z,
-        },
-        // Initial build uses default metrics; a configured non-default metric is
-        // applied to live params post-construction, which triggers a rebuild via
-        // evaluation_build_config_from_live.
-        distance_model_metric: crate::spatial_vbap::DistanceMetric::default(),
-        distance_diffuse_metric: crate::spatial_vbap::DistanceMetric::default(),
-        // Single table on the initial build; a configured interval count is
-        // applied via live params (evaluation_build_config_from_live) on rebuild.
-        object_size_intervals: 0,
-        object_size_mode: crate::render_backend::SizeToSpreadMode::default(),
-    }
 }
 
 /// Channels an event may address. Far above any stream format (the largest

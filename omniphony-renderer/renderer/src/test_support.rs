@@ -13,6 +13,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::live_params::{LiveEvaluationMode, PreferredEvaluationMode, RendererControl};
 use crate::spatial_renderer::{RendererSpec, SpatialRenderer};
@@ -135,29 +136,40 @@ pub fn fixture_control() -> Arc<RendererControl> {
 /// content when the value is dropped: a test that takes its files from one
 /// leaves nothing behind, whether it passes or panics.
 ///
-/// The directory is `<name>-<pid>-<n>`, created by this guard and so empty:
-/// `n` is the first number whose directory does not exist yet. One that is
-/// already there, left by an earlier process of the same id or held by
-/// another guard of the same name, is never reused nor emptied. It
-/// dereferences to its path: `dir.join("config.yaml")`.
+/// The directory is `<name>-<pid>-<n>`, created by this guard and so empty.
+/// `n` comes from a counter shared by the whole process and is never handed
+/// out twice, so no guard takes a path another one is removing: on Windows a
+/// directory whose removal has not completed refuses a new one of its name
+/// with "access denied", not "already exists". A directory that is already
+/// there, left by an earlier process of the same id, is never reused nor
+/// emptied. It dereferences to its path: `dir.join("config.yaml")`.
 pub struct TempDir(std::path::PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self::create_in(&std::env::temp_dir(), name, &NEXT)
+    }
+
+    /// Only a name that is taken is passed over, and each is tried once. Any
+    /// other error is a temp directory that cannot be used, and panics; so
+    /// does an implausible run of taken names, rather than go on for ever.
+    fn create_in(parent: &std::path::Path, name: &str, next: &AtomicU64) -> Self {
+        const ATTEMPTS: usize = 1000;
         let pid = std::process::id();
-        for n in 0u32.. {
-            let path = Self::candidate(name, pid, n);
+        for _ in 0..ATTEMPTS {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("{name}-{pid}-{n}"));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => panic!("create scratch directory {}: {e}", path.display()),
             }
         }
-        unreachable!("every scratch directory name is taken")
-    }
-
-    fn candidate(name: &str, pid: u32, n: u32) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("{name}-{pid}-{n}"))
+        panic!(
+            "create scratch directory {name}-{pid}-* in {}: {ATTEMPTS} names in a row are taken",
+            parent.display()
+        );
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -187,7 +199,7 @@ impl Drop for TempDir {
 
 #[cfg(test)]
 mod tests {
-    use super::TempDir;
+    use super::{AtomicU64, TempDir};
 
     #[test]
     fn a_temp_dir_is_removed_when_its_test_passes_or_panics() {
@@ -213,33 +225,18 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// A directory an earlier process of the same id could not remove (it is
-    /// read-only and not empty) sits where the guard would go: the guard
-    /// takes an empty directory of its own and leaves that one alone.
-    #[cfg(unix)]
+    /// A directory an earlier process of the same id left sits where the
+    /// guard would go: the guard takes an empty directory of its own and
+    /// leaves that one alone.
     #[test]
     fn a_temp_dir_never_takes_over_a_directory_that_is_already_there() {
-        use std::os::unix::fs::PermissionsExt;
-
-        /// Makes the planted directory writable again on drop, pass or panic,
-        /// so that its own guard, dropped after this one, can remove it.
-        struct Writable<'a>(&'a std::path::Path);
-        impl Drop for Writable<'_> {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-
-        let name = "orender-test-support-leftover";
-        // Planted through the guard, so at the first free name: a directory
-        // an interrupted run left there does not get in the way.
-        let leftover = TempDir::new(name);
+        let parent = TempDir::new("orender-test-support-leftover");
+        let leftover = parent.join(format!("same-{}-0", std::process::id()));
+        std::fs::create_dir(&leftover).unwrap();
         std::fs::write(leftover.join("config.yaml"), b"previous run").unwrap();
-        let _writable = Writable(leftover.path());
-        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let dir = TempDir::new(name);
-        assert_ne!(dir.path(), leftover.path());
+        let dir = TempDir::create_in(&parent, "same", &AtomicU64::new(0));
+        assert_ne!(dir.path(), leftover);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let path = dir.to_path_buf();
         drop(dir);
@@ -248,5 +245,54 @@ mod tests {
             std::fs::read(leftover.join("config.yaml")).unwrap(),
             b"previous run"
         );
+    }
+
+    /// Threads that create and drop guards of one name never get a path a
+    /// guard of this process has already had, even once it is removed.
+    #[test]
+    fn concurrent_temp_dirs_of_one_name_never_share_a_path() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 50;
+        let mut paths: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..ROUNDS)
+                            .map(|_| {
+                                let dir = TempDir::new("orender-test-support-concurrent");
+                                std::fs::write(dir.join("file"), b"x").unwrap();
+                                dir.to_path_buf()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), THREADS * ROUNDS);
+    }
+
+    /// A temp directory nothing can be created in fails at the first attempt
+    /// and names the path.
+    #[test]
+    fn a_temp_dir_that_cannot_be_created_fails_at_once() {
+        let parent = TempDir::new("orender-test-support-unusable");
+        let missing = parent.join("missing");
+        let next = AtomicU64::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TempDir::create_in(&missing, "same", &next)
+        }));
+        let message = *panicked
+            .err()
+            .expect("a directory was created in a missing one")
+            .downcast::<String>()
+            .unwrap();
+        assert!(message.contains(&*missing.to_string_lossy()), "{message}");
+        assert_eq!(next.into_inner(), 1);
     }
 }

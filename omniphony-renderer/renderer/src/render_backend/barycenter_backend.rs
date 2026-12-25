@@ -7,8 +7,22 @@ use super::{
     BackendCapabilities, GainModel, GainScratch, HintSlot, NeighbourHint, RenderRequest,
     foreign_scratch,
 };
+use crate::backend_tuning::{FloatRange, backend_tuning};
 use crate::speaker_layout::SpeakerLayout;
 use omniphony_geometry::f32::vec3::distance_sq;
+
+backend_tuning! {
+    /// The barycenter backend's parameters, baked into the model at build.
+    #[derive(Debug, Clone, Copy)]
+    pub struct BarycenterLiveParams {
+        /// Localisation bias; the model reads a negative one as zero.
+        pub localize: f32 = 0.0,
+            "Localize", FloatRange::as_stored(0.0, 4.0, 0.05),
+            help: "Higher values collapse energy more tightly toward the target point; lower \
+                 values stay broader and softer. Barycenter blends nearby speakers around a \
+                 weighted center instead of VBAP triplet selection.";
+    }
+}
 
 /// Pans a source by choosing speaker weights (powers, summing to one) whose
 /// weighted mean position lands on the source.
@@ -175,7 +189,7 @@ impl BarycenterBackend {
         _speaker_layout: &SpeakerLayout,
     ) -> Result<()> {
         Err(anyhow::anyhow!(
-            "Saving a precomputed table is only supported for the VBAP backend"
+            "the barycenter backend holds no table: `orender generate-vbap` exports them"
         ))
     }
 }

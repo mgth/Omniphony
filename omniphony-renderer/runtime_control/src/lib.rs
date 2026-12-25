@@ -25,6 +25,14 @@ mod test_support;
 
 pub use host_control::{HostCapabilities, HostControlHandler};
 
+/// What `orender -V` prints after the name: `<git-describe> Built: <ts>`. The
+/// same stamp as [`build_fingerprint`], in the wording the CLI has always used.
+pub const CLI_VERSION: &str = concat!(
+    env!("VERGEN_GIT_DESCRIBE"),
+    " Built: ",
+    env!("BUILD_TIMESTAMP")
+);
+
 /// Build fingerprint of this workspace build (`<git-describe> (built <ts>)`),
 /// stamped by this crate's build.rs. Both renderer hosts (the `orender` CLI
 /// and the `liborender` cdylib) link this crate, so the string identifies the

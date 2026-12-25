@@ -38,7 +38,10 @@
 //! right is a behaviour decision, not this test's. A bound is a literal only
 //! when it is the whole operand of `..=`. The exceptions it
 //! allows are counted like the rest, against this file (`known-drift`,
-//! `unchecked-ui-row`, `extra-ui-site`), so that they only shrink.
+//! `unchecked-ui-row`, `extra-ui-site`), so that they only shrink. The same
+//! widgets' steps and defaults are held to the schema in
+//! [`steps_and_defaults`], with exceptions of their own (`known-step-drift`,
+//! `known-default-drift`, `unchecked-ui-step`).
 //!
 //! The scans are lexical, not a parse: comments and test-only items
 //! (`#[cfg(test)]` or `#[cfg(all(…, test, …))]` items, fields and variants,
@@ -62,6 +65,9 @@ use std::path::{Path, PathBuf};
 
 use renderer::options::{LIVE_OPTIONS, LegacyAddr};
 
+#[path = "option_registry_ratchets/steps_and_defaults.rs"]
+mod steps_and_defaults;
+
 const BASELINE: &str = "tests/option-registry-baseline.txt";
 const UPDATE_VAR: &str = "UPDATE_OPTION_REGISTRY_BASELINE";
 
@@ -73,8 +79,13 @@ const DEDICATED_ADDRESS: &str = "dedicated-address";
 const KNOWN_DRIFT_RULE: &str = "known-drift";
 const UNCHECKED_UI_ROW: &str = "unchecked-ui-row";
 const EXTRA_UI_SITE: &str = "extra-ui-site";
+/// The exceptions [`steps_and_defaults`] allows, written in [`STEPS_FILE`].
+const KNOWN_STEP_DRIFT_RULE: &str = "known-step-drift";
+const KNOWN_DEFAULT_DRIFT_RULE: &str = "known-default-drift";
+const UNCHECKED_UI_STEP: &str = "unchecked-ui-step";
 /// Where those exceptions are written.
 const THIS_FILE: &str = "omniphony-renderer/tests/option_registry_ratchets.rs";
+const STEPS_FILE: &str = "omniphony-renderer/tests/option_registry_ratchets/steps_and_defaults.rs";
 
 /// Addresses that set a registry option without being its alias: the
 /// option's row cannot list them, because they take another shape. Each is
@@ -1184,7 +1195,7 @@ fn rows_in(rel: &str, scanned: &Scanned, ty: &str) -> Vec<String> {
 
 /// The keys of the rows every `declared_options!` invocation in
 /// `renderer/src` declares, of either form: the flat options and those at a
-/// nested path (`@nested`), which `HAND_WIRED_ROWS` lists by name.
+/// nested path (`@nested`), which `NESTED_ROWS` lists by name.
 fn declared_keys() -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for (rel, scanned) in scanned_files("omniphony-renderer/renderer/src") {
@@ -1363,6 +1374,9 @@ fn render_baseline(counts: &Counts) -> String {
         KNOWN_DRIFT_RULE,
         UNCHECKED_UI_ROW,
         EXTRA_UI_SITE,
+        KNOWN_STEP_DRIFT_RULE,
+        KNOWN_DEFAULT_DRIFT_RULE,
+        UNCHECKED_UI_STEP,
     ] {
         let total: usize = counts
             .iter()
@@ -1381,7 +1395,7 @@ fn render_baseline(counts: &Counts) -> String {
 /// Every invocation of `declared_options!` is read, of either form and
 /// however spaced, and neither the macro's own text nor a test module's
 /// invocation; a row it declares is not hand-wired, even where
-/// `HAND_WIRED_ROWS` lists it by name. A fixture, so that both forms stay
+/// `NESTED_ROWS` lists it by name. A fixture, so that both forms stay
 /// covered whichever ones the registry happens to use (its reverb and
 /// binaural groups use the nested form).
 #[test]
@@ -1419,7 +1433,7 @@ declared_options!{ @nested
     nested_two: Bool = false => { live: a.b, config: (c), save: unless_default, kind: K, }
 }
 
-const HAND_WIRED_ROWS: &[OptionSpec] = &[
+const NESTED_ROWS: &[OptionSpec] = &[
     OptionSpec { key: "by_hand", kind: OptionKind::Bool },
     nested::nested_one,
     nested::nested_two,
@@ -1480,13 +1494,28 @@ fn option_registry_ratchet() {
         .filter(|row| matches!(row.bounds, Bounds::Unchecked(_)))
         .count();
     let extra_sites: usize = UI_SITES.iter().map(|(_, _, n)| n.saturating_sub(1)).sum();
-    for (rule, n) in [
-        (KNOWN_DRIFT_RULE, KNOWN_DRIFT.len()),
-        (UNCHECKED_UI_ROW, unchecked),
-        (EXTRA_UI_SITE, extra_sites),
+    for (rule, file, n) in [
+        (KNOWN_DRIFT_RULE, THIS_FILE, KNOWN_DRIFT.len()),
+        (UNCHECKED_UI_ROW, THIS_FILE, unchecked),
+        (EXTRA_UI_SITE, THIS_FILE, extra_sites),
+        (
+            KNOWN_STEP_DRIFT_RULE,
+            STEPS_FILE,
+            steps_and_defaults::KNOWN_STEP_DRIFT.len(),
+        ),
+        (
+            KNOWN_DEFAULT_DRIFT_RULE,
+            STEPS_FILE,
+            steps_and_defaults::KNOWN_DEFAULT_DRIFT.len(),
+        ),
+        (
+            UNCHECKED_UI_STEP,
+            STEPS_FILE,
+            steps_and_defaults::UNCHECKED_STEPS.len(),
+        ),
     ] {
         if n > 0 {
-            counts.insert((rule.to_owned(), THIS_FILE.to_owned()), n);
+            counts.insert((rule.to_owned(), file.to_owned()), n);
         }
     }
 
@@ -1534,6 +1563,8 @@ fn option_registry_ratchet() {
              dedicated address.\n\
              - {KNOWN_DRIFT_RULE}, {UNCHECKED_UI_ROW}, {EXTRA_UI_SITE}: give the Studio \
              widget the schema's range, and a row of its own, rather than another exception.\n\
+             - {KNOWN_STEP_DRIFT_RULE}, {KNOWN_DEFAULT_DRIFT_RULE}, {UNCHECKED_UI_STEP}: give \
+             it the schema's step and default, rather than another exception.\n\
              Do not raise the baseline to get a change through.",
             grew.join("\n")
         );
@@ -1736,6 +1767,12 @@ const UI_ROWS: &[UiRow] = &[
         "panels/audio_input.rs",
         "live_input_carrier_channels",
         "a range named by a constant (`input::CARRIER_CHANNELS`)",
+    ),
+    // (0, besides the range, unsets it.)
+    widget(
+        "panels/audio_output.rs",
+        "output_sample_rate",
+        "audio::set_sample_rate(&self.host, rate)",
     ),
     widget("panels/latency.rs", "latency_target", ".suffix(\" ms\"),"),
     pair(

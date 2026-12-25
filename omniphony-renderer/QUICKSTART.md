@@ -39,8 +39,6 @@ cargo build --release -p orender_ffi         # liborender, the engine library mp
 workspace.) Nothing needs a feature flag: the platform's realtime output
 backend (PipeWire on Linux, ASIO on Windows with a WASAPI fallback, CoreAudio on macOS) and the
 native VBAP backend (pure Rust, no external library) are in the default build.
-The `pipewire` and `asio` features Cargo still accepts are empty aliases kept
-for old scripts.
 
 ### Linux
 
@@ -78,6 +76,19 @@ CI pins the SDK commit in `.github/actions/setup-asio-sdk/action.yml`.
 The Xcode command line tools (`xcode-select --install`) are all the build
 needs; the CoreAudio backend uses the system frameworks. Apple Silicon is the
 platform CI builds and tests (`macos-15`).
+
+### Smaller builds
+
+`orender` and `liborender` are built with two default features: `sofa` (reading
+SOFA files) and `script-backend` (render backends written in Lua, which compiles
+a vendored Lua). `--no-default-features` leaves both out; name the one to keep:
+
+```bash
+cargo build --release --no-default-features --features sofa    # no Lua
+```
+
+In a build without Lua, a config that names the `script` backend runs on the
+default one, with a warning in the log, and a save keeps the setting.
 
 ### Optional: SAF-backed VBAP
 
@@ -150,22 +161,51 @@ Add a config that enables the binaural stage (the demo ships one,
 
 See [BINAURAL.md](BINAURAL.md) for HRTF/SOFA, externalization and live head tracking.
 
-## 6. Precompute a VBAP table
+## 6. Start from gain tables computed ahead of time
+
+The renderer computes a gain table per crossover band when it starts. On a slow
+device they can be computed once, and read from a file afterwards:
 
 ```bash
-./target/release/orender generate-vbap \
-  --speaker-layout ../layouts/7.1.4.yaml \
-  --output 7.1.4.vbap \
-  --az-res 2 --el-res 2 --spread-res 0.25
+./target/release/orender --config device.yaml generate-vbap --output device.vbap \
+  --bridge-path "$PWD/target/release/libreference_bridge.so"
 ```
 
-Then reuse it instead of generating at startup:
+The tables are those of that config: its layout (or the one given with
+`--speaker-layout`), room, backend, distance settings and evaluation grid. The
+bridge says which grid, unless the config does: give the one the device will use.
+Start from them with the same config, and the same `--speaker-layout` if you gave
+one:
 
 ```bash
-./target/release/orender assets/demo/spatial-demo.wav \
-  --bridge-path target/release/libreference_bridge.so \
-  --enable-vbap --vbap-table ./7.1.4.vbap
+./target/release/orender --config device.yaml assets/demo/spatial-demo.wav \
+  --bridge-path "$PWD/target/release/libreference_bridge.so" \
+  --enable-vbap --vbap-table ./device.vbap
 ```
+
+For a player such as mpv, which has no such flag, name the file in the config
+by its full path:
+
+```yaml
+render:
+  vbap_table: /home/me/device.vbap
+```
+
+The sound is the same with and without the file. A table that does not match
+the config is computed as usual, with a warning in the log naming the settings
+that differ.
+
+The file also carries the settings it was made with. On another machine, add
+`--vbap-table-config` (or `vbap_table_config: true` beside `vbap_table`) to run
+on them instead of that machine's own layout, room, crossover, backend and grid.
+Its output device, network settings and paths are never in the file. What is
+changed there afterwards is saved beside that machine's own settings.
+
+Make the file again after changing the config or updating Omniphony; a running
+renderer whose config names it takes the new one on a config reload. Changes saved on a machine that
+runs on the settings of a file are not applied to one made from another config.
+See
+[`docs/from-file-evaluator-architecture.md`](../docs/from-file-evaluator-architecture.md).
 
 ## 7. OSC (metadata + Studio)
 

@@ -19,9 +19,9 @@ Progress:
   bootstrap and `Engine::from_paths`; one shared store used by the full save
   and the targeted persists; the snapshot `options` block + the
   `/state/options_schema` publication; and the options-schema ↔ Studio i18n
-  contract check in CI
-  (`omniphony-studio-egui/scripts/check-options-schema.mjs`, on the core's
-  and the standalone host's schemas). The plan
+  contract check
+  (`omniphony-renderer/host_audio/tests/options_schema_contract.rs`, on the
+  core's and the standalone host's schemas). The plan
   signatures compare `RendererControl::options_epoch` — bumped by
   `options::apply_to_control` only when a `REPLAN`-flagged option **actually
   changes value** (a redundant re-send must not re-prime the stages) — instead
@@ -235,11 +235,31 @@ What the implementation settled on, where it differs from the proposal below:
   default; a config value is bounded like a client write). A row may
   replace any of them (`set:` / `store:` / `seed:`) for a legacy wire shape
   or a value always written. The other options sit inside a larger structure
-  (binaural, room, evaluation, hybrid) and are listed in `HAND_WIRED_ROWS`:
-  declared through the macro's `@nested` form, which names the live field
-  and the saved field (the binaural late reverb and scalars so far), or
-  still written by hand there; `LIVE_OPTIONS` is the declared rows, then
-  those.
+  (binaural, room, evaluation, hybrid) and are listed in `NESTED_ROWS`, each
+  declared through the macro's `@nested` form, which names the live field, or
+  the element of an array (a dimension of the listening room), and the saved
+  field. No row of the renderer is written by hand any more. A live value that
+  is no single field (the two ears' gains, the tracker's OSC address) names the
+  functions that read and write it instead; a row that sets, saves and seeds
+  its value itself names only the one that reads it (the HRIR source, the BRIR
+  head tracking).
+  An enum may be saved in a `String` field, a port in an `i64` one (so that one
+  out of range does not fail the file), and `options::nested_defaults` names
+  these rows' defaults for the readers outside the registry. A row saved or
+  seeded with others as a whole (the room), or in another unit (the master gain, in
+  decibels), or with a state of its own (the tracker source, of which the file
+  may hold one this build does not know; the HRIR source, with the files it
+  names), or in another shape (the BRIR head tracking, a boolean absent for
+  `auto`), is `save: joint` and gives its own
+  `store:` and `seed:`. A value of the evaluation grid is `save: grid`: written
+  only while the grid is forced, by a renderer that settled its grid against a
+  bridge, and seeded as the grid the config says
+  (`evaluation_grid::resolve_config`). A row without `= default` has none of
+  its own: its value is the one the renderer was built with. The polar grid is
+  `save: polar`: absent at its default, and seeded laid out as the build lays
+  it out (`configured_polar_grid`). A row whose schema gives another default
+  than the one a save omits says so with `published:` (the polar elevation).
+  `LIVE_OPTIONS` is the declared rows, then those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.
 - **Profile switch**: `reset_live_to_defaults` puts every declared option (and
@@ -254,7 +274,8 @@ What the implementation settled on, where it differs from the proposal below:
   option's own address (its alias, or another address that sets it) rather
   than the generic setter, and the exceptions to the check that
   holds a Studio widget's range to the schema (known drifts, `unchecked`
-  rows of `UI_ROWS`, extra places in `UI_SITES`). A count that falls is
+  rows of `UI_ROWS`, extra places in `UI_SITES`), its step and its default
+  (`option_registry_ratchets/steps_and_defaults.rs`). A count that falls is
   recorded with `UPDATE_OPTION_REGISTRY_BASELINE=1`.
 - **Not built**: the phase-3 check "a config key outside the registry and the
   known legacy list fails" does not exist; the conformance net only proves
@@ -293,19 +314,24 @@ rebuilds.
 The profile switch and a config load already apply a whole config as one
 batch: `apply_render_config_live` resets and seeds every option, then
 `apply_switched_profile` triggers a single rebuild; at boot the renderer is
-built from the resolved config and seeded before its first rebuild.
+built from live settings the same rows seeded.
 
-The rows whose group asks for a rebuild must be in place before that first
-rebuild, and must say whether they call for it. `seed_control_from_render_config`
+There is one reading of a section. `options::construction_live_params` seeds
+the rows whose group asks for a rebuild, and the few others a renderer starts
+on, over the declared defaults and the first bridge's grid, and
+`SpatialRenderer::from_live` builds the first topology from that state. So a
+value the rows bound, or read against another key, is the one the renderer is
+built with. Only the backend rows wait: they need the backends the host
+registers on the control.
+
+These rows must also say whether they call for a rebuild. `seed_control_from_render_config`
 (the construction path, replayed by the profile switch) therefore runs
 `options::seed_rebuilding_rows_from_config`, which seeds those rows and
-returns the widest `Rebuild` their changes ask for: a backend, hybrid leg or
-metric the construction did not apply forces the models to be rebuilt, a
-realtime evaluation or object-size intervals the evaluation layer. What the
-construction already applied (the room, the distance model and diffuse, the
-grids — the polar grid laid out with the build's own quantization) seeds to
-the same values and asks for nothing, so a boot is not rebuilt twice
-(`renderer_build` tests: `the_seed_rebuilds_only_for_what_the_construction_left_out`,
+returns the widest `Rebuild` their changes ask for: at a boot, the topology
+for a backend or a hybrid setting. What the construction already applied (the
+room, the distance rows, the evaluation) seeds to the same values and asks for
+nothing, so a boot is not rebuilt twice
+(`renderer_build` tests: `the_seed_rebuilds_only_for_the_backends`,
 and `a_profile_switch_lands_where_a_boot_on_the_same_config_lands`).
 
 The binaural groups' effect is `Reload`: the HRIR grid, the BRIR set and
@@ -390,13 +416,14 @@ The schema entry of a grouped option carries its group:
 `"group": {"key", "mode", "effect", "i18nKey"}` — enough for Studio to draw a
 generic group header or, for a `Staged` group, an Apply button.
 
-The room keeps its file representation: `config_fields::room::store` writes
+The room keeps its file representation. Its four rows are declared once
+(`declared::nested`, `save: joint`); `config_fields::room::store` writes
 the whole room once, from `room_ratio`'s row (the rear and lower rows store
 nothing of their own), in metres against the layout radius, or in its ratio
 keys next to `room_scale_m` when a load would not read the metres back within
 the bounds (see `docs/persistence-policy.md`), and `config_fields::room`
 reads ratios back through `room::resolve`, the single reading shared by the
-renderer build, the live seed and the profile switch — so the dependent
+build's check, the live seed and the profile switch — so the dependent
 default (an absent rear follows the length) lives in one place. The scale
 those ratios play at is read once too, by `RenderConfig::room_scale` (half
 the width in metres, or `room_scale_m` next to a room kept in ratios), and
@@ -469,9 +496,10 @@ Why these are not options:
    field, the config key, the default and the registry row. (An option inside the binaural, room,
    evaluation or hybrid structures is a row of the macro's `@nested` form,
    which names its live field and its saved field, listed by name in
-   `HAND_WIRED_ROWS` at its place, with a `seed:` of its own where a saved
-   value is taken unbounded; one the form cannot express, such as an array
-   element, is a hand-written `OptionSpec` there.) Regenerate the options
+   `NESTED_ROWS` at its place. The generated seed brings a saved value within
+   the row's kind and says so in the log; a `seed:` of the row's own must bound
+   what it reads too. A hand-written `OptionSpec` in the renderer fails the
+   ratchet.) Regenerate the options
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test
    fails in CI when they drift).
@@ -624,9 +652,10 @@ Contributor cost for a new option: **one `OptionSpec` entry + i18n keys.**
 1. **Renderer conformance test**: iterate the registry; assert every key
    appears in the snapshot JSON, round-trips through config store/get, and is
    accepted by the OSC dispatcher. One test that grows automatically.
-2. **Studio contract check** (CI, node): the renderer build dumps
-   `options-schema.json`; a script asserts every key has i18n coverage and
-   either a bound control or an explicit "headless" annotation.
+2. **Studio contract check** (CI, Rust test
+   `omniphony-renderer/host_audio/tests/options_schema_contract.rs`): every
+   declared option must resolve its i18n keys. Still to do: that each also has
+   a bound control or an explicit "headless" annotation.
 3. **Dead-export lint**: add `knip` (or eslint `no-unused-modules`) to the
    Studio CI. The April orphaning of `runtime-audio-state.js` — the root
    enabler of the incident — would have failed CI the day it happened.

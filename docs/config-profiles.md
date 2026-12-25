@@ -100,10 +100,10 @@ is a strict no-op (state re-broadcast only), and the target profile is
 preflighted first, read as the switch reads it (a room in metres replaces
 its ratio keys): a profile whose `speaker_layout` file no longer loads, or
 whose render settings a build refuses (a `room_ratio` that overflows or does
-not parse, an unknown distance model, a Cartesian grid size no table can be
-built with: `renderer_build::check_render_config`), refuses the switch
-outright, before anything is saved or committed, instead of half-applying
-its parameters on the previous layout. A reload in place (an embedded host,
+not parse, an unknown distance model: `renderer_build::check_render_config`;
+a number out of its range is brought within it instead, as at a start),
+refuses the switch outright, before anything is saved or committed, instead
+of half-applying its parameters on the previous layout. A reload in place (an embedded host,
 which cannot restart) and a standby resume check the render settings of the
 section they read the same way: on one that would not run they change
 nothing (the engine keeps the profile it runs, its live state and its save
@@ -240,4 +240,5 @@ the state echo, never trusted locally. `core/src/model/app_state.rs` mirrors
 `{activeProfile, profileNames}` (camelCase renames), fed from
 `/omniphony/state/profiles`. Create prompts for a name, then sends
 `create` + `switch`. All labels through i18n, 8-locale parity gated by
-`node omniphony-studio-egui/scripts/check-i18n.mjs --strict`.
+the Studio core's i18n tests
+(`cargo test -p omniphony-studio-core i18n`, from `omniphony-studio-egui/`).

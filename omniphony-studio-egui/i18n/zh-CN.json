@@ -10,6 +10,8 @@
   "backend.file.editor.discardPrompt": "放弃这些编辑？渲染器仍可能完成尚未结束的请求。",
   "backend.file.editor.keepEditing": "继续编辑",
   "backend.file.editor.discard": "放弃并继续",
+  "backend.file.editor.saveHerePrompt": "{name} 是从另一个渲染器会话或配置方案中打开的。仍要保存到此处吗？此处的同名文件将被替换，当前配置方案将使用它。",
+  "backend.file.editor.saveHere": "保存到此处",
   "common.valueRequired": "必须输入一个值。",
   "backend.file.editor.waitCancelled": "已取消等待；你的编辑已保留。渲染器仍可能完成该请求。",
   "backend.file.editor.cancelWait": "取消等待",

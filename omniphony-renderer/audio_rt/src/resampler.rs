@@ -115,6 +115,10 @@ impl Design {
     }
 }
 
+/// Zeroth-order modified Bessel function of the first kind (the Kaiser
+/// window's). The renderer's two copies (`crossover::fir`, `output_correction`)
+/// compute the terms with other operations and differ in the last bits:
+/// replacing one by another changes the `f64` kernel.
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;

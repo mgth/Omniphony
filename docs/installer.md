@@ -164,18 +164,23 @@ already needs a bridge release of its own.
 From the harletty release built for `bridge_api` 0.6, the bridge is three
 libraries, one per codec family: `harletty_dolby_bridge`,
 `harletty_dts_bridge` and `harletty_iamf_bridge`, with the platform's prefix
-and suffix (`docs/multi-bridge.md`). Whatever the choice below, the installer
-treats them as one piece:
+and suffix (`docs/multi-bridge.md`). The choice made was C, a bridge
+installed apart (Decisions): the installer installs none and checks the
+bridges installed apart, and the install pages ask the user to put them in place and delete
+the old library. Had the installer carried the bridge (A or B), it would
+have treated them as one piece:
 - the three are written to the same folder (the engine loads every bridge of
   the first folder holding a usable one and never merges folders), and listed
   in `installed.txt` / the NSIS log;
 - an upgrade deletes a combined `libharletty_bridge.so` /
   `harletty_bridge.dll` left in that folder by an earlier install or by the
-  user. The engine already refuses it by name and loads the others, so this
-  is cleanup, not a fix;
-- the pairing check of step 4 covers each library.
+  user. The engine already refuses it by the `bridge_api` version in its
+  header and loads the others, so this is cleanup, not a fix.
 
-Three ways to get it onto the machine. The choice is the maintainer's.
+Either way, the pairing check of step 4 covers each library.
+
+Three ways to get it onto the machine were weighed; the maintainer chose C
+(Decisions).
 
 **A. Bundle a pinned matching bridge.** The installer workflow takes the
 bridge release that matches the manifest's `bridge_api` series and puts it
@@ -347,7 +352,8 @@ The installer writes **no `config.yaml`**.
   warns when they are not the bridges it installed; it does not edit it. A
   path naming the combined library of `bridge_api` 0.5 is not worth a
   warning when the family libraries sit in its folder: the engine loads them
-  in its place for one release, and the next Save writes them.
+  in its place until a release retires that rule (`docs/multi-bridge.md`,
+  "Loading"), and the next Save writes them.
 
 **MSVC runtime.** `orender.exe`, `orender.dll`, the Studio executable and the
 bridge are built with the MSVC toolchain and link its C runtime dynamically.

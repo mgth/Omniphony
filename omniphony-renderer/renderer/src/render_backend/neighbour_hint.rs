@@ -243,6 +243,16 @@ mod tests {
         }
     }
 
+    /// The positions a cartesian table is sampled at, along x, y and z.
+    fn axes(config: &EvaluationBuildConfig) -> [Vec<f32>; 3] {
+        let grid = &config.cartesian;
+        [
+            super::super::evenly_spaced_axis(grid.x_size, -1.0, 1.0),
+            super::super::evenly_spaced_axis(grid.y_size, -1.0, 1.0),
+            super::super::cartesian_z_axis(grid.z_size, grid.z_neg_size),
+        ]
+    }
+
     #[test]
     fn a_table_built_along_rows_equals_one_solve_per_cell() {
         let config = config(RenderRequest {
@@ -253,12 +263,13 @@ mod tests {
         let table = SampledCartesianEvaluator::new(backend.clone(), &config);
         let parts = table.cartesian_parts().expect("cartesian table");
         let (nx, ny) = (parts.x.len(), parts.y.len());
+        let [x, y, z] = axes(&config);
         for (cell, gains) in parts.gains.chunks(parts.speaker_count).enumerate() {
             let mut request = config.request_template;
             request.adm_position = [
-                table.x_positions[cell % nx] as f64,
-                table.y_positions[(cell / nx) % ny] as f64,
-                table.z_positions[cell / (nx * ny)] as f64,
+                x[cell % nx] as f64,
+                y[(cell / nx) % ny] as f64,
+                z[cell / (nx * ny)] as f64,
             ];
             let cold = backend.gains_at(&request);
             assert!(bits(gains) == bits(&cold), "cell {cell}");
@@ -275,12 +286,13 @@ mod tests {
         let table = SampledCartesianEvaluator::new(backend.clone(), &config);
         let parts = table.cartesian_parts().expect("cartesian table");
         let (nx, ny) = (parts.x.len(), parts.y.len());
+        let [x, y, z] = axes(&config);
         for (cell, gains) in parts.gains.chunks(parts.speaker_count).enumerate() {
             let mut request = config.request_template;
             request.adm_position = [
-                table.x_positions[cell % nx] as f64,
-                table.y_positions[(cell / nx) % ny] as f64,
-                table.z_positions[cell / (nx * ny)] as f64,
+                x[cell % nx] as f64,
+                y[(cell / nx) % ny] as f64,
+                z[cell / (nx * ny)] as f64,
             ];
             let direct = backend.gains_at(&request);
             assert!(bits(gains) == bits(&direct), "cell {cell}");

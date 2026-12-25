@@ -17,7 +17,7 @@ use crate::channel_objects::ChannelObjectStages;
 use crate::engine::OscOptions;
 use crate::osc::OscSender;
 use crate::renderer_build::{
-    HostStateSeed, SpatialRendererParams, build_spatial_renderer, seed_host_state,
+    HostBuildOptions, HostStateSeed, build_spatial_renderer, seed_host_state,
 };
 use anyhow::{Result, anyhow};
 use renderer::config::{Config, RenderConfig};
@@ -59,9 +59,9 @@ pub struct NoBridgeSetup {
     /// handoff, which only says which profile ran, does not): what runs is
     /// unsaved.
     pub live_restored: bool,
-    /// Renderer construction params, resolved from `config`'s render section
-    /// by the host (the CLI folds its flags in).
-    pub renderer_params: SpatialRendererParams,
+    /// What the host asks of the build beside `config`'s render section,
+    /// which the renderer is built from (the CLI folds its flags into it).
+    pub host_build: HostBuildOptions,
     /// The host's explicit speaker layout file, if it has one.
     pub speaker_layout_path: Option<PathBuf>,
     /// The bridge paths the host itself was asked for; the config's come from
@@ -95,9 +95,7 @@ impl NoBridgeSetup {
         host_abi: Option<(u32, u32)>,
     ) -> Self {
         Self {
-            renderer_params: SpatialRendererParams::from_render_config(
-                config.as_ref().and_then(|config| config.render.as_ref()),
-            ),
+            host_build: HostBuildOptions::default(),
             config_path,
             config,
             live_restored,
@@ -171,13 +169,16 @@ impl NoBridgeRuntime {
     /// would use, the channel-object catalogues, the host state
     /// ([`seed_host_state`]) and the bridge error. No OSC yet: a host attaches
     /// its own controls to [`control`](Self::control) first.
-    pub fn build(setup: NoBridgeSetup) -> Result<Self> {
+    pub fn build(mut setup: NoBridgeSetup) -> Result<Self> {
+        if let Some(render) = setup.config.as_mut().and_then(|c| c.render.as_mut()) {
+            crate::table_file::take_file_config_or_own(render, &Default::default());
+        }
         let render_cfg = setup.render_cfg();
         let mut resolved = resolve_layout(setup.speaker_layout_path.as_deref(), render_cfg)?;
         // At the room's scale, a stand-in included.
         resolved.layout = crate::start_layout::fit_to_room(resolved.layout, render_cfg);
         let renderer = build_spatial_renderer(
-            &setup.renderer_params,
+            &setup.host_build,
             resolved.layout,
             setup.sample_rate,
             NO_BRIDGE_VBAP_DEFAULTS,
@@ -213,6 +214,12 @@ impl NoBridgeRuntime {
         }
         control.set_layout_substitute(resolved.substitute);
         control.record_stand_in_room(render_cfg.is_some_and(|r| r.room_scale().is_some()));
+        runtime_control::persist::record_file_config(
+            &control,
+            render_cfg,
+            setup.live_restored,
+            setup.speaker_layout_path.is_some(),
+        );
 
         Ok(Self {
             osc: None,

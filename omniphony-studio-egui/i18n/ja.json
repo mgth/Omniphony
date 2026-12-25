@@ -10,6 +10,8 @@
   "backend.file.editor.discardPrompt": "この編集内容を破棄しますか？保留中のレンダラーへの要求は、まだ完了する可能性があります。",
   "backend.file.editor.keepEditing": "編集を続ける",
   "backend.file.editor.discard": "破棄して続行",
+  "backend.file.editor.saveHerePrompt": "{name} は、別のレンダラーセッションまたはプロファイルから開かれました。それでもここに保存しますか？ここにある同名のファイルは置き換えられ、現在のプロファイルで使用されます。",
+  "backend.file.editor.saveHere": "ここに保存",
   "common.valueRequired": "値を入力してください。",
   "backend.file.editor.waitCancelled": "待機をキャンセルしました。編集内容は保持されました。レンダラー側ではまだ要求の処理が完了する可能性があります。",
   "backend.file.editor.cancelWait": "待機をキャンセル",
