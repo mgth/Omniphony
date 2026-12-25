@@ -617,7 +617,8 @@ mod tests {
                     state.inner.lock().unwrap().layout_context_generation += 1;
                 }
                 _ => {
-                    super::super::profiles::control_profile_switch(&state, "another".into(), false);
+                    let session = state.connection_request.lock().unwrap();
+                    super::super::profiles::send_switch(&state, &session, "another".into(), false);
                 }
             }
             assert!(!request.is_current(&state) || change == 3);
