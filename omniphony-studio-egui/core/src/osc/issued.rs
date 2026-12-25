@@ -55,9 +55,17 @@ pub(crate) struct Said {
     /// Its contract revision; 0 for an engine that has none.
     revision: Option<u32>,
     shown: Arc<Shown>,
+    /// The log said that a command was not sent.
+    unsent_told: bool,
 }
 
 impl Said {
+    /// Whether this command that is not sent is the first since the renderer
+    /// was last lost or connected to: a drag is one line in the log.
+    pub(super) fn first_unsent(&mut self) -> bool {
+        !std::mem::replace(&mut self.unsent_told, true)
+    }
+
     pub(crate) fn issued(&self) -> Issued {
         match self.revision {
             None => Issued::Unknown,
@@ -92,6 +100,7 @@ impl Said {
             return false;
         }
         self.revision = None;
+        self.unsent_told = false;
         self.publish();
         true
     }
@@ -101,6 +110,7 @@ impl Said {
     pub(crate) fn of_next_renderer(&mut self) -> Self {
         let next = Self {
             revision: None,
+            unsent_told: false,
             shown: self.shown.clone(),
         };
         next.publish();
@@ -231,6 +241,11 @@ mod tests {
         assert!(said.link_lost());
         assert_eq!(said.shown.issued(), Issued::Unknown);
         assert!(!said.link_lost(), "once");
+        // Whether or not a command was sent in between.
+        assert!(said.first_unsent() && !said.first_unsent());
+        said.capabilities(Some(0));
+        assert!(!said.first_unsent(), "given before, looked at after");
+        assert!(said.link_lost() && said.first_unsent());
         said.capabilities(Some(0));
         let mut next = said.of_next_renderer();
         assert_eq!(said.shown.issued(), Issued::Unknown, "in the same place");

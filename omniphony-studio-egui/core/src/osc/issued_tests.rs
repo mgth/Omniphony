@@ -214,7 +214,7 @@ fn before_the_renderer_is_known_a_drag_is_not_sent_and_does_not_stay_shown() {
         assert_eq!(plain(bench.next(PATIENCE)).addr, contract::CONTROL_QUIT);
 
         let asked = bench.asked_by_now();
-        bench.say(rest);
+        bench.say(rest.clone());
         bench.until_known();
         assert_eq!(bench.shown_gain(), Some(f64::from(0.49f32)));
         // Without a count of its state, it knows no refresh.
@@ -225,13 +225,23 @@ fn before_the_renderer_is_known_a_drag_is_not_sent_and_does_not_stay_shown() {
             live.app.master_gain == Some(0.5)
         });
         bench.nothing_comes("nothing of the drag is sent late");
+        assert_eq!(bench.log().len(), 1);
+
+        // Lost again, though nothing was sent in between: another line.
+        bench.say(vec![message(contract::HEARTBEAT_UNKNOWN, vec![])]);
+        bench.until("lost", |live| live.said.issued() == Issued::Unknown);
+        bench.set_gain(0.25);
+        bench.nothing_comes("the renderer is lost");
+        assert_eq!(bench.log().len(), 2, "{:?}", bench.log());
+        bench.say(rest);
+        bench.until_known();
 
         bench.set_gain(0.75);
         assert!(
             plain(bench.next(PATIENCE)).addr == GAIN,
             "what follows is sent"
         );
-        assert_eq!(bench.log().len(), 1);
+        assert_eq!(bench.log().len(), 2);
     }
 }
 
@@ -357,7 +367,8 @@ fn what_was_sent_into_a_lost_link_does_not_stay_shown() {
 /// loss was noticed: the renderer plays on, so each is given again.
 #[test]
 fn a_stop_that_went_nowhere_is_given_again() {
-    use crate::host::services::test_stops::{self, Test};
+    use crate::host::commands::gain;
+    use crate::host::services::test_stops;
     let mut bench = Bench::new();
     bench.say(vec![capabilities(), complete()]);
     bench.until_known();
@@ -366,7 +377,7 @@ fn a_stop_that_went_nowhere_is_given_again() {
     state.osc_tx = bench.tx.clone();
     let args = vec![OscType::Int(-1)];
     let address = contract::CONTROL_SPEAKER_TEST;
-    test_stops::stop(&state, Test::Speaker, address, args.clone());
+    gain::control_speaker_test(&state, -1, 0.0, "test_only".into());
     plain(bench.next(PATIENCE));
     test_stops::tick(&state, Instant::now());
     bench.nothing_comes("it was sent");
@@ -397,7 +408,8 @@ fn a_stop_that_went_nowhere_is_given_again() {
 /// is none of ours.
 #[test]
 fn a_stop_waits_through_a_reconnection() {
-    use crate::host::services::test_stops::{self, Test};
+    use crate::host::commands::gain;
+    use crate::host::services::test_stops;
     for elsewhere in [false, true] {
         let mut bench = Bench::new();
         bench.say(vec![capabilities(), complete()]);
@@ -407,8 +419,7 @@ fn a_stop_waits_through_a_reconnection() {
         state.osc_tx = bench.tx.clone();
         bench.say(vec![message(contract::HEARTBEAT_UNKNOWN, vec![])]);
         bench.until("lost", |live| live.said.issued() == Issued::Unknown);
-        let args = vec![OscType::Int(-1)];
-        test_stops::stop(&state, Test::Speaker, contract::CONTROL_SPEAKER_TEST, args);
+        gain::control_speaker_test(&state, -1, 0.0, "test_only".into());
         bench.nothing_comes("the engine is lost");
         let (other, _tcp) = test_ports::datagram_renderer();
         let here = bench.renderer.local_addr().unwrap();

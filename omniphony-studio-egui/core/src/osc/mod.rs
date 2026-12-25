@@ -781,9 +781,6 @@ fn listener_loop(
     // the turns since one was sent from.
     let mut control_backlog = false;
     let mut turns_without_control = 0u32;
-    // The log says once that commands are not sent, until one is again: a
-    // drag is one line.
-    let mut unsent_told = false;
     // Something not applied is shown: the state is to be asked for again.
     let mut refetch = false;
 
@@ -1089,7 +1086,6 @@ fn listener_loop(
                     let now = shown.issued();
                     match (register, issued::is_sent(issued, now, &address)) {
                         (Some(addr), true) => {
-                            unsent_told &= !issued::needs_known(&address);
                             send_args(&mut link, &socket, addr, &address, args);
                         }
                         (None, true) => {}
@@ -1098,7 +1094,7 @@ fn listener_loop(
                             let ready = model.app.osc_snapshot_ready;
                             model.state_sync.refetch(ready);
                             model.test_stops.not_sent(&address, &args);
-                            if !std::mem::replace(&mut unsent_told, true) {
+                            if model.said.first_unsent() {
                                 model.push_log("warn", "control", unsent(issued, &address));
                             }
                             refetch = true;

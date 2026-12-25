@@ -1,102 +1,139 @@
-//! The stops of the test signals, sent until they count.
+//! The messages of the test signals, sent until they count.
 //!
-//! The renderer plays a test until it is told to stop. So a stop is the one
-//! command that must not be lost when the renderer is not known
-//! (`osc::issued`): it waits here until it is. A test started since replaces
-//! it, and another renderer has no test of ours.
+//! The renderer plays a test until it is told to stop, and never says how it
+//! plays it: what the Studio shows of a test is what was asked. So the last
+//! thing asked must not be lost when the renderer is not known (`osc::issued`):
+//! it waits here until it is.
+//!
+//! Except a start. One given to a renderer that is not known is not sent, like
+//! any command: nothing begins to play long after the button was pressed. And
+//! another renderer has no test of ours.
 
 use std::time::{Duration, Instant};
 
 use rosc::OscType;
 
 use super::Tick;
+use crate::host::commands::gain::TestAsk;
 use crate::host::commands::{OscControlMsg, SharedState, send_control};
+use crate::osc::dispatch::Live;
+use crate::osc_contract;
 
 /// How long a lost link can go unnoticed: the heartbeat's timeout, and the
 /// time between two looks at it.
 const LOSS_WINDOW: Duration = Duration::from_secs(15);
 
+/// In the order what waits is sent: an orbit before the object that follows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Test {
     Speaker,
+    Orbit,
     Object,
 }
 
-/// The last stop of each test, until it is replaced.
+impl Test {
+    const ALL: [Self; 3] = [Self::Speaker, Self::Orbit, Self::Object];
+
+    fn address(self) -> &'static str {
+        match self {
+            Self::Speaker => osc_contract::CONTROL_SPEAKER_TEST,
+            Self::Orbit => osc_contract::CONTROL_OBJECT_TEST_ROTATION,
+            Self::Object => osc_contract::CONTROL_OBJECT_TEST,
+        }
+    }
+}
+
+/// The last message of each test, until it is replaced.
 #[derive(Default, Debug)]
-pub(crate) struct TestStops([Option<Stop>; 2]);
+pub(crate) struct TestStops([Option<Kept>; 3]);
 
 impl TestStops {
     /// The listener did not send this message, the renderer being unknown by
-    /// then. If it was a stop, and not a start, it waits again.
+    /// then. If it is the last one, and not an earlier one the other way (a
+    /// start before a stop), it waits again.
     pub(crate) fn not_sent(&mut self, address: &str, args: &[OscType]) {
-        for stop in self.0.iter_mut().flatten() {
-            if stop.address == address && stop.args.first() == args.first() {
-                stop.sent = None;
+        for (test, kept) in Test::ALL.iter().zip(&mut self.0) {
+            let Some(kept) = kept else { continue };
+            if test.address() == address && kept.args.first() == args.first() {
+                kept.sent = None;
             }
         }
     }
 
-    /// The link was found lost: a stop sent since it was may have gone
+    /// The link was found lost: what was sent since it was may have gone
     /// nowhere, and waits again.
     pub(crate) fn link_lost(&mut self, now: Instant) {
-        for stop in self.0.iter_mut().flatten() {
-            stop.sent = stop
+        for kept in self.0.iter_mut().flatten() {
+            kept.sent = kept
                 .sent
                 .filter(|at| now.saturating_duration_since(*at) >= LOSS_WINDOW);
+        }
+    }
+
+    fn keep(&mut self, test: Test, args: &[OscType], sent: Option<Instant>) {
+        match &mut self.0[test as usize] {
+            // A drag sends one per movement: only what changes is copied, and
+            // that is numbers.
+            Some(kept) if kept.args.len() == args.len() => {
+                kept.sent = sent;
+                for (kept, new) in kept.args.iter_mut().zip(args) {
+                    if kept != new {
+                        kept.clone_from(new);
+                    }
+                }
+            }
+            slot => {
+                let args = args.to_vec();
+                *slot = Some(Kept { args, sent });
+            }
         }
     }
 }
 
 #[derive(Debug)]
-struct Stop {
-    address: &'static str,
+struct Kept {
     args: Vec<OscType>,
     /// `None`: not yet.
     sent: Option<Instant>,
 }
 
-/// `test` is being started: no earlier stop of it is to be sent any more.
-/// Unless the start itself is not sent, and what plays goes on.
-pub(crate) fn started(state: &SharedState, test: Test) {
-    if !state.renderer_known() {
-        return;
-    }
-    state.inner.lock().unwrap().test_stops.0[test as usize] = None;
-}
-
-/// Stop `test` with this message, now or once the renderer is known.
-pub(crate) fn stop(state: &SharedState, test: Test, address: &'static str, args: Vec<OscType>) {
+/// Give a test's message, now or, unless it starts one, once the renderer is
+/// known. Whether that is now.
+///
+/// With the model held: whether the renderer is known changes only under it,
+/// so the answer, what is kept here and what the command is issued under agree.
+/// The caller wakes the clock when the answer is no.
+pub(crate) fn give(
+    state: &SharedState,
+    live: &mut Live,
+    test: Test,
+    ask: TestAsk,
+    args: Vec<OscType>,
+) -> bool {
     let known = state.renderer_known();
-    let sent = known.then(Instant::now);
-    {
-        let mut live = state.inner.lock().unwrap();
-        match &mut live.test_stops.0[test as usize] {
-            // Any stop does to stop again. A muted object that is dragged
-            // sends one per movement: nothing is copied for it.
-            Some(stop) => stop.sent = sent,
-            slot => {
-                *slot = Some(Stop {
-                    address,
-                    args: args.clone(),
-                    sent,
-                });
-            }
+    let start = ask == TestAsk::Start;
+    match test {
+        // What plays goes on.
+        _ if start && !known => {}
+        // Its safety window runs from now: it is not begun again later.
+        Test::Speaker if start => live.test_stops.0[test as usize] = None,
+        _ => {
+            let sent = known.then(Instant::now);
+            live.test_stops.keep(test, &args, sent);
         }
     }
-    if known {
-        send(state, address, args);
-    } else {
-        // It may have become known since it was looked at.
-        (state.waker)();
+    // A start that is not sent goes to the listener all the same, which says so.
+    if known || start {
+        send(state, test, args);
     }
+    known
 }
 
-fn send(state: &SharedState, address: &str, args: Vec<OscType>) {
+fn send(state: &SharedState, test: Test, args: Vec<OscType>) {
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
-            address: address.to_owned(),
+            address: test.address().to_owned(),
             args,
         },
     );
@@ -104,14 +141,15 @@ fn send(state: &SharedState, address: &str, args: Vec<OscType>) {
 
 /// Woken by what it waits for, the renderer's state.
 pub(crate) fn tick(state: &SharedState, now: Instant) -> Tick {
+    let mut live = state.inner.lock().unwrap();
     if !state.renderer_known() {
         return Tick::idle();
     }
-    let mut live = state.inner.lock().unwrap();
-    for stop in live.test_stops.0.iter_mut().flatten() {
-        if stop.sent.is_none() {
-            stop.sent = Some(now);
-            send(state, stop.address, stop.args.clone());
+    for (test, kept) in Test::ALL.into_iter().zip(&mut live.test_stops.0) {
+        let Some(kept) = kept else { continue };
+        if kept.sent.is_none() {
+            kept.sent = Some(now);
+            send(state, test, kept.args.clone());
         }
     }
     Tick::idle()
@@ -129,17 +167,22 @@ mod tests {
     use crate::osc_contract::{CONTROL_OBJECT_TEST, CONTROL_SPEAKER_TEST};
 
     fn object(state: &SharedState, on: bool) {
+        let ask = if on { TestAsk::Start } else { TestAsk::Stop };
+        ask_object(state, ask, 0.0);
+    }
+
+    fn ask_object(state: &SharedState, ask: TestAsk, x: f32) -> bool {
         gain::control_object_test(
             state,
-            on,
-            0.0,
+            ask,
+            x,
             0.0,
             0.0,
             0.1,
             0.0,
             "test_only".into(),
             "pink".into(),
-        );
+        )
     }
 
     fn sent(rx: &Outbox) -> Vec<(String, OscType)> {
@@ -242,5 +285,110 @@ mod tests {
         lost(given + LOSS_WINDOW / 2);
         tick(&state, given);
         assert_eq!(sent(&rx), stops()[1..]);
+    }
+
+    /// The panel shows what was asked, and nothing corrects it: muted then
+    /// unmuted, or moved, with the link lost, the test goes on as shown.
+    #[test]
+    fn the_last_change_of_a_playing_object_test_waits_in_place_of_a_stop() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        assert!(ask_object(&state, TestAsk::Start, 0.0));
+        rx.try_iter().for_each(drop);
+        announce_nothing(&state);
+        assert!(!ask_object(&state, TestAsk::Stop, 0.0));
+        ask_object(&state, TestAsk::Change, 0.25);
+        ask_object(&state, TestAsk::Change, 0.5);
+        gain::control_object_test_rotation(&state, "z".into(), 1.0, 4.0, 0.0, 0.0);
+        assert!(sent(&rx).is_empty(), "nor told as not sent");
+        announce(&state);
+        tick(&state, Instant::now());
+        let given: Vec<_> = rx.try_iter().collect();
+        let [orbit, object] = &given[..] else {
+            panic!("{given:?}");
+        };
+        let of = |control: &crate::osc::Control| match control {
+            crate::osc::Control::Send { address, args } => (address.clone(), args.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            of(orbit).0,
+            crate::osc_contract::CONTROL_OBJECT_TEST_ROTATION
+        );
+        let (address, args) = of(object);
+        assert_eq!(address, CONTROL_OBJECT_TEST);
+        assert_eq!(args[..2], [OscType::Int(1), OscType::Float(0.5)]);
+        tick(&state, Instant::now());
+        assert!(sent(&rx).is_empty(), "once");
+    }
+
+    /// Nothing begins to play long after the button was pressed.
+    #[test]
+    fn a_start_given_to_an_unknown_renderer_is_not_sent_later() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_nothing(&state);
+        assert!(!ask_object(&state, TestAsk::Start, 0.0));
+        speaker_test::start(&state, 2, -8.0, "test_only".into(), "toggle");
+        // For the listener to say it is not sent.
+        assert_eq!(sent(&rx).len(), 2);
+        announce(&state);
+        tick(&state, Instant::now());
+        assert!(sent(&rx).is_empty());
+    }
+
+    /// A drag was on its way when the renderer was lost: the last movement is
+    /// what is shown, not the first one the listener gives back.
+    #[test]
+    fn a_drag_the_listener_did_not_send_ends_where_it_is_shown() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        ask_object(&state, TestAsk::Start, 0.0);
+        ask_object(&state, TestAsk::Change, 0.25);
+        ask_object(&state, TestAsk::Change, 0.5);
+        for control in rx.try_iter() {
+            let crate::osc::Control::Send { address, args } = control else {
+                panic!("{control:?}");
+            };
+            state
+                .inner
+                .lock()
+                .unwrap()
+                .test_stops
+                .not_sent(&address, &args);
+        }
+        tick(&state, Instant::now());
+        let Ok(crate::osc::Control::Send { args, .. }) = rx.try_recv() else {
+            panic!("nothing sent");
+        };
+        assert_eq!(args[1], OscType::Float(0.5));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The renderer becomes known, or is lost, at any time on the listener's
+    /// thread. Whatever is sent of a start, its safety window is armed for it.
+    #[test]
+    fn a_start_is_armed_exactly_when_it_is_sent() {
+        use crate::osc::issued::Issued;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    announce_nothing(&state);
+                    announce(&state);
+                }
+            });
+            let mut wrong = 0;
+            for _ in 0..20_000 {
+                speaker_test::start(&state, 2, -8.0, "test_only".into(), "burst");
+                let armed = {
+                    let mut live = state.inner.lock().unwrap();
+                    std::mem::take(&mut live.speaker_test).running.is_some()
+                };
+                let issued = rx.next().expect("a start").issued;
+                wrong += usize::from(armed != (issued == Issued::Plain));
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(wrong, 0);
+        });
     }
 }
