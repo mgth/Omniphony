@@ -466,6 +466,12 @@ pub(crate) fn adopt_handoff_live_state(
     clients: &Arc<OscClientRegistry>,
     gaintable_cache: &Arc<GaintableCache>,
 ) {
+    // Whatever is adopted, or refused, below: another host owned the live
+    // state meanwhile, so an edit validated before is not taken for one made
+    // on what runs from here on (`super::guard`). Published off the
+    // live-state generation, as the adopted state is.
+    control.move_profile_generation();
+    control.bump_live_state();
     let Some(path) = control.config_path.lock().as_ref().cloned() else {
         return;
     };
@@ -1168,6 +1174,76 @@ osc_port: 9000
             collect(packet, &mut out);
         }
         out
+    }
+
+    /// What a guard is checked against (`super::super::guard`) moves with
+    /// every profile operation carried out, with a reload and with every
+    /// resume from standby, one that adopts nothing included; an operation
+    /// refused, or that changes nothing, leaves it.
+    #[test]
+    fn the_profile_generation_moves_with_what_a_client_validated() {
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("generation");
+        let mut generation = control.profile_generation();
+        let mut moved = |what: &str| {
+            let now = control.profile_generation();
+            let moved = now != generation;
+            generation = now;
+            (what.to_string(), moved)
+        };
+        for (addr, args, carried_out) in [
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["a"][..], false),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["none"][..], false),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["c"][..], true),
+            (osc_contract::CONTROL_PROFILE_CREATE, &["c"][..], false),
+            (osc_contract::CONTROL_PROFILE_SWITCH, &["b"][..], true),
+            (
+                osc_contract::CONTROL_PROFILE_SWITCH,
+                &["a", "save"][..],
+                true,
+            ),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["c", "d"][..], true),
+            (osc_contract::CONTROL_PROFILE_RENAME, &["a", "e"][..], true),
+            (
+                osc_contract::CONTROL_PROFILE_RENAME,
+                &["d", " d "][..],
+                false,
+            ),
+            (
+                osc_contract::CONTROL_PROFILE_RENAME,
+                &["none", "f"][..],
+                false,
+            ),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["d"][..], true),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["d"][..], false),
+            (osc_contract::CONTROL_PROFILE_DELETE, &["e"][..], false),
+        ] {
+            run(&control, addr, args);
+            let what = format!("{addr} {args:?}");
+            assert_eq!(moved(&what), (what, carried_out));
+        }
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let cache = Arc::new(GaintableCache::new());
+        reload_config_in_place(&control, None, &socket, &clients, &cache);
+        assert!(moved("a reload").1);
+        let resume = || adopt_handoff_live_state(&control, &socket, &clients, &cache);
+        resume();
+        assert!(moved("a resume").1);
+        // A handed-over section that would not run is refused.
+        let mut refused = Config::load(&path).unwrap();
+        refused.render = Some(RenderConfig {
+            vbap_distance_model: Some("none such".into()),
+            ..Default::default()
+        });
+        assert!(check_incoming(refused.render.as_ref()).is_err());
+        refused.save(&path).unwrap();
+        resume();
+        assert!(moved("a resume that adopts nothing").1);
+        *control.config_path.lock() = None;
+        let published = control.live_state_generation();
+        resume();
+        assert!(moved("a resume without a config file").1);
+        assert_ne!(control.live_state_generation(), published, "and says so");
     }
 
     /// Every profile operation ends in a write, so on a file that fails to

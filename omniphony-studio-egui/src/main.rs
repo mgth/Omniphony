@@ -102,6 +102,13 @@ pub struct Args {
     /// measurements; it is off by default like in the Studio).
     #[arg(long, default_value_t = false)]
     pub object_field: bool,
+
+    /// Open on the Pair a device section, as the Start-menu entry
+    /// "Omniphony - pair a device" does. The section shows at once: until
+    /// Studio is connected to an engine on this machine, it says that one is
+    /// needed.
+    #[arg(long, default_value_t = false)]
+    pub pair_device: bool,
 }
 
 /// The head model file, under `assets/` wherever the assets are.

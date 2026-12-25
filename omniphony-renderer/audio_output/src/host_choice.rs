@@ -26,8 +26,10 @@ pub enum FallbackReason {
     /// none of the installed ones could be loaded or offers a sample format
     /// the ASIO host opens (cpal lists Float64 drivers and refuses them).
     NoAsioDevice,
-    /// The requested device is not an ASIO device but is a WASAPI one: a
-    /// device chosen while output was on WASAPI, kept in the config.
+    /// The requested device is not an ASIO device but is a WASAPI one: picked
+    /// from the device list ([`pickable_devices`] lists the WASAPI endpoints
+    /// beside the ASIO drivers), or chosen while output was on WASAPI and
+    /// kept in the config. Asked for, so not a fallback to warn about.
     DeviceOnlyUnderWasapi,
 }
 
@@ -41,7 +43,8 @@ impl HostChoice {
     }
 
     /// What Studio shows as the output host: the host, and why when it is
-    /// not the one asked for.
+    /// not the one asked for (a WASAPI device asked for by name plays in
+    /// shared mode, which is all there is to say).
     pub fn label(self) -> &'static str {
         match self {
             HostChoice::Asio => "ASIO",
@@ -52,13 +55,20 @@ impl HostChoice {
                 "WASAPI (fallback: no ASIO driver)"
             }
             HostChoice::WasapiFallback(FallbackReason::DeviceOnlyUnderWasapi) => {
-                "WASAPI (fallback: device is not an ASIO device)"
+                "WASAPI (shared mode)"
             }
         }
     }
 }
 
 impl FallbackReason {
+    /// Whether output left ASIO although ASIO was asked for (the default, or
+    /// an ASIO device), which the log warns about. A WASAPI device asked for
+    /// by name was not: it plays where it was asked to.
+    pub fn is_fallback(self) -> bool {
+        !matches!(self, FallbackReason::DeviceOnlyUnderWasapi)
+    }
+
     /// The reason in a sentence, for the log line that announces the fallback.
     pub fn describe(self) -> &'static str {
         match self {
@@ -145,6 +155,63 @@ pub fn listed_on_chosen_host(
             device_listed(requested, &listed)
         }
     }
+}
+
+/// The devices a client can pick, as `(name, label)`: every device an open
+/// can play, the ASIO ones first, then the WASAPI ones. Each name is listed
+/// under the host [`choose_host`] gives it, from the same reports, so picking
+/// it opens what was shown:
+///
+/// - a WASAPI endpoint is listed beside the ASIO drivers, since an open of
+///   its name plays it under WASAPI (the list used to be the host of an open
+///   with no device named, ASIO whenever it has a driver, which hid every
+///   WASAPI endpoint, the configured one included);
+/// - a WASAPI endpoint named like an ASIO driver is left out: an open of that
+///   name plays the ASIO driver;
+/// - a name a host lists twice is listed once.
+///
+/// When the list spans both hosts, each label names the device's host
+/// (`JackRouter — ASIO`); with one host only, the label is the name, as
+/// before. The name stays what a client asks for.
+pub fn pickable_devices(
+    asio_devices: Option<&[String]>,
+    wasapi_devices: impl FnOnce() -> Vec<String>,
+) -> Vec<(String, String)> {
+    let wasapi_devices = wasapi_devices();
+    let mut listed: Vec<(String, HostChoice)> = Vec::new();
+    let candidates = asio_devices
+        .unwrap_or_default()
+        .iter()
+        .map(|name| (name, true))
+        .chain(wasapi_devices.iter().map(|name| (name, false)));
+    for (name, under_asio) in candidates {
+        if listed.iter().any(|(seen, _)| seen == name) {
+            continue;
+        }
+        let host = choose_host(asio_devices, Some(name), || wasapi_devices.clone());
+        // Only where the open would play it: a WASAPI name that resolves to
+        // ASIO is an ASIO driver's, already listed.
+        if matches!(host, HostChoice::Asio) == under_asio {
+            listed.push((name.clone(), host));
+        }
+    }
+    let both_hosts = listed
+        .iter()
+        .any(|(_, host)| matches!(host, HostChoice::Asio))
+        && listed
+            .iter()
+            .any(|(_, host)| matches!(host, HostChoice::WasapiFallback(_)));
+    listed
+        .into_iter()
+        .map(|(name, host)| {
+            let label = if both_hosts {
+                format!("{name} — {}", host.host_name())
+            } else {
+                name.clone()
+            };
+            (name, label)
+        })
+        .collect()
 }
 
 /// The error an open gives when the device offers fewer channels than the
@@ -310,6 +377,101 @@ mod tests {
         }
     }
 
+    /// Every listed name opens on the host its label shows: the list and
+    /// the open read the same reports through [`choose_host`].
+    fn assert_each_name_opens_where_listed(
+        asio: Option<&[String]>,
+        wasapi: &[String],
+        listed: &[(String, String)],
+    ) {
+        for (name, label) in listed {
+            let host = choose_host(asio, Some(name), || wasapi.to_vec());
+            assert!(
+                label == name || label == &format!("{name} — {}", host.host_name()),
+                "{label} is shown, {name} opens on {}",
+                host.host_name()
+            );
+            let device_list = match host {
+                HostChoice::Asio => asio.unwrap_or_default(),
+                HostChoice::WasapiFallback(_) => wasapi,
+            };
+            assert!(device_list.contains(name), "{name} is not on its host");
+        }
+    }
+
+    /// The bug this list fixes: with an ASIO driver installed, the list was
+    /// ASIO's alone, and a WASAPI endpoint, which an open of its name plays,
+    /// could not be picked, nor seen while it was the configured device.
+    #[test]
+    fn wasapi_endpoints_are_listed_beside_the_asio_drivers() {
+        let asio = names(&["ASIO4ALL v2", "JackRouter"]);
+        let wasapi = names(&["Speakers (Realtek(R) Audio)", "HDMI (NVIDIA)"]);
+        let listed = pickable_devices(Some(&asio), || wasapi.clone());
+        assert_eq!(
+            listed,
+            [
+                ("ASIO4ALL v2", "ASIO4ALL v2 — ASIO"),
+                ("JackRouter", "JackRouter — ASIO"),
+                (
+                    "Speakers (Realtek(R) Audio)",
+                    "Speakers (Realtek(R) Audio) — WASAPI"
+                ),
+                ("HDMI (NVIDIA)", "HDMI (NVIDIA) — WASAPI"),
+            ]
+            .map(|(name, label)| (name.to_owned(), label.to_owned()))
+        );
+        assert_each_name_opens_where_listed(Some(&asio), &wasapi, &listed);
+    }
+
+    /// Without ASIO (no host, or no driver), WASAPI's endpoints alone, by
+    /// their names, as before.
+    #[test]
+    fn without_asio_the_wasapi_endpoints_are_listed_by_name() {
+        let wasapi = names(&["Speakers (Realtek(R) Audio)", "HDMI (NVIDIA)"]);
+        for asio in [None, Some(&[][..])] {
+            let listed = pickable_devices(asio, || wasapi.clone());
+            assert_eq!(
+                listed,
+                wasapi
+                    .iter()
+                    .map(|name| (name.clone(), name.clone()))
+                    .collect::<Vec<_>>()
+            );
+            assert_each_name_opens_where_listed(asio, &wasapi, &listed);
+        }
+    }
+
+    /// ASIO drivers alone (WASAPI lists nothing): their names, unlabelled.
+    #[test]
+    fn asio_drivers_alone_are_listed_by_name() {
+        let asio = names(&["ASIO4ALL v2"]);
+        let listed = pickable_devices(Some(&asio), Vec::new);
+        assert_eq!(
+            listed,
+            [("ASIO4ALL v2".to_owned(), "ASIO4ALL v2".to_owned())]
+        );
+        assert!(pickable_devices(None, Vec::new).is_empty());
+    }
+
+    /// An endpoint named like an ASIO driver cannot be opened under WASAPI
+    /// (the open of that name plays the driver): listed once, as ASIO. A
+    /// name a host lists twice is listed once.
+    #[test]
+    fn a_name_is_listed_once_on_the_host_its_open_plays() {
+        let asio = names(&["Focusrite USB", "Focusrite USB"]);
+        let wasapi = names(&["Focusrite USB", "Speakers", "Speakers"]);
+        let listed = pickable_devices(Some(&asio), || wasapi.clone());
+        assert_eq!(
+            listed,
+            [
+                ("Focusrite USB", "Focusrite USB — ASIO"),
+                ("Speakers", "Speakers — WASAPI"),
+            ]
+            .map(|(name, label)| (name.to_owned(), label.to_owned()))
+        );
+        assert_each_name_opens_where_listed(Some(&asio), &wasapi, &listed);
+    }
+
     #[test]
     fn labels_name_the_host_and_the_reason() {
         assert_eq!(HostChoice::Asio.label(), "ASIO");
@@ -320,12 +482,21 @@ mod tests {
         for reason in [
             FallbackReason::AsioUnavailable,
             FallbackReason::NoAsioDevice,
-            FallbackReason::DeviceOnlyUnderWasapi,
         ] {
             let label = HostChoice::WasapiFallback(reason).label();
             assert!(label.starts_with("WASAPI (fallback: "), "{label}");
             assert!(!reason.describe().is_empty());
+            assert!(reason.is_fallback());
         }
+        // A WASAPI device picked by name is no fallback: it plays where it
+        // was asked to, and its label says how.
+        let picked = FallbackReason::DeviceOnlyUnderWasapi;
+        assert!(!picked.is_fallback());
+        assert_eq!(
+            HostChoice::WasapiFallback(picked).label(),
+            "WASAPI (shared mode)"
+        );
+        assert!(!picked.describe().is_empty());
     }
 
     #[test]
