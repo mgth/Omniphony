@@ -61,7 +61,7 @@ pub mod stream;
 /// a change to arguments only is for the author to remember.
 ///
 /// An engine that predates this advertises none, which a client reads as 0.
-pub const CONTRACT_REVISION: u32 = 17;
+pub const CONTRACT_REVISION: u32 = 18;
 
 /// Versioned local TCP measurement requests; one JSON string. See docs/measurement-protocol.md.
 pub const CONTROL_MEASUREMENT: &str = "/omniphony/control/measurement";
@@ -852,6 +852,20 @@ pub const PLAYOUT_BLOCK: &str = "/omniphony/playout/block";
 /// such as Kodi) earlier.
 pub const PLAYOUT_HEARD: &str = "/omniphony/playout/heard";
 pub const TIMESTAMP: &str = "/omniphony/timestamp";
+/// `[port i, relay i?]`: a standby-capable engine's answer to
+/// [`CONTROL_YIELD_PORT`], to the one that asked. `port` is the loopback UDP
+/// port it takes [`CONTROL_RESUME`] on. `relay`, from revision 18, is the
+/// port of the authenticated listener it keeps through the standby and relays
+/// to the engine that takes the control port: that engine then opens no
+/// listener of its own, and sends the pairing requests it is asked
+/// ([`PAIR_BEGIN`], [`PAIR_LIST`], [`PAIR_REVOKE`], [`PAIR_WITHDRAW`]) to
+/// `port`, where the standby answers them with [`PAIR_REPLY`].
+///
+/// A relaying standby also sends it, with both ports and from `port`, to the
+/// control port while another engine holds that: one that took it from an
+/// engine that left was never answered a yield request. An engine with no
+/// authenticated listener takes it as such an answer; it is ignored from
+/// anywhere but the loopback socket it names.
 pub const YIELD_RESUME_PORT: &str = "/omniphony/yield/resume_port";
 
 // ── Address catalogues (handy for clients / tests) ──────────────────────────
@@ -1406,7 +1420,7 @@ mod tests {
     /// `(revision, fingerprint)`. Change both together, and only together with
     /// a bump: a new fingerprint under the old revision tells clients nothing
     /// changed when it did.
-    const PINNED_ADDRESS_SET: (u32, u64) = (17, 0xcf5aa7fb4180caed);
+    const PINNED_ADDRESS_SET: (u32, u64) = (18, 0xcf5aa7fb4180caed);
 
     /// FNV-1a over the sorted catalogue, so the fingerprint follows the set
     /// and not the order the lists happen to be written in.

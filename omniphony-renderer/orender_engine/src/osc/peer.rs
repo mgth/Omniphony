@@ -79,6 +79,18 @@ pub(crate) enum Peer {
 }
 
 impl Peer {
+    /// The loopback address the client sends from, when it is one (IPv4).
+    pub(crate) fn loopback_v4(&self) -> Option<std::net::Ipv4Addr> {
+        let addr = match self {
+            Self::Udp(addr) => *addr,
+            Self::Tcp(peer) => peer.addr,
+        };
+        match addr {
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => Some(*v4.ip()),
+            _ => None,
+        }
+    }
+
     /// Send one OSC packet (unframed: the stream framing is added here).
     pub(crate) fn send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<()> {
         self.send_with(socket, bytes, Delivery::Reliable)
@@ -141,7 +153,7 @@ impl Peer {
     pub(crate) fn is_revoked(&self) -> bool {
         match self {
             Self::Udp(_) => false,
-            Self::Tcp(peer) => peer.revoked.load(Ordering::SeqCst),
+            Self::Tcp(peer) => peer.is_revoked(),
         }
     }
 
@@ -228,9 +240,19 @@ pub(crate) struct StreamPeer {
     /// queued is not to be acted on. A connection that merely ended keeps
     /// its last packets.
     revoked: std::sync::atomic::AtomicBool,
+    /// What [`Self::revoke`] runs, once, before the connection closes: a
+    /// relay passes the revocation on to the engine it relays to
+    /// ([`Self::on_revoke`]).
+    revoke_hook: Mutex<Option<RevokeHook>>,
+    /// What [`Self::close`] runs, once: a relay shuts its connection to the
+    /// engine, which a thread blocked writing there would otherwise wait on.
+    close_hook: Mutex<Option<RevokeHook>>,
     queue: Mutex<Outbox>,
     ready: Condvar,
 }
+
+/// See [`StreamPeer::on_revoke`] and [`StreamPeer::on_close`].
+pub(crate) type RevokeHook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Outbox {
@@ -256,6 +278,8 @@ impl StreamPeer {
             stream,
             role: std::sync::atomic::AtomicU8::new(role_code(role)),
             revoked: std::sync::atomic::AtomicBool::new(false),
+            revoke_hook: Mutex::new(None),
+            close_hook: Mutex::new(None),
             queue: Mutex::new(Outbox::default()),
             ready: Condvar::new(),
         })
@@ -292,11 +316,53 @@ impl StreamPeer {
         self.queue.lock().unwrap().closed
     }
 
+    /// Whether [`Self::revoke`] ended it.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+
     /// End the connection because its client no longer holds the credential
-    /// it was let in with: [`Peer::is_revoked`] from here on.
+    /// it was let in with: [`Peer::is_revoked`] from here on. The hook
+    /// ([`Self::on_revoke`]) runs first, on this thread, so what it passes on
+    /// is done when this returns.
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
+        self.run_revoke_hook();
         self.close();
+    }
+
+    /// Have [`Self::revoke`] run `hook`, once. A revocation that came first
+    /// runs it here at once.
+    pub(crate) fn on_revoke(&self, hook: RevokeHook) {
+        *self.revoke_hook.lock().unwrap() = Some(hook);
+        if self.is_revoked() {
+            self.run_revoke_hook();
+        }
+    }
+
+    /// Have [`Self::close`] run `hook`, once. A connection closed already
+    /// runs it here at once.
+    pub(crate) fn on_close(&self, hook: RevokeHook) {
+        *self.close_hook.lock().unwrap() = Some(hook);
+        if self.is_closed() {
+            self.run_close_hook();
+        }
+    }
+
+    fn run_close_hook(&self) {
+        let hook = self.close_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Run the revoke hook if it is set and has not run: the lock is
+    /// released first, so whichever thread takes it runs it alone.
+    pub(crate) fn run_revoke_hook(&self) {
+        let hook = self.revoke_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Queue one packet that is never dropped (see [`Delivery::Reliable`]).
@@ -342,6 +408,7 @@ impl StreamPeer {
         self.queue.lock().unwrap().closed = true;
         self.ready.notify_all();
         let _ = self.stream.shutdown(Shutdown::Both);
+        self.run_close_hook();
     }
 
     /// The writer thread's loop: write queued frames in order until the

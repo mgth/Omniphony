@@ -797,14 +797,14 @@ pub(crate) fn handle_control_message(
                     // tell the requester (mpv) about it, and enter standby: the
                     // render loop releases the RX port + audio output and idles
                     // until a `resume` arrives on that port (mpv exit).
-                    match crate::osc::prepare_standby_resume_port() {
+                    match crate::osc::prepare_standby_resume_port(src.loopback_v4()) {
                         Some(resume_port) => {
-                            let reply = OscMessage {
-                                addr: crate::osc::STANDBY_RESUME_REPLY.to_string(),
-                                args: vec![OscType::Int(resume_port as i32)],
-                            };
-                            if let Ok(bytes) =
-                                rosc::encoder::encode(&rosc::OscPacket::Message(reply))
+                            // With the port this engine's authenticated
+                            // listener keeps relaying on, when it has one:
+                            // the requester opens none of its own and
+                            // forwards pairing requests to the resume port.
+                            let relay = super::inbound::running_front_port();
+                            if let Some(bytes) = crate::osc::yield_reply_packet(resume_port, relay)
                             {
                                 let _ = src.send(socket, &bytes);
                             }
