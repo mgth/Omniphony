@@ -100,6 +100,13 @@ pub fn tick(state: &SharedState, now: Instant) -> Tick {
                 next: Some(pending.until),
             };
         }
+        // Nothing is sent to a renderer that is not known.
+        if !state.renderer_known() {
+            return Tick {
+                changed: false,
+                next: Some(pending.until),
+            };
+        }
         pending.step.clone()
     };
     match step {
@@ -121,9 +128,8 @@ mod tests {
         CONTROL_PROFILE_CREATE, CONTROL_PROFILE_DELETE, CONTROL_PROFILE_SWITCH,
     };
     use std::sync::Arc;
-    use std::sync::mpsc::Receiver;
 
-    fn running_a() -> (SharedState, Receiver<Control>) {
+    fn running_a() -> (SharedState, crate::osc::Outbox) {
         let (state, rx) = state_with_outbox(Arc::new(|| {}));
         announce(&state, "A", &["A", "B"]);
         (state, rx)
@@ -146,7 +152,7 @@ mod tests {
     }
 
     /// Address and first argument of everything sent.
-    fn sent(rx: &Receiver<Control>) -> Vec<(String, String)> {
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, String)> {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => match args.first() {
@@ -156,6 +162,23 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect()
+    }
+
+    /// Sent, it would be dropped, and it is sent once.
+    #[test]
+    fn a_step_waits_for_the_renderer_to_be_known() {
+        use crate::host::commands::tests::announce_nothing;
+        let (state, rx) = running_a();
+        apply(&state, create("C"));
+        rx.try_iter().for_each(drop);
+        announce_nothing(&state);
+        announce(&state, "A", &["A", "B", "C"]);
+        let now = Instant::now();
+        assert!(tick(&state, now).next.is_some());
+        assert!(sent(&rx).is_empty());
+        crate::host::commands::tests::announce(&state);
+        tick(&state, now);
+        assert_eq!(sent(&rx), [message(CONTROL_PROFILE_SWITCH, "C")]);
     }
 
     fn message(address: &str, name: &str) -> (String, String) {

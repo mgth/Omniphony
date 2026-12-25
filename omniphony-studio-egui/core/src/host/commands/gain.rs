@@ -6,6 +6,7 @@
 
 use super::OscControlMsg;
 use super::{SharedState, send_control, send_json_control};
+use crate::host::services::test_stops::{self, Test};
 use crate::osc_contract;
 use std::sync::atomic::Ordering;
 
@@ -176,23 +177,24 @@ pub fn control_object_test(
     isolation: String,
     signal: String,
 ) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OBJECT_TEST.to_string(),
-            args: vec![
-                rosc::OscType::Int(i32::from(on)),
-                // Clamped here as well as renderer-side, same reasoning as the
-                // speaker test: a stray UI value must not reach the audio path.
-                rosc::OscType::Float(x.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(y.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(z.clamp(-1.0, 1.0)),
-                rosc::OscType::Float(level.clamp(0.0, 1.0)),
-                rosc::OscType::Float(size.clamp(0.0, 1.0)),
-                rosc::OscType::String(isolation),
-                rosc::OscType::String(signal),
-            ],
-        },
+    let args = vec![
+        rosc::OscType::Int(i32::from(on)),
+        // Clamped here as well as renderer-side, same reasoning as the
+        // speaker test: a stray UI value must not reach the audio path.
+        rosc::OscType::Float(x.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(y.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(z.clamp(-1.0, 1.0)),
+        rosc::OscType::Float(level.clamp(0.0, 1.0)),
+        rosc::OscType::Float(size.clamp(0.0, 1.0)),
+        rosc::OscType::String(isolation),
+        rosc::OscType::String(signal),
+    ];
+    control_test(
+        state,
+        Test::Object,
+        on,
+        osc_contract::CONTROL_OBJECT_TEST,
+        args,
     );
 }
 
@@ -241,17 +243,39 @@ pub fn control_object_test_clip(state: &SharedState, path: String) {
 }
 
 pub fn control_speaker_test(state: &SharedState, id: i32, level: f32, isolation: String) {
+    let args = vec![
+        rosc::OscType::Int(id),
+        // Clamped here as well as renderer-side: this drives a speaker,
+        // and a stray value from the UI must not reach the audio path.
+        rosc::OscType::Float(level.clamp(0.0, 1.0)),
+        rosc::OscType::String(isolation),
+    ];
+    control_test(
+        state,
+        Test::Speaker,
+        id >= 0,
+        osc_contract::CONTROL_SPEAKER_TEST,
+        args,
+    );
+}
+
+/// A test's message: a stop is seen through by its service.
+fn control_test(
+    state: &SharedState,
+    test: Test,
+    on: bool,
+    address: &'static str,
+    args: Vec<rosc::OscType>,
+) {
+    if !on {
+        return test_stops::stop(state, test, address, args);
+    }
+    test_stops::started(state, test);
     send_control(
         &state.osc_tx,
         OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_SPEAKER_TEST.to_string(),
-            args: vec![
-                rosc::OscType::Int(id),
-                // Clamped here as well as renderer-side: this drives a speaker,
-                // and a stray value from the UI must not reach the audio path.
-                rosc::OscType::Float(level.clamp(0.0, 1.0)),
-                rosc::OscType::String(isolation),
-            ],
+            address: address.to_string(),
+            args,
         },
     );
 }

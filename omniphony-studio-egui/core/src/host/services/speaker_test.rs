@@ -35,7 +35,9 @@ pub fn start(state: &SharedState, index: usize, level_db: f32, isolation: String
         "toggle" => Some(TOGGLE_SAFETY),
         _ => None,
     };
-    {
+    // Before the renderer has said what it is, the start below is not sent
+    // (the log says so), and nothing plays.
+    if state.renderer_known() {
         let mut live = state.inner.lock().unwrap();
         live.speaker_test = SpeakerTestRun {
             running: Some(index),

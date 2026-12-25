@@ -144,6 +144,11 @@ pub struct IdleFeed {
 
 impl IdleFeed {
     pub fn tick(&mut self, state: &SharedState, now: Instant) -> Tick {
+        // A renderer that has not said what it is is sent nothing: armed, or
+        // released, once it has.
+        if !state.renderer_known() {
+            return Tick::idle();
+        }
         let wanted = !state.inner.lock().unwrap().interests.idle_feed.is_empty();
         match (wanted, self.armed_at) {
             (true, None) => {
@@ -175,6 +180,10 @@ pub struct Diagnostics {
 
 impl Diagnostics {
     pub fn tick(&mut self, state: &SharedState, now: Instant) -> Tick {
+        // As the idle feed: once the renderer has said what it is.
+        if !state.renderer_known() {
+            return Tick::idle();
+        }
         let rate = state.inner.lock().unwrap().interests.diagnostics;
         let Some(rate) = rate else {
             if self.keepalive_at.take().is_some() {
@@ -255,5 +264,45 @@ mod tests {
         set_diagnostics_wanted(&state, None);
         let tick = diagnostics.tick(&state, Instant::now());
         assert!(tick.next.is_none() && diagnostics.keepalive_at.is_none());
+    }
+
+    /// Neither the arming nor the release is taken for done while the
+    /// renderer cannot be sent it.
+    #[test]
+    fn what_the_view_wants_waits_for_the_renderer_to_be_known() {
+        use crate::host::commands::tests::{
+            announce, announce_nothing, sent_addresses, state_with_outbox,
+        };
+        use crate::osc_contract::{
+            CONTROL_DIAG_ENABLED, CONTROL_DIAG_RATE_HZ, CONTROL_SPEAKER_TEST_IDLE_FEED,
+        };
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        let (mut feed, mut diagnostics) = (IdleFeed::default(), Diagnostics::default());
+        let now = Instant::now();
+        let mut sent = || {
+            feed.tick(&state, now);
+            diagnostics.tick(&state, now);
+            sent_addresses(&rx)
+        };
+        let on = [
+            CONTROL_SPEAKER_TEST_IDLE_FEED,
+            CONTROL_DIAG_ENABLED,
+            CONTROL_DIAG_RATE_HZ,
+        ];
+        let off = &on[..2];
+        let want = |wanted: bool| {
+            set_idle_feed_wanted(&state, FeedClient::SpeakerTest, wanted);
+            set_diagnostics_wanted(&state, wanted.then_some(30.0));
+        };
+        announce_nothing(&state);
+        want(true);
+        assert!(sent().is_empty());
+        announce(&state);
+        assert_eq!(sent(), on);
+        announce_nothing(&state);
+        want(false);
+        assert!(sent().is_empty());
+        announce(&state);
+        assert_eq!(sent(), off);
     }
 }

@@ -49,9 +49,9 @@ fn a_maximum_size_backend_file_put_leaves_the_listener_socket() {
     renderer
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let live = Arc::new(Mutex::new(Live::new(
-        crate::model::app_state::AppState::new(Vec::new()),
-    )));
+    let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+    live.said.capabilities(Some(0));
+    let live = Arc::new(Mutex::new(live));
     let (_, tx, mut worker) = spawn_listener(
         live,
         Arc::new(|| {}),

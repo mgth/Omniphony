@@ -345,6 +345,9 @@ impl StudioSpike {
                     self.send_object_test_rotation();
                     self.object_test_playing = true;
                     self.send_object_test();
+                    // Not started if the renderer has not said yet what it is
+                    // (the log says so).
+                    self.object_test_playing = self.host.renderer_known();
                 }
             }
             ui.vertical(|ui| {

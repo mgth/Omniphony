@@ -55,6 +55,11 @@ impl MpvOverlay {
         if state.stats.connection_state() != crate::osc::ConnectionState::Connected {
             return Tick::idle();
         }
+        // Not sent to a renderer that has not said what it is, so not counted
+        // as pushed either: its state wakes the clock.
+        if !state.renderer_known() {
+            return Tick::idle();
+        }
         let epoch = state.stats.connection_epoch.load(Ordering::Relaxed);
         let wanted = state.inner.lock().unwrap().overlay_prefs.clone();
         let Some(wanted) = wanted else {
@@ -116,9 +121,8 @@ mod tests {
 
     #[test]
     fn unrelated_snapshots_send_nothing_and_reconnection_sends_one_full_set() {
-        let mut state = crate::host::commands::tests::state();
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.osc_tx = tx;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         let mut service = MpvOverlay::default();
         set_overlay_prefs(&state, OverlayPrefs::default());
         service.tick(&state, Instant::now());
@@ -147,5 +151,25 @@ mod tests {
         assert_eq!(rx.try_iter().count(), 7);
         service.tick(&state, Instant::now());
         assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    /// Connected is not known yet: nothing is sent then, and nothing taken
+    /// for sent either.
+    #[test]
+    fn the_set_waits_for_the_renderer_to_be_known() {
+        use crate::host::commands::tests::{announce, announce_nothing, state_with_outbox};
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        announce_nothing(&state);
+        state.stats.registered.store(true, Ordering::Relaxed);
+        let mut service = MpvOverlay::default();
+        set_overlay_prefs(&state, OverlayPrefs::default());
+        let mut pushed = || {
+            service.tick(&state, Instant::now());
+            rx.try_iter().count()
+        };
+        assert_eq!(pushed(), 0);
+        announce(&state);
+        assert_eq!(pushed(), 7);
+        assert_eq!(pushed(), 0);
     }
 }

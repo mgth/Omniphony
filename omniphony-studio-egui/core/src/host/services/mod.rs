@@ -20,6 +20,7 @@ pub mod operations;
 pub mod overlay;
 pub mod profile_steps;
 pub mod speaker_test;
+pub(crate) mod test_stops;
 pub mod updates;
 pub mod virtual_bed;
 pub mod watchdog;
@@ -79,6 +80,7 @@ impl Services {
             self.object_test.tick(state, now),
             self.virtual_bed.tick(state, now),
             profile_steps::tick(state, now),
+            test_stops::tick(state, now),
             crate::host::commands::pairing_desk::tick(state, now),
         ] {
             changed |= tick.changed;
@@ -177,9 +179,8 @@ mod tests {
 
     #[test]
     fn shutdown_sends_stop_before_joining_a_blocked_watchdog() {
-        let mut state = crate::host::commands::tests::state();
-        let (tx, commands) = std::sync::mpsc::channel();
-        state.osc_tx = tx;
+        let (state, commands) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let mut runtime = ServiceRuntime {
             clock: Worker::spawn("test-clock", |stop| {

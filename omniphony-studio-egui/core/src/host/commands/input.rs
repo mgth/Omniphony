@@ -218,7 +218,7 @@ mod apply_tests {
         assert!(carrier_sink_offered(&state));
         assert_eq!(carrier_channels(&state), None);
 
-        let sent = |rx: &std::sync::mpsc::Receiver<crate::osc::Control>| {
+        let sent = |rx: &crate::osc::Outbox| {
             rx.try_iter()
                 .filter_map(|control| match control {
                     crate::osc::Control::Send { address, args }

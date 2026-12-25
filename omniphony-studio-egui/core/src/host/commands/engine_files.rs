@@ -781,6 +781,9 @@ fn wait_for_engine(
         if *state.stats.target.lock().unwrap() != engine {
             return Err("Studio was pointed at another engine during the upload".to_string());
         }
+        if state.jobs.closing() {
+            return Err("Studio is closing".to_string());
+        }
         // A pause first: the registration flag of the link that was just
         // lost can still read true.
         std::thread::sleep(POLL);
@@ -788,6 +791,7 @@ fn wait_for_engine(
             .stats
             .registered
             .load(std::sync::atomic::Ordering::Relaxed)
+            && state.renderer_known()
         {
             return Ok(());
         }
@@ -1557,7 +1561,13 @@ mod tests {
         let short = Duration::from_millis(200);
         assert!(wait_for_engine(&state, Some(engine), short).is_err());
         state.stats.registered.store(true, Ordering::Relaxed);
+        crate::host::commands::tests::announce_nothing(&state);
+        assert!(wait_for_engine(&state, Some(engine), short).is_err());
+        crate::host::commands::tests::announce(&state);
         assert_eq!(wait_for_engine(&state, Some(engine), short), Ok(()));
+        state.jobs.shutdown();
+        let closing = wait_for_engine(&state, Some(engine), short).unwrap_err();
+        assert!(closing.contains("closing"), "{closing}");
         *state.stats.target.lock().unwrap() = Some("192.0.2.2:9000".parse().unwrap());
         let moved = wait_for_engine(&state, Some(engine), short).unwrap_err();
         assert!(moved.contains("another engine"), "{moved}");
