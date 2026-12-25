@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
+use crate::gain_tables::file_config::FileConfig;
 pub use crate::live_cell::LiveCell;
 use crate::render_backend::{EvaluationBuildConfig, PreparedRenderEngine, RenderRequest};
 use crate::spatial_vbap::VbapTableMode;
@@ -2330,6 +2331,16 @@ pub struct RendererControl {
     /// Behind a lock because registration happens after construction (the control
     /// is already shared); only read off the audio hot path (topology rebuild).
     backend_registry: RwLock<BackendRegistry>,
+    /// Where the band builds put the gain tables they sample, for a host that
+    /// writes them to a file ([`Self::set_table_recorder`]).
+    table_recorder: RwLock<Option<Arc<crate::gain_tables::TableRecorder>>>,
+    /// The file the band builds take their gain tables from
+    /// ([`Self::set_table_file`]).
+    table_file: RwLock<Option<Arc<crate::gain_tables::TableFile>>>,
+    /// See [`Self::set_file_config`].
+    file_config: RwLock<Option<Arc<FileConfig>>>,
+    /// See [`Self::set_handed_over`].
+    handed_over: Mutex<Option<Box<crate::config::RenderConfig>>>,
     /// Backends the host was built without, as `(id, why)`
     /// ([`RendererControl::declare_absent_backend`]).
     absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
@@ -2517,6 +2528,10 @@ impl RendererControl {
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
+            table_recorder: RwLock::new(None),
+            table_file: RwLock::new(None),
+            file_config: RwLock::new(None),
+            handed_over: Mutex::new(None),
             absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
@@ -2642,6 +2657,46 @@ impl RendererControl {
     /// (`null` until the engine sets it).
     pub fn phantom_json(&self) -> String {
         serde_json::to_string(&*self.phantom_listing.read()).unwrap_or_else(|_| "null".to_string())
+    }
+
+    /// Have every band built from now on put the gain table it samples in
+    /// `recorder` too, for a file (`orender generate-vbap`). `None`: no more.
+    pub fn set_table_recorder(&self, recorder: Option<Arc<crate::gain_tables::TableRecorder>>) {
+        *self.table_recorder.write() = recorder;
+    }
+
+    /// Have every band built from now on take its gain table from `file` when
+    /// the file holds the one it would sample (`render.vbap_table`). `None`:
+    /// sample them all.
+    pub fn set_table_file(&self, file: Option<Arc<crate::gain_tables::TableFile>>) {
+        *self.table_file.write() = file;
+    }
+
+    /// The file the band builds take their gain tables from, if any.
+    pub fn table_file(&self) -> Option<Arc<crate::gain_tables::TableFile>> {
+        self.table_file.read().clone()
+    }
+
+    /// The config of a gain table file this renderer runs on, if any: what a
+    /// Save then leaves as the device has it
+    /// ([`crate::gain_tables::file_config::FileConfig::keep_own`]).
+    pub fn set_file_config(&self, config: Option<Arc<FileConfig>>) {
+        *self.file_config.write() = config;
+    }
+
+    /// The section another instance handed over to this one, until it is saved:
+    /// the config file does not have all of it, and what this renderer does not
+    /// play of it is nowhere else.
+    pub fn set_handed_over(&self, section: Option<Box<crate::config::RenderConfig>>) {
+        *self.handed_over.lock() = section;
+    }
+
+    pub fn handed_over(&self) -> Option<Box<crate::config::RenderConfig>> {
+        self.handed_over.lock().clone()
+    }
+
+    pub fn file_config(&self) -> Option<Arc<FileConfig>> {
+        self.file_config.read().clone()
     }
 
     /// The declared parameter `key` of plugin `id`, if the plugin is known
@@ -3045,7 +3100,7 @@ impl RendererControl {
         self.publish_crossover(self.crossover_info.lock(), info);
     }
 
-    /// Reserve both publications before taking a finished band set. A
+    /// Reserve both publications before installing a finished band set. A
     /// control reader can be descheduled while it holds either lock.
     /// On contention leave both facts and the active bank unchanged.
     pub(crate) fn try_band_publication(
@@ -3354,7 +3409,7 @@ impl RendererControl {
         let in_use = live.binaural.output_mode == OutputMode::Binaural
             && matches!(
                 &live.binaural.hrir_source,
-                crate::binaural::HrirSource::Brir(path) if *path == status.path
+                crate::binaural::HrirSource::Brir(path) if **path == *status.path
             );
         in_use.then(|| f(loaded, &live))
     }
@@ -3521,6 +3576,8 @@ impl RendererControl {
             plan.geometry_generation = geometry_generation;
             plan.grid = Some(grid);
             plan.grid_generation = grid_generation;
+            plan.table_recorder = self.table_recorder.read().clone();
+            plan.table_file = self.table_file();
             plan
         })
     }

@@ -1,10 +1,10 @@
 /// One set of gains per render band, back to back in one buffer:
 /// `[band][speaker]`, each set one gain per speaker of the layout.
 ///
-/// The buffer is sized for the layout and its band count the first time it is
-/// shaped, and reused from then on: reading an object's gains into it
-/// allocates nothing, and a set is as wide as the layout, not as a fixed
-/// capacity.
+/// The buffer is sized for the layout, and for [`Self::ROOM_FOR_BANDS`], the
+/// first time it is shaped, and reused from then on: reading an object's
+/// gains into it allocates nothing, whatever the crossover, and a set is as
+/// wide as the layout, not as a fixed capacity.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BandGains {
     gains: Vec<f32>,
@@ -13,6 +13,10 @@ pub struct BandGains {
 }
 
 impl BandGains {
+    /// The bands there is room for from the start: as many as the speaker
+    /// stage's crossover splits into.
+    pub const ROOM_FOR_BANDS: usize = 8;
+
     /// No band at all: the state before the first [`shape`](Self::shape).
     pub const fn new() -> Self {
         Self {
@@ -30,6 +34,7 @@ impl BandGains {
     pub fn shape(&mut self, n_bands: usize, num_speakers: usize) {
         if self.n_bands != n_bands || self.num_speakers != num_speakers {
             self.gains.clear();
+            self.gains.reserve(Self::ROOM_FOR_BANDS * num_speakers);
             self.gains.resize(n_bands * num_speakers, 0.0);
             self.n_bands = n_bands;
             self.num_speakers = num_speakers;
@@ -66,6 +71,8 @@ impl BandGains {
     #[inline]
     pub fn copy_from(&mut self, other: &Self) {
         self.gains.clear();
+        self.gains
+            .reserve(Self::ROOM_FOR_BANDS * other.num_speakers);
         self.gains.extend_from_slice(&other.gains);
         self.n_bands = other.n_bands;
         self.num_speakers = other.num_speakers;
@@ -136,6 +143,19 @@ mod tests {
         assert_eq!(copy, source);
         copy.clear();
         assert!(copy.is_empty() && copy.as_slice().is_empty());
+    }
+
+    #[test]
+    fn more_bands_need_no_other_buffer() {
+        let mut shaped = BandGains::new();
+        shaped.shape(1, 12);
+        let mut copied = BandGains::new();
+        copied.copy_from(&shaped);
+        for gains in [&mut shaped, &mut copied] {
+            let buffer = gains.as_slice().as_ptr();
+            gains.shape(BandGains::ROOM_FOR_BANDS, 12);
+            assert_eq!(gains.as_slice().as_ptr(), buffer);
+        }
     }
 
     #[test]

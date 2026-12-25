@@ -11,6 +11,7 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 
 use renderer::config::ConfigLoadStatus;
+use renderer::gain_tables::file_config::TableKeys;
 use renderer::live_params::RendererControl;
 use rosc::{OscMessage, OscType};
 use runtime_control::HostControlHandler;
@@ -150,6 +151,8 @@ pub(crate) fn handle_profile_message(
         return true;
     }
 
+    // The gain table file of a switch's target, read for the preflight.
+    let mut table_read_ahead = None;
     if is_switch {
         // Switching to the running profile must be a true no-op: the full
         // switch path would wipe runtime speaker gains/mutes and force a
@@ -167,6 +170,9 @@ pub(crate) fn handle_profile_message(
         let mut incoming = config.profile_render(&name).cloned();
         if let Some(section) = incoming.as_mut() {
             section.normalize_room_meters();
+            // The switch itself says why, if the file cannot be used.
+            let _ = crate::table_file::try_file_config(section, &TableKeys::default());
+            table_read_ahead = section.table_read_ahead.clone();
         }
         if let Err(e) = check_incoming(incoming.as_ref()) {
             let message = format!("profile switch '{name}' refused: {e}");
@@ -250,12 +256,11 @@ pub(crate) fn handle_profile_message(
         // Without the host amend, as a switch-in re-seeds: host-owned fields
         // (output device, live input, resampling, latency) only take effect
         // at engine start, so the new profile keeps its base's.
-        runtime_control::persist::store_live_into_render(control, None, &mut render);
         // What the user hears includes the measured filters no Save has
         // written yet: the new profile gets files of its own, and the
         // active profile keeps them unsaved.
         if let Err(e) =
-            runtime_control::persist::store_inline_filters_into(control, &path, &name, &mut render)
+            runtime_control::persist::store_heard_into_render(control, &path, &name, &mut render)
         {
             refuse(e);
             return true;
@@ -342,9 +347,18 @@ pub(crate) fn handle_profile_message(
     }
 
     if is_switch {
-        if let Err(e) =
-            apply_switched_profile(&config, true, control, socket, clients, gaintable_cache)
-        {
+        if let Some(render) = config.render.as_mut() {
+            render.table_read_ahead = table_read_ahead;
+        }
+        if let Err(e) = apply_switched_profile(
+            &config,
+            true,
+            Told::NOTHING,
+            control,
+            socket,
+            clients,
+            gaintable_cache,
+        ) {
             // Preflighted above, so not expected: the live state is still the
             // one it was, not the file's, and is not marked as saved.
             let message = format!("profile switch '{name}' not applied: {e}");
@@ -460,12 +474,21 @@ pub(crate) fn adopt_handoff_live_state(
     // the file this instance once failed to parse may since load: the status
     // the Save refusal keys on follows the state, as at boot.
     let status = renderer::config::live_load_status(&path, &config, restored);
+    // Told to run on the config of a gain table file, this instance still is.
+    let flags = control
+        .file_config()
+        .map(|config| config.flags().clone())
+        .unwrap_or_default();
     // A section that would not run changes nothing ([`apply_switched_profile`]
     // checks it first): it is not adopted under its name, and this instance
     // keeps what it ran, its save flag included.
     if let Err(e) = apply_switched_profile(
         &config,
         status.read_a_file(),
+        Told {
+            flags: &flags,
+            handed_over: restored,
+        },
         control,
         socket,
         clients,
@@ -539,6 +562,7 @@ pub(crate) fn reload_config_in_place(
     if let Err(e) = apply_switched_profile(
         &config,
         status.read_a_file(),
+        Told::NOTHING,
         control,
         socket,
         clients,
@@ -572,6 +596,26 @@ pub(crate) fn reload_config_in_place(
     );
 }
 
+/// What a section comes with that is not in it.
+#[derive(Clone, Copy)]
+struct Told<'a> {
+    /// What the command line says of the gain table file, where the section
+    /// takes the place of the one it was given over.
+    flags: &'a TableKeys,
+    /// It carries the unsaved state of another instance.
+    handed_over: bool,
+}
+
+impl Told<'_> {
+    const NOTHING: Told<'static> = Told {
+        flags: &TableKeys {
+            table: None,
+            config: None,
+        },
+        handed_over: false,
+    };
+}
+
 /// Apply the freshly switched-in `render:` section to the running engine:
 /// stage the profile's layout, re-seed the live params through the shared
 /// construction seeds, and kick the background topology rebuild. Audio keeps
@@ -582,9 +626,11 @@ pub(crate) fn reload_config_in_place(
 /// section for its active profile then runs that profile on the defaults;
 /// the defaults a missing or broken file falls back to leave the running
 /// settings (a command line's included) as they are.
+///
 fn apply_switched_profile(
     config: &renderer::config::Config,
     from_file: bool,
+    told: Told<'_>,
     control: &Arc<RendererControl>,
     socket: &Arc<UdpSocket>,
     clients: &Arc<OscClientRegistry>,
@@ -599,6 +645,7 @@ fn apply_switched_profile(
     // The defaults a missing or broken file falls back to change nothing
     // running, the stand-in mark on the layout included.
     let defaults;
+    let handed_over = told.handed_over;
     let render = match config.render.as_ref() {
         Some(render) => render,
         None if from_file => {
@@ -607,9 +654,17 @@ fn apply_switched_profile(
         }
         None => return Ok(()),
     };
+    // On the config of its gain table file, where it asks for it.
+    let mut taken = Box::new(render.clone());
+    crate::table_file::take_file_config_or_own(&mut taken, told.flags);
+    let render = &*taken;
     // Nothing changes for a section that would not run: the callers then keep
     // the running profile, its live state and its save flag.
     crate::renderer_build::check_render_config(render)?;
+    // Read before anything below is staged: what plays meanwhile is the
+    // outgoing settings whole, not a mix that lasts as long as the read. A band
+    // built then only takes a table of the settings it has.
+    crate::renderer_build::seed_table_file(control, Some(render));
 
     // Preflighted by the handler, so a load failure here is unexpected — but
     // still keep the current layout rather than half-applying. A reload and a
@@ -620,6 +675,15 @@ fn apply_switched_profile(
     // not load; a layout that loads is the section's again.
     let (new_layout, substitute) = match resolve_profile_layout(Some(render)) {
         Ok(Some(layout)) => (Some(layout), None),
+        // The one playing is not the device's to keep: as at a start.
+        Ok(None)
+            if control
+                .file_config()
+                .is_some_and(|config| config.plays_its_layout()) =>
+        {
+            let (layout, _) = crate::degraded::section_start_layout(None)?;
+            (Some(layout), None)
+        }
         Ok(None) => (
             None,
             control
@@ -673,6 +737,7 @@ fn apply_switched_profile(
     }
     // The section's room is in place, the layout fitted to it.
     control.record_stand_in_room(render.room_scale().is_some());
+    runtime_control::persist::record_file_config(control, Some(render), handed_over, false);
 
     // Synthesized-object plans key on the options epoch; the wholesale
     // re-seed above may have changed any of them without going through
@@ -733,6 +798,79 @@ mod tests {
         assert!(!sidecar.exists(), "stale sidecar not discarded");
         assert!(!control.config_dirty.load(Ordering::Relaxed));
         assert_eq!(control.config_status().as_deref(), Some("loaded"));
+    }
+
+    /// The gain table file is the running profile's: a switch reads the
+    /// incoming one's, or goes on without when it has none or one that cannot
+    /// be read. It is read before anything of the switch is heard.
+    #[test]
+    fn a_switch_reads_the_gain_table_file_before_it_stages_anything() {
+        use bridge_api::{RVbapCartesianDefaults, RVbapTableMode};
+        let dir = TempDir::new("orender-switch-table-file");
+        let naming = |file: &str| {
+            let mut config = config_with_layout("7.1.4");
+            let render = config.render.as_mut().unwrap();
+            render.render_evaluation_mode = Some("precomputed_cartesian".into());
+            render.vbap_table = Some(dir.join(file));
+            config
+        };
+        let hint = RVbapCartesianDefaults {
+            x_size: 5,
+            y_size: 5,
+            z_size: 3,
+            z_neg_size: 0,
+            allow_negative_z: false,
+        };
+        let tables = crate::table_file::sample_tables(
+            naming("room.vbap").render.unwrap(),
+            None,
+            Ok((hint, RVbapTableMode::Cartesian)),
+        )
+        .expect("tables, though the file is not there");
+        std::fs::write(dir.join("room.vbap"), tables.to_bytes().unwrap()).unwrap();
+
+        let control = fixture_control();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let clients = Arc::new(OscClientRegistry::new(Duration::from_secs(5)));
+        let cache = Arc::new(GaintableCache::new());
+        let switch = |config: &Config| {
+            apply_switched_profile(
+                config,
+                true,
+                Told::NOTHING,
+                &control,
+                &socket,
+                &clients,
+                &cache,
+            )
+            .expect("a switch");
+        };
+        let held = || control.table_file().map(|file| file.len());
+        // Nothing live can change while this guard is held (a `read` is a
+        // snapshot, and holds nobody back).
+        let read_first = std::thread::scope(|scope| {
+            let live = control.live.write();
+            let switched = scope.spawn(|| switch(&naming("room.vbap")));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while held().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let read_first = held().is_some();
+            drop(live);
+            switched.join().expect("no panic");
+            read_first
+        });
+        assert!(
+            read_first,
+            "the file is read while half the switch is heard"
+        );
+        assert_eq!(held(), Some(1));
+        switch(&naming("missing.vbap"));
+        assert_eq!(held(), None);
+        switch(&naming("room.vbap"));
+        assert_eq!(held(), Some(1));
+        switch(&config_with_layout("7.1.4"));
+        assert_eq!(held(), None);
     }
 
     /// A Reload discards unsaved edits, the inline correction filters a

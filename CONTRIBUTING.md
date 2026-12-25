@@ -72,6 +72,10 @@ bundling is separate. It also gates:
   `omniphony-renderer/`, `omniphony-studio-egui/` and `omniphony-tracker/`):
   advisories, licences, sources and duplicate crate versions, per each
   workspace's `deny.toml`.
+- **shared pins** (`python3 scripts/check_shared_pins.py`): what the
+  workspaces share (the SOFA reader, OSC, TLS) is locked at one version in
+  every workspace's lockfile. The differences accepted are recorded in the
+  script; fix a new one rather than record it.
 - **the MSRV**: the renderer workspace must still build on its declared
   `rust-version`.
 - **Miri**, on the audio ring only (`omniphony-renderer/audio_rt/src/ring.rs`):

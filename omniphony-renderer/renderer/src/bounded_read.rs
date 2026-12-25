@@ -16,7 +16,8 @@ use std::path::Path;
 
 /// The bytes of the regular file at `path`, refused when it holds more than
 /// `max` bytes. Errors: `InvalidInput` for anything but a regular file (a
-/// device, a FIFO, a folder), `InvalidData` for a file over the bound.
+/// device, a FIFO, a folder), `InvalidData` for a file over the bound,
+/// `OutOfMemory` for one within it that there is no room for.
 pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let file = match open_without_waiting(path) {
         Ok(file) => file,
@@ -40,7 +41,11 @@ pub fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     if meta.len() > max {
         return Err(too_large(max));
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::new();
+    usize::try_from(meta.len())
+        .ok()
+        .and_then(|len| bytes.try_reserve_exact(len).ok())
+        .ok_or(io::ErrorKind::OutOfMemory)?;
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(too_large(max));

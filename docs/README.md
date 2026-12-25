@@ -39,7 +39,7 @@ Contracts held by tests; change the page and the test together.
 | [custom-render-backend-integration.md](custom-render-backend-integration.md) | Writing a render backend |
 | [volumetric-backend.md](volumetric-backend.md) | The volumetric backend: VBAP with the object's depth |
 | [live-options-registry.md](live-options-registry.md) | The declared registry of live options |
-| [from-file-evaluator-architecture.md](from-file-evaluator-architecture.md) | Serialized evaluation artifacts |
+| [from-file-evaluator-architecture.md](from-file-evaluator-architecture.md) | Gain tables computed ahead of time and read from a file, with the config they are for |
 | [latency-regulation.md](latency-regulation.md) | How the output is held at a latency target |
 | [iamf-matroska-mapping.md](iamf-matroska-mapping.md) | Draft IAMF-in-Matroska codec mapping |
 | [dsp-validation-report.md](dsp-validation-report.md), [superpowers/specs/](superpowers/specs/) | DSP validation harness: design and measurements |

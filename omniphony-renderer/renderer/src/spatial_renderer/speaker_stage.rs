@@ -34,13 +34,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::ChannelRoute;
+use super::cascade::VirtualSpeakers;
 use super::components::{BandRenderer, BandScratch, ChannelState};
 use super::schedule::{self, EventSchedule};
 use super::{GAIN_SLEW_SECS, SpatialRenderer};
 use crate::ramp_strategy::RampProgress;
 
 mod band_worker;
-use band_worker::{BandWorker, FailedBuild, Finished};
+use band_worker::{BandOutcome, BandRequest, BandWorker, FailedBuild, Retired};
 
 /// What a band set is built for: the published topology and the crossover
 /// options that are live rather than part of it. Two sets with the same key
@@ -95,17 +96,80 @@ pub(super) struct BandSet {
     /// The facts about that bank, published on the control when the set is
     /// installed: a set that is dropped instead must not be advertised.
     crossover_info: Option<CrossoverInfo>,
-    /// Fresh alignment delays for the direct channels preceding the
-    /// filtered range. New routes still get their delay on first use.
+    /// Fresh alignment delays, one place per channel of the [`MixShape`] the
+    /// set was asked for with: `Some` for those routed straight to a speaker,
+    /// wherever they come, if the bank has a latency to match. New routes
+    /// still get their delay on first use.
     bed_delays: Vec<Option<IntegerDelay>>,
-    /// Fresh filter memory for that bank, for the channels that were being
-    /// filtered when the set was asked for: allocated with the set, so the
-    /// first block mixed on it does not (the FIR engine's is large).
+    /// Fresh filter memory for that bank, one place per channel of that
+    /// [`MixShape`]: `Some` for each object channel. Allocated with the set,
+    /// so the first block mixed on it does not (the FIR engine's is large).
     crossover_filter_states: Vec<Option<CrossoverStates>>,
+    /// Block buffers for that bank, or for one full band without it.
+    crossover_band_scratch: [Vec<f32>; 8],
+    lanes: LaneScratch,
+    /// None: the place of those a set is installed over, on their way back.
+    test_filters: TestFilters,
+    /// The topology's speakers as the headphones' virtual ones.
+    virtual_speakers: VirtualSpeakers,
     unified_table: Option<MultiBandTable>,
+    /// Each channel's cell cache for that table, at its size.
+    table_caches: Vec<CornerCache>,
     speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
     /// The cutoffs of `crossover_filter_bank` (empty without one).
     bank_cutoffs: Vec<f32>,
+}
+
+/// What the renderer is fed, for a build to size what the first block mixed
+/// on the new set would otherwise allocate. A stream that grows during the
+/// build outgrows the set: its first block then allocates the difference.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MixShape {
+    /// The most channels so far: a passage with fewer keeps the others' room.
+    channels: usize,
+    /// The longest block so far, in samples.
+    block: usize,
+    /// Bit `n`: channel `n` is routed straight to a speaker, as of the last
+    /// block. A channel past the last bit counts as an object.
+    direct: u128,
+}
+
+impl MixShape {
+    fn is_direct(&self, channel: usize) -> bool {
+        channel < u128::BITS as usize && self.direct >> channel & 1 == 1
+    }
+
+    /// The channels, each with whether it is an object: those are filtered by
+    /// the crossover, whether they carry signal or not.
+    fn channels(self) -> impl Iterator<Item = (usize, bool)> {
+        (0..self.channels).map(move |channel| (channel, !self.is_direct(channel)))
+    }
+}
+
+/// What the test and measurement signals are filtered with, for the installed
+/// bands. Made on their first block.
+#[derive(Default)]
+pub(super) struct TestFilters {
+    /// Crossover states for the speaker test's signal. Separate from
+    /// `crossover_filter_states`: the test is its own source and must not share
+    /// filter memory with an input channel.
+    speaker: Option<CrossoverStates>,
+    /// Dedicated LR4 bank splitting at the tested direct speaker's own edges.
+    /// Built lazily when a test targets a direct speaker that declares a
+    /// frequency range; dropped whenever the test identity changes (its edges
+    /// are the tested speaker's own). Always LR4 regardless of the live
+    /// `crossover_type`: a single-speaker test has nothing to phase-align with,
+    /// so the FIR engine's latency would buy nothing.
+    direct_bank: Option<CrossoverBank>,
+    /// Crossover states for the object test's own signal. Separate from both
+    /// `crossover_filter_states` and `speaker` for the same reason those are
+    /// separate from each other: it is a third independent source, and
+    /// sharing filter memory would splice one signal's tail into another.
+    object: Option<CrossoverStates>,
+    /// Crossover states for a measurement sweep played as a source
+    /// ([`SpeakerRenderStage::inject_measurement_source`]): a fourth
+    /// independent source.
+    measurement: Option<CrossoverStates>,
 }
 
 /// Bands a build can start from. For the topology they were built for, they
@@ -139,20 +203,27 @@ pub(super) struct SpeakerRenderStage {
     /// key — stays unique while they are installed, and to tell a build
     /// whether it can take them over.
     built_topology: Option<Arc<RenderTopology>>,
+    /// Counts the topologies installed: see [`Self::layout_serial`].
+    layout_serial: usize,
     /// The set last asked of the worker and not answered yet.
     requested: Option<BandSetKey>,
+    /// The set wanted could not be asked for, the worker's queue being full:
+    /// asked again on the next frame.
+    refused: bool,
+    /// The worker's last outcome, taken from its slot and not dealt with yet:
+    /// kept over a frame only while the set wanted cannot be installed (see
+    /// [`Self::hold_band_switch`] and
+    /// [`RendererControl::try_band_publication`]).
+    landed: Option<Box<BandOutcome>>,
     /// The key the worker last failed to build a set for, while it is still
     /// the one wanted: not asked again until the key has moved off it.
     failed: Option<FailedBuild>,
     /// Builds band sets off the render thread, and frees the retired ones.
     worker: BandWorker,
-    /// Build band sets on the render thread, on the frame that needs them —
-    /// see [`SpatialRenderer::set_synchronous_stage_builds`].
-    pub(super) synchronous_builds: bool,
     /// An output-mode cross-fade is under way (the requested mode is not the
     /// active one yet): a set that switches between the headphones' virtual
     /// room and the speakers' bands ([`BandSetKey::virtual_room`]) waits — in
-    /// the worker's slot, or unbuilt with synchronous builds — until the
+    /// [`Self::landed`], or unbuilt with synchronous builds — until the
     /// fade-out has handed over, and is installed on the first frame of the
     /// incoming mode. Installed mid-fade, the virtual room's set would
     /// silence the speakers' fade-out (their path is held silent on it), and
@@ -181,35 +252,25 @@ pub(super) struct SpeakerRenderStage {
     /// bypasses the filter bank, so without this delay beds would land
     /// `latency_samples()` early relative to every filtered object.
     pub(super) bed_delays: Vec<Option<IntegerDelay>>,
+    /// The virtual speakers of the topology the installed bands were built
+    /// for: where the cascaded binaural mode puts what they mix.
+    pub(super) virtual_speakers: VirtualSpeakers,
+    /// What the renderer is fed: see [`Self::note_input`].
+    input: MixShape,
     /// Generator for the speaker test signal. Kept on the stage (not created per
     /// test) so starting one allocates nothing and the render path stays clean.
     pub(super) test_noise: crate::speaker_test::PinkNoise,
-    /// Crossover states for the test signal, sized on first use. Separate from
-    /// `crossover_filter_states`: the test is its own source and must not share
-    /// filter memory with an input channel.
-    pub(super) test_filter_states: Option<CrossoverStates>,
+    test_filters: TestFilters,
     /// Usable frequency range per speaker of THIS stage's layout
     /// (`(freq_low, freq_high)`, `None` = open end), captured at build time so
     /// the test can band-limit a direct (non-spatialized) speaker to its own
     /// range — such a speaker appears in no crossover band.
     pub(super) speaker_freq_ranges: Vec<(Option<f32>, Option<f32>)>,
-    /// Dedicated LR4 bank splitting at the tested direct speaker's own edges.
-    /// Built lazily when a test targets a direct speaker that declares a
-    /// frequency range; dropped whenever the test identity changes (its edges
-    /// are the tested speaker's own). Always LR4 regardless of the live
-    /// `crossover_type`: a single-speaker test has nothing to phase-align with,
-    /// so the FIR engine's latency would buy nothing.
-    pub(super) test_direct_bank: Option<CrossoverBank>,
     /// Samples the current test has been running, against the safety cap. Reset
     /// whenever the test target or level changes.
     pub(super) test_elapsed_samples: u64,
     /// The test the elapsed count belongs to, to spot a restart.
     pub(super) test_identity: Option<(usize, u32)>,
-    /// Crossover states for the object test's own signal. Separate from both
-    /// `crossover_filter_states` and `test_filter_states` for the same reason
-    /// those are separate from each other: it is a third independent source, and
-    /// sharing filter memory would splice one signal's tail into another.
-    pub(super) object_test_filter_states: Option<CrossoverStates>,
     /// Previous block's destination gains for the object test, per band — the
     /// start point of this block's interpolation. Exactly the role
     /// `ChannelState::last_block_gains` plays for a real object; the test has
@@ -218,9 +279,6 @@ pub(super) struct SpeakerRenderStage {
     pub(super) object_test_prev_gains: BandGains,
     /// Destination gains for this block, per band.
     pub(super) object_test_end_gains: BandGains,
-    /// Crossover states for a measurement sweep played as a source
-    /// ([`Self::inject_measurement_source`]): a fourth independent source.
-    pub(super) measurement_filter_states: Option<CrossoverStates>,
     /// The cutoffs [`Self::crossover_filter_bank`] splits at (empty without
     /// one): with the engine and its tuning in the installed key, what tells
     /// a set's bank to be the same filters (see [`Self::install`]).
@@ -619,6 +677,11 @@ pub(super) struct GainCarry {
     pass: u64,
 }
 
+/// Empty block buffers with room for `block` samples in the first `n_bands`.
+fn band_blocks(n_bands: usize, block: usize) -> [Vec<f32>; 8] {
+    std::array::from_fn(|band| Vec::with_capacity(if band < n_bands { block } else { 0 }))
+}
+
 /// The LR4 crossover runs [`LANES`] object channels at once (#750): channels
 /// `[k·LANES, (k+1)·LANES)` form group `k`, lane = channel index mod `LANES`.
 /// The group's lane-major filter memory, its interleaved input block, and
@@ -642,6 +705,21 @@ impl Default for LaneScratch {
 }
 
 impl LaneScratch {
+    /// Room for blocks of `block` samples through `bank`; none unless it is
+    /// LR4.
+    fn for_bank(bank: Option<&CrossoverBank>, block: usize) -> Self {
+        let Some(CrossoverBank::Lr4(lr4)) = bank else {
+            return Self::default();
+        };
+        Self {
+            states: LaneStates::new(lr4.state_count()),
+            inputs: Vec::with_capacity(block),
+            bands: (0..LANES)
+                .map(|_| band_blocks(lr4.num_bands, block))
+                .collect(),
+        }
+    }
+
     /// Split the object channels of lane group `first..first + LANES` for
     /// this block: each one's own filter states (`filter_states`, created
     /// on first use as before) are loaded into its lane, the bank runs all
@@ -1070,6 +1148,10 @@ impl SpeakerRenderStage {
         let mut band_sq_filled = 0;
         let mut crossover_elapsed = std::time::Duration::ZERO;
         let profile_crossover = measure_breakdown && self.crossover_filter_bank.is_some();
+        if measure_breakdown && !profile_crossover {
+            // No list to hand out: it stays here for the next crossover.
+            self.meter_buffers.object_band_sq = std::mem::take(&mut meters.object_band_sq);
+        }
 
         // Directly-routed channels always come FIRST in PCM data, then objects.
         let num_routed = channel_routing.len();
@@ -1581,6 +1663,7 @@ impl SpeakerRenderStage {
                             input_channel_idx,
                         );
                         band_sq.clear();
+                        band_sq.reserve(BandGains::ROOM_FOR_BANDS);
                         band_sq.extend((0..band_gains.n_bands()).map(|b| {
                             crossover_band_scratch
                                 .get(b)
@@ -1603,6 +1686,11 @@ impl SpeakerRenderStage {
         meters.object_gains.truncate(gains_filled);
         meters.object_band_gains.truncate(band_gains_filled);
         meters.object_band_sq.truncate(band_sq_filled);
+        // Made with the other lists, for the first block of a crossover.
+        let pooled = &mut self.meter_buffers.object_band_sq;
+        while measure_breakdown && !profile_crossover && pooled.len() < band_gains_filled {
+            pooled.push((0, Vec::with_capacity(BandGains::ROOM_FOR_BANDS)));
+        }
         SpeakerStageDiagnostics {
             object_gains: meters.object_gains,
             object_band_gains: meters.object_band_gains,
@@ -1633,30 +1721,31 @@ impl SpeakerRenderStage {
             band_scratches: Vec::new(),
             built: None,
             built_topology: None,
+            layout_serial: 0,
             requested: None,
+            refused: false,
+            landed: None,
             failed: None,
-            worker: BandWorker::spawn(Arc::clone(control), num_speakers, sample_rate),
+            worker: band_worker::spawn(Arc::clone(control), num_speakers, sample_rate),
             hold_band_switch: false,
-            synchronous_builds: false,
             unified_table: None,
             table_caches: Vec::new(),
             crossover_filter_bank: None,
             crossover_filter_states: Vec::new(),
             bed_delays: Vec::new(),
+            virtual_speakers: VirtualSpeakers::default(),
+            input: MixShape::default(),
             test_noise: crate::speaker_test::PinkNoise::default(),
-            test_filter_states: None,
+            test_filters: TestFilters::default(),
             speaker_freq_ranges: layout
                 .speakers
                 .iter()
                 .map(|s| (s.freq_low, s.freq_high))
                 .collect(),
-            test_direct_bank: None,
             test_elapsed_samples: 0,
             test_identity: None,
-            object_test_filter_states: None,
             object_test_prev_gains: BandGains::new(),
             object_test_end_gains: BandGains::new(),
-            measurement_filter_states: None,
             bank_cutoffs: Vec::new(),
             measurement_gains: BandGains::new(),
             crossover_band_scratch: std::array::from_fn(|_| Vec::new()),
@@ -1697,8 +1786,20 @@ impl SpeakerRenderStage {
     ) -> Self {
         let mut stage = Self::unbuilt(control, layout, previous.num_speakers, sample_rate);
         stage.built_topology = previous.built_topology.take();
+        stage.layout_serial = previous.layout_serial;
+        stage.input = previous.input;
         stage.render_bands = std::mem::take(&mut previous.render_bands);
         stage
+    }
+
+    /// Build band sets on the render thread, on the frame that needs them —
+    /// see [`SpatialRenderer::set_synchronous_stage_builds`].
+    pub(super) fn set_synchronous_builds(&mut self, on: bool) {
+        self.worker.set_synchronous_builds(on);
+    }
+
+    pub(super) fn builds_synchronously(&self) -> bool {
+        self.worker.builds_synchronously()
     }
 
     /// Keep the band engines in step with the published topology and the
@@ -1712,6 +1813,16 @@ impl SpeakerRenderStage {
     /// set samples a gain table per band, which must not stall the audio. A
     /// set the worker could not build is not asked again while the key stays
     /// on it; the installed one renders on.
+    ///
+    /// The stage makes its synchronous builds itself rather than through
+    /// [`BandWorker::request`]: the first set is one whatever the mode, each
+    /// starts from the installed bands, and a failure is the caller's error,
+    /// not one reported to the clients.
+    ///
+    /// Retired between two looks at the reclaimer's queue
+    /// ([`crate::stage_worker::RETIRE_RESERVE`]): the outcome kept from an
+    /// earlier frame, the one taken, and the failures remembered before and
+    /// because of it.
     ///
     /// Deliberately does NOT clear the delay lines: those keep their memory
     /// across topology refreshes. So do the crossover filter states when the
@@ -1729,7 +1840,8 @@ impl SpeakerRenderStage {
         // published, or this one is taken as its answer.
         let current = control.topology_grid_is_current(topology);
         let mut installed = false;
-        let synchronous = self.built.is_none() || self.synchronous_builds;
+        self.refused = false;
+        let synchronous = self.built.is_none() || self.builds_synchronously();
         let needed = current && self.built != Some(wanted);
         let mut publish = None;
         // The set of the incoming mode, while the outgoing one fades out.
@@ -1737,21 +1849,22 @@ impl SpeakerRenderStage {
             && self
                 .built
                 .is_some_and(|built| built.virtual_room != wanted.virtual_room);
-        let finished = if let Some(mut slot) = self.worker.try_finished() {
-            if held
-                && needed
-                && let Some(Finished::Set(set)) = slot.as_ref()
-                && set.key == wanted
-            {
-                // Left in the slot: taken on the first frame of the incoming
-                // mode, or retired if the key moves on before.
+        if self.worker.has_room()
+            && let Some(newer) = self.worker.take()
+            && let Some(older) = self.landed.replace(newer)
+        {
+            self.worker.retire(Retired::Outcome(older));
+        }
+        if let Some(Ok(set)) = self.landed.as_deref()
+            && set.key == wanted
+            && needed
+        {
+            if held {
+                // Kept: installed on the first frame of the incoming mode, or
+                // retired if the key moves on before.
                 return Ok(false);
             }
-            if let Some(Finished::Set(set)) = slot.as_ref()
-                && set.key == wanted
-                && needed
-                && !synchronous
-            {
+            if !synchronous {
                 let Some(ready) = control.try_band_publication(set.topology.grid) else {
                     // Render on the installed set for another block. Recheck
                     // the key on retry, as the request can be overtaken.
@@ -1759,39 +1872,38 @@ impl SpeakerRenderStage {
                 };
                 publish = Some(ready);
             }
-            slot.take()
-        } else {
-            None
-        };
-        match finished {
-            Some(Finished::Set(set)) => {
+        }
+        if let Some(mut outcome) = self.landed.take() {
+            // That request is answered, whether there is a set or not, and
+            // whether it is still wanted or not.
+            let key = match &*outcome {
+                Ok(set) => set.key,
+                Err(failed) => failed.key,
+            };
+            if self.requested == Some(key) {
+                self.requested = None;
+            }
+            match &mut *outcome {
                 // A set the topology or the options moved on from is dropped;
                 // so is a duplicate of the installed one, and the set of a
                 // topology a later grid request overtook while it was built.
-                if self.requested == Some(set.key) {
-                    // That request is answered, whether the set is still
-                    // wanted or not.
-                    self.requested = None;
+                Ok(set) => {
+                    if let Some(publish) = publish {
+                        self.install(set, publish);
+                        installed = true;
+                    } else if synchronous && needed && set.key == wanted {
+                        self.install_synchronously(control, set);
+                        installed = true;
+                    }
                 }
-                if let Some(publish) = publish {
-                    self.install(set, publish);
-                    installed = true;
-                } else if synchronous && needed && set.key == wanted {
-                    self.install_synchronously(control, set);
-                    installed = true;
-                } else {
-                    self.worker.retire(set);
+                Err(failed) => {
+                    self.forget_failure();
+                    self.failed = Some(failed.clone());
                 }
             }
-            Some(Finished::Failed(failed)) => {
-                // Answered too: there will be no set for that key.
-                if self.requested == Some(failed.key) {
-                    self.requested = None;
-                }
-                self.forget_failure();
-                self.failed = Some(failed);
-            }
-            None => {}
+            // The box makes the return trip, with the buffers an installed
+            // set replaced.
+            self.worker.retire(Retired::Outcome(outcome));
         }
         // A failure only holds while the key stays on it, and its set is
         // still missing: the build is asked again if the key comes back.
@@ -1813,7 +1925,7 @@ impl SpeakerRenderStage {
             return Ok(installed);
         }
         if synchronous {
-            let set = Self::build_band_set(
+            let mut set = Self::build_band_set(
                 control,
                 Arc::clone(topology),
                 wanted,
@@ -1823,11 +1935,13 @@ impl SpeakerRenderStage {
                     topology: self.built_topology.as_ref(),
                     bands: &self.render_bands,
                 },
-                self.filtered_channels(),
+                self.input,
             )?;
             self.worker
+                .builder()
                 .seed(Arc::clone(topology), set.render_bands.clone());
-            self.install_synchronously(control, Box::new(set));
+            self.install_synchronously(control, &mut set);
+            self.worker.retire(Retired::Outcome(Box::new(Ok(set))));
             self.requested = None;
             return Ok(true);
         }
@@ -1835,26 +1949,34 @@ impl SpeakerRenderStage {
             return Ok(installed);
         }
         if self.requested != Some(wanted) && self.failed.is_none() {
-            if self
-                .worker
-                .request(Arc::clone(topology), wanted, self.filtered_channels())
-            {
+            let input = self.input;
+            if self.worker.request(|| BandRequest {
+                topology: Arc::clone(topology),
+                key: wanted,
+                input,
+            }) {
                 self.requested = Some(wanted);
             } else {
-                // The worker is gone, which only a panic outside a build can
-                // do: nothing will answer, so this is a failed build too.
-                self.failed = Some(FailedBuild {
-                    key: wanted,
-                    topology: Arc::clone(topology),
-                });
-                control.report_band_build_error(
-                    "Speaker stage: the band worker is gone, band engines not rebuilt; \
-                     the previous ones keep rendering"
-                        .to_string(),
-                );
+                self.refused = true;
             }
         }
         Ok(installed)
+    }
+
+    /// Take note of the block about to be rendered, whichever path renders it:
+    /// the next set is sized for it.
+    pub(super) fn note_input(&mut self, routing: &[ChannelRoute], channels: usize, block: usize) {
+        if channels == 0 {
+            return;
+        }
+        self.input.channels = self.input.channels.max(channels);
+        self.input.block = self.input.block.max(block);
+        self.input.direct = routing
+            .iter()
+            .take(u128::BITS as usize)
+            .enumerate()
+            .filter(|(_, route)| matches!(route, ChannelRoute::Direct(_)))
+            .fold(0, |direct, (channel, _)| direct | 1 << channel);
     }
 
     /// The topology the installed bands were built for: the published one,
@@ -1863,6 +1985,15 @@ impl SpeakerRenderStage {
     /// from the layout and must agree with the gains follows this one.
     pub(super) fn installed_topology(&self) -> Option<&Arc<RenderTopology>> {
         self.built.and(self.built_topology.as_ref())
+    }
+
+    /// Which [`installed_topology`](Self::installed_topology) this is, for
+    /// what derives from it to tell whether it is up to date: never the same
+    /// for two of them. Their addresses can be: the headphones' virtual
+    /// speakers neither follow the layout while the headphones are off nor
+    /// keep its topology alive, and a later one may be given its address.
+    pub(super) fn layout_serial(&self) -> usize {
+        self.layout_serial
     }
 
     /// Whether the installed bands are the headphones' virtual room's, which
@@ -1874,13 +2005,20 @@ impl SpeakerRenderStage {
     /// Band sets the worker has answered so far, for tests to wait on.
     #[cfg(test)]
     pub(super) fn worker_answered(&self) -> usize {
-        self.worker.answered()
+        self.worker.landed()
+    }
+
+    /// Whether an outcome waits to be dealt with, in the worker's slot or
+    /// here.
+    #[cfg(test)]
+    fn outcome_waiting(&self) -> bool {
+        self.landed.is_some() || self.worker.has_landed()
     }
 
     /// Whether a band set has been asked of the worker and not answered yet:
-    /// neither installed nor failed.
+    /// neither installed nor failed, or waits for a place in its queue.
     pub(super) fn rebuild_pending(&self) -> bool {
-        self.requested.is_some()
+        self.requested.is_some() || self.refused
     }
 
     /// Whether the worker failed to build the set the stage last wanted: the
@@ -1890,32 +2028,14 @@ impl SpeakerRenderStage {
         self.failed.is_some()
     }
 
-    /// The channels holding crossover filter memory right now: from the first
-    /// that does to the last slot. A set built now allocates theirs for its
-    /// own bank. Directly-routed channels come first and hold none, so this
-    /// is the objects; a channel that starts being filtered later gets its
-    /// memory on its first block, as before.
-    fn filtered_channels(&self) -> Range<usize> {
-        match self
-            .crossover_filter_states
-            .iter()
-            .position(Option::is_some)
-        {
-            Some(first) => first..self.crossover_filter_states.len(),
-            // With only direct routes there may still be alignment
-            // delays to prepare, even though no channel is filtered.
-            None => self.bed_delays.len()..self.bed_delays.len(),
-        }
-    }
-
-    /// Drop the remembered failure, its topology freed by the worker.
+    /// Drop the remembered failure, its topology freed by the reclaimer.
     fn forget_failure(&mut self) {
         if let Some(failed) = self.failed.take() {
-            self.worker.retire_failure(failed);
+            self.worker.retire(Retired::Failure(failed));
         }
     }
 
-    fn install_synchronously(&mut self, control: &RendererControl, set: Box<BandSet>) {
+    fn install_synchronously(&mut self, control: &RendererControl, set: &mut BandSet) {
         let grid = set.topology.grid;
         self.install(set, |info| {
             control.exchange_crossover_info(info);
@@ -1923,10 +2043,9 @@ impl SpeakerRenderStage {
         });
     }
 
-    /// The worker's box makes the return trip carrying the replaced buffers.
-    /// This also keeps frees of the old or duplicate crossover facts off the
-    /// render thread.
-    fn install(&mut self, mut set: Box<BandSet>, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
+    /// Install `set`, which is left with the buffers it replaced, the old or
+    /// duplicate crossover facts included: the caller retires it.
+    fn install(&mut self, set: &mut BandSet, publish: impl FnOnce(&mut Option<CrossoverInfo>)) {
         use std::mem::swap;
         publish(&mut set.crossover_info);
         self.forget_failure();
@@ -1936,14 +2055,22 @@ impl SpeakerRenderStage {
         // moves no cutoff — keeps the installed bank and its filter memory:
         // a fresh one starts empty, and an FIR bank outputs nothing reliable
         // for its latency (about 100 ms at an 80 Hz cutoff) before the
-        // programme comes out of it at once. Its own fresh memory goes back
-        // to the worker with the box.
+        // programme comes out of it at once. Its own fresh memory stays
+        // in `set`.
         let same_bank = self.crossover_filter_bank.is_some()
             && set.crossover_filter_bank.is_some()
             && self.built.is_some_and(|key| {
                 key.crossover_type == set.key.crossover_type && key.fir_ratio == set.key.fir_ratio
             })
             && self.bank_cutoffs == set.bank_cutoffs;
+        // Both are alive here, so the same address is the same topology.
+        if !self
+            .built_topology
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, &set.topology))
+        {
+            self.layout_serial += 1;
+        }
         // Only the synchronous first install lacks a previous topology.
         let topology = self
             .built_topology
@@ -1964,9 +2091,15 @@ impl SpeakerRenderStage {
             swap(&mut self.bank_cutoffs, &mut set.bank_cutoffs);
         }
         swap(&mut self.unified_table, &mut set.unified_table);
+        swap(&mut self.table_caches, &mut set.table_caches);
         swap(&mut self.speaker_freq_ranges, &mut set.speaker_freq_ranges);
+        swap(&mut self.virtual_speakers, &mut set.virtual_speakers);
+        swap(
+            &mut self.crossover_band_scratch,
+            &mut set.crossover_band_scratch,
+        );
+        swap(&mut self.lanes, &mut set.lanes);
         self.built = Some(set.key);
-        self.worker.retire(set);
         // Gains kept for the next block are those of the bands being replaced.
         self.drop_gain_carries();
         // The table identity already rules a stale cell out; emptying the
@@ -1974,22 +2107,14 @@ impl SpeakerRenderStage {
         self.table_caches
             .iter_mut()
             .for_each(CornerCache::invalidate);
-        self.test_filter_states = None;
-        self.test_direct_bank = None;
-        self.object_test_filter_states = None;
-        self.measurement_filter_states = None;
-        self.crossover_band_scratch.iter_mut().for_each(Vec::clear);
-        self.lanes
-            .bands
-            .iter_mut()
-            .flat_map(|lane| lane.iter_mut())
-            .for_each(Vec::clear);
+        // The set brings none; those of the replaced bands leave with it.
+        swap(&mut self.test_filters, &mut set.test_filters);
     }
 
     /// Build the band set `key` describes, on whichever thread calls it.
     /// `previous` are the bands it can start from (see [`PreviousBands`]);
-    /// `filtered_channels` the channels to allocate crossover filter memory
-    /// for (see [`Self::filtered_channels`]).
+    /// `input` what to allocate memory for. A channel that starts being
+    /// filtered later gets its own on its first block.
     ///
     /// A backend that panics while its table is sampled is an error like any
     /// failed build, on every thread that builds: the worker must outlive it
@@ -2003,7 +2128,7 @@ impl SpeakerRenderStage {
         num_speakers: usize,
         sample_rate: u32,
         previous: PreviousBands<'_>,
-        filtered_channels: Range<usize>,
+        input: MixShape,
     ) -> Result<BandSet> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::build_band_set_unguarded(
@@ -2013,7 +2138,7 @@ impl SpeakerRenderStage {
                 num_speakers,
                 sample_rate,
                 previous,
-                filtered_channels,
+                input,
             )
         }))
         .unwrap_or_else(|payload| {
@@ -2037,7 +2162,7 @@ impl SpeakerRenderStage {
         num_speakers: usize,
         sample_rate: u32,
         previous: PreviousBands<'_>,
-        filtered_channels: Range<usize>,
+        input: MixShape,
     ) -> Result<BandSet> {
         let layout = &topology.speaker_layout;
         // The output was opened with `num_speakers` channels and keeps that
@@ -2068,18 +2193,16 @@ impl SpeakerRenderStage {
         // The previous bank's delay lines must not leak samples into
         // this one. Prepare silent rings alongside the new filter states.
         let bed_delays = match &crossover_filter_bank {
-            Some(bank) if bank.latency_samples() > 0 => (0..filtered_channels.start)
-                .map(|_| Some(IntegerDelay::new(bank.latency_samples())))
+            Some(bank) if bank.latency_samples() > 0 => input
+                .channels()
+                .map(|(_, object)| (!object).then(|| IntegerDelay::new(bank.latency_samples())))
                 .collect(),
             _ => Vec::new(),
         };
         let mut crossover_filter_states = match &crossover_filter_bank {
-            Some(bank) => (0..filtered_channels.end)
-                .map(|channel| {
-                    filtered_channels
-                        .contains(&channel)
-                        .then(|| bank.make_channel_states(channel))
-                })
+            Some(bank) => input
+                .channels()
+                .map(|(channel, object)| object.then(|| bank.make_channel_states(channel)))
                 .collect(),
             None => Vec::new(),
         };
@@ -2087,7 +2210,24 @@ impl SpeakerRenderStage {
             Some(_) => crossover_info.cutoffs_hz.clone(),
             None => Vec::new(),
         };
+        let crossover_band_scratch = band_blocks(render_bands.len(), input.block);
+        let lanes = LaneScratch::for_bank(crossover_filter_bank.as_ref(), input.block);
+        let virtual_speakers = VirtualSpeakers::of_topology(&topology, num_speakers);
         let unified_table = Self::build_unified_table(&render_bands, num_speakers);
+        // A first read sizes a cache; installing the set empties it.
+        let mut table_caches = Vec::new();
+        table_caches.resize_with(input.channels, CornerCache::default);
+        if let Some(table) = &unified_table {
+            // Interpolated, whatever the setting: a read of the nearest cell
+            // leaves the cache as it is, and the setting changes with no new
+            // set. The stage puts it on the table on every frame, before the
+            // first read (`sync_position_interpolation`).
+            table.set_position_interpolation(true);
+            let mut gains = BandGains::new();
+            for cache in &mut table_caches {
+                table.sample_cached(cache, [0.0; 3], &mut gains);
+            }
+        }
         let band_scratches = render_bands.iter().map(BandRenderer::new_scratch).collect();
         let speaker_freq_ranges = layout
             .speakers
@@ -2114,7 +2254,12 @@ impl SpeakerRenderStage {
             crossover_info: Some(crossover_info),
             bed_delays,
             crossover_filter_states,
+            crossover_band_scratch,
+            lanes,
+            test_filters: TestFilters::default(),
+            virtual_speakers,
             unified_table,
+            table_caches,
             speaker_freq_ranges,
             bank_cutoffs,
         })
@@ -2177,7 +2322,7 @@ impl SpeakerRenderStage {
                 self.test_identity = None;
                 self.test_elapsed_samples = 0;
                 self.test_noise.reset();
-                self.test_direct_bank = None;
+                self.test_filters.direct_bank = None;
             }
             return false;
         };
@@ -2192,12 +2337,12 @@ impl SpeakerRenderStage {
             self.test_identity = Some(identity);
             self.test_elapsed_samples = 0;
             self.test_noise.reset();
-            if let Some(states) = self.test_filter_states.as_mut() {
+            if let Some(states) = self.test_filters.speaker.as_mut() {
                 states.reset();
             }
             // The dedicated direct-speaker bank splits at the tested speaker's
             // own edges, so a new target invalidates it.
-            self.test_direct_bank = None;
+            self.test_filters.direct_bank = None;
         }
 
         let frames = output.len() / self.num_speakers;
@@ -2247,7 +2392,7 @@ impl SpeakerRenderStage {
         // one band covering everything, so this degenerates to unfiltered noise.
         match self.crossover_filter_bank.as_ref() {
             Some(bank) if covered => {
-                let states = bank.ensure_states(&mut self.test_filter_states);
+                let states = bank.ensure_states(&mut self.test_filters.speaker);
                 for f in 0..frames {
                     let raw = self.test_noise.next_sample();
                     let bands = bank.process_sample(raw, states);
@@ -2281,17 +2426,16 @@ impl SpeakerRenderStage {
                     _ => true,
                 };
                 if range_valid {
-                    if self.test_direct_bank.is_none() {
+                    if self.test_filters.direct_bank.is_none() {
                         // Built once per test start (identity change drops it),
                         // not in the steady-state path.
                         let edges: Vec<f32> = [lo, hi].into_iter().flatten().collect();
-                        self.test_direct_bank = Some(CrossoverBank::Lr4(LR4CrossoverBank::new(
-                            &edges,
-                            self.sample_rate,
-                        )));
+                        self.test_filters.direct_bank = Some(CrossoverBank::Lr4(
+                            LR4CrossoverBank::new(&edges, self.sample_rate),
+                        ));
                     }
-                    let bank = self.test_direct_bank.as_ref().expect("just built");
-                    let states = bank.ensure_states(&mut self.test_filter_states);
+                    let bank = self.test_filters.direct_bank.as_ref().expect("just built");
+                    let states = bank.ensure_states(&mut self.test_filters.speaker);
                     // Bands are [0, lo), [lo, hi), [hi, ∞) minus the absent
                     // edges — the speaker's own band is right after the low
                     // split when there is one.
@@ -2414,7 +2558,7 @@ impl SpeakerRenderStage {
         // The test's band samples for the block, as for a real object.
         let n_bands = match self.crossover_filter_bank.as_ref() {
             Some(bank) => {
-                let states = bank.ensure_states(&mut self.object_test_filter_states);
+                let states = bank.ensure_states(&mut self.test_filters.object);
                 bank.process_block(frames, states, &mut self.crossover_band_scratch, |i| {
                     noise[i]
                 });
@@ -2502,7 +2646,7 @@ impl SpeakerRenderStage {
         }
         let n_bands = match self.crossover_filter_bank.as_ref() {
             Some(bank) => {
-                let states = bank.ensure_states(&mut self.measurement_filter_states);
+                let states = bank.ensure_states(&mut self.test_filters.measurement);
                 bank.process_block(frames, states, &mut self.crossover_band_scratch, |i| {
                     samples[i]
                 });

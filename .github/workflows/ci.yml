@@ -72,11 +72,6 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Setup Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 20
-
       - name: Install Rust stable
         uses: ./.github/actions/setup-rust
         with:
@@ -138,6 +133,13 @@ jobs:
 
       - name: Check every copy of the release version agrees
         run: python3 scripts/release_version.py check
+
+      # The engine, the Studio and the head-tracker helper are workspaces of
+      # their own, each with its lockfile: what they share (the SOFA reader,
+      # OSC, TLS) must be locked at one version, or the difference recorded in
+      # the script.
+      - name: Check the lockfiles agree on the shared dependencies
+        run: python3 scripts/check_shared_pins.py
 
       # ── Platform dependencies ─────────────────────────────────────────────
       # What the renderer workspace links: PipeWire for the output and input
@@ -332,19 +334,6 @@ jobs:
           gcc -std=c11 -Wall -Wextra -pedantic -Werror -fsyntax-only -I. "$RUNNER_TEMP/orender_h.c"
           g++ -std=c++17 -Wall -Wextra -pedantic -Werror -fsyntax-only -I. "$RUNNER_TEMP/orender_h.cpp"
 
-      # Options-schema contract: the renderer dumps its declared live options
-      # (registry rows); every option must resolve its Studio i18n keys. Hard
-      # gate — an option declared engine-side but invisible to the UI is the
-      # silent-omission class the registry exists to kill.
-      - name: Check options-schema ↔ Studio contract
-        run: |
-          cargo run -q -p renderer --example dump_options_schema --locked \
-            --manifest-path omniphony-renderer/Cargo.toml > /tmp/options-schema.json
-          node omniphony-studio-egui/scripts/check-options-schema.mjs /tmp/options-schema.json
-          cargo run -q -p host_audio --example dump_host_options_schema --locked \
-            --manifest-path omniphony-renderer/Cargo.toml > /tmp/host-options-schema.json
-          node omniphony-studio-egui/scripts/check-options-schema.mjs /tmp/host-options-schema.json
-
   # Which jobs a pull request concerns. Only `studio` is optional: on a pull
   # request whose files it builds nothing of, it is skipped, and GitHub
   # counts a skipped job as passing a required check. Read from the pull
@@ -416,10 +405,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Setup Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 20
 
       # Stable for the version bump; the native Studio's pinned toolchain is
       # installed below.
@@ -543,11 +528,14 @@ jobs:
 
       # Catalogue diagnostics, including a heuristic for English leftovers.
       # Missing/orphaned keys and placeholder mismatches already fail the
-      # core's i18n tests above. This script also emits ::warning:: annotations
-      # on the PR. A plain node script, no npm install.
+      # core's i18n tests above. This one reports, with ::warning::
+      # annotations on the PR, and only fails under I18N_STRICT. By the
+      # test's name over the whole workspace: `-p` or `--test` would resolve
+      # other features and compile the core's dependencies again.
       - name: Check i18n parity (warn-only)
         continue-on-error: true
-        run: node omniphony-studio-egui/scripts/check-i18n.mjs
+        working-directory: omniphony-studio-egui
+        run: cargo test --workspace --locked report_what_the_catalogues_leave_untranslated -- --nocapture
 
   build-macos:
     # Not on a draft, and under another name then (see the top of this file).
