@@ -20,6 +20,7 @@ pub mod operations;
 pub mod overlay;
 pub mod profile_steps;
 pub mod speaker_test;
+pub(crate) mod test_stops;
 pub mod updates;
 pub mod virtual_bed;
 pub mod watchdog;
@@ -65,7 +66,15 @@ pub struct Services {
 
 impl Services {
     /// Run everything that is due, and say when the next thing is.
+    ///
+    /// What they send is issued for the renderer and profile shown when the
+    /// pass began: a deadline read from the model of one profile sends nothing
+    /// to the next.
     pub fn tick(&mut self, state: &SharedState, now: Instant) -> Tick {
+        state.pinned(|| self.tick_all(state, now))
+    }
+
+    fn tick_all(&mut self, state: &SharedState, now: Instant) -> Tick {
         let mut changed = false;
         let mut next: Option<Instant> = None;
         for tick in [
@@ -79,6 +88,7 @@ impl Services {
             self.object_test.tick(state, now),
             self.virtual_bed.tick(state, now),
             profile_steps::tick(state, now),
+            test_stops::tick(state, now),
             crate::host::commands::pairing_desk::tick(state, now),
         ] {
             changed |= tick.changed;
@@ -175,11 +185,48 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    /// The profile changes while they run: what one pass sends is issued for
+    /// the one it began with, however many messages it is.
+    #[test]
+    fn what_a_pass_sends_is_issued_under_one_profile() {
+        use crate::host::commands::tests::{announce_guarding, state_with_outbox};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        announce_guarding(&state, 1, 0);
+        state.stats.registered.store(true, Ordering::Relaxed);
+        overlay::set_overlay_prefs(&state, Default::default());
+        let mut services = Services::default();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for generation in (1..=9).cycle() {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    announce_guarding(&state, 1, generation);
+                }
+            });
+            for _ in 0..300 {
+                // The overlay sends its whole set to a new connection.
+                state.stats.connection_epoch.fetch_add(1, Ordering::Relaxed);
+                services.tick(&state, Instant::now());
+                let issued: Vec<_> = std::iter::from_fn(|| rx.next())
+                    .map(|queued| queued.issued)
+                    .collect();
+                let one = issued.windows(2).all(|pair| pair[0] == pair[1]);
+                if issued.len() < 2 || !one {
+                    done.store(true, Ordering::Relaxed);
+                    panic!("{issued:?}");
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+    }
+
     #[test]
     fn shutdown_sends_stop_before_joining_a_blocked_watchdog() {
-        let mut state = crate::host::commands::tests::state();
-        let (tx, commands) = std::sync::mpsc::channel();
-        state.osc_tx = tx;
+        let (state, commands) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let mut runtime = ServiceRuntime {
             clock: Worker::spawn("test-clock", |stop| {

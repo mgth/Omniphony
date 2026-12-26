@@ -17,6 +17,7 @@ use std::time::Duration;
 use rosc::OscType;
 
 use super::{OscControlMsg, SharedState, send_control};
+use crate::osc::issued::Mark;
 use crate::osc::{Setting, Ticket, UploadFate};
 use crate::osc_contract;
 
@@ -437,18 +438,22 @@ impl UploadTicket {
     /// setting since, or the engine or its profile changed: whether it was
     /// selected.
     pub fn select_if_latest(self, state: &SharedState, select: impl FnOnce()) -> bool {
-        self.still_here(state)
-            && state
-                .stats
-                .upload_link
-                .select_if_latest(self.ticket, select)
+        // Issued for the profile checked here.
+        state.pinned(|| {
+            self.still_here(state)
+                && state
+                    .stats
+                    .upload_link
+                    .select_if_latest(self.ticket, select)
+        })
     }
 
     /// A choice taken earlier (a download chosen then) made effective now
     /// without an upload: as [`choose`], unless chosen over since, or the
     /// engine or its profile changed. Whether `select` ran.
     pub fn enact(self, state: &SharedState, select: impl FnOnce()) -> bool {
-        self.still_here(state) && state.stats.upload_link.enact(self.ticket, select)
+        state
+            .pinned(|| self.still_here(state) && state.stats.upload_link.enact(self.ticket, select))
     }
 
     /// A choice taken earlier (a download chosen then), still the last for
@@ -618,7 +623,11 @@ pub fn upload(
             let inner = state.inner.lock().unwrap();
             (inner.file_upload_seq, inner.upload_refusal_seq)
         };
-        let answered = || answered_early(state, &id, outcomes_before, refusals_before);
+        let sent_at = state.osc_tx.mark();
+        let answered = || {
+            state.osc_tx.refused_since(sent_at)
+                || answered_early(state, &id, outcomes_before, refusals_before)
+        };
         queue(
             true,
             osc_contract::CONTROL_FILE_UPLOAD_BEGIN,
@@ -684,6 +693,7 @@ pub fn upload(
                 &id,
                 !on_stream,
                 (outcomes_before, refusals_before),
+                sent_at,
                 PATIENCE,
             ) {
                 Stored::Yes => return Err("the engine answered before the upload ended".into()),
@@ -724,6 +734,7 @@ pub fn upload(
                     &id,
                     !on_stream,
                     (outcomes_before, refusals_before),
+                    sent_at,
                     PATIENCE,
                 ) {
                     Stored::Yes => return Ok((name, chunks as u32)),
@@ -770,7 +781,8 @@ const RECONNECT_PATIENCE: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
 
 /// Wait until Studio is registered again with `engine`, the one the upload
-/// is for. `Err` when it is pointed at another, or not back in `patience`.
+/// is for, and it has said what it is, without which nothing is sent to it.
+/// `Err` when it is pointed at another, or not back in `patience`.
 fn wait_for_engine(
     state: &SharedState,
     engine: Option<std::net::SocketAddr>,
@@ -781,6 +793,9 @@ fn wait_for_engine(
         if *state.stats.target.lock().unwrap() != engine {
             return Err("Studio was pointed at another engine during the upload".to_string());
         }
+        if state.jobs.closing() {
+            return Err("Studio is closing".to_string());
+        }
         // A pause first: the registration flag of the link that was just
         // lost can still read true.
         std::thread::sleep(POLL);
@@ -788,6 +803,7 @@ fn wait_for_engine(
             .stats
             .registered
             .load(std::sync::atomic::Ordering::Relaxed)
+            && state.renderer_known()
         {
             return Ok(());
         }
@@ -883,7 +899,8 @@ enum Stored {
 /// Wait for the engine's outcome of this transfer, `id`, received after
 /// `after`. An engine that echoes no id answers for `name` in `store`, minus
 /// a dropped transfer's (an earlier attempt's, reported late). The link
-/// going meanwhile (Studio no longer registered) is [`Stored::LinkLost`].
+/// going meanwhile (Studio no longer registered) is [`Stored::LinkLost`], and
+/// so is a refusal of what was sent at `sent_at` as meant for another profile.
 ///
 /// `patience` is how long it waits without hearing from the engine at all,
 /// up to [`STORE_PATIENCE_MAX`] in all: an engine on slow storage still
@@ -897,6 +914,7 @@ fn wait_for_stored(
     id: &str,
     datagrams: bool,
     (after, refusals_after): (u64, u64),
+    sent_at: Mark,
     patience: Duration,
 ) -> Stored {
     let start = std::time::Instant::now();
@@ -942,7 +960,9 @@ fn wait_for_stored(
                     Stored::No(SUPERSEDED.to_string())
                 } else if file_changed(&outcome.message) {
                     Stored::No(format!("{FILE_CHANGED} ({})", outcome.message))
-                } else if is_lost_link_drop(&outcome.message, datagrams) {
+                } else if is_lost_link_drop(&outcome.message, datagrams)
+                    || state.osc_tx.refused_since(sent_at)
+                {
                     // Its link went, or it went idle: begin again.
                     Stored::LinkLost
                 } else {
@@ -950,10 +970,14 @@ fn wait_for_stored(
                 };
             }
         }
-        if !state
-            .stats
-            .registered
-            .load(std::sync::atomic::Ordering::Relaxed)
+        // Or a message of it was refused, the profile having changed under it:
+        // what the engine holds of it is not whole. A store is no profile's,
+        // so it is begun again.
+        if state.osc_tx.refused_since(sent_at)
+            || !state
+                .stats
+                .registered
+                .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Stored::LinkLost;
         }
@@ -1123,6 +1147,7 @@ mod tests {
                 "mine",
                 false,
                 (before, 0),
+                state.osc_tx.mark(),
                 wait,
             )
         };
@@ -1206,6 +1231,7 @@ mod tests {
                 "mine",
                 datagrams,
                 (before, 0),
+                state.osc_tx.mark(),
                 wait,
             );
             assert_eq!(
@@ -1233,6 +1259,7 @@ mod tests {
                 "mine",
                 true,
                 (before, 0),
+                state.osc_tx.mark(),
                 wait
             ),
             Stored::LinkLost
@@ -1253,6 +1280,7 @@ mod tests {
                 "mine",
                 datagrams,
                 (before, 0),
+                state.osc_tx.mark(),
                 wait,
             );
             let Stored::No(reason) = got else {
@@ -1303,6 +1331,47 @@ mod tests {
         let before = state.inner.lock().unwrap().file_upload_seq;
         state.stats.registered.store(false, Ordering::Relaxed);
         assert_eq!(stored(before), Stored::LinkLost);
+    }
+
+    /// The profile changed under an upload and one of its messages was refused
+    /// for it: the engine does not hold the whole file, and an answer to the
+    /// rest of it is not final.
+    #[test]
+    fn an_upload_refused_for_another_profile_is_begun_again() {
+        let state = crate::host::commands::tests::state();
+        state
+            .stats
+            .registered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::host::commands::tests::announce_guarding(&state, 1, 1);
+        let sent_at = state.osc_tx.mark();
+        let stored = || {
+            wait_for_stored(
+                &state,
+                STORE_FILTERS,
+                "a.wav",
+                "mine",
+                false,
+                (0, 0),
+                sent_at,
+                Duration::from_millis(200),
+            )
+        };
+        crate::host::commands::tests::refuse_as_stale(&state);
+        assert!(
+            matches!(stored(), Stored::No(_)),
+            "there is nothing newer to begin it again for"
+        );
+        crate::host::commands::tests::announce_guarding(&state, 1, 2);
+        assert_eq!(stored(), Stored::LinkLost);
+        outcome(
+            &state,
+            "a.wav",
+            false,
+            "dropped: chunk out of sequence",
+            "mine",
+        );
+        assert_eq!(stored(), Stored::LinkLost);
     }
 
     /// The file dialog leaves the window usable, and an upload takes a while:
@@ -1533,6 +1602,7 @@ mod tests {
             "mine",
             false,
             before,
+            state.osc_tx.mark(),
             Duration::from_secs(5),
         );
         assert_eq!(
@@ -1557,7 +1627,13 @@ mod tests {
         let short = Duration::from_millis(200);
         assert!(wait_for_engine(&state, Some(engine), short).is_err());
         state.stats.registered.store(true, Ordering::Relaxed);
+        crate::host::commands::tests::announce_nothing(&state);
+        assert!(wait_for_engine(&state, Some(engine), short).is_err());
+        crate::host::commands::tests::announce(&state);
         assert_eq!(wait_for_engine(&state, Some(engine), short), Ok(()));
+        state.jobs.shutdown();
+        let closing = wait_for_engine(&state, Some(engine), short).unwrap_err();
+        assert!(closing.contains("closing"), "{closing}");
         *state.stats.target.lock().unwrap() = Some("192.0.2.2:9000".parse().unwrap());
         let moved = wait_for_engine(&state, Some(engine), short).unwrap_err();
         assert!(moved.contains("another engine"), "{moved}");

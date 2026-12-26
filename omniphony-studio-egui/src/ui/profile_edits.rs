@@ -109,16 +109,16 @@ impl ProfileEdits {
 /// A host with nothing behind it, for the tests of what a view sends.
 #[cfg(test)]
 pub(crate) mod test_host {
-    use std::sync::{Arc, Mutex, mpsc::Receiver};
+    use std::sync::{Arc, Mutex};
 
     use crate::host::commands::{HostPaths, SharedState};
     use crate::osc::{Control, SharedLive, dispatch};
 
-    pub fn new() -> (SharedState, SharedLive, Receiver<Control>) {
+    pub fn new() -> (SharedState, SharedLive, crate::osc::Outbox) {
         let live: SharedLive = Arc::new(Mutex::new(dispatch::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::osc::control_queue(&live.lock().unwrap());
         let host = SharedState::new(
             live.clone(),
             tx,
@@ -142,7 +142,7 @@ pub(crate) mod test_host {
     }
 
     /// The addresses and arguments sent so far.
-    pub fn sent(rx: &Receiver<Control>) -> Vec<String> {
+    pub fn sent(rx: &crate::osc::Outbox) -> Vec<String> {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => format!("{address} {args:?}"),

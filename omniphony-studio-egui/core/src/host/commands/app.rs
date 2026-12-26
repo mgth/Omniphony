@@ -361,10 +361,7 @@ mod reconnect_tests {
     /// Forget, then what the listener does with what it queued: until the
     /// listener gets there the forgotten engine is still held, so nothing
     /// queued before Forget reaches it in the clear.
-    fn forget_settled(
-        state: &SharedState,
-        outbox: &std::sync::mpsc::Receiver<crate::osc::Control>,
-    ) {
+    fn forget_settled(state: &SharedState, outbox: &crate::osc::Outbox) {
         let target = state.stats.target.lock().unwrap().expect("a target");
         // An upload chosen before Forget, its link down (no revocation to
         // hear): it may not begin after.
@@ -957,9 +954,8 @@ mod reconnect_tests {
 
     #[test]
     fn slow_initial_resolution_cannot_replace_a_newer_manual_target() {
-        let mut state = crate::host::commands::tests::state();
-        let (tx, commands) = std::sync::mpsc::channel();
-        state.osc_tx = tx;
+        let (state, commands) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         let state = std::sync::Arc::new(state);
         let request = begin_connection(&state);
         let (release, blocked) = std::sync::mpsc::channel();
@@ -983,9 +979,8 @@ mod reconnect_tests {
     #[test]
     fn reconnect_stops_an_active_burst_before_switching_even_to_same_target() {
         for destination in ["127.0.0.1", "127.0.0.2"] {
-            let mut state = crate::host::commands::tests::state();
-            let (tx, rx) = std::sync::mpsc::channel();
-            state.osc_tx = tx;
+            let (state, rx) =
+                crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
             *state.stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
             crate::host::services::speaker_test::start(
                 &state,

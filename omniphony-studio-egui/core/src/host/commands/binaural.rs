@@ -428,16 +428,14 @@ mod tests {
     use crate::osc::Control;
     use rosc::OscType;
 
-    fn state_with(
-        binaural: serde_json::Value,
-    ) -> (SharedState, std::sync::mpsc::Receiver<Control>) {
+    fn state_with(binaural: serde_json::Value) -> (SharedState, crate::osc::Outbox) {
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         state.inner.lock().unwrap().app.binaural = Some(binaural);
         (state, rx)
     }
 
-    fn sent(rx: &std::sync::mpsc::Receiver<Control>) -> Vec<(String, String)> {
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, String)> {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => {

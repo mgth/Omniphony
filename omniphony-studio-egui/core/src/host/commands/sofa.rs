@@ -603,6 +603,8 @@ pub fn upload_to_renderer(
     if total == 0 {
         return Err(format!("{}: empty file", path.display()));
     }
+    const NO_RENDERER: &str =
+        "not uploaded: the link to the renderer kept changing, or there is no renderer";
     const STALLED: &str = "upload stalled: the renderer link stopped taking data";
     const SUPERSEDED: &str = "not uploaded: another upload was started meanwhile";
     let window = &state.stats.send_window;
@@ -615,8 +617,19 @@ pub fn upload_to_renderer(
     // now; the renderer drops the one it had for the new one.
     for attempt in 0..UPLOAD_ATTEMPTS {
         if attempt > 0 {
-            // The listener settles on its new link first.
+            // The listener settles on its new link first, and what is at the
+            // end of it says what it is: nothing is sent to it before.
             std::thread::sleep(UPLOAD_RETRY_PAUSE);
+            let since = std::time::Instant::now();
+            while !state.renderer_known() {
+                if state.jobs.closing()
+                    || state.stats.target.lock().unwrap().is_none()
+                    || since.elapsed() >= UPLOAD_PATIENCE
+                {
+                    return Err(NO_RENDERER.to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
         // Not begun on a renderer or under a profile it was not chosen for.
         if !ticket.still_here(state) {
@@ -715,7 +728,7 @@ pub fn upload_to_renderer(
             (crate::osc::UploadFate::Stalled, _) => return Err(STALLED.to_string()),
         }
     }
-    Err("not uploaded: the link to the renderer kept changing, or there is no renderer".to_string())
+    Err(NO_RENDERER.to_string())
 }
 
 /// How many times an upload is begun before it is given up: once, and again
@@ -891,13 +904,14 @@ mod tests {
         let file = dir.path().join("big.sofa");
         let size = 8 << 20;
         std::fs::write(&file, vec![7u8; size]).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let mut live =
+            crate::osc::dispatch::Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        live.said.capabilities(Some(0));
+        let (tx, rx) = crate::osc::control_queue(&live);
         let stats = crate::osc::OscStats::new();
         stats.stream_link.store(true, Ordering::Relaxed);
         let state = Arc::new(SharedState::new(
-            Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
-                crate::model::app_state::AppState::new(Vec::new()),
-            ))),
+            Arc::new(Mutex::new(live)),
             tx,
             dir.path().join("config"),
             0,
@@ -1072,6 +1086,22 @@ mod tests {
             tcp.into()
         }
 
+        /// Say what it is, as an engine does to a Studio that registers.
+        fn announce(&self, studio: &Studio) {
+            let capabilities = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+                addr: osc_contract::STATE_CAPABILITIES.to_string(),
+                args: vec![OscType::String("{}".into())],
+            }))
+            .unwrap();
+            let port = studio
+                .stats
+                .listen_port
+                .load(std::sync::atomic::Ordering::Relaxed);
+            self.udp
+                .send_to(&capabilities, ("127.0.0.1", port as u16))
+                .unwrap();
+        }
+
         /// The upload messages among the datagrams received until `done`
         /// says so of them, or for `within`.
         fn upload_datagrams(
@@ -1159,9 +1189,11 @@ mod tests {
                 .collect();
             std::fs::write(&file, &data).unwrap();
             let stats = crate::osc::OscStats::new();
-            let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
-                crate::model::app_state::AppState::new(Vec::new()),
-            )));
+            let mut live =
+                crate::osc::dispatch::Live::new(crate::model::app_state::AppState::new(Vec::new()));
+            // As it said when Studio registered.
+            live.said.capabilities(Some(0));
+            let live = Arc::new(Mutex::new(live));
             let (_, tx, listener) = crate::osc::spawn_listener(
                 live.clone(),
                 Arc::new(|| {}),
@@ -1405,6 +1437,13 @@ mod tests {
         studio.wait_for_link(false);
 
         studio.open_window();
+        assert!(
+            renderer
+                .upload_datagrams(Duration::from_secs(2), |_| false)
+                .is_empty(),
+            "whoever answers there now has not said what it is"
+        );
+        renderer.announce(&studio);
         let over_datagrams = renderer.upload_datagrams(Duration::from_secs(10), |seen| {
             received_file(seen).is_some()
         });
