@@ -157,8 +157,27 @@ fn a_reconnection_between_issue_and_send_does_not_restamp() {
     // With nothing more heard from it: the edit is shown and it is not so.
     bench.asked_again(asked, "for the engine before");
     bench.nothing_comes("for the engine before");
+    // Lost, and maybe to come back the same.
+    tx.pinned(|| {
+        bench.say(vec![message(contract::HEARTBEAT_UNKNOWN, vec![])]);
+        bench.until("lost", |live| live.said.issued() == Issued::Unknown);
+        bench.set_gain(0.25);
+        bench.nothing_comes("the link is lost");
+    });
     assert!(
-        bench.log().last().unwrap().contains("there before"),
+        bench
+            .log()
+            .last()
+            .unwrap()
+            .contains("the link to the renderer was lost"),
+        "{:?}",
+        bench.log()
+    );
+    bench.say(vec![capabilities(Some(SINCE - 1)), complete()]);
+    bench.until_known();
+    let before = bench.log().len() - 2;
+    assert!(
+        bench.log()[before].contains("there before"),
         "{:?}",
         bench.log()
     );

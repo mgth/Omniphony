@@ -1102,7 +1102,7 @@ fn listener_loop(
                             model.test_stops.not_sent(&address, &args);
                             model.nothing_awaited();
                             if model.said.first_unsent() {
-                                model.push_log("warn", "control", unsent(issued, &address));
+                                model.push_log("warn", "control", unsent(issued, now, &address));
                             }
                             refetch = true;
                             repaint_pending = true;
@@ -1405,9 +1405,11 @@ fn link_lost(model: &mut Live) {
 }
 
 /// What the log says of a command that is not sent.
-fn unsent(issued: issued::Issued, address: &str) -> String {
-    let reason = match issued {
-        issued::Issued::Unknown => "the renderer has not said yet what it is",
+fn unsent(issued: issued::Issued, now: issued::Issued, address: &str) -> String {
+    let reason = match (issued, now) {
+        (issued::Issued::Unknown, _) => "the renderer has not said yet what it is",
+        // The same one may well come back.
+        (_, issued::Issued::Unknown) => "the link to the renderer was lost",
         _ => "it was given for the renderer that was there before",
     };
     format!("{address} not sent: {reason}; its own settings are shown when they arrive")
