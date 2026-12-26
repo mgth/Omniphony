@@ -1136,7 +1136,13 @@ engine runs as the Windows service (`false` elsewhere), so Studio can name the
 engine it pairs others with. A refusal because the authenticated listener is
 off says why in `error` and, in `listener`, whether the config gives it no
 address (`unconfigured`: `render.remote_control_port` is not set, or
-`render.remote_control_bind` is not an IPv4 address) or it `failed` to open.
+`render.remote_control_bind` is not an IPv4 address) or it `failed`: it could
+not be opened, or this engine opens none of its own. On Windows, an engine
+that is not the renderer service, with the service installed and not
+standing by for it, says `failed`, since remote control is the service's,
+and `error` says why, as the engine found it when it started: the service was
+stopped (and how to start it), was running without handing it the control
+port, or could not be asked about.
 `fingerprint` is the digest of the engine's certificate with the name of its
 algorithm, `sha384:<hex>`; a client checks it with the digest it names
 (`sha384` or `sha512`) and refuses one it does not know.

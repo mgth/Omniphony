@@ -170,7 +170,9 @@ pub enum ListenerOff {
     /// The config gives it no address: `render.remote_control_port` is not
     /// set, or `render.remote_control_bind` is not an IPv4 address.
     Unconfigured,
-    /// It is set, and the listener could not be opened: the engine says why.
+    /// It could not be opened, or the engine opens none of its own (on
+    /// Windows, the renderer service keeps remote control): the engine says
+    /// why.
     Failed,
 }
 

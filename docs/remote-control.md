@@ -209,8 +209,8 @@ code, a revocation or a withdrawal is asked on the connection whose list
 answer proved that instance. An engine before revision 16 neither says its
 instance nor checks it: there Studio has only the instance it heard last.
 While the listener is off it shows what to set in `config.yaml` when the
-config gives it no address, and the engine's reason when it failed to open; it
-never writes that setting. The code and the link are held in Studio's memory
+config gives it no address, and the engine's reason when it failed to open or
+when remote control is the Windows service's; it never writes that setting. The code and the link are held in Studio's memory
 while they are valid, and never logged or saved
 (`host::commands::pairing_desk`). *Copy* puts the link on the system
 clipboard, where a clipboard manager may keep it: the code in it is worthless
@@ -228,18 +228,41 @@ access back from every other account. An engine run by
 another account from the same config directory keeps running, without the
 authenticated listener: its log says `remote control: no authenticated
 listener` with the file it could not read, and `orender pair` asked of it
-answers the same reason. This is what happens on Windows when the renderer
-service and a player's embedded engine both use `%ProgramData%\omniphony`:
-whichever ran first with `remote_control_port` set owns the files, and the
-other has no listener of its own. While a player plays, the service, standing
+answers the same reason. On Windows the renderer service and a player's
+embedded engine both use `%ProgramData%\omniphony`: once the service is
+installed, the files are the service's, and a player's engine opens no
+listener (below); files a player's engine made before the service was
+installed are its account's, and the service has no listener until they
+are given to it. While a player plays, the service, standing
 by, keeps its listener and relays its clients to the player's engine (*Standby
-and the relay* below): remote control is the service's throughout. An engine
-started with its own `--config` in another directory (`OMNIPHONY_CONFIG_DIR`
-for an engine a player embeds) has its own identity and its own clients,
-paired separately, except when the engine it took the control port from
-stands by and relays: it then opens no listener, whatever its config says,
-and serves the standby's clients. Those paired with it cannot connect
-meanwhile, and `orender pair` asked of it pairs with the standby.
+and the relay* below): remote control is the service's throughout.
+
+**On Windows, remote control needs the renderer service running.** With the
+service (`omniphony-renderer`) installed, an engine that is not the service
+(a player's, or one Studio starts) never opens an authenticated listener of
+its own, whatever its config says: it would make an identity and a registry
+apart from the service's. Its answer to `orender pair` says why, as does its
+log when its config asks for a listener: when it started, the service was not
+running, or was running and did not hand it the control port. The second also
+happens for a few seconds after another player has closed, until the service
+says that it relays (*Standby and the relay* below); otherwise the service's
+log says what is wrong (no `render.remote_control_port` in its config, files
+it may not read, or a control port already held when it started).
+
+Start or restart the service with the player closed, then open the player
+again: a service that starts while a player holds the control port runs
+without it, and does not try again when the player leaves. It is started from
+Studio or with `sc start omniphony-renderer`, and starts only by hand unless
+its start type is Automatic.
+
+Without the service installed, an engine opens the listener its config asks
+for, as on every other system. There, an engine started with its own
+`--config` in another directory (`OMNIPHONY_CONFIG_DIR` for an engine a
+player embeds) has its own identity and its own clients, paired separately,
+except when the engine it took the control port from stands by and relays: it
+then opens no listener, whatever its config says, and serves the standby's
+clients. Those paired with it cannot connect meanwhile, and `orender pair`
+asked of it pairs with the standby.
 
 **Standby and the relay.** An engine that yields the control port to a
 player's embedded engine (`--osc-yield`, the standby handover) keeps its
@@ -284,7 +307,8 @@ starts from then on decide afresh. A resume that finds the port still held
 relaying, on the same resume port, and the sessions relayed to the player
 go on. A player that took the port as another one left it, before the
 standby could, asked nobody to yield and was told nothing: its own listener
-finds the authenticated port held. While the port is held, the standby
+finds the authenticated port held, or, on Windows with the service installed,
+it opens none. While the port is held, the standby
 therefore repeats its yield reply to the control port, every two seconds and
 as soon as a resume has failed. An engine with no listener of its own takes
 it as the answer to its own request, from then on forwards pairing, and

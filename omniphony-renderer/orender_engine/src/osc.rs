@@ -219,7 +219,8 @@ fn announce_standby(resume_socket: &UdpSocket, holder: SocketAddrV4) {
 /// A standby's word ([`announce_standby`]) received on the control port:
 /// its resume port, when this engine is to send pairing requests there from
 /// now on. Only an engine with no pairing desk heeds it: its own listener
-/// could not open (the standby holds the port), or its config asks for none.
+/// could not open (the standby holds the port), its config asks for none, or
+/// remote control is the renderer service's.
 /// Only from the socket the word names, on `127.0.0.1` as every resume
 /// socket is: no client on another machine, relayed or not, and none on this
 /// one speaks for another socket.
@@ -332,6 +333,27 @@ fn send_resume_to_standby() {
 /// `yield_port` with this, carrying the dynamic UDP port (Int) on which it will
 /// listen for `/omniphony/control/resume`. Both sides live in this crate.
 pub(crate) const STANDBY_RESUME_REPLY: &str = osc_contract::YIELD_RESUME_PORT;
+
+/// The renderer service as this machine has it. Not asked in tests, which
+/// play every role themselves and must not depend on whether the machine
+/// running them has the service installed: [`keeper::keeper`]'s own tests
+/// cover each answer, and a test that needs another sets
+/// [`TEST_RENDERER_SERVICE`] under [`test_support::SERIAL`].
+#[cfg(not(test))]
+fn machine_renderer_service() -> sys::RendererService {
+    sys::renderer_service()
+}
+#[cfg(test)]
+fn machine_renderer_service() -> sys::RendererService {
+    *TEST_RENDERER_SERVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+/// The renderer service the engines a test starts see: none, unless the
+/// test says otherwise.
+#[cfg(test)]
+static TEST_RENDERER_SERVICE: Mutex<sys::RendererService> =
+    Mutex::new(sys::RendererService::NotInstalled);
 
 /// Dynamic resume socket allocated by the yield handler when this instance is
 /// asked to stand by, until the render loop's standby path takes it to
@@ -1156,7 +1178,12 @@ impl OscSender {
         }
         let keeper = match running {
             Some(_) => keeper::Keeper::Itself,
-            None => keeper::keeper(relayed_by(), self.remote_control.is_some()),
+            None => keeper::keeper(
+                relayed_by(),
+                sys::is_renderer_service(),
+                machine_renderer_service,
+                self.remote_control.is_some(),
+            ),
         };
         let remote_listener = match (&keeper, running, self.remote_control) {
             (keeper::Keeper::Itself, Some(front), _) => {
@@ -1203,15 +1230,14 @@ impl OscSender {
                 }
                 Pairing::Forward { standby }
             }
-            // The config gives the listener no address.
-            (None, keeper::Keeper::Nobody(why)) => Pairing::Off(ListenerOff {
-                unconfigured: true,
-                why,
-            }),
-            (None, keeper::Keeper::Itself) => Pairing::Off(ListenerOff {
-                unconfigured: true,
-                why: "the authenticated listener is off".to_string(),
-            }),
+            (None, keeper) => {
+                if let keeper::Keeper::Service(why) = &keeper
+                    && self.remote_control.is_some()
+                {
+                    log::warn!("remote control: no authenticated listener: {why}");
+                }
+                Pairing::Off(listener_off(keeper))
+            }
         };
         let remote_listener = remote_listener.and_then(Result::ok);
         let stream_bound = tcp_listener.is_some();
@@ -2699,9 +2725,39 @@ fn forget_a_gone_standby(standby: u16) {
 struct ListenerOff {
     /// The config gives the listener no address: `render.remote_control_port`
     /// is not set, or `render.remote_control_bind` is not an IPv4 address.
-    /// Otherwise the listener was asked for and could not be opened.
+    /// Otherwise the listener could not be opened, or remote control is the
+    /// renderer service's.
     unconfigured: bool,
     why: String,
+}
+
+/// Why an engine that opened no listener has no pairing desk, from who
+/// [`keeper::keeper`] said keeps it.
+fn listener_off(keeper: keeper::Keeper) -> ListenerOff {
+    match keeper {
+        // The service keeps remote control here: the reason says how to
+        // start it, not to give this engine's listener an address.
+        keeper::Keeper::Service(why) => ListenerOff {
+            unconfigured: false,
+            why,
+        },
+        // The config gives the listener no address.
+        keeper::Keeper::Nobody(why) => ListenerOff {
+            unconfigured: true,
+            why,
+        },
+        // Not reached: `keeper` says Itself only to an engine whose config
+        // gives the listener an address, which opens it or says why not.
+        keeper::Keeper::Itself => ListenerOff {
+            unconfigured: true,
+            why: "the authenticated listener is off".to_string(),
+        },
+        // Not reached either: pairing goes on to the standby instead.
+        keeper::Keeper::Standby { relay, .. } => ListenerOff {
+            unconfigured: false,
+            why: format!("the engine standing by keeps the authenticated listener (port {relay})"),
+        },
+    }
 }
 
 /// The answer to a pairing request (`/omniphony/pair/{begin,list,revoke,withdraw}`):
@@ -2750,7 +2806,7 @@ fn pairing_answer(
     let desk = match desk {
         Ok(desk) => desk,
         // `listener` says what a client may advise: give the listener an
-        // address in the config, or read why the engine could not open it.
+        // address in the config, or read why the engine opened none.
         Err(off) => {
             return json!({
                 "ok": false,
