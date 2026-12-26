@@ -1035,15 +1035,9 @@ impl StudioSpike {
     }
 }
 
-impl eframe::App for StudioSpike {
-    /// Opaque, the page's own colour. eframe's default is 70 % opaque, and
-    /// KWin then shows stale frames or the wallpaper wherever only the clear
-    /// colour is drawn (egui#8761).
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        crate::ui::theme::PAGE_BG.to_normalized_gamma_f32()
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl StudioSpike {
+    /// [`eframe::App::logic`].
+    fn before_ui(&mut self, ctx: &egui::Context) {
         if self.profile_edits.follow(&self.host, ctx) {
             // What a panel holds of a drag goes with it, and the place the
             // scene draws what was dragged at: only a release ends that.
@@ -1063,7 +1057,8 @@ impl eframe::App for StudioSpike {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// [`eframe::App::ui`].
+    fn frame(&mut self, ui: &mut egui::Ui) {
         if self.profile_edits.skip_pass(ui.ctx()) {
             return;
         }
@@ -1101,6 +1096,27 @@ impl eframe::App for StudioSpike {
         self.declare_gaintable_interest();
         self.persist_prefs();
         self.maybe_print_stats();
+    }
+}
+
+impl eframe::App for StudioSpike {
+    /// Opaque, the page's own colour. eframe's default is 70 % opaque, and
+    /// KWin then shows stale frames or the wallpaper wherever only the clear
+    /// colour is drawn (egui#8761).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        crate::ui::theme::PAGE_BG.to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let host = self.host.clone();
+        host.pinned(|| self.before_ui(ctx));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // The frame's commands are issued for the renderer and profile it
+        // began to draw.
+        let host = self.host.clone();
+        host.pinned(|| self.frame(ui));
     }
 
     /// `beforeunload`: a test left playing would outlive the window, so the

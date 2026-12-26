@@ -100,7 +100,14 @@ impl SessionToken {
     /// Keep validation and queuing a session-bound action in one connection
     /// critical section. In particular a DNS worker cannot enqueue Reconnect
     /// between a successful validation and the caller's control message.
+    ///
+    /// What `work` sends is issued for the renderer and profile shown when it
+    /// was validated: one that changes in between refuses it.
     pub fn with_current<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
+        state.pinned(|| self.while_current(state, work))
+    }
+
+    fn while_current<R>(&self, state: &SharedState, work: impl FnOnce() -> R) -> Option<R> {
         let request = state.connection_request.lock().unwrap();
         {
             let live = state.inner.lock().unwrap();
@@ -136,7 +143,11 @@ impl SessionToken {
 
     /// Runs on the application thread after the worker returns. Filesystem
     /// access is already finished; only validation/model/ordered commands remain.
-    pub fn apply(self, state: &SharedState, mut layout: Layout) -> Result<(), String> {
+    pub fn apply(self, state: &SharedState, layout: Layout) -> Result<(), String> {
+        state.pinned(|| self.apply_current(state, layout))
+    }
+
+    fn apply_current(self, state: &SharedState, mut layout: Layout) -> Result<(), String> {
         let request = state.connection_request.lock().unwrap();
         let mut live = state.inner.lock().unwrap();
         if !self.eligible
@@ -586,6 +597,54 @@ mod tests {
             radius_m: 1.0,
         }
     }
+    /// What is received between the validation and the send does not make a
+    /// command newer than what was validated, whichever way in it took.
+    #[test]
+    fn validated_work_is_issued_for_what_it_was_validated_against() {
+        use crate::host::commands::engine_files::{choose, upload_ticket};
+        use crate::host::commands::tests::{announce_guarding, state_with_outbox};
+        use crate::osc::Setting;
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        let mut generation = 1;
+        let mut issued = |validated: &dyn Fn(&SharedState, &dyn Fn())| {
+            announce_guarding(&state, 1, generation);
+            let before = state.osc_tx.issued();
+            generation += 1;
+            validated(&state, &|| {
+                announce_guarding(&state, 1, generation);
+                crate::host::commands::engine::control_restart(&state);
+            });
+            assert_ne!(state.osc_tx.issued(), before);
+            assert_eq!(rx.next().unwrap().issued, before);
+        };
+        issued(&|state, send| {
+            let token = SessionToken::new(state);
+            assert!(token.with_current(state, send).is_some());
+        });
+        issued(&|state, send| {
+            let ticket = upload_ticket(state, Setting::Hrir);
+            assert!(ticket.select_if_latest(state, send));
+        });
+        issued(&|state, send| {
+            let ticket = choose(state, Setting::Hrir, |ticket| ticket);
+            assert!(ticket.enact(state, send));
+        });
+    }
+
+    /// Another engine with the same profile name, its state heard before its
+    /// heartbeat acknowledgement: what was being edited is not its.
+    #[test]
+    fn another_engine_instance_ends_the_editing_context() {
+        use crate::host::commands::tests::announce_guarding;
+        let state = crate::host::commands::tests::state();
+        announce_guarding(&state, 1, 1);
+        let token = SessionToken::new(&state);
+        announce_guarding(&state, 1, 1);
+        assert!(token.is_current(&state), "a repeated announcement");
+        announce_guarding(&state, 2, 1);
+        assert!(!token.is_current(&state));
+    }
+
     #[test]
     fn delayed_import_revalidates_session_profile_and_freeze() {
         for change in 0..6 {

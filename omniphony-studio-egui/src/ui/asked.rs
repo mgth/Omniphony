@@ -56,7 +56,7 @@ mod tests {
         let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, _rx) = crate::osc::control_queue(&live.lock().unwrap());
         let host = SharedState::new(
             live.clone(),
             tx,

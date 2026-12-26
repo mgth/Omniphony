@@ -167,7 +167,7 @@ fn a_stale_upload_never_selects_over_a_newer_choice() {
     let newer = link.choose(Setting::Hrir, |ticket| ticket);
     assert!(!link.select_if_latest(older, || panic!("stale selection")));
     let order = Arc::new(Mutex::new(Vec::new()));
-    let (entered, go) = (mpsc::channel(), mpsc::channel::<()>());
+    let (entered, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
     let worker = {
         let (link, order) = (link.clone(), order.clone());
         let (entered, go) = (entered.0, go.1);
@@ -335,10 +335,10 @@ fn a_superseded_legacy_transfer_sends_nothing_more() {
         .unwrap();
     let local = renderer.local_addr().unwrap();
     let stats = OscStats::new();
+    let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+    live.said.capabilities(Some(0));
     let (_, tx, mut worker) = spawn_listener(
-        Arc::new(Mutex::new(Live::new(
-            crate::model::app_state::AppState::new(Vec::new()),
-        ))),
+        Arc::new(Mutex::new(live)),
         Arc::new(|| {}),
         stats.clone(),
         ListenerConfig {
@@ -517,7 +517,7 @@ fn a_split_snapshot_missing_its_first_part_is_asked_again() {
             ],
         )
     };
-    let mut handle = |m: &OscMessage, live: &mut Live| {
+    let handle = |m: &OscMessage, live: &mut Live| {
         handle_message(m, live, &stats, &mut PacketOutcome::default())
     };
     // Part 0 of 2, carrying the log level, never arrives.

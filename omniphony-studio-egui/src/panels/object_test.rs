@@ -11,7 +11,7 @@ use egui::{RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::app::StudioSpike;
-use crate::host::commands::gain;
+use crate::host::commands::gain::{self, TestAsk};
 use crate::host::services::object_test::{ObjectTestMarker, set_object_test_marker};
 use crate::i18n::t;
 use crate::ui::group::Group;
@@ -287,7 +287,7 @@ impl StudioSpike {
             self.prefs.object_test.level_db = f64::from(level);
             self.mark_prefs_dirty();
             if self.object_test_playing {
-                self.send_object_test();
+                self.send_object_test(false);
             }
         }
         self.object_test_orbit_controls(ui);
@@ -303,7 +303,7 @@ impl StudioSpike {
             self.prefs.object_test.isolation = chosen;
             self.mark_prefs_dirty();
             if self.object_test_playing {
-                self.send_object_test();
+                self.send_object_test(false);
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -344,7 +344,9 @@ impl StudioSpike {
                     // comes back with no orbit at all.
                     self.send_object_test_rotation();
                     self.object_test_playing = true;
-                    self.send_object_test();
+                    // Not started if the renderer has not said yet what it is
+                    // (the log says so).
+                    self.object_test_playing = self.send_object_test(true);
                 }
             }
             ui.vertical(|ui| {
@@ -361,7 +363,7 @@ impl StudioSpike {
                     self.mark_prefs_dirty();
                     if self.object_test_playing {
                         // Changing the stimulus restarts it.
-                        self.send_object_test();
+                        self.send_object_test(false);
                     }
                 }
             });
@@ -706,7 +708,7 @@ impl StudioSpike {
         if self.object_test_playing {
             // Straight out: the renderer ramps to it, so a drag is heard as
             // movement rather than as a series of clicks.
-            self.send_object_test();
+            self.send_object_test(false);
         }
     }
 
@@ -716,14 +718,19 @@ impl StudioSpike {
     }
 
     /// `send()`: muted counts as off, since the renderer has no separate mute
-    /// for a source it does not otherwise know about.
-    pub(crate) fn send_object_test(&mut self) {
+    /// for a source it does not otherwise know about. `start`: it did not play
+    /// before. Whether it is sent now.
+    pub(crate) fn send_object_test(&mut self, start: bool) -> bool {
         let o = &self.prefs.object_test;
         let level = 10f64.powf(o.level_db / 20.0) as f32;
-        let on = self.object_test_playing && !self.object_test_muted;
+        let ask = match self.object_test_playing && !self.object_test_muted {
+            false => TestAsk::Stop,
+            true if start => TestAsk::Start,
+            true => TestAsk::Change,
+        };
         gain::control_object_test(
             &self.host,
-            on,
+            ask,
             o.position[0] as f32,
             o.position[1] as f32,
             o.position[2] as f32,
@@ -731,7 +738,7 @@ impl StudioSpike {
             0.0,
             o.isolation.clone(),
             o.signal.clone(),
-        );
+        )
     }
 
     fn send_object_test_rotation(&mut self) {
@@ -752,7 +759,7 @@ impl StudioSpike {
         }
         self.object_test_playing = false;
         self.object_test_muted = false;
-        self.send_object_test();
+        self.send_object_test(false);
     }
 
     /// Mute from the object list's M button: stop sending while remembering
@@ -762,7 +769,7 @@ impl StudioSpike {
             return;
         }
         self.object_test_muted = muted;
-        self.send_object_test();
+        self.send_object_test(false);
     }
 
     /// Say whether the injected object belongs in the room and where the user
