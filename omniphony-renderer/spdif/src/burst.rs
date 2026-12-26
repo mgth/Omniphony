@@ -1,8 +1,8 @@
 //! Writing IEC 61937 bursts, for the one data type Omniphony frames itself:
 //! the private IAMF type of `docs/iamf-transport-plan.md`.
 //!
-//! The IEC assigned IAMF no data type. This one is private to a sender and a
-//! receiver that are both ours; no other equipment knows it.
+//! This layout is private to paired endpoints. The separate AOMedia
+//! extended preamble is described by [`crate::iamf::hdmi`].
 //!
 //! A burst is the preamble (Pa, Pb, Pc, Pd as 16-bit words), the payload, and
 //! zeros up to the repetition period. On the wire the stream is 16-bit
@@ -14,9 +14,8 @@ use crate::parser::{SYNCWORD_PA, SYNCWORD_PB};
 
 /// The private IEC 61937 data type (`Pc` bits 0-4) of an IAMF burst.
 ///
-/// Types 0x1B to 0x1E are not assigned by IEC 61937-2 as far as this project
-/// could establish; 0x1F is its extension escape and must not be used. The
-/// bridge states the same value (`bridge-family-iamf`, `iec61937`).
+/// The bridge and player use this same value. The extended-type escape
+/// 0x1F requires a different header and length convention.
 pub const DATA_TYPE_IAMF_PRIVATE: u8 = 0x1D;
 
 /// Pa, Pb, Pc and Pd.

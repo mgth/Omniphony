@@ -61,6 +61,7 @@ page states its own status at the top; trust that line over this table.
 | [installer.md](installer.md) | One installer for player, engine and Studio |
 | [iamf-matroska-plan.md](iamf-matroska-plan.md) | Implementing version 0.2 of the IAMF-in-Matroska mapping |
 | [iamf-transport-plan.md](iamf-transport-plan.md) | IAMF beyond the in-process path: a private IEC 61937 encapsulation (burst format, receiver and sender as built; the step on the real audio link still open) and a raw OBU stream |
+| [iamf-hdmi.md](iamf-hdmi.md) | IAMF over HDMI as AOMedia specifies it: burst framing, offline check and the steps left to live playback |
 | [design/windows-shared-remote-identity.md](design/windows-shared-remote-identity.md) | Windows: one remote-control pairing for the renderer service and a player's engine (decided: the service relays to the engine) |
 | [resampling-rework/](resampling-rework/) | The spikes of the resampling rework (its plan is archived; [latency-regulation.md](latency-regulation.md) describes what runs) |
 
