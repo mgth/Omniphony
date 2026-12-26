@@ -304,12 +304,9 @@ fn the_published_topology_samples_no_gain_table() {
     r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     assert!(r.speaker_stage_rebuild_pending());
     assert_eq!(r.speaker_stage_builds(), 1, "the old bands still render");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let guard = crate::test_support::HangGuard::start();
     while r.speaker_stage_rebuild_pending() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the worker never delivered"
-        );
+        guard.check("the worker's bands");
         std::thread::sleep(std::time::Duration::from_millis(1));
         r.render_frame(&pcm, 1, &event, Vec::new(), false).unwrap();
     }

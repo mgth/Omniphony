@@ -1350,14 +1350,9 @@ fn stride_stays_close_to_a_lookup_per_sample_on_moving_objects() {
 /// its slot, unless a refresh has taken it already: waiting on the slot itself
 /// would hang whenever the worker beat the test to it.
 fn wait_for_answer(stage: &SpeakerRenderStage, n: usize) {
-    // The worker is in the idle class: a busy machine can leave it without a
-    // core for seconds on end.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let guard = crate::test_support::HangGuard::start();
     while stage.worker.landed() < n {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the worker never delivered"
-        );
+        guard.check("the worker's answer");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
@@ -1858,10 +1853,10 @@ fn a_change_the_full_queue_refuses_is_pending() {
         r.control.live.write().options.crossover_type = to;
         stage.refresh_for_topology(&r.control, &topology).unwrap()
     };
-    let since = std::time::Instant::now();
+    let guard = crate::test_support::HangGuard::start();
     turn(stage, CrossoverType::Fir);
     while mode.load(Ordering::Relaxed) != FLAKY_WAITING {
-        assert!(since.elapsed().as_secs() < 600, "the worker never started");
+        guard.check("the worker to start");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     while !stage.refused {
@@ -1874,7 +1869,7 @@ fn a_change_the_full_queue_refuses_is_pending() {
 
     mode.store(FLAKY_BUILDS, Ordering::Relaxed);
     while !turn(stage, CrossoverType::Fir) {
-        assert!(since.elapsed().as_secs() < 600, "never installed");
+        guard.check("the bands to be installed");
         assert!(stage.rebuild_pending());
         std::thread::sleep(std::time::Duration::from_millis(1));
     }

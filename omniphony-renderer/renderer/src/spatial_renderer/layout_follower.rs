@@ -295,11 +295,9 @@ mod tests {
             }));
         }
         let wait = |what: &str, done: &dyn Fn() -> bool| {
-            // The worker is in the idle class: a busy machine can leave it
-            // without a core for seconds on end.
-            let deadline = std::time::Instant::now() + Duration::from_secs(600);
+            let guard = test_support::HangGuard::start();
             while !done() {
-                assert!(std::time::Instant::now() < deadline, "{what}");
+                guard.check(what);
                 std::thread::sleep(Duration::from_millis(1));
             }
         };

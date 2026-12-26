@@ -207,12 +207,14 @@ fn a_playing_renderer_survives_layout_and_sample_rate_changes() {
     // Render until a frame sounds on channels `from..used` and on none past
     // `used`, checking every frame on the way. (The object sounds on a
     // height speaker of 7.1.4, channel 9: `from` 6 tells 7.1.4 from 5.1.)
-    // The bands are built on a worker thread: wait for it by the clock, not
-    // by a count of blocks, so a slow runner is not reported as a failure.
-    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
-    let mut play_until = |r: &mut SpatialRenderer, from: usize, used: usize| {
-        let deadline = std::time::Instant::now() + PATIENCE;
-        while std::time::Instant::now() < deadline {
+    // The bands of a new layout are built on a worker, which a busy machine
+    // can leave without a core for as long as it likes: the frames before its
+    // answer (the `answers`th of this stage) may sound as before, the one
+    // that takes it may not.
+    let mut play_until = |r: &mut SpatialRenderer, answers: usize, from: usize, used: usize| {
+        let guard = crate::test_support::HangGuard::start();
+        loop {
+            let answered = r.speaker_stage.worker_answered() >= answers;
             // The object's metadata in every block, as a stream carries it: a
             // sample-rate change is a new stream and resets what it knew.
             let events = std::slice::from_ref(&event);
@@ -241,9 +243,10 @@ fn a_playing_renderer_survives_layout_and_sample_rate_changes() {
             if (from..used).any(|c| energy(c) > 0.0) && (used..WIDTH).all(|c| energy(c) == 0.0) {
                 return;
             }
+            assert!(!answered, "not settled on channels {from}..{used}");
+            guard.check(format_args!("the bands of channels {from}..{used}"));
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        panic!("the renderer never settled on channels {from}..{used}");
     };
     let publish = |preset: &str| {
         control.with_editable_layout(|l| *l = SpeakerLayout::preset(preset).unwrap());
@@ -254,47 +257,46 @@ fn a_playing_renderer_survives_layout_and_sample_rate_changes() {
             .expect("topology");
         control.publish_topology(topology);
     };
-    play_until(&mut r, 6, WIDTH);
+    // The first bands are built on the frame that needs them.
+    play_until(&mut r, 0, 6, WIDTH);
 
     // A setting for the last 7.1.4 speaker, which 5.1 does not have.
     control.live.write().speakers.entry(11).or_default().gain = 0.0;
     control.mark_speaker_params_dirty();
     publish("5.1");
-    play_until(&mut r, 0, 6);
+    play_until(&mut r, 1, 0, 6);
     assert_eq!(control.take_band_build_error(), None);
 
     // Wider than the output: refused, the 5.1 bands keep playing.
     publish("9.1.6");
     // The 5.1 bands stay installed meanwhile, so every block settles at once:
     // wait for the worker's reply, with the 5.1 output checked on the way.
-    let deadline = std::time::Instant::now() + PATIENCE;
-    let error = loop {
-        play_until(&mut r, 0, 6);
-        if let Some(error) = control.take_band_build_error() {
-            break error;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the wider layout is refused with a reason"
-        );
+    let guard = crate::test_support::HangGuard::start();
+    play_until(&mut r, 1, 0, 6);
+    while r.speaker_stage.worker_answered() < 2 {
+        guard.check("the reply to the wider layout");
         std::thread::sleep(std::time::Duration::from_millis(1));
-    };
+        play_until(&mut r, 1, 0, 6);
+    }
+    let error = control
+        .take_band_build_error()
+        .expect("the wider layout is refused with a reason");
     assert!(
         error.contains("16 speakers") && error.contains("restart"),
         "{error}"
     );
-    play_until(&mut r, 0, 6);
+    play_until(&mut r, 2, 0, 6);
 
     // Back to a layout that fits: built, and the error taken back.
     publish("7.1.4");
     control.live.write().speakers.remove(&11);
     control.mark_speaker_params_dirty();
-    play_until(&mut r, 6, WIDTH);
+    play_until(&mut r, 3, 6, WIDTH);
     assert_eq!(control.take_band_build_error().as_deref(), Some(""));
 
     for rate in [44_100, 96_000, 48_000] {
         r.set_sample_rate(rate).expect("sample rate");
-        play_until(&mut r, 6, WIDTH);
+        play_until(&mut r, 0, 6, WIDTH);
     }
 }
 
@@ -877,12 +879,9 @@ fn the_speaker_path_is_silent_while_the_virtual_rooms_bands_are_installed() {
         "no virtual-room band reaches a physical speaker"
     );
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let guard = crate::test_support::HangGuard::start();
     let first = loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the speaker bands never landed"
-        );
+        guard.check("the bands");
         std::thread::sleep(std::time::Duration::from_millis(2));
         let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
         if !r.speaker_stage.virtual_room_bands_installed() {
@@ -964,9 +963,9 @@ fn the_virtual_rooms_bands_wait_for_the_speakers_fade_out() {
             assert!(!r.speaker_stage.virtual_room_bands_installed());
             if !synchronous && fade_frames == 1 {
                 // The virtual room's set is ready before the fade is over.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let guard = crate::test_support::HangGuard::start();
                 while r.speaker_stage.worker_answered() <= answered {
-                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    guard.check("the band worker's answer");
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
@@ -1044,9 +1043,9 @@ fn the_speakers_bands_wait_for_the_headphones_fade_out() {
             assert!(out.samples.iter().any(|&s| s != 0.0));
             if !synchronous && fade_frames == 1 {
                 // The speakers' set is ready before the fade is over.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let guard = crate::test_support::HangGuard::start();
                 while r.speaker_stage.worker_answered() <= answered {
-                    assert!(std::time::Instant::now() < deadline, "no answer");
+                    guard.check("the band worker's answer");
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
@@ -1103,12 +1102,9 @@ fn the_crossover_keeps_its_filter_memory_across_a_switch() {
 
     let topology = r.control.active_topology();
     let settle = |r: &mut SpatialRenderer, virtual_room: bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let guard = crate::test_support::HangGuard::start();
         while r.speaker_stage.virtual_room_bands_installed() != virtual_room {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the bands never landed"
-            );
+            guard.check("the bands");
             std::thread::sleep(std::time::Duration::from_millis(2));
             r.speaker_stage
                 .refresh_for_topology(&r.control, &topology)

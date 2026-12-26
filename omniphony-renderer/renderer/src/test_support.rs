@@ -13,12 +13,59 @@
 //! ```
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::live_params::{LiveEvaluationMode, PreferredEvaluationMode, RendererControl};
 use crate::spatial_renderer::{RendererSpec, SpatialRenderer};
 use crate::spatial_vbap::{DistanceModel, VbapTableMode};
 use crate::speaker_layout::{Speaker, SpeakerLayout};
+
+/// How long a test waits for a background thread before it calls it a hang.
+///
+/// Those threads are in the idle scheduling class (`background_pool`): next to
+/// busy ones, a build of a few milliseconds can take them the better part of a
+/// minute, and nothing says they get a core before the other tests of the
+/// binary are done, three minutes on a CI runner. Only a real hang lasts
+/// longer than this, and one leaves the CI jobs (an hour at least, half of it
+/// used) the time to report it.
+const HANG_GUARD: Duration = Duration::from_secs(600);
+
+/// The same once a wait of this process has failed. A worker that is dead for
+/// one test is often dead for all: at ten minutes each, the job would be
+/// killed before the harness prints why they failed.
+const HANG_GUARD_AFTER_A_HANG: Duration = Duration::from_secs(20);
+
+static HUNG: AtomicBool = AtomicBool::new(false);
+
+/// Bounds a test's wait for a background thread: started before the wait,
+/// checked on every turn of it.
+pub struct HangGuard {
+    since: Instant,
+}
+
+impl HangGuard {
+    pub fn start() -> Self {
+        Self {
+            since: Instant::now(),
+        }
+    }
+
+    /// Panics, naming `what` is waited for, once the wait can only be a hang.
+    #[track_caller]
+    pub fn check(&self, what: impl std::fmt::Display) {
+        let limit = if HUNG.load(Ordering::Relaxed) {
+            HANG_GUARD_AFTER_A_HANG
+        } else {
+            HANG_GUARD
+        };
+        let waited = self.since.elapsed();
+        if waited >= limit {
+            HUNG.store(true, Ordering::Relaxed);
+            panic!("still waiting after {} s: {what}", waited.as_secs());
+        }
+    }
+}
 
 /// The spec most tests render with: 48 kHz, a 21 × 21 × 9 (+ 9 below)
 /// cartesian table with position interpolation, linear distance model, the

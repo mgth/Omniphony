@@ -129,9 +129,9 @@ fn a_build_starts_from_the_last_bands_made() {
         control.publish_topology(topology);
     };
     let wait = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let guard = crate::test_support::HangGuard::start();
         while !done() {
-            assert!(std::time::Instant::now() < deadline, "{what}");
+            guard.check(what);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     };

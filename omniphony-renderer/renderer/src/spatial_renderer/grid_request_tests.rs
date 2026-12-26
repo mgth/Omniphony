@@ -49,15 +49,15 @@ fn frame(r: &mut SpatialRenderer) {
         .expect("render");
 }
 
-/// Frames until `done`, or panic after a minute.
+/// Frames until `done`, or panic when [`crate::test_support::HangGuard`] does.
 fn render_until(r: &mut SpatialRenderer, what: &str, done: impl Fn(&SpatialRenderer) -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let guard = crate::test_support::HangGuard::start();
     loop {
         frame(r);
         if done(r) {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "{what}: never");
+        guard.check(what);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
