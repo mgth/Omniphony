@@ -1,5 +1,9 @@
 # IAMF over HDMI — integration status
 
+Status: **offline only**. The framing is built and tested against itself. No
+independent burst, receiver or HDMI link has confirmed it, and nothing here
+is reachable from the player or the renderer.
+
 [The AOMedia burst specification v1.0.0](https://aomediacodec.github.io/iamf-hdmi/v1.0.0.html)
 defines an extended IEC 61937 preamble. The `spdif::iamf::hdmi` module
 implements its timing, capacity and aligned preamble checks. The
@@ -53,10 +57,14 @@ link. Physical HDMI channel packing and device negotiation come later.
 - **Pe** — §2.2 and Table 1 give 3 for both modes. §3.3.2 gives 1 for
   HBR. The trial follows Table 1 and rejects 1. Confirm with AOMedia before
   enabling live HBR. Accepting both could misidentify another extended type.
+  On 2026-12-26, v1.0.0 (2026-02-23) was still the only published version,
+  and its [repository](https://github.com/AOMediaCodec/iamf-hdmi) held no
+  erratum, issue or later draft on this point.
 - **Pd** — [IEC 61937-1:2021, Figure 4](https://webstore.iec.ch/en/publication/62828)
   includes Pe and Pf in the length. The length unit depends on the type.
-  The AOMedia text does not explicitly settle it. The library passes Pd
-  through unchanged. Only the example assumes bytes, so Pd is the OBU byte
+  The AOMedia text does not explicitly settle it. Table 3 counts in bits,
+  but its values from HBR ×4 up do not fit the 16-bit Pd as bit counts,
+  while every one fits as a byte count. The library passes Pd through unchanged. Only the example assumes bytes, so Pd is the OBU byte
   count plus four, excluding pad and stuffing. Check this against
   [IEC 61937-2](https://webstore.iec.ch/en/publication/112261) or an independent
   vector with an odd payload and a known next preamble.
