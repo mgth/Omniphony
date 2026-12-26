@@ -255,6 +255,8 @@
   "osc.service.restart": "Dienst neu starten",
   "osc.service.installFirst": "Zuerst den Dienst installieren",
   "osc.service.appImageRefused": "Der Dienst kann das orender aus diesem AppImage nicht verwenden ({path}): Das AppImage wird beim Schließen von Studio ausgehängt, danach könnte der Dienst nicht mehr starten. Installieren Sie stattdessen das .deb-Paket von Studio oder das AUR-Paket orender. Beide liefern den Dienst mit, den Sie so aktivieren: systemctl --user enable --now omniphony-renderer",
+  "osc.service.remoteFilesNotGiven": "Der Dienst ist installiert, aber die Fernsteuerungsdateien in {path} (die Identität der Engine und ihre gekoppelten Clients) wurden ihm nicht alle übergeben; er hat daher möglicherweise keine Fernsteuerung. Führen Sie aus einem installierten Omniphony als Administrator aus: orender hand-remote-files --to service --dir \"{path}\". Lehnt der Befehl ab, nennt er den Grund; Sie können diese Dateien auch löschen und die Clients neu koppeln.",
+  "osc.service.remoteFilesNotReturned": "Der Dienst ist entfernt, aber die Fernsteuerungsdateien in {path} (die Identität der Engine und ihre gekoppelten Clients) wurden diesem Konto nicht alle zurückgegeben; seine Engine hat daher möglicherweise keine Fernsteuerung. Führen Sie aus einem installierten Omniphony als Administrator aus: orender hand-remote-files --to me --dir \"{path}\". Lehnt der Befehl ab, nennt er den Grund; Sie können diese Dateien auch löschen und die Clients neu koppeln.",
   "osc.service.installShort": "Installieren",
   "osc.service.uninstallShort": "Deinstallieren",
   "osc.service.serviceNoun": "Dienst",

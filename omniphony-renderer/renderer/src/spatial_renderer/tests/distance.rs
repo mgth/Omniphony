@@ -337,7 +337,7 @@ fn a_distance_change_is_heard_whole_when_its_bands_are_installed() {
                 assert!(batch.results[0].is_some(), "{key} = {value:?} is accepted");
             }
             let pcm = vec![0.5f32; 480];
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let guard = crate::test_support::HangGuard::start();
             let mut pending = 0;
             loop {
                 let out = r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
@@ -351,10 +351,7 @@ fn a_distance_change_is_heard_whole_when_its_bands_are_installed() {
                      their settings, max diff {}",
                     max_diff(&out.samples, &before)
                 );
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{evaluation:?}, {name}: the bands never landed"
-                );
+                guard.check(format_args!("{evaluation:?}, {name}: the bands"));
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let after = steady_block(&mut r, None);

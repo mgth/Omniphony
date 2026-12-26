@@ -506,14 +506,11 @@ pub fn render_single_object_binaural_at(
     // of them run is timing-dependent, and the seeds the measurement depends on
     // must not be.
     const SETTLE_SEED_BASE: usize = 1 << 20;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let guard = renderer::test_support::HangGuard::start();
     let mut settled = 0usize;
     buf = render_one(&mut r, buf, SETTLE_SEED_BASE);
     while r.binaural_rebuild_pending() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "binaural HRIR rebuild for {hrir_source:?} never landed"
-        );
+        guard.check(format_args!("the HRIR rebuild for {hrir_source:?}"));
         std::thread::yield_now();
         settled += 1;
         buf = render_one(&mut r, buf, SETTLE_SEED_BASE + settled);

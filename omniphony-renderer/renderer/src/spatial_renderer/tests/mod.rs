@@ -124,12 +124,9 @@ impl crate::backend_registry::BackendFactory for FlakyFactory {
 /// frames until the worker has answered.
 fn settle(r: &mut SpatialRenderer, pcm: &[f32]) {
     r.render_frame(pcm, 1, &[], Vec::new(), false).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let guard = crate::test_support::HangGuard::start();
     while r.speaker_stage_rebuild_pending() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the worker never answered"
-        );
+        guard.check("the band worker's answer");
         std::thread::sleep(std::time::Duration::from_millis(1));
         r.render_frame(pcm, 1, &[], Vec::new(), false).unwrap();
     }

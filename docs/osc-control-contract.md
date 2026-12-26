@@ -135,7 +135,13 @@ of the contract (`CONTRACT_REVISION` in `osc-contract`) that introduced it.
   count wraps; compare it for equality only.
 - **Control errors** — a control the engine does not apply is answered, to
   its sender only, with `/omniphony/state/control_error [address, code,
-  message]`. `code` is one of `unknown_address` (no handler knows it),
+  message]`. From revision 19, `address` is at most 64 bytes and `message`
+  at most 256, UTF-8 bytes with the marker included: one longer comes back
+  cut on a character boundary and ending in `…` (3 bytes). Every address this
+  contract defines, in its canonical form (an object index without leading
+  zeros or sign), prefixed families included, is at most 64 bytes and comes
+  back whole.
+  `code` is one of `unknown_address` (no handler knows it),
   `invalid_arguments` (its handler refused the arguments; a grouped
   `/control/options` write reports the pairs it dropped and applies the
   rest), `not_applied` (a catalogued address nothing on this engine took: its
@@ -1184,6 +1190,18 @@ too many requests at once), which carry no `listener`. A remote client
 relayed by the standby is refused pairing by the relay itself, with
 `{ok: false, error}` and no `instance`: the relay does not know the
 heartbeat epoch of the engine it relays to.
+
+## Bounded control errors
+
+Contract revision 19 bounds what `/omniphony/state/control_error` echoes: the
+address at most 64 bytes and the message at most 256, UTF-8, each cut on a
+character boundary and ending in `…` (3 bytes, counted in the limit) when it
+was longer. Every address this contract defines, in canonical form, fits
+whole; an address no contract names, or a non-canonical object index, longer
+than 64 bytes comes back cut, so two of them can share an echo. An older
+engine echoes both whole, except what its relay (from revision 15: 256 bytes
+of an address, 512 of a reason, each with a `…` past the limit) or its guard
+(from revision 17: 64 characters of an address, unmarked) already cut.
 
 ## Address index
 

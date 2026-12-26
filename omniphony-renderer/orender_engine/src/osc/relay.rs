@@ -28,6 +28,7 @@ use std::net::{Shutdown, SocketAddrV4, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::transport::{ECHOED_ADDRESS_MAX, ERROR_MESSAGE_MAX};
 use renderer::live_params::RendererControl;
 use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::HostControlHandler;
@@ -99,9 +100,9 @@ pub(crate) struct Refusal {
 impl Refusal {
     fn new(address: &str, code: &'static str, reason: &str) -> Self {
         Self {
-            address: clip(address, ECHO_MAX),
+            address: clip(address, ECHOED_ADDRESS_MAX),
             code,
-            reason: clip(reason, REASON_MAX),
+            reason: clip(reason, ERROR_MESSAGE_MAX),
         }
     }
 
@@ -115,22 +116,13 @@ impl Refusal {
     }
 }
 
-/// The most of a client's address a refusal echoes back, and of its reason
-/// (which names the address again): a refused packet's answer stays small
-/// however large the packet was.
-const ECHO_MAX: usize = 256;
-const REASON_MAX: usize = 512;
-
-/// `text` cut to at most `max` bytes, on a character boundary.
+/// `text` cut to at most `max` bytes, the `…` marking a cut included. A
+/// refusal echoes a client's address and its reason (which names the address
+/// again) within the engine's own bounds on `/omniphony/state/control_error`
+/// ([`ECHOED_ADDRESS_MAX`], [`ERROR_MESSAGE_MAX`]), so it reads as one the
+/// engine would, and stays small however large the packet was.
 fn clip(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    super::transport::bounded(text, max).into_owned()
 }
 
 /// What the relay does with `packet` from a client paired as `role`. It
@@ -149,7 +141,7 @@ pub(crate) fn check(packet: &[u8], role: Role, checks: &RelayChecks) -> Verdict 
             check_guarded(packet, role, checks)
         }
         Ok((_, packet)) => check_packet(&packet, role, checks, true),
-        Err(e) => Verdict::Undecodable(clip(&e.to_string(), REASON_MAX)),
+        Err(e) => Verdict::Undecodable(clip(&e.to_string(), ERROR_MESSAGE_MAX)),
     }
 }
 
@@ -1207,20 +1199,19 @@ mod tests {
             Verdict::Refuse(Refusal {
                 address, reason, ..
             }) => {
-                assert!(
-                    address.len() <= ECHO_MAX + '…'.len_utf8(),
-                    "{}",
-                    address.len()
-                );
-                assert!(
-                    reason.len() <= REASON_MAX + '…'.len_utf8(),
-                    "{}",
-                    reason.len()
+                // The engine's bounds, the marker inside them, cut as the
+                // engine cuts its own refusals.
+                assert!(address.len() <= ECHOED_ADDRESS_MAX, "{}", address.len());
+                assert!(reason.len() <= ERROR_MESSAGE_MAX, "{}", reason.len());
+                assert_eq!(
+                    address,
+                    super::super::transport::bounded(&long, ECHOED_ADDRESS_MAX)
                 );
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(clip("abc", 8), "abc");
-        assert_eq!(clip("éé", 3), "é…");
+        assert_eq!(clip("éé", 3), "…");
+        assert_eq!(clip("ééé", 5), "é…");
     }
 }
