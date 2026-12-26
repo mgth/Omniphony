@@ -13,6 +13,14 @@ use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::osc_contract;
 use runtime_control::osc_contract::stream::{frame, read_frame};
 
+/// The engine's remote-control identity (its certificate and private key),
+/// in its config directory.
+pub const IDENTITY_FILE: &str = "remote-identity.pem";
+/// The engine's paired clients, in its config directory.
+pub const CLIENTS_FILE: &str = "remote-clients.json";
+/// Both, as `orender hand-remote-files` hands them over.
+pub const CREDENTIAL_FILES: [&str; 2] = [IDENTITY_FILE, CLIENTS_FILE];
+
 /// What to ask the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingRequest {
