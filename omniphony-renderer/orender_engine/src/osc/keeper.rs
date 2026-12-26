@@ -6,6 +6,10 @@
 //!   yield reply said so, with the port it relays on. This engine opens no
 //!   listener of its own, and sends the pairing requests made on its
 //!   control port on to that engine's standby socket, on loopback.
+//! - On Windows, with the renderer service installed, remote control is the
+//!   service's: an engine that is not the service opens no listener, and
+//!   says why ([`service_reason`]). The service runs under its own account,
+//!   which alone may read the key and the client registry.
 //! - Otherwise this engine opens one when its config asks for it.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -14,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use rosc::{OscMessage, OscPacket};
 use runtime_control::osc_contract;
+use sys::RendererService;
 
 /// Who keeps the authenticated listener while this engine holds the
 /// control port.
@@ -25,17 +30,38 @@ pub(crate) enum Keeper {
     /// relays the clients it admits on `relay`; it answers pairing requests
     /// on its standby socket, `standby` on loopback.
     Standby { standby: u16, relay: u16 },
-    /// Nobody this engine can reach: why, told to whoever asks to pair.
+    /// The renderer service, which keeps remote control on this machine
+    /// and is not standing by for this engine: why, and how to start it,
+    /// told to whoever asks to pair.
+    Service(String),
+    /// Nobody: this engine's config gives the listener no address. Why,
+    /// told to whoever asks to pair.
     Nobody(String),
 }
 
+/// The service's name, as `sc` and the service manager know it.
+const SERVICE_NAME: &str = "omniphony-renderer";
+
 /// Who keeps the authenticated listener once this engine has taken the
 /// control port: `relayed` is what the yield reply said (standby socket,
-/// relay port), `configured` whether this engine's config asks for a
+/// relay port), `is_service` whether this engine is the renderer service,
+/// `service` the service as the machine has it (asked only when the answer
+/// depends on it), `configured` whether this engine's config asks for a
 /// listener.
-pub(crate) fn keeper(relayed: Option<(u16, u16)>, configured: bool) -> Keeper {
+pub(crate) fn keeper(
+    relayed: Option<(u16, u16)>,
+    is_service: bool,
+    service: impl FnOnce() -> RendererService,
+    configured: bool,
+) -> Keeper {
     if let Some((standby, relay)) = relayed {
         return Keeper::Standby { standby, relay };
+    }
+    if !is_service {
+        let service = service();
+        if service != RendererService::NotInstalled {
+            return Keeper::Service(service_reason(service));
+        }
     }
     if configured {
         Keeper::Itself
@@ -47,6 +73,40 @@ pub(crate) fn keeper(relayed: Option<(u16, u16)>, configured: bool) -> Keeper {
              when it is not)"
                 .to_string(),
         )
+    }
+}
+
+/// Why an engine that is not the renderer service has no authenticated
+/// listener, with the service installed: remote control needs the service
+/// running, and it starts by hand unless its start type says otherwise.
+/// Said as this engine found it when it started, and always to be settled
+/// with this engine closed: a service that starts while another engine holds
+/// the control port runs without it, and does not try again.
+pub(crate) fn service_reason(service: RendererService) -> String {
+    let what = format!(
+        "remote control on this machine is the renderer service's ({SERVICE_NAME}), and \
+         needs it running: the engine of a player or of Studio opens no authenticated \
+         listener of its own"
+    );
+    match service {
+        RendererService::Stopped => format!(
+            "{what}. The service was not running when this engine started: close this engine \
+             (the player), start the service (from Studio, or `sc start {SERVICE_NAME}`; \
+             restart it if it runs by now), then open the player again. The service starts \
+             only by hand unless its start type is Automatic"
+        ),
+        RendererService::Running => format!(
+            "{what}. The service was running when this engine started, but did not hand it the \
+             control port. If another player has just closed, ask again in a few seconds. \
+             Otherwise the service has no authenticated listener or no control port, and its \
+             log says why (render.remote_control_port not set in its config.yaml, files it may \
+             not read, a control port already held when it started): close this engine (the \
+             player), settle that, restart the service, then open the player again"
+        ),
+        RendererService::Unknown | RendererService::NotInstalled => format!(
+            "{what}. The service manager could not be asked about the service (the engine's \
+             log says why)"
+        ),
     }
 }
 
@@ -94,7 +154,8 @@ pub(crate) fn forward_pairing(msg: &OscMessage, standby: u16) -> Result<Vec<u8>,
     let unreachable = |e: &dyn std::fmt::Display| {
         format!(
             "the engine standing by on this machine keeps remote control, and could not be \
-             asked ({e}): it may have stopped"
+             asked ({e}): it may have stopped (on Windows, the renderer service \
+             {SERVICE_NAME})"
         )
     };
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, standby));
@@ -144,29 +205,115 @@ pub(crate) fn forward_pairing(msg: &OscMessage, standby: u16) -> Result<Vec<u8>,
 mod tests {
     use super::*;
 
+    const RELAYED: Option<(u16, u16)> = Some((40001, 9031));
+    const STATES: [RendererService; 4] = [
+        RendererService::NotInstalled,
+        RendererService::Stopped,
+        RendererService::Running,
+        RendererService::Unknown,
+    ];
+
     /// Told by the yield reply that the engine it displaced relays, an
-    /// engine opens nothing of its own, whatever its config says.
+    /// engine opens nothing of its own, wherever it runs and whatever its
+    /// config says; the service manager is not asked.
     #[test]
     fn behind_a_relay_an_engine_opens_nothing_of_its_own() {
-        for configured in [false, true] {
-            assert_eq!(
-                keeper(Some((40001, 9031)), configured),
-                Keeper::Standby {
-                    standby: 40001,
-                    relay: 9031
-                }
-            );
+        for is_service in [false, true] {
+            for configured in [false, true] {
+                assert_eq!(
+                    keeper(
+                        RELAYED,
+                        is_service,
+                        || panic!("the service manager was asked"),
+                        configured
+                    ),
+                    Keeper::Standby {
+                        standby: 40001,
+                        relay: 9031
+                    }
+                );
+            }
         }
     }
 
-    /// Otherwise the config decides, as before.
+    /// With the renderer service installed, an engine that is not the
+    /// service never opens a listener: the files are the service's, and
+    /// the reason says the service must run, and how to start it.
     #[test]
-    fn otherwise_the_config_decides() {
-        assert_eq!(keeper(None, true), Keeper::Itself);
-        let Keeper::Nobody(reason) = keeper(None, false) else {
-            panic!("opened a listener the config does not ask for");
+    fn with_the_service_installed_only_the_service_opens_one() {
+        for service in &STATES[1..] {
+            for configured in [false, true] {
+                let Keeper::Service(reason) = keeper(None, false, || *service, configured) else {
+                    panic!("{service:?}: a player's engine opened a listener");
+                };
+                assert!(
+                    reason
+                        .contains("renderer service's (omniphony-renderer), and needs it running"),
+                    "{reason}"
+                );
+            }
+            assert_eq!(
+                keeper(
+                    None,
+                    true,
+                    || panic!("the service asked about itself"),
+                    true
+                ),
+                Keeper::Itself
+            );
+        }
+        let reason = |service| match keeper(None, false, || service, true) {
+            Keeper::Service(reason) => reason,
+            other => panic!("{other:?}"),
         };
-        assert!(reason.contains("render.remote_control_port"), "{reason}");
+        let stopped = reason(RendererService::Stopped);
+        assert!(stopped.contains("not running"), "{stopped}");
+        assert!(stopped.contains("sc start omniphony-renderer"), "{stopped}");
+        assert!(stopped.contains("only by hand"), "{stopped}");
+        // Started beside this engine, the service would find the control
+        // port held, and run without it.
+        assert!(stopped.contains("close this engine"), "{stopped}");
+        let running = reason(RendererService::Running);
+        assert!(running.contains("render.remote_control_port"), "{running}");
+        assert!(running.contains("ask again in a few seconds"), "{running}");
+        assert!(running.contains("close this engine"), "{running}");
+        let unknown = reason(RendererService::Unknown);
+        assert!(unknown.contains("could not be asked"), "{unknown}");
+    }
+
+    /// Without the service (every Unix machine, and Windows without it) an
+    /// engine opens what its config asks for, as before.
+    #[test]
+    fn without_the_service_the_config_decides() {
+        for is_service in [false, true] {
+            assert_eq!(
+                keeper(None, is_service, || RendererService::NotInstalled, true),
+                Keeper::Itself
+            );
+            let Keeper::Nobody(reason) =
+                keeper(None, is_service, || RendererService::NotInstalled, false)
+            else {
+                panic!("opened a listener the config does not ask for");
+            };
+            assert!(reason.contains("render.remote_control_port"), "{reason}");
+        }
+    }
+
+    /// Off Windows there is no service, and this process is not one.
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_there_is_no_service() {
+        assert_eq!(sys::renderer_service(), RendererService::NotInstalled);
+        assert!(!sys::is_renderer_service());
+    }
+
+    /// On Windows the service manager is asked, and answers; a test run is
+    /// not the service.
+    #[cfg(windows)]
+    #[test]
+    fn the_service_manager_answers() {
+        assert_ne!(sys::renderer_service(), RendererService::Unknown);
+        assert!(!sys::is_renderer_service());
     }
 
     /// The forwarding slots are bounded, and given back.

@@ -765,9 +765,10 @@ pub const PAIR_TOKEN: &str = "/omniphony/pair/token";
 /// `service` (the answer to `list`) whether it runs as the Windows service;
 /// `listener` (a refusal because the authenticated listener is off)
 /// `unconfigured` (the config gives it no address) or `failed` (it could not
-/// open); `withdrawn` whether the code was still waiting; `replaces` (the
-/// answer to `begin`) whether a client was paired under the name when the
-/// code was made. A request may end with `[instance i]`, the epoch it is
+/// open, or this engine opens none of its own: on Windows the renderer
+/// service keeps remote control; `error` says why); `withdrawn` whether the
+/// code was still waiting; `replaces` (the answer to `begin`) whether a
+/// client was paired under the name when the code was made. A request may end with `[instance i]`, the epoch it is
 /// meant for: another instance refuses it. `withdraw`, that argument and the
 /// keys after `clients` came in revision 16.
 pub const PAIR_BEGIN: &str = "/omniphony/pair/begin";

@@ -36,6 +36,48 @@ pub fn try_start_service(_app: fn() -> anyhow::Result<()>) -> bool {
     false
 }
 
+/// The renderer's Windows service (`omniphony-renderer`), as this machine
+/// has it when asked. There is none off Windows.
+///
+/// Remote control on a Windows machine with the service installed is the
+/// service's (`docs/remote-control.md`): another engine there does not open
+/// an authenticated listener of its own, and this says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererService {
+    /// Not installed (or not on Windows).
+    NotInstalled,
+    /// Installed, and stopped or stopping.
+    Stopped,
+    /// Installed, and running, starting, paused or resuming: its process is
+    /// there.
+    Running,
+    /// Installed as far as can be told: the service manager could not be
+    /// asked. Treated as installed, so another engine stays off.
+    Unknown,
+}
+
+/// The renderer's Windows service, as the service manager has it now.
+/// Always [`RendererService::NotInstalled`] off Windows.
+pub fn renderer_service() -> RendererService {
+    #[cfg(windows)]
+    {
+        windows::renderer_service()
+    }
+    #[cfg(not(windows))]
+    RendererService::NotInstalled
+}
+
+/// Whether this process is the renderer's Windows service (the service
+/// manager started it). Always `false` off Windows.
+pub fn is_renderer_service() -> bool {
+    #[cfg(windows)]
+    {
+        windows::running_as_service()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// Notify the service supervisor that the service is fully initialised and
 /// ready to process requests.
 ///

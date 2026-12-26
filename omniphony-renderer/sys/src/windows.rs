@@ -66,6 +66,36 @@ pub fn running_as_service() -> bool {
 
 const SERVICE_NAME: &str = "omniphony-renderer";
 
+/// `ERROR_SERVICE_DOES_NOT_EXIST`: `OpenServiceW` on a name the service
+/// manager does not know.
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+/// The renderer service as the service manager has it now. Any failure but
+/// "no such service" is [`crate::RendererService::Unknown`]: fail closed,
+/// another engine then stays off the authenticated port.
+pub(crate) fn renderer_service() -> crate::RendererService {
+    use windows_service::service::ServiceAccess;
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let query = || -> windows_service::Result<ServiceState> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        let service = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)?;
+        Ok(service.query_status()?.current_state)
+    };
+    match query() {
+        Ok(ServiceState::Stopped | ServiceState::StopPending) => crate::RendererService::Stopped,
+        Ok(_) => crate::RendererService::Running,
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            crate::RendererService::NotInstalled
+        }
+        Err(e) => {
+            log::warn!("could not ask the service manager about {SERVICE_NAME}: {e}");
+            crate::RendererService::Unknown
+        }
+    }
+}
+
 // ─── SCM entry point ──────────────────────────────────────────────────────────
 
 define_windows_service!(ffi_service_main, service_entry);

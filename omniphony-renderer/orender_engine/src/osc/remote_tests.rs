@@ -1097,6 +1097,86 @@ fn a_pairing_request_is_told_why_the_listener_is_off() {
     drop(bench);
 }
 
+/// A player's engine on a machine whose renderer service keeps remote
+/// control, and does not stand by for it, tells a client to start the
+/// service: `failed`, never to set a port, whatever its own config says;
+/// an engine whose config gives no address says `unconfigured`.
+#[test]
+fn a_pairing_refusal_advises_the_service_or_the_config() {
+    use super::keeper::{Keeper, service_reason};
+    let msg = OscMessage {
+        addr: osc_contract::PAIR_LIST.into(),
+        args: vec![],
+    };
+    let answer = |keeper| {
+        super::pairing_answer(
+            &msg,
+            runtime_control::remote_policy::Role::Local,
+            Err(&super::listener_off(keeper)),
+        )
+    };
+    for service in [
+        sys::RendererService::Stopped,
+        sys::RendererService::Running,
+        sys::RendererService::Unknown,
+    ] {
+        let reply = answer(Keeper::Service(service_reason(service)));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["listener"], "failed", "{service:?}: {reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("needs it running"),
+            "{reply}"
+        );
+    }
+    let reply = answer(Keeper::Nobody("set render.remote_control_port".into()));
+    assert_eq!(reply["listener"], "unconfigured", "{reply}");
+}
+
+/// The renderer service the engines of a test see, until it is dropped. Taken
+/// under [`SERIAL`].
+struct ServiceSeen;
+impl ServiceSeen {
+    fn set(service: sys::RendererService) -> Self {
+        Self::see(service);
+        Self
+    }
+    fn see(service: sys::RendererService) {
+        *super::TEST_RENDERER_SERVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = service;
+    }
+}
+impl Drop for ServiceSeen {
+    fn drop(&mut self) {
+        Self::see(sys::RendererService::NotInstalled);
+    }
+}
+
+/// With the renderer service installed and not standing by for it, an
+/// engine that is not the service opens no listener, though its config asks
+/// for one, and a client asking it to pair is told why: `failed`, with the
+/// service's reason, never to set a port; and the answer names the engine.
+#[test]
+fn a_players_engine_leaves_remote_control_to_the_service() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _service = ServiceSeen::set(sys::RendererService::Stopped);
+    let mut bench = Bench::new("service-keeps-it");
+    assert!(
+        bench.sender.remote_front.is_none(),
+        "no listener of its own"
+    );
+    let reply = bench.ask(osc_contract::PAIR_LIST, vec![]);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["listener"], "failed", "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("needs it running"), "{error}");
+    assert!(error.contains("not running"), "{error}");
+    assert_eq!(reply["instance"], bench.sender.instance_epoch, "{reply}");
+}
+
 /// An engine whose config asks for no listener says so in words a client
 /// can act on, and every answer names the engine's instance, refusals
 /// included: a client tells it from an engine that takes the port after it.
@@ -2701,13 +2781,26 @@ fn a_player_that_took_the_port_between_owners_is_told_who_keeps_pairing() {
 /// finds it free: the probe that finds it held tells B, with no resume asked.
 #[test]
 fn a_player_that_took_the_port_after_a_crash_is_told_by_the_probe() {
+    told_by_the_probe("announced-probe", sys::RendererService::NotInstalled);
+}
+
+/// The same when the standby is the machine's renderer service: the player's
+/// engine, which first says that remote control is the service's, forwards
+/// pairing to it once told.
+#[test]
+fn a_player_that_took_the_port_after_a_crash_is_told_by_the_service() {
+    told_by_the_probe("announced-service", sys::RendererService::Running);
+}
+
+fn told_by_the_probe(name: &str, service: sys::RendererService) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = HandoverReset;
-    let mut bench = Bench::new("announced-probe");
+    let mut bench = Bench::new(name);
     let _ = bench.pair("tablet", "operator");
     // Yielded to A, which has crashed; B finds the port free.
     super::prepare_standby_resume_port(None).unwrap();
     bench.sender.enter_standby();
+    let _service = ServiceSeen::set(service);
     let (player, _) = player_on(bench.port);
     let mut studio = local_to(bench.port);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -2716,6 +2809,15 @@ fn a_player_that_took_the_port_after_a_crash_is_told_by_the_probe() {
         if reply["ok"] == true {
             break reply;
         }
+        // Until then, the reason is this engine's own.
+        assert_eq!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("needs it running"),
+            service != sys::RendererService::NotInstalled,
+            "{reply}"
+        );
         assert!(std::time::Instant::now() < deadline, "{reply}");
         std::thread::sleep(Duration::from_millis(50));
     };

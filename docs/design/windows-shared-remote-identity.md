@@ -211,13 +211,19 @@ arguments.
   and finds the `omniphony-renderer` service installed never opens an
   authenticated listener of its own. Opening one would make credentials
   that diverge from the service's. Its pairing answer and its log say
-  why, and what to do:
-  - service running: "remote control is relayed by the renderer
-    service";
-  - service stopped: "remote control on this machine is the renderer
-    service's (omniphony-renderer), and it is not running: start it
-    (Studio, or `sc start omniphony-renderer`). It starts by hand unless
-    its start type is Automatic."
+  why, and what to do. Every reason starts "remote control on this machine
+  is the renderer service's (omniphony-renderer), and needs it running",
+  then:
+  - service stopped when this engine started: close the player, start the
+    service (from Studio, or `sc start omniphony-renderer`), open the player
+    again; it starts only by hand unless its start type is Automatic;
+  - service running, but it did not hand this engine the control port: ask
+    again in a few seconds if another player has just closed (the service
+    then says that it relays, section 4); otherwise its log says why (no
+    `render.remote_control_port`, files it may not read, a control port held
+    when it started): close the player, settle that, restart the service;
+  - the service manager could not be asked: the log says why, and the
+    engine stays off (fail closed).
 - With no service installed, behaviour is today's: the player's engine
   owns its files.
 - **Install** (installer `/SERVICE` and upgrades of a machine that has
@@ -253,10 +259,10 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Revocation while the player's engine is busy | The word goes on its own connection before the revocation is answered; the relayed connection is shut down after it | PR 2 |
 | Player's engine of revision 15 to 17 | It ignores the relay port in the yield reply and finds the authenticated port held: no pairing or revoking from its control port while it plays, but it takes the relayed sessions, so clients paired already keep control. It asks from `127.0.0.1`: bound to another loopback address while the standby listens on every address, it is relayed to where it does not listen, and the sessions end | PR 2 (documented) |
 | Service stops while relaying | The listener closes with the process; a pairing request on the player's engine is answered that the standby could not be asked | PR 2 |
-| Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service is not running | PR 3 |
-| The player's engine has its own config directory, with remote control on | When it took the control port from a relaying standby, it opens no listener: it serves the standby's clients, and its pairing requests go to the standby. Clients paired with it cannot connect meanwhile | PR 2 (documented) |
+| Service stops, player then starts | The player has no yielder; on Windows with the service installed it opens no listener, and says the service was not running | PR 3 |
+| The player's engine has its own config directory, with remote control on | When it took the control port from a relaying standby, or on Windows with the service installed, it opens no listener. Behind a standby, it serves the standby's clients, and its pairing requests go to the standby. Clients paired with it cannot connect meanwhile | PR 2 (documented) |
 | Both engines at once: service plays, player has OSC off | The player never binds the ports, so there is no relay; remote clients control the service, as today | PR 2 (test) |
-| Both engines at once: service started while a player holds the port | The service runs without a control port, as today (its log says so); the player says the service is not running | PR 3 (reason); starting in standby is a follow-up |
+| Both engines at once: service started while a player holds the port | The service runs without a control port, as today (its log says so), until it is restarted with the player closed; the player says so (the service was not running when it started) | PR 3 (reason); starting in standby is a follow-up |
 | Revocation while relaying | Forwarded to the service; its sweep ends the relayed sessions, and the player's engine drops what they queued | PR 2 |
 | Pairing while relaying | Forwarded to the service's standby socket | PR 2 |
 | A track change in the player (a successor engine in its process) | The successor keeps the relay and forwards as well | PR 2 |
