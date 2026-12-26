@@ -24,7 +24,8 @@ cargo run --locked -p spdif --example iamf_hdmi -- input.iamf output.trial
 ```
 
 All codec configurations must resolve to 48 kHz and 960 samples per frame
-(§1.2). For lossless encoding use `--frame-size 960` with a 48 kHz source.
+(§1.2). For lossless encoding with FFmpeg, pass `-frame_size 960` and a
+48 kHz source.
 Re-encode a 4096-sample FLAC stream before testing it. Changing a container
 timestamp cannot change the coded frame size. The current timing reader
 knows Opus, FLAC and LPCM. It rejects unknown rates, including AAC.

@@ -11,3 +11,9 @@ name = "spdif"
 
 [dependencies]
 log.workspace = true
+
+# `cargo test` only compiles examples unless told otherwise. This one's tests
+# are what holds the trial's Pd convention (docs/iamf-hdmi.md).
+[[example]]
+name = "iamf_hdmi"
+test = true

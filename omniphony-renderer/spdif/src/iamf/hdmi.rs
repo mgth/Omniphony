@@ -1,6 +1,6 @@
 //! AOMedia IAMF over HDMI v1.0.0, §§1.2, 2.2 and 3.3.
 //! This is an explicit, aligned preamble codec. No live dispatch or guessing
-//! the unit of Pd. See docs/iamf-hdmi.md for the two open wire questions.
+//! the unit of Pd. See docs/iamf-hdmi.md for the open wire questions.
 
 use super::{IamfSequence, OBU_CODEC_CONFIG, obus};
 use crate::SYNC_BYTES;
