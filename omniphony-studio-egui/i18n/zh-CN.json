@@ -255,6 +255,8 @@
   "osc.service.restart": "重启服务",
   "osc.service.installFirst": "请先安装服务",
   "osc.service.appImageRefused": "服务无法使用此 AppImage 内的 orender（{path}）：Studio 关闭时 AppImage 会被卸载，服务将无法再启动。请改为安装 Studio 的 .deb 包或 AUR 的 orender 包。两者都附带该服务，可用以下命令启用：systemctl --user enable --now omniphony-renderer",
+  "osc.service.remoteFilesNotGiven": "服务已安装，但 {path} 中的远程控制文件（引擎的身份及其已配对的客户端）未全部移交给它，因此它可能无法使用远程控制。请从已安装的 Omniphony 以管理员身份运行：orender hand-remote-files --to service --dir \"{path}\"。如果被拒绝，命令会说明原因；也可以删除这些文件并重新配对客户端。",
+  "osc.service.remoteFilesNotReturned": "服务已删除，但 {path} 中的远程控制文件（引擎的身份及其已配对的客户端）未全部交还给此账户，因此其引擎可能无法使用远程控制。请从已安装的 Omniphony 以管理员身份运行：orender hand-remote-files --to me --dir \"{path}\"。如果被拒绝，命令会说明原因；也可以删除这些文件并重新配对客户端。",
   "osc.service.installShort": "安装",
   "osc.service.uninstallShort": "卸载",
   "osc.service.serviceNoun": "服务",

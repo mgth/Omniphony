@@ -164,7 +164,7 @@ fn execute(state: &SharedState, action: Action) -> Result<(), String> {
             Ok(())
         }
         Action::RestartService => orender::restart_orender_service(),
-        Action::UninstallService => orender::uninstall_orender_service(),
+        Action::UninstallService => orender::uninstall_orender_service(&state.paths),
         Action::RestartPipewire => orender::restart_pipewire_services(),
         action @ (Action::Launch | Action::Restart | Action::InstallService) => {
             let config = state.config.snapshot();

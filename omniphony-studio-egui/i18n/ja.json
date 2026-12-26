@@ -255,6 +255,8 @@
   "osc.service.restart": "サービスを再起動",
   "osc.service.installFirst": "先にサービスをインストールしてください",
   "osc.service.appImageRefused": "サービスはこの AppImage 内の orender を使用できません（{path}）。AppImage は Studio を閉じるとアンマウントされ、サービスが起動できなくなります。代わりに Studio の .deb パッケージか AUR の orender パッケージをインストールしてください。どちらにもサービスが含まれており、次のコマンドで有効にできます: systemctl --user enable --now omniphony-renderer",
+  "osc.service.remoteFilesNotGiven": "サービスはインストールされましたが、{path} のリモート制御ファイル（エンジンの ID とペアリング済みクライアント）の一部がサービスに引き渡されていないため、リモート制御が使えない可能性があります。インストール済みの Omniphony から管理者として次を実行してください: orender hand-remote-files --to service --dir \"{path}\"。拒否された場合は理由が表示されます。これらのファイルを削除してクライアントを再度ペアリングすることもできます。",
+  "osc.service.remoteFilesNotReturned": "サービスは削除されましたが、{path} のリモート制御ファイル（エンジンの ID とペアリング済みクライアント）の一部がこのアカウントに戻されていないため、このアカウントのエンジンでリモート制御が使えない可能性があります。インストール済みの Omniphony から管理者として次を実行してください: orender hand-remote-files --to me --dir \"{path}\"。拒否された場合は理由が表示されます。これらのファイルを削除してクライアントを再度ペアリングすることもできます。",
   "osc.service.installShort": "インストール",
   "osc.service.uninstallShort": "アンインストール",
   "osc.service.serviceNoun": "サービス",
