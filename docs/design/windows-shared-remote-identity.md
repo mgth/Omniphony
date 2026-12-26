@@ -254,11 +254,16 @@ arguments.
   for deleting, so it cannot be renamed; a folder that is a link, or whose
   resolved path is not the one asked for (a link further up), is refused.
   Only a file owned by SYSTEM, the administrators, the account running it
-  or (handing back) the service is handed over: a file another user put
-  there is not made the service's. Naming
-  the service's account as the owner takes the restore privilege, which
+  or (handing back) the service is handed over, and only when its access is
+  private already (a protected DACL that grants nobody but SYSTEM, the
+  administrators and its owner), as the engine creates it: a file another
+  user put there, or could have rewritten under its owner's name, is not
+  made the service's. Naming the service's account as the owner takes the restore privilege, which
   the elevated caller enables. A failure is said, never fatal to the
-  install or the removal.
+  install or the removal. The window of Studio's elevated script closes
+  with it, so the script says it by its exit code (2: done, but
+  remote-control files are there and were not handed over), and Studio
+  shows what to run.
 
 ### 6. Unix
 
@@ -295,8 +300,9 @@ is simpler and is what the Linux CI exercises. Section 5 is Windows-only.
 | Service removed | Files handed back to the removing account | PR 4 |
 | Service removed by an administrator approving another user's prompt | The files go to that administrator; the user pairs again | PR 4 (documented) |
 | A credential file of another user's in the config directory | Refused, left as it is; the service says why | PR 4 |
+| A credential file other accounts have access to | Refused, left as it is: they may have written it | PR 4 |
 | The config folder, or a folder above it, swapped for a link during the handover | Refused: the folder is held open, not deletable, and its resolved path must be the one asked for | PR 4 |
-| Studio run from a folder users can write | Not run elevated; the warning names the command to run | PR 4 |
+| Studio run from a folder users can write | Not run elevated; Studio names the command to run | PR 4 |
 | Service removed by hand, its files left behind | Handed back: the service's SID is made from its name, existing or not | PR 4 |
 | A path given with short (8.3) names | Not a link: both sides compared in their long form | PR 4 |
 | A relay hello that is not the first packet, or on the authenticated listener | Ignored and not answered: the connection stays as it was | PR 1 |

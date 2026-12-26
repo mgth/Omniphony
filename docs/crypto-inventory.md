@@ -94,8 +94,8 @@ Nothing stored or exchanged fixes an algorithm or a size:
   `orender hand-remote-files`, elevated, sets the owner and the protected
   DACL together on one handle, after the same checks as a read, with the
   folder held where it is, and only for a file of SYSTEM's, the
-  administrators', its own account's or the service's. No key is made,
-  read or copied for it.
+  administrators', its own account's or the service's, to which no other
+  account has access already. No key is made, read or copied for it.
 - `remote-clients.json` (engine) and `remote-engines.json` (Studio) carry a
   `version`. A file of another version, or one that does not read at all,
   is not guessed at: the engine lets nobody in, Studio asks to pair again,

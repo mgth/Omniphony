@@ -426,6 +426,11 @@ fn run_command(mut cmd: ProcessCommand, action: &str) -> Result<String, String> 
     // non-interactive discovery/status queries below.
     crate::host::process::hide_console(&mut cmd);
     let output = cmd.output().map_err(|e| format!("{action}: {e}"))?;
+    command_result(&output, action)
+}
+
+/// What a finished command printed, or why it failed.
+fn command_result(output: &std::process::Output, action: &str) -> Result<String, String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
@@ -570,7 +575,8 @@ fn windows_command_line_arg(arg: &str) -> String {
 /// (`orender hand-remote-files`, which changes each on one handle, never
 /// through a link or a second name): with the service installed, remote
 /// control is the service's alone (`docs/remote-control.md`). Not the
-/// install's failure: the service runs without remote control, and says why.
+/// install's failure: the service runs without remote control, and the
+/// script exits with [`REMOTE_FILES_LEFT`] for Studio to say so.
 #[cfg(any(target_os = "windows", test))]
 fn windows_service_install_script(bin_path: &str, orender: &str) -> String {
     let account = windows_service_account();
@@ -608,6 +614,7 @@ fn windows_service_install_script(bin_path: &str, orender: &str) -> String {
          if ($LASTEXITCODE -ne 0) {{ throw \"$cfgFile could not be granted to the service (icacls returned $LASTEXITCODE)\" }}\r\n\
          }}\r\n\
          {hand}\
+         {left}\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
@@ -620,28 +627,49 @@ fn windows_service_install_script(bin_path: &str, orender: &str) -> String {
         privs = powershell_single_quote(WINDOWS_SERVICE_PRIVILEGES),
         grant = powershell_single_quote(&format!("{account}:(OI)(CI)M")),
         file_grant = powershell_single_quote(&format!("{account}:M")),
-        hand = hand_remote_files_script(
-            orender,
-            "--to service --dir $cfgDir",
-            "The remote-control files in $cfgDir were not all handed to the service: it has no remote control until they are removed and its clients paired again.",
-        ),
+        hand = hand_remote_files_script(orender, "--to service --dir $cfgDir"),
+        left = remote_files_left_script(),
+    )
+}
+
+/// The engine's remote-control identity and paired clients, in its config
+/// directory: `CREDENTIAL_FILES` in the engine (`pairing_client.rs`).
+#[cfg(any(target_os = "windows", test))]
+const REMOTE_FILES: [&str; 2] = ["remote-identity.pem", "remote-clients.json"];
+
+/// What an elevated script exits with when it did its work, except that
+/// remote-control files are there and were not handed over. The script's
+/// window closes with it, so what it prints is never read: Studio says it.
+#[cfg(any(target_os = "windows", test))]
+const REMOTE_FILES_LEFT: i32 = 2;
+
+/// The lines that end an elevated script with [`REMOTE_FILES_LEFT`] when
+/// `$handed` is not true and `$cfgDir` holds a remote-control file.
+#[cfg(any(target_os = "windows", test))]
+fn remote_files_left_script() -> String {
+    format!(
+        "foreach ($name in @({names})) {{\r\n\
+         if (-not $handed -and (Get-Item -LiteralPath (Join-Path $cfgDir $name) -Force -ErrorAction SilentlyContinue)) {{ exit {REMOTE_FILES_LEFT} }}\r\n\
+         }}\r\n",
+        names = REMOTE_FILES.map(powershell_single_quote).join(", "),
     )
 }
 
 /// The lines of an elevated script that run `orender hand-remote-files
-/// {args}`, warning with `failed` when it fails. Run as an administrator, so
+/// {args}`, and set `$handed` to whether it did. Run as an administrator, so
 /// only an `orender.exe` installed for everyone: under `%ProgramFiles%`
 /// (resolved, no link on the way), and owned, with every folder up to
 /// Program Files, by SYSTEM, the administrators or TrustedInstaller, none
 /// of which lets another account write to, delete, re-permission or take
 /// it (an installer may open a folder of its own to users), nor has a
 /// conditional entry, which .NET does not list. Studio run from
-/// elsewhere (a build folder, a download) only says what to run, as an
-/// administrator, once it is installed.
+/// elsewhere (a build folder, a download) does not run it, and says what to
+/// run, as an administrator, once it is installed.
 #[cfg(any(target_os = "windows", test))]
-fn hand_remote_files_script(orender: &str, args: &str, failed: &str) -> String {
+fn hand_remote_files_script(orender: &str, args: &str) -> String {
     format!(
-        "$orender = {orender}\r\n\
+        "$handed = $false\r\n\
+         $orender = {orender}\r\n\
          $trusted = $false\r\n\
          try {{\r\n\
          $resolved = (Get-Item -LiteralPath $orender -Force -ErrorAction Stop)\r\n\
@@ -676,9 +704,7 @@ fn hand_remote_files_script(orender: &str, args: &str, failed: &str) -> String {
          }} catch {{ $trusted = $false }}\r\n\
          if ($trusted) {{\r\n\
          & $full hand-remote-files {args}\r\n\
-         if ($LASTEXITCODE -ne 0) {{ Write-Warning \"{failed}\" }}\r\n\
-         }} else {{\r\n\
-         Write-Warning \"$orender is not in a folder under Program Files that only administrators can change, so it is not run as an administrator: run 'orender hand-remote-files {args}' from an installed Omniphony, as an administrator. {failed}\"\r\n\
+         $handed = $LASTEXITCODE -eq 0\r\n\
          }}\r\n",
         orender = powershell_single_quote(orender),
     )
@@ -689,7 +715,8 @@ fn hand_remote_files_script(orender: &str, args: &str, failed: &str) -> String {
 /// handed back to the account removing it (`orender` is Studio's own
 /// renderer, which knows `hand-remote-files`; `None` when there is none,
 /// and they are left as they are), then deleted. One script, so one
-/// prompt. A handover that fails is said, not the removal's failure.
+/// prompt. Files not handed back are not the removal's failure: the script
+/// exits with [`REMOTE_FILES_LEFT`] for Studio to say so.
 #[cfg(any(target_os = "windows", test))]
 fn windows_service_uninstall_script(orender: Option<&str>) -> String {
     // Only once the service has stopped: a running service could still
@@ -699,41 +726,40 @@ fn windows_service_uninstall_script(orender: Option<&str>) -> String {
     let hand_back = match orender {
         Some(orender) => format!(
             "if ($stopped) {{\r\n\
-             $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
              {hand}\
-             }} else {{\r\n\
-             Write-Warning 'The service did not stop within 30 seconds: its remote-control files were not handed back. Remove them, then pair the clients again.'\r\n\
              }}\r\n",
-            hand = hand_remote_files_script(
-                orender,
-                "--to me --dir $cfgDir",
-                "The remote-control files were not all handed back from the service: remove them, then pair the clients again.",
-            ),
+            hand = hand_remote_files_script(orender, "--to me --dir $cfgDir"),
         ),
         None => String::new(),
     };
     format!(
-        "try {{\r\n\
+        "$handed = $false\r\n\
+         try {{\r\n\
+         $cfgDir = Join-Path $env:ProgramData 'omniphony'\r\n\
          Stop-Service -Name {name} -NoWait -ErrorAction SilentlyContinue\r\n\
          $stopped = $false\r\n\
          try {{ $svc = Get-Service -Name {name} -ErrorAction Stop; $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)); $stopped = $true }} catch {{ }}\r\n\
          {hand_back}\
          & sc.exe delete {name} | Out-Null\r\n\
          if ($LASTEXITCODE -ne 0) {{ throw \"sc.exe delete returned $LASTEXITCODE\" }}\r\n\
+         {left}\
          exit 0\r\n\
          }} catch {{\r\n\
          Write-Error $_\r\n\
          exit 1\r\n\
          }}\r\n",
         name = powershell_single_quote(ORENDER_SERVICE_NAME),
+        left = remote_files_left_script(),
     )
 }
 
 /// Run `script` in an elevated PowerShell (one prompt), passed encoded on
 /// its command line (`-EncodedCommand`: base64, nothing to mangle), not in a
-/// temporary file another process could swap before it runs.
+/// temporary file another process could swap before it runs. `Ok(false)`
+/// when it did its work but left remote-control files where they were
+/// ([`REMOTE_FILES_LEFT`]).
 #[cfg(target_os = "windows")]
-fn run_elevated_script(script: &str, action: &str) -> Result<String, String> {
+fn run_elevated_script(script: &str, action: &str) -> Result<bool, String> {
     let command = format!(
         "$p = Start-Process powershell \
          -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',{}) \
@@ -743,7 +769,37 @@ fn run_elevated_script(script: &str, action: &str) -> Result<String, String> {
     );
     let mut ps_cmd = ProcessCommand::new("powershell");
     ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
-    run_command(ps_cmd, action)
+    crate::host::process::hide_console(&mut ps_cmd);
+    let output = ps_cmd.output().map_err(|e| format!("{action}: {e}"))?;
+    elevated_script_result(&output, action)
+}
+
+/// [`run_elevated_script`]'s answer from the finished PowerShell.
+#[cfg(any(target_os = "windows", test))]
+fn elevated_script_result(output: &std::process::Output, action: &str) -> Result<bool, String> {
+    if output.status.code() == Some(REMOTE_FILES_LEFT) {
+        return Ok(false);
+    }
+    command_result(output, action).map(|_| true)
+}
+
+/// The service is installed (`installed`) or removed, but remote-control
+/// files were not handed over: what Studio says of it, and what to run.
+#[cfg(any(target_os = "windows", test))]
+fn remote_files_left_message(installed: bool, config_dir: &str) -> String {
+    let key = if installed {
+        "osc.service.remoteFilesNotGiven"
+    } else {
+        "osc.service.remoteFilesNotReturned"
+    };
+    crate::i18n::tf(key, &[("path", config_dir)])
+}
+
+/// The config directory of the renderer service, `$cfgDir` in the scripts.
+#[cfg(target_os = "windows")]
+fn windows_service_config_dir() -> String {
+    let base = env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+    PathBuf::from(base).join("omniphony").display().to_string()
 }
 
 #[cfg(target_os = "windows")]
@@ -1100,9 +1156,16 @@ pub fn install_orender_service(
         // a temporary file another process could swap before it runs.
         let script =
             windows_service_install_script(&bin_path, &spec.orender_path.display().to_string());
-        run_elevated_script(&script, "install service")?;
+        let handed = run_elevated_script(&script, "install service")?;
 
         disable_autostart_for_service(&state);
+        if !handed {
+            // Installed all the same: said where Studio says what failed.
+            return Err(remote_files_left_message(
+                true,
+                &windows_service_config_dir(),
+            ));
+        }
         return Ok(serde_json::json!({
             "command": format!("sc create {} binPath= {}", ORENDER_SERVICE_NAME, bin_path)
         }));
@@ -1142,10 +1205,17 @@ pub fn uninstall_orender_service(app: &HostPaths) -> Result<(), String> {
                 log::warn!("uninstall service: remote-control files left as they are: {e}")
             })
             .ok();
-        run_elevated_script(
+        let handed = run_elevated_script(
             &windows_service_uninstall_script(orender.as_deref()),
             "uninstall service",
         )?;
+        if !handed {
+            // Removed all the same: said where Studio says what failed.
+            return Err(remote_files_left_message(
+                false,
+                &windows_service_config_dir(),
+            ));
+        }
         return Ok(());
     }
 
@@ -1500,10 +1570,7 @@ mod tests {
         );
         assert!(at < install.find("exit 0").unwrap(), "{install}");
         let after = &install[at..install.find("exit 0").unwrap()];
-        assert!(
-            after.contains("Write-Warning") && !after.contains("throw"),
-            "{after}"
-        );
+        assert!(!after.contains("throw"), "{after}");
 
         let uninstall = windows_service_uninstall_script(Some(orender));
         let stop = uninstall
@@ -1525,7 +1592,6 @@ mod tests {
             assert!(checked < run, "{script}");
             let acl = script.find("Get-Acl").unwrap();
             assert!(checked < acl && acl < run, "{script}");
-            assert!(script.contains("} else {\r\nWrite-Warning"), "{script}");
         }
         let without = windows_service_uninstall_script(None);
         assert!(!without.contains("hand-remote-files"), "{without}");
@@ -1536,6 +1602,74 @@ mod tests {
             "{without}"
         );
         assert!(without.contains("& sc.exe delete 'omniphony-renderer'"));
+    }
+
+    /// Remote-control files a script could not hand over are said by its
+    /// exit code (its window, and what it printed there, are gone), once it
+    /// has done the rest, and Studio turns that into what to run.
+    #[test]
+    fn remote_control_files_left_behind_are_said_by_studio() {
+        let orender = r"C:\Program Files\Omniphony\orender.exe";
+        let left = "if (-not $handed -and (Get-Item -LiteralPath (Join-Path $cfgDir $name) -Force \
+                    -ErrorAction SilentlyContinue)) { exit 2 }";
+        for (script, last_step) in [
+            (
+                windows_service_install_script(r#""C:\x\orender.exe" render"#, orender),
+                "hand-remote-files",
+            ),
+            (
+                windows_service_uninstall_script(Some(orender)),
+                "& sc.exe delete",
+            ),
+            (windows_service_uninstall_script(None), "& sc.exe delete"),
+        ] {
+            let at = script.find(left).expect(&script);
+            assert!(script.find(last_step).unwrap() < at, "{script}");
+            assert!(at < script.find("exit 0").unwrap(), "{script}");
+            assert!(
+                script.contains("@('remote-identity.pem', 'remote-clients.json')"),
+                "{script}"
+            );
+            assert!(script.find("$handed = $false").unwrap() < at, "{script}");
+            assert!(script.find("$cfgDir = ").unwrap() < at, "{script}");
+            assert!(!script.contains("Write-Warning"), "never read: {script}");
+        }
+        // The names are the engine's.
+        let engine =
+            include_str!("../../../../../omniphony-renderer/orender_engine/src/pairing_client.rs");
+        for name in REMOTE_FILES {
+            assert!(
+                engine.contains(&format!("_FILE: &str = \"{name}\"")),
+                "{name}"
+            );
+        }
+
+        let dir = r"C:\ProgramData\omniphony";
+        for (installed, to) in [(true, "service"), (false, "me")] {
+            let said = remote_files_left_message(installed, dir);
+            let run = format!("orender hand-remote-files --to {to} --dir \"{dir}\"");
+            assert!(said.contains(&run), "{said}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_elevated_scripts_exit_code_says_whether_files_were_left() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |code: i32| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: b"refused".to_vec(),
+        };
+        assert_eq!(elevated_script_result(&exited(0), "x"), Ok(true));
+        assert_eq!(
+            elevated_script_result(&exited(REMOTE_FILES_LEFT), "x"),
+            Ok(false)
+        );
+        assert_eq!(
+            elevated_script_result(&exited(1), "x"),
+            Err("x: refused".to_string())
+        );
     }
 
     /// The service Studio installs runs on its own account, never

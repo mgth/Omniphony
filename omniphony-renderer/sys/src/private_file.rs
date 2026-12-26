@@ -109,8 +109,10 @@ pub enum Account<'a> {
 /// never a file with a second name), while its folder is held open where it
 /// is (not a link, not reached through one). The account that had it loses
 /// it. Only a file of SYSTEM's, the administrators', this account's, `to`'s
-/// already or `also_from`'s is handed over: another account's is refused
-/// and left as it is. `Ok(false)` when there is none. Naming another
+/// already or `also_from`'s is handed over, and only one whose access is
+/// private already, as [`create_new`] makes it: another account's, or one
+/// another account may open, is refused and left as it is. `Ok(false)` when
+/// there is none. Naming another
 /// account as the owner takes an administrator, whose restore privilege
 /// this enables.
 ///
@@ -294,6 +296,34 @@ mod windows_impl {
             let _ = LocalFree(Some(HLOCAL(text.0 as _)));
         }
         sddl
+    }
+
+    /// Give the file the DACL `sddl` says (tests).
+    #[cfg(test)]
+    pub(super) fn set_dacl(path: &Path, sddl: &str) -> io::Result<()> {
+        use windows::Win32::Security::SetFileSecurityW;
+        let sddl = wide(sddl);
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                1,
+                &mut psd,
+                None,
+            )
+        }
+        .map_err(io::Error::other)?;
+        let descriptor = Descriptor(psd);
+        let name = wide(path.as_os_str());
+        unsafe {
+            SetFileSecurityW(
+                PCWSTR(name.as_ptr()),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor.0,
+            )
+        }
+        .ok()
+        .map_err(io::Error::other)
     }
 
     /// A SID as its string form (`S-1-5-18`), the system's buffer freed.
@@ -530,6 +560,18 @@ mod windows_impl {
                 ),
             ));
         }
+        // The owner alone does not say who wrote it: the folder lets every
+        // user rename and rewrite the files that inherit its access.
+        if !is_private(handle, &current)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: open to other accounts, so perhaps not written by its owner, not \
+                     handed over: remove it, then pair the clients again",
+                    path.display()
+                ),
+            ));
+        }
         // The owner and the private DACL together, on the handle checked.
         let sddl = wide(format!("O:{owner}{}", super::PRIVATE_SDDL));
         let mut psd = PSECURITY_DESCRIPTOR::default();
@@ -623,6 +665,65 @@ mod windows_impl {
         let owner = sid_string(owner);
         drop(descriptor);
         owner
+    }
+
+    /// Whether only SYSTEM, the administrators and `owner`, the file's
+    /// owner, have access to the object open on `handle`: its DACL is
+    /// protected (nothing inherited from the folder) and grants nobody else
+    /// anything. A file without a DACL, which is everyone's, is not private,
+    /// nor is one with an entry of a kind not read here.
+    fn is_private(handle: HANDLE, owner: &str) -> io::Result<bool> {
+        use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, GetAce, GetSecurityDescriptorControl, PSID,
+            SE_DACL_PROTECTED,
+        };
+        const OWNER_RIGHTS: &str = "S-1-3-4";
+        const ACCESS_ALLOWED: u8 = 0;
+        const ACCESS_DENIED: u8 = 1;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut psd),
+            )
+        };
+        if status.0 != 0 {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
+        }
+        // `dacl` points into the descriptor, freed when this returns.
+        let descriptor = Descriptor(psd);
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) }
+            .map_err(io::Error::other)?;
+        if dacl.is_null() || control & SE_DACL_PROTECTED.0 == 0 {
+            return Ok(false);
+        }
+        for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+            let mut ace = std::ptr::null_mut();
+            unsafe { GetAce(dacl, index, &mut ace) }.map_err(io::Error::other)?;
+            match unsafe { (*ace.cast::<ACE_HEADER>()).AceType } {
+                ACCESS_DENIED => {}
+                ACCESS_ALLOWED => {
+                    let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid = PSID(unsafe { std::ptr::addr_of_mut!((*allowed).SidStart) }.cast());
+                    let sid = sid_string(sid)?;
+                    if ![SYSTEM, ADMINISTRATORS, OWNER_RIGHTS, owner].contains(&sid.as_str()) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// The folder `dir`, held open until the returned file is dropped, so
@@ -927,6 +1028,25 @@ mod tests {
                     "{name}"
                 );
             }
+            // One with the folder's access, whoever owns it, is refused and
+            // left as it is: others may have written it.
+            let open = dir.join("open");
+            std::fs::write(&open, b"x").unwrap();
+            let before = windows_impl::dacl_sddl(&open).unwrap();
+            assert_eq!(
+                hand_over(&open, Account::Me, None).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{before}"
+            );
+            assert_eq!(windows_impl::dacl_sddl(&open).unwrap(), before);
+            // So is a protected one that lets every user in, to change it
+            // or only to read it.
+            for users in ["(A;;0x1301bf;;;BU)", "(A;;FR;;;BU)"] {
+                windows_impl::set_dacl(&open, &format!("{PRIVATE_SDDL}{users}")).unwrap();
+                assert!(hand_over(&open, Account::Me, None).is_err(), "{users}");
+            }
+            windows_impl::set_dacl(&open, PRIVATE_SDDL).unwrap();
+            assert!(hand_over(&open, Account::Me, None).unwrap());
             std::fs::create_dir(dir.join("folder")).unwrap();
             assert!(hand_over(&dir.join("folder"), Account::Me, None).is_err());
             // A folder that is a link is refused, and so is one reached

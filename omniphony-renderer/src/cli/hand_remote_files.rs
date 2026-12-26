@@ -10,9 +10,9 @@
 //! account removing the service. Each file is changed on one handle, opened
 //! without following a link, after the same checks as a read, with its
 //! folder held where it is: a link, a file with a second name, anything but
-//! a regular file, a folder reached through a link, or a file of another
-//! user's (one the account handing it over did not make) is refused and left
-//! as it is.
+//! a regular file, a folder reached through a link, a file of another user's
+//! (one the account handing it over did not make), or one other accounts have
+//! access to is refused and left as it is.
 
 use anyhow::{Result, anyhow};
 use orender_engine::pairing_client::CREDENTIAL_FILES;
