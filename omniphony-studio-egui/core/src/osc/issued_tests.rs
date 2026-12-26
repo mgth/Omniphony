@@ -8,8 +8,6 @@ use crate::osc_contract as contract;
 pub(super) const GAIN: &str = contract::CONTROL_REALTIME_MASTER_GAIN;
 /// Long enough for a loaded machine; every wait ends as soon as it can.
 pub(super) const PATIENCE: Duration = Duration::from_secs(20);
-/// How long nothing has to come for nothing to be coming.
-const QUIET: Duration = Duration::from_millis(300);
 
 pub(super) fn message(addr: &str, args: Vec<OscType>) -> OscPacket {
     OscPacket::Message(OscMessage {
@@ -47,6 +45,8 @@ pub(super) struct Bench {
     pub(super) stats: Arc<OscStats>,
     pub(super) tx: ControlTx,
     _worker: Worker,
+    /// The datagrams sent to the Studio.
+    said: std::cell::Cell<u64>,
     /// The requests for the state that came, by their addresses.
     pub(super) asked: Vec<String>,
 }
@@ -78,6 +78,7 @@ impl Bench {
             stats,
             tx,
             _worker: worker,
+            said: Default::default(),
             asked: Vec::new(),
         }
     }
@@ -93,6 +94,7 @@ impl Bench {
         });
         let bytes = encoder::encode(&bundle).unwrap();
         self.renderer.send_to(&bytes, self.studio).unwrap();
+        self.said.set(self.said.get() + 1);
     }
 
     pub(super) fn until(&self, what: &str, holds: impl Fn(&Live) -> bool) {
@@ -152,13 +154,43 @@ impl Bench {
         None
     }
 
+    /// The listener has done all it had to with what it was given by now, the
+    /// commands and the state: what is logged is logged, and no command came
+    /// of it. By what it does, not by the time it takes: a registration alone
+    /// can hold it for a while, where a refused connection is slow to be
+    /// (Windows).
     pub(super) fn nothing_comes(&mut self, why: &str) {
-        let came = self.next(QUIET);
+        // The queue is in order, and so is the way here.
+        let came = self.until_marker();
+        assert!(came.is_none(), "{why}: {came:?}");
+        // It asks for the state at the end of the turn that sent the marker.
+        // That turn is over once it receives a datagram, and the next one
+        // too, which may ask as well, once it receives another.
+        for _ in 0..2 {
+            self.say(Vec::new());
+        }
+        let deadline = Instant::now() + PATIENCE;
+        while self.stats.packets.load(Ordering::Relaxed) < self.said.get() {
+            assert!(Instant::now() < deadline, "the listener receives nothing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let came = self.until_marker();
         assert!(came.is_none(), "{why}: {came:?}");
     }
 
-    /// How many times the state was asked for by now, once nothing more is
-    /// on its way.
+    /// Give the one command that is always sent, and wait for it: the command
+    /// that came before it, if any.
+    fn until_marker(&mut self) -> Option<OscPacket> {
+        let marker = text(contract::CONTROL_QUIT, "marker".into());
+        let OscPacket::Message(quit) = marker.clone() else {
+            unreachable!();
+        };
+        self.send(&quit.addr, quit.args);
+        let came = self.next(PATIENCE).expect("the marker");
+        (came != marker).then_some(came)
+    }
+
+    /// How many times the state was asked for by now.
     pub(super) fn asked_by_now(&mut self) -> usize {
         self.nothing_comes("only requests");
         self.asked.len()
