@@ -1535,14 +1535,14 @@ impl Config {
             return Ok(());
         }
         if !self.profiles.contains_key(name) {
-            anyhow::bail!("unknown profile '{name}'");
+            anyhow::bail!("unknown profile '{}'", crate::diag::name(name));
         }
         self.sync_active_profile();
         let Some(mut incoming) = self.profiles.get(name).cloned() else {
             // Unreachable behind the contains_key check above, but never fall
             // back to a default render section: that would silently replace
             // the user's setup instead of erroring.
-            anyhow::bail!("unknown profile '{name}'");
+            anyhow::bail!("unknown profile '{}'", crate::diag::name(name));
         };
         if let Some(outgoing) = self.render.as_ref() {
             carry_input_plumbing(outgoing, &mut incoming);
@@ -1573,7 +1573,7 @@ impl Config {
         let name = name.trim();
         check_new_profile_name(name)?;
         if name == self.active_profile_name() || self.profiles.contains_key(name) {
-            anyhow::bail!("profile '{name}' already exists");
+            anyhow::bail!("profile '{}' already exists", crate::diag::name(name));
         }
         self.sync_active_profile();
         let content = self.render.clone().unwrap_or_default();
@@ -1587,10 +1587,13 @@ impl Config {
     pub fn delete_profile(&mut self, name: &str) -> anyhow::Result<()> {
         let name = name.trim();
         if name == self.active_profile_name() {
-            anyhow::bail!("cannot delete the active profile '{name}'");
+            anyhow::bail!(
+                "cannot delete the active profile '{}'",
+                crate::diag::name(name)
+            );
         }
         if self.profiles.remove(name).is_none() {
-            anyhow::bail!("unknown profile '{name}'");
+            anyhow::bail!("unknown profile '{}'", crate::diag::name(name));
         }
         Ok(())
     }
@@ -1606,17 +1609,17 @@ impl Config {
         if old == new {
             // A no-op for a profile that exists; no other name is "kept".
             if !self.has_profile(old) {
-                anyhow::bail!("unknown profile '{old}'");
+                anyhow::bail!("unknown profile '{}'", crate::diag::name(old));
             }
             return Ok(());
         }
         check_new_profile_name(new)?;
         if new == self.active_profile_name() || self.profiles.contains_key(new) {
-            anyhow::bail!("profile '{new}' already exists");
+            anyhow::bail!("profile '{}' already exists", crate::diag::name(new));
         }
         self.sync_active_profile();
         let Some(content) = self.profiles.remove(old) else {
-            anyhow::bail!("unknown profile '{old}'");
+            anyhow::bail!("unknown profile '{}'", crate::diag::name(old));
         };
         self.profiles.insert(new.to_string(), content);
         if self.active_profile_name() == old {

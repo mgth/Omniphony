@@ -23,6 +23,15 @@ use super::gaintable::GaintableCache;
 use super::recompute::trigger_layout_recompute;
 use super::transport::{broadcast_int, broadcast_string};
 
+/// A line about a profile operation, for the log or a broadcast, bounded as
+/// a whole ([`renderer::diag::line`]): what it quotes of a name or a path is
+/// shortened where it is formatted ([`renderer::diag`]), and this bounds
+/// what is left, a cause from elsewhere included. The full names stay what
+/// lookup and persistence use.
+fn said(line: std::fmt::Arguments<'_>) -> String {
+    renderer::diag::line(line.to_string())
+}
+
 pub(crate) fn broadcast_profiles_state(
     control: &Arc<RendererControl>,
     socket: &Arc<UdpSocket>,
@@ -89,7 +98,7 @@ pub(crate) fn handle_profile_message(
     };
     // The name is not quoted: the refusal has to fit a datagram.
     let refuse_name = |e: anyhow::Error| {
-        let message = format!("profile operation refused: {e}");
+        let message = said(format_args!("profile operation refused: {e}"));
         log::warn!("OSC {addr}: {message}");
         broadcast_string(
             socket,
@@ -103,6 +112,8 @@ pub(crate) fn handle_profile_message(
         refuse_name(e);
         return true;
     }
+    // As the client sent it, so shortened where a line quotes it.
+    let shown = renderer::diag::name(&name);
     let Some(path) = control.config_path() else {
         log::warn!("OSC {addr}: no config path available");
         return true;
@@ -112,7 +123,7 @@ pub(crate) fn handle_profile_message(
     // ends in a write, which would replace it with defaults, or (a rename to
     // the same name) needs the file to say whether the profile exists.
     let refuse = |e: anyhow::Error| {
-        let message = format!("profile operation '{name}' refused: {e}");
+        let message = said(format_args!("profile operation '{shown}' refused: {e}"));
         log::warn!("OSC {addr}: {message}");
         broadcast_string(
             socket,
@@ -144,7 +155,7 @@ pub(crate) fn handle_profile_message(
                     refuse_name(e);
                     return true;
                 }
-                Ok(()) => log::warn!("OSC {addr} '{name}': unknown profile"),
+                Ok(()) => log::warn!("OSC {addr} '{shown}': unknown profile"),
             }
         }
         broadcast_profiles_state(control, socket, clients);
@@ -175,7 +186,7 @@ pub(crate) fn handle_profile_message(
             table_read_ahead = section.table_read_ahead.clone();
         }
         if let Err(e) = check_incoming(incoming.as_ref()) {
-            let message = format!("profile switch '{name}' refused: {e}");
+            let message = said(format_args!("profile switch '{shown}' refused: {e}"));
             log::warn!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -200,7 +211,9 @@ pub(crate) fn handle_profile_message(
     if is_switch && matches!(msg.args.get(1), Some(OscType::String(mode)) if mode == "save") {
         broadcast_string(socket, clients, osc_contract::STATE_CONFIG_SAVE_ERROR, "");
         if let Err(e) = runtime_control::persist::save_live_config(control, host_ref) {
-            let message = format!("profile switch '{name}' not done: save failed: {e}");
+            let message = said(format_args!(
+                "profile switch '{shown}' not done: save failed: {e}"
+            ));
             log::error!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -234,12 +247,15 @@ pub(crate) fn handle_profile_message(
         None
     };
     if taken == Some(running.as_str()) {
-        log::warn!("OSC {addr} '{name}': profile '{running}' already exists");
+        log::warn!(
+            "OSC {addr} '{shown}': profile '{}' already exists",
+            renderer::diag::name(&running)
+        );
         broadcast_profiles_state(control, socket, clients);
         return true;
     }
     if addr == osc_contract::CONTROL_PROFILE_DELETE && name == running {
-        log::warn!("OSC {addr}: cannot delete the running profile '{name}'");
+        log::warn!("OSC {addr}: cannot delete the running profile '{shown}'");
         broadcast_profiles_state(control, socket, clients);
         return true;
     }
@@ -287,7 +303,7 @@ pub(crate) fn handle_profile_message(
         }
     };
     if let Err(e) = operation(&mut config) {
-        log::warn!("OSC {addr} '{name}': {e}");
+        log::warn!("{}", said(format_args!("OSC {addr} '{shown}': {e}")));
         broadcast_profiles_state(control, socket, clients);
         return true;
     }
@@ -304,7 +320,12 @@ pub(crate) fn handle_profile_message(
             renderer::config::amend_live_overlay(&path, |overlay| match operation(overlay) {
                 Ok(()) => true,
                 Err(e) => {
-                    log::warn!("OSC {addr} '{name}': not applied to the handoff overlay: {e}");
+                    log::warn!(
+                        "{}",
+                        said(format_args!(
+                            "OSC {addr} '{shown}': not applied to the handoff overlay: {e}"
+                        ))
+                    );
                     false
                 }
             });
@@ -314,8 +335,8 @@ pub(crate) fn handle_profile_message(
         runtime_control::persist::note_config_written(control);
     }
     if let Err(e) = written {
-        let message = format!("profile operation failed to save config: {e}");
-        log::error!("OSC {addr} '{name}': {message}");
+        let message = said(format_args!("profile operation failed to save config: {e}"));
+        log::error!("{}", said(format_args!("OSC {addr} '{shown}': {message}")));
         broadcast_string(
             socket,
             clients,
@@ -361,7 +382,7 @@ pub(crate) fn handle_profile_message(
         ) {
             // Preflighted above, so not expected: the live state is still the
             // one it was, not the file's, and is not marked as saved.
-            let message = format!("profile switch '{name}' not applied: {e}");
+            let message = said(format_args!("profile switch '{shown}' not applied: {e}"));
             log::error!("OSC {addr}: {message}");
             broadcast_string(
                 socket,
@@ -387,8 +408,12 @@ pub(crate) fn handle_profile_message(
     // gains…) re-syncs to the post-operation state.
     broadcast_live_state(control, host, socket, clients);
     log::info!(
-        "OSC {addr}: '{name}' done (running profile '{running}', active in the file '{}')",
-        config.active_profile_name()
+        "{}",
+        said(format_args!(
+            "OSC {addr}: '{shown}' done (running profile '{}', active in the file '{}')",
+            renderer::diag::name(&running),
+            renderer::diag::name(config.active_profile_name())
+        ))
     );
     true
 }
@@ -421,9 +446,23 @@ fn resolve_profile_layout(
         return Ok(Some(layout));
     }
     match render.speaker_layout.as_ref() {
-        Some(path) => renderer::speaker_layout::SpeakerLayout::from_file(path)
-            .map(Some)
-            .map_err(|e| anyhow::anyhow!("layout '{}' failed to load: {e}", path.display())),
+        // Read and parsed here rather than through `from_file`, whose causes
+        // quote the whole path again: the path is quoted once, shortened,
+        // and what failed (open or parse) stays next to it. Read as
+        // `from_file` reads it, a regular file within its bound: a device or
+        // a FIFO is refused at once. A file that is not UTF-8 was read: it is
+        // not a valid layout.
+        Some(path) => {
+            let shown = renderer::diag::path(path);
+            let bytes =
+                renderer::bounded_read::read(path, renderer::speaker_layout::LAYOUT_FILE_MAX)
+                    .map_err(|e| anyhow::anyhow!("layout '{shown}' cannot be read: {e}"))?;
+            std::str::from_utf8(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(renderer::speaker_layout::SpeakerLayout::from_yaml_str)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("layout '{shown}' is not a valid layout: {e:#}"))
+        }
         None => Ok(None),
     }
 }
@@ -500,12 +539,19 @@ pub(crate) fn adopt_handoff_live_state(
         clients,
         gaintable_cache,
     ) {
-        log::error!("standby resume: the handed-over state was not adopted: {e}");
+        log::error!(
+            "{}",
+            said(format_args!(
+                "standby resume: the handed-over state was not adopted: {e}"
+            ))
+        );
         broadcast_string(
             socket,
             clients,
             osc_contract::STATE_CONFIG_SAVE_ERROR,
-            &format!("standby resume: the handed-over state was not adopted: {e}"),
+            &said(format_args!(
+                "standby resume: the handed-over state was not adopted: {e}"
+            )),
         );
         // Dropped, not kept as this process's overlay: it never ran here, and
         // a later restart of this process would otherwise run it.
@@ -574,7 +620,7 @@ pub(crate) fn reload_config_in_place(
         clients,
         gaintable_cache,
     ) {
-        let message = format!("reload refused: {e}");
+        let message = said(format_args!("reload refused: {e}"));
         log::error!("OSC reload_config: {message}");
         broadcast_string(
             socket,
@@ -596,9 +642,12 @@ pub(crate) fn reload_config_in_place(
     broadcast_profiles_state(control, socket, clients);
     broadcast_live_state(control, host, socket, clients);
     log::info!(
-        "OSC reload_config: reloaded {} in place (active profile '{}')",
-        path.display(),
-        config.active_profile_name()
+        "{}",
+        said(format_args!(
+            "OSC reload_config: reloaded {} in place (active profile '{}')",
+            renderer::diag::path(&path),
+            renderer::diag::name(config.active_profile_name())
+        ))
     );
 }
 
@@ -697,12 +746,17 @@ fn apply_switched_profile(
                 .map(|reason| renderer::live_params::SubstituteLayout { link: None, reason }),
         ),
         Err(e) => {
-            log::warn!("profile switch: layout resolution failed after preflight: {e}");
+            log::warn!(
+                "{}",
+                said(format_args!(
+                    "profile switch: layout resolution failed after preflight: {e}"
+                ))
+            );
             (
                 None,
                 Some(renderer::live_params::SubstituteLayout {
                     link: render.speaker_layout.clone(),
-                    reason: e.to_string(),
+                    reason: renderer::diag::line(e.to_string()),
                 }),
             )
         }
@@ -739,7 +793,10 @@ fn apply_switched_profile(
 
     // Checked above, so it does not fail on what it checks.
     if let Err(e) = crate::renderer_build::apply_render_config_live(control, render) {
-        log::warn!("profile switch: live re-seed failed: {e}");
+        log::warn!(
+            "{}",
+            said(format_args!("profile switch: live re-seed failed: {e}"))
+        );
     }
     // The section's room is in place, the layout fitted to it.
     control.record_stand_in_room(render.room_scale().is_some());
@@ -1266,6 +1323,304 @@ osc_port: 9000
                 errors.iter().any(|e| e.contains("left untouched")),
                 "{addr}: {errors:?}"
             );
+        }
+    }
+
+    /// A refusal broadcast to every client quotes the profile name the
+    /// client sent bounded, whatever its length. A switch's target is not
+    /// held to the limit on new names (it may name a profile an older build
+    /// wrote), so it reaches the refusal of a file that does not parse.
+    #[test]
+    fn a_refusal_quotes_a_bounded_profile_name() {
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("long-name");
+        std::fs::write(&path, "profiles: [ unterminated\n").unwrap();
+        let long = "é".repeat(20_000);
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&long]);
+        assert_bounded(&errors);
+        assert!(
+            errors.iter().any(|e| e.contains("refused")),
+            "the file's refusal: {errors:?}"
+        );
+        for error in &errors {
+            assert!(!error.contains(&"é".repeat(32)), "{error}");
+        }
+    }
+
+    /// Every refusal a client receives, bounded as a whole.
+    fn assert_bounded(errors: &[String]) {
+        let refusals: Vec<_> = errors.iter().filter(|e| !e.is_empty()).collect();
+        assert!(!refusals.is_empty(), "a refusal was broadcast");
+        for error in refusals {
+            assert!(
+                error.len() <= renderer::diag::LINE_MAX,
+                "{} bytes: {error}",
+                error.len()
+            );
+        }
+    }
+
+    /// A name longer than a file name may be, chosen by a client: quoted
+    /// whole (or in a path), it would make every line below longer than
+    /// `renderer::diag::LINE_MAX`.
+    fn long_name() -> String {
+        "n".repeat(3_000)
+    }
+
+    /// A line quoting a long name and a cause that quotes it again (a path
+    /// built from it) is bounded as a whole, not only the quote.
+    #[test]
+    fn a_profile_line_is_bounded_as_a_whole() {
+        let name = long_name();
+        let line = said(format_args!(
+            "profile operation '{}' refused: cannot create /x/{name}/room-correction: é too long",
+            renderer::diag::name(&name)
+        ));
+        assert!(line.len() <= renderer::diag::LINE_MAX);
+        assert!(line.contains('…'));
+        assert!(line.ends_with("é too long"), "the reason is kept: {line}");
+        assert!(line.starts_with("profile operation 'nnn"));
+    }
+
+    /// A profile `name` already on disk and active (a create no longer has
+    /// to accept it: this is how the name was written before), `b` beside
+    /// it, and a measured filter no Save has written: a Save puts it in a
+    /// directory named after the active profile.
+    fn active_with_an_unsaved_filter(
+        tag: &str,
+        name: &str,
+    ) -> (TempDir, std::path::PathBuf, Arc<RendererControl>) {
+        use renderer::output_correction::FilterSamples;
+        let (dir, path, control) = two_profiles_with_an_unsaved_edit(tag);
+        let mut config = Config::load_or_default(&path);
+        let render = config.render.clone();
+        config.profiles.remove("a");
+        config.active_profile = Some(name.to_string());
+        config.render = render;
+        config.sync_active_profile();
+        config.save(&path).unwrap();
+        control.set_profiles_info(config.profiles_info());
+        let speaker = control.editable_layout().speakers[2].name.clone();
+        {
+            let mut live = control.live.write();
+            let mut inline = std::collections::BTreeMap::new();
+            inline.insert(
+                speaker,
+                Arc::new(FilterSamples::new(48_000, vec![0.5, 0.25], 48_000).unwrap()),
+            );
+            live.inline_filters = Arc::new(inline);
+        }
+        runtime_control::osc::refresh_output_filters(&control);
+        (dir, path, control)
+    }
+
+    /// No run of the name longer than a quoted name may be: the name and
+    /// the paths built from it are shortened where the line is formatted,
+    /// not only by the bound on the whole line.
+    fn assert_name_shortened(errors: &[String], name: &str) {
+        let run = &name[..renderer::diag::NAME_MAX];
+        for error in errors {
+            assert!(!error.contains(run), "{} bytes: {error}", error.len());
+        }
+    }
+
+    /// The active profile's name is too long for a file name: a save-first
+    /// switch fails writing its unsaved filter, and the refusal, which
+    /// quotes that directory, is bounded, with the reason kept.
+    #[test]
+    fn an_inline_filter_refusal_is_bounded() {
+        let name = long_name();
+        let (_dir, _path, control) = active_with_an_unsaved_filter("inline-refusal", &name);
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["b", "save"],
+        );
+        assert_bounded(&errors);
+        assert_name_shortened(&errors, &name);
+        // The reason, after the path, is kept.
+        assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
+    }
+
+    /// The same failure through the Save button: bounded as a profile
+    /// operation's refusal is.
+    #[test]
+    fn a_plain_save_refusal_is_bounded() {
+        let name = long_name();
+        let (_dir, _path, control) = active_with_an_unsaved_filter("save-button-refusal", &name);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let clients = OscClientRegistry::new(Duration::from_secs(5));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        clients.insert_permanent(&crate::osc::peer::Peer::Udp(client.local_addr().unwrap()));
+        super::super::export::save_live_config(&control, None, &socket, &clients);
+        let errors = save_errors(&client);
+        assert_bounded(&errors);
+        assert_name_shortened(&errors, &name);
+        assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
+    }
+
+    /// A switch to a profile whose layout file is gone is refused, quoting
+    /// its name and the file's path: bounded. The name is put in the file
+    /// directly, as one already on disk.
+    #[test]
+    fn a_switch_refused_for_its_layout_is_bounded() {
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("layout-refusal");
+        let name = long_name();
+        let mut config = Config::load_or_default(&path);
+        config.profiles.insert(
+            name.clone(),
+            RenderConfig {
+                speaker_layout: Some(path.parent().unwrap().join(format!("{name}.yaml"))),
+                ..Default::default()
+            },
+        );
+        config.save(&path).unwrap();
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&name]);
+        assert_bounded(&errors);
+        assert_name_shortened(&errors, &name);
+        assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
+    }
+
+    /// A layout under a long path (it filled a line when it was quoted
+    /// twice): a missing file and a file that does not parse are refused
+    /// with different reasons, each kept.
+    #[test]
+    fn a_missing_and_a_malformed_layout_are_told_apart() {
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("layout-reasons");
+        let mut deep = path.parent().unwrap().to_path_buf();
+        for i in 0..4 {
+            deep.push(format!("{i}{}", "d".repeat(200)));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("bad.yaml"), "speakers: [ unterminated\n").unwrap();
+        std::fs::write(deep.join("binary.yaml"), [0xff, 0xfe, 0x00]).unwrap();
+        let mut config = Config::load_or_default(&path);
+        for (profile, file) in [
+            ("missing", "gone.yaml"),
+            ("malformed", "bad.yaml"),
+            ("binary", "binary.yaml"),
+        ] {
+            config.profiles.insert(
+                profile.into(),
+                RenderConfig {
+                    speaker_layout: Some(deep.join(file)),
+                    ..Default::default()
+                },
+            );
+        }
+        config.save(&path).unwrap();
+        let missing = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["missing"]);
+        let malformed = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &["malformed"],
+        );
+        assert_bounded(&missing);
+        assert_bounded(&malformed);
+        assert!(
+            missing
+                .iter()
+                .any(|e| e.contains("cannot be read") && e.contains("os error")),
+            "{missing:?}"
+        );
+        assert!(
+            malformed
+                .iter()
+                .any(|e| e.contains("is not a valid layout")),
+            "{malformed:?}"
+        );
+        // Read, but not text: not a valid layout either.
+        let binary = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["binary"]);
+        assert!(
+            binary.iter().any(|e| e.contains("is not a valid layout")),
+            "{binary:?}"
+        );
+    }
+
+    /// A layout path naming a device or a FIFO is refused at once, as
+    /// `SpeakerLayout::from_file` refuses it, not read without end (`/dev/zero`)
+    /// or waited on (a FIFO nobody writes to) on the dispatch thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_layout_that_is_not_a_regular_file_is_refused_at_once() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, path, control) = two_profiles_with_an_unsaved_edit("layout-special");
+        let fifo = dir.join("layout.fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let mut config = Config::load_or_default(&path);
+        for (profile, file) in [
+            ("device", std::path::Path::new("/dev/zero")),
+            ("fifo", &fifo),
+        ] {
+            config.profiles.insert(
+                profile.into(),
+                RenderConfig {
+                    speaker_layout: Some(file.to_path_buf()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.save(&path).unwrap();
+        let before = control.profiles_info().active;
+        for profile in ["device", "fifo"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let switching = Arc::clone(&control);
+            std::thread::spawn(move || {
+                let _ = tx.send(run(
+                    &switching,
+                    osc_contract::CONTROL_PROFILE_SWITCH,
+                    &[profile],
+                ));
+            });
+            let errors = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{profile}: the switch did not return"));
+            assert!(
+                errors.iter().any(|e| e.contains("cannot be read")),
+                "{profile}: {errors:?}"
+            );
+            assert_eq!(control.profiles_info().active, before, "{profile}");
+        }
+    }
+
+    /// A save-first switch whose save fails is refused, quoting the name.
+    #[test]
+    fn a_save_first_refusal_is_bounded() {
+        let (_dir, _path, control) = two_profiles_with_an_unsaved_edit("save-refusal");
+        control.set_config_status(Some("parse_error".into()));
+        let errors = run(
+            &control,
+            osc_contract::CONTROL_PROFILE_SWITCH,
+            &[&long_name(), "save"],
+        );
+        assert_bounded(&errors);
+    }
+
+    /// The config cannot be written: the refusal quotes the cause, bounded.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_failure_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("write-refusal");
+        let dir = path.parent().unwrap().to_path_buf();
+        // Writable again and removed however the test ends.
+        struct Restore(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o644));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _restore = Restore(dir.clone(), path.clone());
+        // Neither replaced nor written in place.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A process that may write anyway (root) cannot see this failure.
+        let writable = std::fs::OpenOptions::new().append(true).open(&path).is_ok();
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_DELETE, &["b"]);
+        if !writable {
+            assert_bounded(&errors);
         }
     }
 
@@ -1924,7 +2279,7 @@ osc_port: 9000
             let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
 
             assert!(
-                errors.iter().any(|e| e.contains("failed to load")),
+                errors.iter().any(|e| e.contains("cannot be read")),
                 "{errors:?}"
             );
             assert_eq!(std::fs::read(&path).unwrap(), file);
