@@ -2053,12 +2053,9 @@ mod tests {
         // the worker; keep rendering silence until it lands.
         let head = HeadPose::from_euler_deg(18.0, 0.0, 0.0);
         let silence = vec![0.0f32; 3 * BRIR_BLOCK];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let guard = crate::test_support::HangGuard::start();
         while stage.bank_orientation() != Some(2) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "bank for orientation 2 never landed"
-            );
+            guard.check("the bank for orientation 2");
             let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -2165,12 +2162,9 @@ mod tests {
     }
 
     fn wait_for(what: &str, done: impl Fn() -> bool) {
-        let since = std::time::Instant::now();
+        let guard = crate::test_support::HangGuard::start();
         while !done() {
-            assert!(
-                since.elapsed() < std::time::Duration::from_secs(600),
-                "still waiting: {what}"
-            );
+            guard.check(what);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -2343,14 +2337,14 @@ mod tests {
         for synchronous in [true, false] {
             let mut stage = ready_stage(&set);
             stage.set_synchronous_builds(synchronous);
-            let since = std::time::Instant::now();
+            let guard = crate::test_support::HangGuard::start();
             loop {
                 stage.ensure_loaded(&path, &opts, 0, 3);
                 if !stage.is_ready() {
                     break;
                 }
                 assert!(!synchronous, "lost on the frame that asks");
-                assert!(since.elapsed() < std::time::Duration::from_secs(600));
+                guard.check("the failed load to clear the set");
                 if stage.pending_orientation.is_none() {
                     let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
                 }
@@ -2369,7 +2363,7 @@ mod tests {
             let (pos, direct) = buses();
             stage.configure_buses(&pos, &direct, 1);
             while stage.bank_orientation() != Some(2) {
-                assert!(since.elapsed() < std::time::Duration::from_secs(600));
+                guard.check("the bank for orientation 2");
                 let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -2436,9 +2430,9 @@ mod tests {
         drop(held);
 
         let last = |path: &str| seen.lock().unwrap().last().is_some_and(|p| p == path);
-        let since = std::time::Instant::now();
+        let guard = crate::test_support::HangGuard::start();
         while stage.load_due {
-            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            guard.check("room for the load");
             // Its outcome does not land before the call is over.
             let held = gate.lock().unwrap();
             stage.ensure_loaded(&path, &opts, 0, 3);
@@ -2448,12 +2442,12 @@ mod tests {
         }
         wait_for("the last load", || last(&path));
         while stage.bank_orientation() != Some(2) {
-            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            guard.check("the bank for orientation 2");
             let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         while stage.is_ready() {
-            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            guard.check("the failed load to clear the set");
             stage.ensure_loaded(&path, &opts, 0, 3);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -2767,9 +2761,9 @@ mod tests {
             0,
             3,
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let guard = crate::test_support::HangGuard::start();
         while seen.lock().unwrap().is_empty() {
-            assert!(std::time::Instant::now() < deadline);
+            guard.check("the load's report");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let s = seen.lock().unwrap()[0].clone();

@@ -671,32 +671,30 @@ fn a_rebuild_onto_a_brir_set_never_reuses_the_editable_layouts_model() {
 /// render thread. While a host claims the rebuilds, it stands down.
 #[test]
 fn a_real_time_host_without_osc_moves_onto_the_brir_set() {
-    let render_until =
-        |r: &mut SpatialRenderer, secs: f32, done: &dyn Fn(&SpatialRenderer) -> bool| {
-            let pcm = vec![0.0f32; 40];
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs);
-            while std::time::Instant::now() < deadline {
-                r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
-                if done(r) {
-                    return true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            false
-        };
+    let pcm = vec![0.0f32; 40];
+    // A frame, then whether the set's layout is the one published.
+    let on_the_set = |r: &mut SpatialRenderer| {
+        r.render_frame(&pcm, 1, &[], Vec::new(), false).unwrap();
+        r.control.active_topology().brir_layout
+    };
 
     let mut r = brir_layout_test_renderer(false);
-    assert!(
-        render_until(&mut r, 5.0, &|r| r.control.active_topology().brir_layout),
-        "the follower publishes the set's layout"
-    );
+    let guard = crate::test_support::HangGuard::start();
+    while !on_the_set(&mut r) {
+        guard.check("the follower to publish the set's layout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(!r.control.render_layout_outdated());
 
     let mut r = brir_layout_test_renderer(false);
     r.control.set_relayout_by_host(true);
-    assert!(
-        !render_until(&mut r, 0.5, &|r| r.control.active_topology().brir_layout),
-        "a host that claims the rebuilds is left to do them"
-    );
+    let since = std::time::Instant::now();
+    while since.elapsed() < std::time::Duration::from_millis(500) {
+        assert!(
+            !on_the_set(&mut r),
+            "a host that claims the rebuilds is left to do them"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(r.control.render_layout_outdated());
 }

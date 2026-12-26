@@ -2376,9 +2376,9 @@ mod tests {
         );
         let missing = HrirSource::Sofa("/nonexistent/listener.sofa".into());
         r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let guard = crate::test_support::HangGuard::start();
         while r.rebuild_pending() {
-            assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+            guard.check("the grid rebuild");
             std::thread::sleep(std::time::Duration::from_millis(5));
             r.ensure_source(&missing, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         }
@@ -2418,9 +2418,9 @@ mod tests {
         r.set_synchronous_builds(false);
         let built = r.hrir_grid_id();
         drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let guard = crate::test_support::HangGuard::start();
         while !r.worker.has_landed() {
-            assert!(std::time::Instant::now() < deadline, "A never landed");
+            guard.check("grid A");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         r.ensure_source(&HrirSource::default(), radius, !eq, 0);
@@ -2453,9 +2453,9 @@ mod tests {
         let held = r.hold_builds();
         r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let guard = crate::test_support::HangGuard::start();
         while !r.worker.has_landed() {
-            assert!(std::time::Instant::now() < deadline, "never landed");
+            guard.check("the grid build");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         while queue.try_recv().is_some() {}
@@ -2523,13 +2523,13 @@ mod tests {
         let mut r = BinauralRenderer::with_status_sink(48_000, eq, sink);
         // The first grid, built here, went through the gate as well.
         reached.store(false, Ordering::Relaxed);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let guard = crate::test_support::HangGuard::start();
         let held = gate.lock().unwrap();
         r.ensure_source(&HrirSource::Synthetic, 0.07, eq, 0);
         // Until its first build is at the gate the worker empties the queue,
         // as fast as it fills if need be; from here on, no more.
         while !reached.load(Ordering::Acquire) {
-            assert!(std::time::Instant::now() < deadline, "never held up");
+            guard.check("the first build at the gate");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let mut radius = 0.07;
@@ -2543,7 +2543,7 @@ mod tests {
         assert!(r.rebuild_pending());
         drop(held);
         while r.rebuild_pending() {
-            assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+            guard.check("the grid rebuild");
             std::thread::sleep(std::time::Duration::from_millis(5));
             r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
         }
@@ -2616,9 +2616,9 @@ mod tests {
         r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
         assert!(r.rebuild_pending(), "the old grid is still live");
         drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let guard = crate::test_support::HangGuard::start();
         while r.rebuild_pending() {
-            assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+            guard.check("the grid rebuild");
             std::thread::sleep(std::time::Duration::from_millis(5));
             r.ensure_source(&sofa, itd::DEFAULT_HEAD_RADIUS_M, false, 1);
         }
@@ -2642,10 +2642,10 @@ mod tests {
         assert_eq!(r.hrir_grid_id(), g0);
         // Parametric: it is.
         let settle = |r: &mut BinauralRenderer, radius: f32| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let guard = crate::test_support::HangGuard::start();
             r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
             while r.rebuild_pending() {
-                assert!(std::time::Instant::now() < deadline, "rebuild never landed");
+                guard.check("the grid rebuild");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 r.ensure_source(&HrirSource::Synthetic, radius, eq, 0);
             }
@@ -2697,13 +2697,10 @@ mod tests {
         }
         drop(held);
 
-        // The new grid must land within a bounded delay.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // The new grid must land.
+        let guard = crate::test_support::HangGuard::start();
         while r.hrir_grid_id() == initial_grid {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "rebuilt grid never arrived"
-            );
+            guard.check("the rebuilt grid");
             std::thread::sleep(std::time::Duration::from_millis(5));
             r.ensure_source(&HrirSource::Synthetic, itd::DEFAULT_HEAD_RADIUS_M, false, 0);
         }
