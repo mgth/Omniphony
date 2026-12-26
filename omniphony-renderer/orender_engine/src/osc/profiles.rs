@@ -1327,12 +1327,11 @@ osc_port: 9000
     /// client sent bounded, whatever its length.
     #[test]
     fn a_refusal_quotes_a_bounded_profile_name() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("long-name");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("long-name");
         std::fs::write(&path, "profiles: [ unterminated\n").unwrap();
         let long = "é".repeat(20_000);
         let errors = run(&control, osc_contract::CONTROL_PROFILE_CREATE, &[&long]);
         assert_bounded(&errors);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Every refusal a client receives, bounded as a whole.
@@ -1377,9 +1376,9 @@ osc_port: 9000
     fn active_with_an_unsaved_filter(
         tag: &str,
         name: &str,
-    ) -> (std::path::PathBuf, Arc<RendererControl>) {
+    ) -> (TempDir, std::path::PathBuf, Arc<RendererControl>) {
         use renderer::output_correction::FilterSamples;
-        let (path, control) = two_profiles_with_an_unsaved_edit(tag);
+        let (dir, path, control) = two_profiles_with_an_unsaved_edit(tag);
         let mut config = Config::load_or_default(&path);
         let render = config.render.clone();
         config.profiles.remove("a");
@@ -1399,7 +1398,7 @@ osc_port: 9000
             live.inline_filters = Arc::new(inline);
         }
         runtime_control::osc::refresh_output_filters(&control);
-        (path, control)
+        (dir, path, control)
     }
 
     /// No run of the name longer than a quoted name may be: the name and
@@ -1418,7 +1417,7 @@ osc_port: 9000
     #[test]
     fn an_inline_filter_refusal_is_bounded() {
         let name = long_name();
-        let (path, control) = active_with_an_unsaved_filter("inline-refusal", &name);
+        let (_dir, _path, control) = active_with_an_unsaved_filter("inline-refusal", &name);
         let errors = run(
             &control,
             osc_contract::CONTROL_PROFILE_SWITCH,
@@ -1428,7 +1427,6 @@ osc_port: 9000
         assert_name_shortened(&errors, &name);
         // The reason, after the path, is kept.
         assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The same failure through the Save button: bounded as a profile
@@ -1436,7 +1434,7 @@ osc_port: 9000
     #[test]
     fn a_plain_save_refusal_is_bounded() {
         let name = long_name();
-        let (path, control) = active_with_an_unsaved_filter("save-button-refusal", &name);
+        let (_dir, _path, control) = active_with_an_unsaved_filter("save-button-refusal", &name);
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let clients = OscClientRegistry::new(Duration::from_secs(5));
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1446,7 +1444,6 @@ osc_port: 9000
         assert_bounded(&errors);
         assert_name_shortened(&errors, &name);
         assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A switch to a profile whose layout file is gone is refused, quoting
@@ -1454,7 +1451,7 @@ osc_port: 9000
     /// directly, as one already on disk.
     #[test]
     fn a_switch_refused_for_its_layout_is_bounded() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("layout-refusal");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("layout-refusal");
         let name = long_name();
         let mut config = Config::load_or_default(&path);
         config.profiles.insert(
@@ -1469,7 +1466,6 @@ osc_port: 9000
         assert_bounded(&errors);
         assert_name_shortened(&errors, &name);
         assert!(errors.iter().any(|e| e.contains("os error")), "{errors:?}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A layout under a long path (it filled a line when it was quoted
@@ -1477,7 +1473,7 @@ osc_port: 9000
     /// with different reasons, each kept.
     #[test]
     fn a_missing_and_a_malformed_layout_are_told_apart() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("layout-reasons");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("layout-reasons");
         let mut deep = path.parent().unwrap().to_path_buf();
         for i in 0..4 {
             deep.push(format!("{i}{}", "d".repeat(200)));
@@ -1526,13 +1522,12 @@ osc_port: 9000
             binary.iter().any(|e| e.contains("is not a valid layout")),
             "{binary:?}"
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A save-first switch whose save fails is refused, quoting the name.
     #[test]
     fn a_save_first_refusal_is_bounded() {
-        let (path, control) = two_profiles_with_an_unsaved_edit("save-refusal");
+        let (_dir, _path, control) = two_profiles_with_an_unsaved_edit("save-refusal");
         control.set_config_status(Some("parse_error".into()));
         let errors = run(
             &control,
@@ -1540,7 +1535,6 @@ osc_port: 9000
             &[&long_name(), "save"],
         );
         assert_bounded(&errors);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The config cannot be written: the refusal quotes the cause, bounded.
@@ -1548,7 +1542,7 @@ osc_port: 9000
     #[test]
     fn a_write_failure_is_bounded() {
         use std::os::unix::fs::PermissionsExt;
-        let (path, control) = two_profiles_with_an_unsaved_edit("write-refusal");
+        let (_dir, path, control) = two_profiles_with_an_unsaved_edit("write-refusal");
         let dir = path.parent().unwrap().to_path_buf();
         // Writable again and removed however the test ends.
         struct Restore(std::path::PathBuf, std::path::PathBuf);
@@ -2226,7 +2220,7 @@ osc_port: 9000
             let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &["b"]);
 
             assert!(
-                errors.iter().any(|e| e.contains("failed to load")),
+                errors.iter().any(|e| e.contains("cannot be read")),
                 "{errors:?}"
             );
             assert_eq!(std::fs::read(&path).unwrap(), file);

@@ -112,7 +112,7 @@ pub fn write_inline_filters(
     log::info!(
         "saved {} inline correction filter(s) for profile '{}'",
         written.len(),
-        renderer::diag::name(&profile)
+        renderer::diag::name(profile)
     );
     Ok(())
 }
