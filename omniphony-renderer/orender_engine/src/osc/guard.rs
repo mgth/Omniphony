@@ -37,10 +37,6 @@ const BUNDLE_TAG: &[u8] = b"#bundle\0";
 /// The OSC timetag that means "at once".
 const IMMEDIATELY: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 1];
 
-/// How many characters of an offending address a refusal quotes: the refusal
-/// must stay small enough to be sent whatever the request's size.
-const QUOTED_ADDRESS_MAX: usize = 64;
-
 /// What a guarded bundle is checked against, read by the dispatch thread
 /// when the bundle arrives.
 #[derive(Clone, Copy, Debug)]
@@ -258,8 +254,11 @@ fn comes_last(address: &str) -> bool {
     .contains(&address)
 }
 
+/// An offending address as a refusal quotes it: as a diagnostic quotes a
+/// name, 64 bytes at most, a cut marked, so the explanation after it still
+/// fits the bounded message.
 fn quoted(address: &str) -> String {
-    address.chars().take(QUOTED_ADDRESS_MAX).collect()
+    renderer::diag::name(address).into_owned()
 }
 
 #[cfg(test)]

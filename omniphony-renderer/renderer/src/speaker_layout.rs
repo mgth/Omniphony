@@ -484,13 +484,20 @@ pub struct SpeakerLayout {
     pub speakers: Vec<Speaker>,
 }
 
+/// The most bytes a layout file is read for, far above any layout: a device
+/// or a FIFO named as a layout is refused, not read without end
+/// ([`crate::bounded_read`]).
+pub const LAYOUT_FILE_MAX: u64 = 16 << 20;
+
 impl SpeakerLayout {
     /// Load speaker layout from YAML file
+    ///
+    /// Read as a regular file of at most [`LAYOUT_FILE_MAX`] bytes.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         // A regular file within a bound far above any layout: a device or a
         // FIFO named as a layout is not read without end.
-        let text = crate::bounded_read::read_to_string(path, 16 << 20)
+        let text = crate::bounded_read::read_to_string(path, LAYOUT_FILE_MAX)
             .with_context(|| format!("Failed to open speaker layout file: {}", path.display()))?;
         let layout: SpeakerLayout = serde_yaml_ng::from_str(&text)
             .with_context(|| format!("Failed to parse speaker layout YAML: {}", path.display()))?;

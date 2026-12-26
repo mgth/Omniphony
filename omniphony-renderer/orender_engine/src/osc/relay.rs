@@ -28,6 +28,7 @@ use std::net::{Shutdown, SocketAddrV4, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::transport::{ECHOED_ADDRESS_MAX, ERROR_MESSAGE_MAX};
 use renderer::live_params::RendererControl;
 use rosc::{OscMessage, OscPacket, OscType};
 use runtime_control::HostControlHandler;
@@ -115,13 +116,11 @@ impl Refusal {
     }
 }
 
-/// The most of a client's address a refusal echoes back, and of its reason
-/// (which names the address again): the engine's own bounds on
-/// `/omniphony/state/control_error`, so a refusal the relay answers reads as
-/// one the engine would, and stays small however large the packet was.
-use super::transport::{ECHOED_ADDRESS_MAX, ERROR_MESSAGE_MAX};
-
-/// `text` cut to at most `max` bytes, the `…` marking a cut included.
+/// `text` cut to at most `max` bytes, the `…` marking a cut included. A
+/// refusal echoes a client's address and its reason (which names the address
+/// again) within the engine's own bounds on `/omniphony/state/control_error`
+/// ([`ECHOED_ADDRESS_MAX`], [`ERROR_MESSAGE_MAX`]), so it reads as one the
+/// engine would, and stays small however large the packet was.
 fn clip(text: &str, max: usize) -> String {
     super::transport::bounded(text, max).into_owned()
 }

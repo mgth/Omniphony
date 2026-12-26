@@ -807,8 +807,9 @@ pub fn persist_render_fields_to_path(
         let name = running_profile_in(&mut config, path, running.map(str::to_string));
         let Some(render) = config.profile_render_mut(&name) else {
             log::debug!(
-                "{} has no profile '{name}': the live change waits for the Save",
-                path.display()
+                "{} has no profile '{}': the live change waits for the Save",
+                path.display(),
+                renderer::diag::name(&name)
             );
             placed = false;
             return Ok(());

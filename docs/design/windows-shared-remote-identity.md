@@ -105,7 +105,7 @@ dispatcher routes it:
 - an undecodable packet is not forwarded: it is answered as the engine
   answers one (`/omniphony/state/control_error "" undecodable <reason>`),
   at the engine's rate (one answer each 5 s, over every relayed session),
-  its reason cut to about 512 bytes.
+  its reason cut as the engine cuts its own (256 bytes, `…` included).
 
 A refused packet is answered on the client's connection the way the
 engine answers it (`/omniphony/state/control_error <addr> not_allowed

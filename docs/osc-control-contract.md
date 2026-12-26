@@ -1193,7 +1193,9 @@ character boundary and ending in `…` (3 bytes, counted in the limit) when it
 was longer. Every address this contract defines, in canonical form, fits
 whole; an address no contract names, or a non-canonical object index, longer
 than 64 bytes comes back cut, so two of them can share an echo. An older
-engine echoes both whole.
+engine echoes both whole, except what its relay (from revision 15: 256 bytes
+of an address, 512 of a reason, each with a `…` past the limit) or its guard
+(from revision 17: 64 characters of an address, unmarked) already cut.
 
 ## Address index
 

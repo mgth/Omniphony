@@ -311,7 +311,7 @@ pub fn load_filter(
             // A bare name is a file of the engine's own filter store.
             let file = stores.locate(crate::managed_files::Store::Filters, path);
             let bytes = crate::bounded_read::read(&file, MAX_FILE_BYTES)
-                .map_err(|e| format!("{path}: {e}"))?;
+                .map_err(|e| format!("{}: {e}", crate::diag::path(std::path::Path::new(path))))?;
             filter_from_wav(&bytes, sample_rate)
         }
         FilterSource::Samples(samples) => {

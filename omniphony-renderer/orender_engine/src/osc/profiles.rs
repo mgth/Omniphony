@@ -448,12 +448,15 @@ fn resolve_profile_layout(
     match render.speaker_layout.as_ref() {
         // Read and parsed here rather than through `from_file`, whose causes
         // quote the whole path again: the path is quoted once, shortened,
-        // and what failed (open or parse) stays next to it. A file that is
-        // not UTF-8 was read: it is not a valid layout.
+        // and what failed (open or parse) stays next to it. Read as
+        // `from_file` reads it, a regular file within its bound: a device or
+        // a FIFO is refused at once. A file that is not UTF-8 was read: it is
+        // not a valid layout.
         Some(path) => {
             let shown = renderer::diag::path(path);
-            let bytes = std::fs::read(path)
-                .map_err(|e| anyhow::anyhow!("layout '{shown}' cannot be read: {e}"))?;
+            let bytes =
+                renderer::bounded_read::read(path, renderer::speaker_layout::LAYOUT_FILE_MAX)
+                    .map_err(|e| anyhow::anyhow!("layout '{shown}' cannot be read: {e}"))?;
             std::str::from_utf8(&bytes)
                 .map_err(anyhow::Error::from)
                 .and_then(renderer::speaker_layout::SpeakerLayout::from_yaml_str)
@@ -1324,14 +1327,23 @@ osc_port: 9000
     }
 
     /// A refusal broadcast to every client quotes the profile name the
-    /// client sent bounded, whatever its length.
+    /// client sent bounded, whatever its length. A switch's target is not
+    /// held to the limit on new names (it may name a profile an older build
+    /// wrote), so it reaches the refusal of a file that does not parse.
     #[test]
     fn a_refusal_quotes_a_bounded_profile_name() {
         let (_dir, path, control) = two_profiles_with_an_unsaved_edit("long-name");
         std::fs::write(&path, "profiles: [ unterminated\n").unwrap();
         let long = "é".repeat(20_000);
-        let errors = run(&control, osc_contract::CONTROL_PROFILE_CREATE, &[&long]);
+        let errors = run(&control, osc_contract::CONTROL_PROFILE_SWITCH, &[&long]);
         assert_bounded(&errors);
+        assert!(
+            errors.iter().any(|e| e.contains("refused")),
+            "the file's refusal: {errors:?}"
+        );
+        for error in &errors {
+            assert!(!error.contains(&"é".repeat(32)), "{error}");
+        }
     }
 
     /// Every refusal a client receives, bounded as a whole.
@@ -1522,6 +1534,53 @@ osc_port: 9000
             binary.iter().any(|e| e.contains("is not a valid layout")),
             "{binary:?}"
         );
+    }
+
+    /// A layout path naming a device or a FIFO is refused at once, as
+    /// `SpeakerLayout::from_file` refuses it, not read without end (`/dev/zero`)
+    /// or waited on (a FIFO nobody writes to) on the dispatch thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_layout_that_is_not_a_regular_file_is_refused_at_once() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, path, control) = two_profiles_with_an_unsaved_edit("layout-special");
+        let fifo = dir.join("layout.fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let mut config = Config::load_or_default(&path);
+        for (profile, file) in [
+            ("device", std::path::Path::new("/dev/zero")),
+            ("fifo", &fifo),
+        ] {
+            config.profiles.insert(
+                profile.into(),
+                RenderConfig {
+                    speaker_layout: Some(file.to_path_buf()),
+                    ..Default::default()
+                },
+            );
+        }
+        config.save(&path).unwrap();
+        let before = control.profiles_info().active;
+        for profile in ["device", "fifo"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let switching = Arc::clone(&control);
+            std::thread::spawn(move || {
+                let _ = tx.send(run(
+                    &switching,
+                    osc_contract::CONTROL_PROFILE_SWITCH,
+                    &[profile],
+                ));
+            });
+            let errors = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{profile}: the switch did not return"));
+            assert!(
+                errors.iter().any(|e| e.contains("cannot be read")),
+                "{profile}: {errors:?}"
+            );
+            assert_eq!(control.profiles_info().active, before, "{profile}");
+        }
     }
 
     /// A save-first switch whose save fails is refused, quoting the name.
