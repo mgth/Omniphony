@@ -457,7 +457,7 @@ impl Speaker {
         if self.azimuth < -180.0 || self.azimuth > 180.0 {
             anyhow::bail!(
                 "Speaker '{}': azimuth {:.1}° out of range [-180, 180]",
-                self.name,
+                crate::diag::name(&self.name),
                 self.azimuth
             );
         }
@@ -465,7 +465,7 @@ impl Speaker {
         if self.elevation < -90.0 || self.elevation > 90.0 {
             anyhow::bail!(
                 "Speaker '{}': elevation {:.1}° out of range [-90, 90]",
-                self.name,
+                crate::diag::name(&self.name),
                 self.elevation
             );
         }
@@ -484,13 +484,20 @@ pub struct SpeakerLayout {
     pub speakers: Vec<Speaker>,
 }
 
+/// The most bytes a layout file is read for, far above any layout: a device
+/// or a FIFO named as a layout is refused, not read without end
+/// ([`crate::bounded_read`]).
+pub const LAYOUT_FILE_MAX: u64 = 16 << 20;
+
 impl SpeakerLayout {
     /// Load speaker layout from YAML file
+    ///
+    /// Read as a regular file of at most [`LAYOUT_FILE_MAX`] bytes.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         // A regular file within a bound far above any layout: a device or a
         // FIFO named as a layout is not read without end.
-        let text = crate::bounded_read::read_to_string(path, 16 << 20)
+        let text = crate::bounded_read::read_to_string(path, LAYOUT_FILE_MAX)
             .with_context(|| format!("Failed to open speaker layout file: {}", path.display()))?;
         let layout: SpeakerLayout = serde_yaml_ng::from_str(&text)
             .with_context(|| format!("Failed to parse speaker layout YAML: {}", path.display()))?;
@@ -524,7 +531,10 @@ impl SpeakerLayout {
         let mut names = std::collections::HashSet::new();
         for speaker in &layout.speakers {
             if !names.insert(speaker.name.as_str()) {
-                anyhow::bail!("Duplicate channel entry: '{}'", speaker.name);
+                anyhow::bail!(
+                    "Duplicate channel entry: '{}'",
+                    crate::diag::name(&speaker.name)
+                );
             }
         }
         Ok(layout)
@@ -774,7 +784,10 @@ impl SpeakerLayout {
         let mut names = std::collections::HashSet::new();
         for speaker in &self.speakers {
             if !names.insert(speaker.name.as_str()) {
-                anyhow::bail!("Duplicate speaker name: '{}'", speaker.name);
+                anyhow::bail!(
+                    "Duplicate speaker name: '{}'",
+                    crate::diag::name(&speaker.name)
+                );
             }
         }
 

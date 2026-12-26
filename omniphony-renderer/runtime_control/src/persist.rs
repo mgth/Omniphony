@@ -107,9 +107,12 @@ pub fn write_inline_filters(
     });
     control.live.write().inline_filters = Default::default();
     crate::osc::refresh_output_filters(control);
+    // The name a client chose, shortened for the log; the files are under
+    // its whole name.
     log::info!(
-        "saved {} inline correction filter(s) for profile '{profile}'",
-        written.len()
+        "saved {} inline correction filter(s) for profile '{}'",
+        written.len(),
+        renderer::diag::name(profile)
     );
     Ok(())
 }
@@ -164,7 +167,7 @@ fn write_inline_filter_files(
             continue;
         };
         std::fs::create_dir_all(&dir)
-            .map_err(|e| anyhow!("cannot create {}: {e}", dir.display()))?;
+            .map_err(|e| anyhow!("cannot create {}: {e}", renderer::diag::path(&dir)))?;
         let bytes = renderer::output_correction::filter_wav(samples.sample_rate, &samples.taps);
         let base = format!(
             "{}-{}-{:016x}",
@@ -187,7 +190,7 @@ fn write_inline_filter_files(
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(anyhow!("cannot read {}: {e}", file.display())),
+                Err(e) => return Err(anyhow!("cannot read {}: {e}", renderer::diag::path(&file))),
             }
             let temp = dir.join(format!(".{stem}.wav.tmp"));
             std::fs::write(&temp, &bytes)
@@ -196,8 +199,8 @@ fn write_inline_filter_files(
                     let _ = std::fs::remove_file(&temp);
                     anyhow!(
                         "cannot write the correction filter of {} to {}: {e}",
-                        speaker.name,
-                        file.display()
+                        renderer::diag::name(&speaker.name),
+                        renderer::diag::path(&file)
                     )
                 })?;
             break file;
@@ -804,8 +807,9 @@ pub fn persist_render_fields_to_path(
         let name = running_profile_in(&mut config, path, running.map(str::to_string));
         let Some(render) = config.profile_render_mut(&name) else {
             log::debug!(
-                "{} has no profile '{name}': the live change waits for the Save",
-                path.display()
+                "{} has no profile '{}': the live change waits for the Save",
+                path.display(),
+                renderer::diag::name(&name)
             );
             placed = false;
             return Ok(());

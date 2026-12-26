@@ -255,6 +255,8 @@
   "osc.service.restart": "Redémarrer le service",
   "osc.service.installFirst": "Installer le service d’abord",
   "osc.service.appImageRefused": "Le service ne peut pas utiliser l’orender de cette AppImage ({path}) : l’AppImage est démontée à la fermeture de Studio, et le service ne pourrait plus démarrer. Installez plutôt le paquet .deb de Studio ou le paquet AUR orender. Tous deux fournissent le service, à activer avec : systemctl --user enable --now omniphony-renderer",
+  "osc.service.remoteFilesNotGiven": "Le service est installé, mais les fichiers de contrôle à distance de {path} (l'identité du moteur et ses clients associés) ne lui ont pas tous été remis : il peut ne pas avoir de contrôle à distance. Depuis un Omniphony installé, lancez en administrateur : orender hand-remote-files --to service --dir \"{path}\". En cas de refus, la commande dit pourquoi ; vous pouvez aussi supprimer ces fichiers et associer de nouveau les clients.",
+  "osc.service.remoteFilesNotReturned": "Le service est supprimé, mais les fichiers de contrôle à distance de {path} (l'identité du moteur et ses clients associés) n'ont pas tous été rendus à ce compte : son moteur peut ne pas avoir de contrôle à distance. Depuis un Omniphony installé, lancez en administrateur : orender hand-remote-files --to me --dir \"{path}\". En cas de refus, la commande dit pourquoi ; vous pouvez aussi supprimer ces fichiers et associer de nouveau les clients.",
   "osc.service.installShort": "Installer",
   "osc.service.uninstallShort": "Désinstaller",
   "osc.service.serviceNoun": "service",

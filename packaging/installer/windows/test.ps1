@@ -114,7 +114,13 @@ HasNot $dir
 
 Write-Host '== per machine, with the renderer service'
 $machine = Join-Path $env:ProgramFiles 'Omniphony'
+# What the stand-in orender was asked to hand over, one call a line.
+$handed = Join-Path $config 'standin-hand-remote-files.log'
+Remove-Item -LiteralPath $handed -Force -ErrorAction SilentlyContinue
 if ((Setup $v2 @('/S', '/ALLUSERS', '/SERVICE')) -ne 0) { Fail 'per-machine install' }
+# Remote control is the service's: the files are handed to it.
+$calls = @(Get-Content -LiteralPath $handed -ErrorAction SilentlyContinue)
+if ($calls -notcontains "--to service --dir $config") { Fail "the remote-control files were not handed to the service: $($calls -join ' | ')" }
 Has "$machine\studio\orender.exe"
 if ((Get-Content "$machine\player\orender.dll") -ne 'engine-v2.0') { Fail 'engine not next to the player' }
 if ((UninstallValue LocalMachine 'InstallLocation') -ne $machine) { Fail 'per-machine uninstall entry' }
@@ -251,7 +257,11 @@ $service = Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'"
 if ($service.StartMode -ne 'Manual') { Fail "the failed install set the service to start on its own: $($service.StartMode)" }
 
 Write-Host '== per machine: uninstall'
+Remove-Item -LiteralPath $handed -Force -ErrorAction SilentlyContinue
 Uninstall $machine
+# Handed back to the account removing the service, before it goes.
+$calls = @(Get-Content -LiteralPath $handed -ErrorAction SilentlyContinue)
+if ($calls -notcontains "--to me --dir $config") { Fail "the remote-control files were not handed back: $($calls -join ' | ')" }
 HasNot $machine
 if ($null -ne (Get-CimInstance Win32_Service -Filter "Name='omniphony-renderer'")) { Fail 'the service is still there' }
 if ($null -ne (UninstallValue LocalMachine 'InstallLocation')) { Fail 'per-machine uninstall entry left' }
