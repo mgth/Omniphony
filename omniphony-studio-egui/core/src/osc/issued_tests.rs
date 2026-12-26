@@ -5,20 +5,18 @@ use super::issued::Issued;
 use super::*;
 use crate::osc_contract as contract;
 
-const GAIN: &str = contract::CONTROL_REALTIME_MASTER_GAIN;
+pub(super) const GAIN: &str = contract::CONTROL_REALTIME_MASTER_GAIN;
 /// Long enough for a loaded machine; every wait ends as soon as it can.
-const PATIENCE: Duration = Duration::from_secs(20);
-/// How long nothing has to come for nothing to be coming.
-const QUIET: Duration = Duration::from_millis(300);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
-fn message(addr: &str, args: Vec<OscType>) -> OscPacket {
+pub(super) fn message(addr: &str, args: Vec<OscType>) -> OscPacket {
     OscPacket::Message(OscMessage {
         addr: addr.into(),
         args,
     })
 }
 
-fn text(addr: &str, value: String) -> OscPacket {
+pub(super) fn text(addr: &str, value: String) -> OscPacket {
     message(addr, vec![OscType::String(value)])
 }
 
@@ -26,33 +24,35 @@ fn capabilities() -> OscPacket {
     text(contract::STATE_CAPABILITIES, "{}".into())
 }
 
-fn gain_state(gain: f32) -> OscPacket {
+pub(super) fn gain_state(gain: f32) -> OscPacket {
     message(
         contract::STATE_REALTIME_MASTER_GAIN,
         vec![OscType::Float(gain), OscType::Int(0)],
     )
 }
 
-fn complete() -> OscPacket {
+pub(super) fn complete() -> OscPacket {
     message(contract::STATE_SNAPSHOT_COMPLETE, vec![OscType::Int(1)])
 }
 
 /// The renderer's end of a session, and the Studio's.
-struct Bench {
-    renderer: UdpSocket,
+pub(super) struct Bench {
+    pub(super) renderer: UdpSocket,
     _tcp: socket2::Socket,
     /// Where the Studio listens.
     studio: SocketAddr,
-    live: SharedLive,
-    stats: Arc<OscStats>,
-    tx: ControlTx,
+    pub(super) live: SharedLive,
+    pub(super) stats: Arc<OscStats>,
+    pub(super) tx: ControlTx,
     _worker: Worker,
+    /// The datagrams sent to the Studio.
+    said: std::cell::Cell<u64>,
     /// The requests for the state that came, by their addresses.
-    asked: Vec<String>,
+    pub(super) asked: Vec<String>,
 }
 
 impl Bench {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (renderer, tcp) = test_ports::datagram_renderer();
         let live = Arc::new(Mutex::new(Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
@@ -78,12 +78,13 @@ impl Bench {
             stats,
             tx,
             _worker: worker,
+            said: Default::default(),
             asked: Vec::new(),
         }
     }
 
     /// One bundle of state to the Studio.
-    fn say(&self, content: Vec<OscPacket>) {
+    pub(super) fn say(&self, content: Vec<OscPacket>) {
         let bundle = OscPacket::Bundle(OscBundle {
             timetag: OscTime {
                 seconds: 0,
@@ -93,9 +94,10 @@ impl Bench {
         });
         let bytes = encoder::encode(&bundle).unwrap();
         self.renderer.send_to(&bytes, self.studio).unwrap();
+        self.said.set(self.said.get() + 1);
     }
 
-    fn until(&self, what: &str, holds: impl Fn(&Live) -> bool) {
+    pub(super) fn until(&self, what: &str, holds: impl Fn(&Live) -> bool) {
         let deadline = Instant::now() + PATIENCE;
         while !holds(&self.live.lock().unwrap()) {
             assert!(Instant::now() < deadline, "never: {what}");
@@ -103,13 +105,13 @@ impl Bench {
         }
     }
 
-    fn until_known(&self) {
+    pub(super) fn until_known(&self) {
         self.until("the renderer is known", |live| {
             live.said.issued() != Issued::Unknown
         });
     }
 
-    fn send(&self, addr: &str, args: Vec<OscType>) {
+    pub(super) fn send(&self, addr: &str, args: Vec<OscType>) {
         self.tx
             .send(Control::Send {
                 address: addr.into(),
@@ -119,14 +121,14 @@ impl Bench {
     }
 
     /// A gain given as the panels do: shown at once, then sent.
-    fn set_gain(&self, gain: f32) {
+    pub(super) fn set_gain(&self, gain: f32) {
         self.live.lock().unwrap().app.master_gain = Some(f64::from(gain));
         self.send(GAIN, vec![OscType::Float(gain), OscType::Int(1)]);
     }
 
     /// The next command that reaches the renderer; `None` once none came for
     /// `within`. The listener's own requests are counted, not returned.
-    fn next(&mut self, within: Duration) -> Option<OscPacket> {
+    pub(super) fn next(&mut self, within: Duration) -> Option<OscPacket> {
         self.renderer
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
@@ -152,21 +154,51 @@ impl Bench {
         None
     }
 
-    fn nothing_comes(&mut self, why: &str) {
-        let came = self.next(QUIET);
+    /// The listener has done all it had to with what it was given by now, the
+    /// commands and the state: what is logged is logged, and no command came
+    /// of it. By what it does, not by the time it takes: a registration alone
+    /// can hold it for a while, where a refused connection is slow to be
+    /// (Windows).
+    pub(super) fn nothing_comes(&mut self, why: &str) {
+        // The queue is in order, and so is the way here.
+        let came = self.until_marker();
+        assert!(came.is_none(), "{why}: {came:?}");
+        // It asks for the state at the end of the turn that sent the marker.
+        // That turn is over once it receives a datagram, and the next one
+        // too, which may ask as well, once it receives another.
+        for _ in 0..2 {
+            self.say(Vec::new());
+        }
+        let deadline = Instant::now() + PATIENCE;
+        while self.stats.packets.load(Ordering::Relaxed) < self.said.get() {
+            assert!(Instant::now() < deadline, "the listener receives nothing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let came = self.until_marker();
         assert!(came.is_none(), "{why}: {came:?}");
     }
 
-    /// How many times the state was asked for by now, once nothing more is
-    /// on its way.
-    fn asked_by_now(&mut self) -> usize {
+    /// Give the one command that is always sent, and wait for it: the command
+    /// that came before it, if any.
+    fn until_marker(&mut self) -> Option<OscPacket> {
+        let marker = text(contract::CONTROL_QUIT, "marker".into());
+        let OscPacket::Message(quit) = marker.clone() else {
+            unreachable!();
+        };
+        self.send(&quit.addr, quit.args);
+        let came = self.next(PATIENCE).expect("the marker");
+        (came != marker).then_some(came)
+    }
+
+    /// How many times the state was asked for by now.
+    pub(super) fn asked_by_now(&mut self) -> usize {
         self.nothing_comes("only requests");
         self.asked.len()
     }
 
     /// Until the state has been asked for more than `before` times: how it
     /// was, that time.
-    fn asked_again(&mut self, before: usize, why: &str) -> &str {
+    pub(super) fn asked_again(&mut self, before: usize, why: &str) -> &str {
         let deadline = Instant::now() + PATIENCE;
         while self.asked.len() <= before {
             assert!(Instant::now() < deadline, "not asked again: {why}");
@@ -176,17 +208,17 @@ impl Bench {
         &self.asked[before]
     }
 
-    fn shown_gain(&self) -> Option<f64> {
+    pub(super) fn shown_gain(&self) -> Option<f64> {
         self.live.lock().unwrap().app.master_gain
     }
 
-    fn log(&self) -> Vec<String> {
+    pub(super) fn log(&self) -> Vec<String> {
         let live = self.live.lock().unwrap();
         live.log.iter().map(|line| line.message.clone()).collect()
     }
 }
 
-fn plain(packet: Option<OscPacket>) -> OscMessage {
+pub(super) fn plain(packet: Option<OscPacket>) -> OscMessage {
     match packet {
         Some(OscPacket::Message(message)) => message,
         other => panic!("not a plain message: {other:?}"),

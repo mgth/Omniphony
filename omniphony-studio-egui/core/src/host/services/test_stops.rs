@@ -2,8 +2,14 @@
 //!
 //! The renderer plays a test until it is told to stop, and never says how it
 //! plays it: what the Studio shows of a test is what was asked. So the last
-//! thing asked must not be lost when the renderer is not known (`osc::issued`):
-//! it waits here until it is.
+//! thing asked must not be lost to the guard (`osc::issued`):
+//!
+//! - given before the renderer has said what it is, it waits here until it has;
+//! - refused because the profile changed under it, it is sent again, for the
+//!   renderer and profile then shown.
+//!
+//! That is a new command each time, not the old one passed off as newer: a
+//! test is no part of a profile, and plays on through a switch.
 //!
 //! Except a start. One given to a renderer that is not known is not sent, like
 //! any command: nothing begins to play long after the button was pressed. And
@@ -17,10 +23,12 @@ use super::Tick;
 use crate::host::commands::gain::TestAsk;
 use crate::host::commands::{OscControlMsg, SharedState, send_control};
 use crate::osc::dispatch::Live;
+use crate::osc::issued::Mark;
 use crate::osc_contract;
 
-/// How long a lost link can go unnoticed: the heartbeat's timeout, and the
-/// time between two looks at it.
+/// How long a stop may turn out not to have been applied: a lost link can go
+/// unnoticed for the heartbeat's timeout and the time between two looks at it.
+/// A refusal comes at once, but does not say of which command it is.
 const LOSS_WINDOW: Duration = Duration::from_secs(15);
 
 /// In the order what waits is sent: an orbit before the object that follows it.
@@ -43,7 +51,7 @@ impl Test {
     }
 }
 
-/// The last message of each test, until it is replaced.
+/// The last message of each test, until it is replaced or out of the window.
 #[derive(Default, Debug)]
 pub(crate) struct TestStops([Option<Kept>; 3]);
 
@@ -66,11 +74,11 @@ impl TestStops {
         for kept in self.0.iter_mut().flatten() {
             kept.sent = kept
                 .sent
-                .filter(|at| now.saturating_duration_since(*at) >= LOSS_WINDOW);
+                .filter(|(_, at)| now.saturating_duration_since(*at) >= LOSS_WINDOW);
         }
     }
 
-    fn keep(&mut self, test: Test, args: &[OscType], sent: Option<Instant>) {
+    fn keep(&mut self, test: Test, args: &[OscType], sent: Option<(Mark, Instant)>) {
         match &mut self.0[test as usize] {
             // A drag sends one per movement: only what changes is copied, and
             // that is numbers.
@@ -93,8 +101,8 @@ impl TestStops {
 #[derive(Debug)]
 struct Kept {
     args: Vec<OscType>,
-    /// `None`: not yet.
-    sent: Option<Instant>,
+    /// `None`: not sent yet.
+    sent: Option<(Mark, Instant)>,
 }
 
 /// Give a test's message, now or, unless it starts one, once the renderer is
@@ -118,7 +126,7 @@ pub(crate) fn give(
         // Its safety window runs from now: it is not begun again later.
         Test::Speaker if start => live.test_stops.0[test as usize] = None,
         _ => {
-            let sent = known.then(Instant::now);
+            let sent = known.then(|| (state.osc_tx.mark(), Instant::now()));
             live.test_stops.keep(test, &args, sent);
         }
     }
@@ -139,18 +147,24 @@ fn send(state: &SharedState, test: Test, args: Vec<OscType>) {
     );
 }
 
-/// Woken by what it waits for, the renderer's state.
+/// Woken by what it waits for: the renderer's state, or a refusal.
 pub(crate) fn tick(state: &SharedState, now: Instant) -> Tick {
     let mut live = state.inner.lock().unwrap();
     if !state.renderer_known() {
         return Tick::idle();
     }
-    for (test, kept) in Test::ALL.into_iter().zip(&mut live.test_stops.0) {
-        let Some(kept) = kept else { continue };
-        if kept.sent.is_none() {
-            kept.sent = Some(now);
-            send(state, test, kept.args.clone());
+    for (test, slot) in Test::ALL.into_iter().zip(&mut live.test_stops.0) {
+        let Some(kept) = slot else { continue };
+        match kept.sent {
+            Some((_, at)) if now.saturating_duration_since(at) >= LOSS_WINDOW => {
+                *slot = None;
+                continue;
+            }
+            Some((mark, _)) if !state.osc_tx.refused_since(mark) => continue,
+            _ => {}
         }
+        kept.sent = Some((state.osc_tx.mark(), now));
+        send(state, test, kept.args.clone());
     }
     Tick::idle()
 }
@@ -161,7 +175,9 @@ mod tests {
 
     use super::*;
     use crate::host::commands::gain;
-    use crate::host::commands::tests::{announce, announce_nothing, state_with_outbox};
+    use crate::host::commands::tests::{
+        announce, announce_guarding, announce_nothing, refuse_as_stale, state_with_outbox,
+    };
     use crate::host::services::{Services, speaker_test};
     use crate::osc::Outbox;
     use crate::osc_contract::{CONTROL_OBJECT_TEST, CONTROL_SPEAKER_TEST};
@@ -335,6 +351,74 @@ mod tests {
         assert!(sent(&rx).is_empty());
     }
 
+    /// Given in a frame begun before the renderer was known, and finished
+    /// after: nothing else would wake the clock for it.
+    #[test]
+    fn a_stop_that_waits_wakes_the_clock() {
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (state, _rx) = state_with_outbox({
+            let woken = woken.clone();
+            Arc::new(move || woken.store(true, std::sync::atomic::Ordering::Relaxed))
+        });
+        announce_nothing(&state);
+        state.pinned(|| {
+            announce_guarding(&state, 1, 1);
+            object(&state, false);
+        });
+        assert!(woken.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Another client switched profile as the stop was on its way.
+    #[test]
+    fn a_refused_stop_is_sent_again_for_the_profile_that_runs() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        let now = Instant::now();
+        object(&state, false);
+        gain::control_speaker_test(&state, -1, 0.0, "test_only".into());
+        rx.try_iter().for_each(drop);
+
+        refuse_as_stale(&state);
+        tick(&state, now);
+        assert!(sent(&rx).is_empty(), "it would be refused again");
+        announce_guarding(&state, 1, 2);
+        tick(&state, now);
+        assert_eq!(sent(&rx), stops());
+        tick(&state, now);
+        assert!(sent(&rx).is_empty(), "once a refusal");
+
+        // The next profile change refused nothing.
+        announce_guarding(&state, 1, 3);
+        tick(&state, now);
+        assert!(sent(&rx).is_empty());
+    }
+
+    /// Another client may be playing its own test by then.
+    #[test]
+    fn a_refusal_long_after_a_stop_is_not_about_it() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        object(&state, false);
+        rx.try_iter().for_each(drop);
+        refuse_as_stale(&state);
+        announce_guarding(&state, 1, 2);
+        tick(&state, Instant::now() + LOSS_WINDOW);
+        assert!(sent(&rx).is_empty());
+    }
+
+    /// It plays no test of ours, and maybe one of another client's.
+    #[test]
+    fn a_stop_is_not_for_another_engine_instance() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        object(&state, false);
+        rx.try_iter().for_each(drop);
+        refuse_as_stale(&state);
+        announce_guarding(&state, 2, 1);
+        tick(&state, Instant::now());
+        assert!(sent(&rx).is_empty());
+    }
+
     /// A drag was on its way when the renderer was lost: the last movement is
     /// what is shown, not the first one the listener gives back.
     #[test]
@@ -390,5 +474,33 @@ mod tests {
             done.store(true, Ordering::Relaxed);
             assert_eq!(wrong, 0);
         });
+    }
+
+    /// A test is no part of a profile: it plays on as last asked, for the
+    /// profile that now runs.
+    #[test]
+    fn a_test_started_since_a_refused_stop_plays_on() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        object(&state, false);
+        object(&state, true);
+        rx.try_iter().for_each(drop);
+        refuse_as_stale(&state);
+        announce_guarding(&state, 1, 2);
+        tick(&state, Instant::now());
+        assert_eq!(sent(&rx), [(CONTROL_OBJECT_TEST.into(), OscType::Int(1))]);
+    }
+
+    /// The safety window of a speaker's test is running: it is not begun again.
+    #[test]
+    fn a_refused_speaker_test_is_not_started_later() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        announce_guarding(&state, 1, 1);
+        speaker_test::start(&state, 2, -8.0, "test_only".into(), "toggle");
+        rx.try_iter().for_each(drop);
+        refuse_as_stale(&state);
+        announce_guarding(&state, 1, 2);
+        tick(&state, Instant::now());
+        assert!(sent(&rx).is_empty());
     }
 }
