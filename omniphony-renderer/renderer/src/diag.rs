@@ -93,8 +93,11 @@ mod tests {
     fn a_path_shortens_its_long_components_only() {
         let long = "n".repeat(300);
         let shown = path(&Path::new("/cfg/room-correction").join(&long).join("a.wav"));
-        assert!(shown.starts_with("/cfg/room-correction/"), "{shown}");
-        assert!(shown.ends_with("/a.wav"), "{shown}");
+        // Compared by component: the separator is the platform's.
+        let components = Path::new(&shown);
+        assert!(components.starts_with("/cfg/room-correction"), "{shown}");
+        assert!(components.ends_with("a.wav"), "{shown}");
+        assert_eq!(components.components().count(), 5, "{shown}");
         assert!(!shown.contains(&"n".repeat(NAME_MAX)), "{shown}");
         assert_eq!(path(Path::new("/cfg/a/b.yaml")), "/cfg/a/b.yaml");
     }
