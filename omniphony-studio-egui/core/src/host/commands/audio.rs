@@ -1,7 +1,9 @@
 //! Audio output controls: sample rate, output device selection and the
-//! output-device list refresh, plus the audio config apply.
+//! output-device list refresh.
 //!
-//! Each command forwards a value to the renderer over OSC.
+//! Each command forwards the one value edited to the renderer over OSC, never
+//! the rest of the form: a value this model holds stale, or never received,
+//! would be written over the renderer's.
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
@@ -17,87 +19,17 @@ pub fn control_audio_sample_rate(state: &SharedState, sample_rate: i32) {
     );
 }
 
-pub fn control_audio_config(
-    state: &SharedState,
-    payload: serde_json::Value,
-) -> Option<serde_json::Value> {
-    // The form sends what the user typed; the schema decides what it means.
-    // Returning the effective configuration is what lets the UI show the
-    // corrected value rather than the rejected one — the frontend used to
-    // apply these bounds itself on the way out, so a field that was pulled
-    // into range looked accepted as typed.
-    //
-    // Neither step below may fail quietly: the apply follows this call, so a
-    // `None` that nobody explains means the renderer is told to apply a
-    // configuration it was never sent, a silent no-op that reads as a UI bug.
-    let raw: crate::host::audio_config::AudioConfig = match serde_json::from_value(payload.clone())
-    {
-        Ok(config) => config,
-        Err(err) => {
-            // `eprintln!`, not `log::error!`: this crate never installs a
-            // logger, so every `log::` macro in it writes to nowhere.
-            eprintln!(
-                "[audio config] rejected — not sent to the renderer: {err}; payload: {payload}"
-            );
-            return None;
-        }
-    };
-    let effective = raw.resolve();
-    let text = match serde_json::to_string(&effective) {
-        Ok(text) => text,
-        Err(err) => {
-            // serde_json refuses non-finite floats, so this is reachable if a
-            // resolved field ever comes out NaN or infinite.
-            eprintln!("[audio config] not serialisable — not sent: {err}; resolved: {effective:?}");
-            return None;
-        }
-    };
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_CONFIG_AUDIO.to_string(),
-            value: text,
-        },
-    );
-    serde_json::to_value(&effective).ok()
-}
-
-/// `sendAudioConfig`: the whole audio document, built from the model, resolved
-/// by the schema and applied. Every audio control writes the model first and
-/// then asks for the document, so the device, the rate and the latency target
-/// can never disagree about what was sent.
-///
-/// The apply only follows a document that actually went out: applying one the
-/// renderer never received flips a switch that nothing acts on.
-pub fn send_audio_document(state: &SharedState) {
-    let payload = {
-        let live = state.inner.lock().unwrap();
-        let a = &live.app;
-        serde_json::json!({
-            "outputDevice": a.audio.audio_output_device,
-            "sampleRate": a.audio.audio_sample_rate,
-            "latencyTargetMs": a
-                .latency
-                .latency_requested_ms
-                .or(a.latency.latency_target_ms),
-        })
-    };
-    if control_audio_config(state, payload).is_some() {
-        control_audio_config_apply(state);
-    }
-}
-
 /// The output device; empty is the renderer's default.
 pub fn set_output_device(state: &SharedState, device: String) {
     state.inner.lock().unwrap().app.audio.audio_output_device =
-        (!device.is_empty()).then_some(device);
-    send_audio_document(state);
+        (!device.trim().is_empty()).then(|| device.clone());
+    control_audio_output_device(state, device);
 }
 
 /// The sample rate; 0 is "native".
 pub fn set_sample_rate(state: &SharedState, rate: u32) {
     state.inner.lock().unwrap().app.audio.audio_sample_rate = (rate > 0).then_some(rate);
-    send_audio_document(state);
+    control_audio_sample_rate(state, i32::try_from(rate).unwrap_or(i32::MAX));
 }
 
 /// The output file or named pipe. It is remembered even when empty — the
@@ -107,15 +39,6 @@ pub fn set_output_file(state: &SharedState, path: String) {
     if !path.is_empty() {
         control_audio_output_file(state, path);
     }
-}
-
-pub fn control_audio_config_apply(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_CONFIG_AUDIO_APPLY.to_string(),
-        },
-    );
 }
 
 pub fn control_audio_output_device(state: &SharedState, output_device: String) {
@@ -173,4 +96,59 @@ pub fn refresh_output_devices(state: &SharedState) {
             address: osc_contract::CONTROL_AUDIO_OUTPUT_DEVICES_REFRESH.to_string(),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::commands::tests::state_with_outbox;
+    use crate::osc::Control;
+    use crate::osc::apply::apply_audio_domain_state;
+
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, Vec<rosc::OscType>)> {
+        rx.try_iter()
+            .filter_map(|control| match control {
+                Control::Send { address, args } => Some((address, args)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An edit sends its own value and nothing else, whatever the model holds
+    /// of the rest: a rate another client has cleared since, or settings the
+    /// renderer never stated.
+    #[test]
+    fn an_edit_sends_its_own_value_alone() {
+        let device = |value: &str| {
+            (
+                osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE.to_owned(),
+                vec![rosc::OscType::String(value.to_owned())],
+            )
+        };
+        let rate = |value: i32| {
+            (
+                osc_contract::CONTROL_AUDIO_SAMPLE_RATE.to_owned(),
+                vec![rosc::OscType::Int(value)],
+            )
+        };
+        for stated in [
+            "{}",
+            r#"{"outputDevice": "dac", "sampleRate": 96000, "latencyTargetMs": 80}"#,
+        ] {
+            let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+            apply_audio_domain_state(&mut state.inner.lock().unwrap().app, stated);
+            set_output_device(&state, "hw:1".into());
+            assert_eq!(sent(&rx), [device("hw:1")], "{stated}");
+            set_sample_rate(&state, 44100);
+            assert_eq!(sent(&rx), [rate(44100)], "{stated}");
+            // The default device and the native rate: what unsets each.
+            set_output_device(&state, String::new());
+            assert_eq!(sent(&rx), [device("")], "{stated}");
+            set_sample_rate(&state, 0);
+            assert_eq!(sent(&rx), [rate(0)], "{stated}");
+            let live = state.read();
+            assert_eq!(live.app.audio.audio_output_device, None);
+            assert_eq!(live.app.audio.audio_sample_rate, None);
+        }
+    }
 }

@@ -12,7 +12,6 @@ use egui::{RichText, Ui};
 use crate::app::StudioSpike;
 use crate::host::commands::SharedState;
 use crate::host::commands::binaural as cmd;
-use crate::host::commands::layout_io::SessionToken;
 use crate::i18n::{t, tf};
 use crate::model::binaural::{
     DEFAULT_SONY_PORT, HRIR_SOURCES, HelperState, HelperStatus, OutputMode, TrackingSource,
@@ -20,6 +19,96 @@ use crate::model::binaural::{
 };
 use crate::ui::group::Group;
 use crate::ui::{theme, widgets};
+
+/// The settings of the parametric HRTF sources, as the sliders hold them. They
+/// travel inside the source string, and the renderer reports those of the
+/// source that plays only: this keeps the others' until the session or the
+/// profile changes, or this Studio asks for a profile operation.
+pub struct ParametricHrtf {
+    pinna_preset: String,
+    pinna_d_scale: f32,
+    pinna_depth: f32,
+    prtf_depth: f32,
+    prtf_freq_scale: f32,
+    /// The renderer's last echo, so that a new one is adopted once.
+    seen: Option<serde_json::Value>,
+}
+
+impl Default for ParametricHrtf {
+    /// What the renderer takes for a parameter the source string leaves out.
+    fn default() -> Self {
+        Self {
+            pinna_preset: "pbnh".to_owned(),
+            pinna_d_scale: 100.0,
+            pinna_depth: 100.0,
+            prtf_depth: 100.0,
+            prtf_freq_scale: 100.0,
+            seen: None,
+        }
+    }
+}
+
+impl ParametricHrtf {
+    /// Take the settings the renderer echoes (`hrirParams`) when they change:
+    /// at connect, after a profile switch or a reload. Without it the sliders
+    /// showed their defaults over a saved setup, and touching one sent the
+    /// defaults of the others. During a drag the echo is what was just sent,
+    /// so nothing fights the slider.
+    fn adopt(&mut self, doc: Option<&serde_json::Value>) {
+        let Some(params) = doc
+            .and_then(|d| d.get("hrirParams"))
+            .filter(|p| p.is_object())
+        else {
+            return;
+        };
+        if self.seen.as_ref() == Some(params) {
+            return;
+        }
+        self.seen = Some(params.clone());
+        let pct = |key: &str| params.get(key).and_then(serde_json::Value::as_f64);
+        if let Some(preset) = params.get("preset").and_then(serde_json::Value::as_str) {
+            self.pinna_preset = preset.to_owned();
+            if let Some(v) = pct("dScalePct") {
+                self.pinna_d_scale = v as f32;
+            }
+            if let Some(v) = pct("depthPct") {
+                self.pinna_depth = v as f32;
+            }
+        } else {
+            if let Some(v) = pct("freqScalePct") {
+                self.prtf_freq_scale = v as f32;
+            }
+            if let Some(v) = pct("depthPct") {
+                self.prtf_depth = v as f32;
+            }
+        }
+    }
+
+    /// `source` as it is sent: the parametric ones encode their settings.
+    fn source(&self, source: &str) -> String {
+        match source {
+            "pinna" => format!(
+                "pinna:{}:{}:{}",
+                self.pinna_preset,
+                self.pinna_d_scale.round() as i64,
+                self.pinna_depth.round() as i64
+            ),
+            "prtf" => format!(
+                "prtf:{}:{}",
+                self.prtf_freq_scale.round() as i64,
+                self.prtf_depth.round() as i64
+            ),
+            other => other.to_owned(),
+        }
+    }
+}
+
+/// Not once the profile changed in this frame: the parametric sources carry the
+/// settings of the one it was drawn for.
+fn send_source(host: &SharedState, edits: &crate::ui::profile_edits::ProfileEdits, source: &str) {
+    let value = edits.hrtf.source(source);
+    edits.commit(host, || cmd::choose_hrir_source(host, value));
+}
 
 /// Which measured head orientations of a BRIR stay resident, as the
 /// renderer reports it (`auto` follows the head-tracking address).
@@ -102,7 +191,7 @@ impl StudioSpike {
             live.app.binaural.clone()
         };
         let doc = doc.as_ref();
-        self.adopt_hrir_params(doc);
+        self.profile_edits.hrtf.adopt(doc);
         // What each group feeds, from the renderer's binaural stage:
         // - Direct and Cascaded run the HRTF stage, which reads every group
         //   (the source and its shaping, the distance cues, the synthetic
@@ -114,46 +203,13 @@ impl StudioSpike {
         //   renderer section does not draw the tab (`RendererTab::on_path`).
         let path = BinauralPath::of(doc);
         self.hrtf_block(ui, doc, path, true);
+        // Every headphone path plays the LFE, the measured room's included.
+        self.lfe_block(ui);
         if path != BinauralPath::Brir {
             self.distance_block(ui, doc, path);
             self.room_block(ui, doc);
         }
         self.tracking_block(ui, doc);
-    }
-
-    /// Take the parametric settings the renderer echoes (`hrirParams`) when
-    /// they change: at connect, after a profile switch or a reload. Without
-    /// it the sliders showed their defaults over a saved setup, and touching
-    /// one sent the defaults of the others. During a drag the echo is what
-    /// was just sent, so nothing fights the slider.
-    fn adopt_hrir_params(&mut self, doc: Option<&serde_json::Value>) {
-        let Some(params) = doc
-            .and_then(|d| d.get("hrirParams"))
-            .filter(|p| p.is_object())
-        else {
-            return;
-        };
-        if self.hrir_params_seen.as_ref() == Some(params) {
-            return;
-        }
-        self.hrir_params_seen = Some(params.clone());
-        let pct = |key: &str| params.get(key).and_then(serde_json::Value::as_f64);
-        if let Some(preset) = params.get("preset").and_then(serde_json::Value::as_str) {
-            self.pinna_preset = preset.to_owned();
-            if let Some(v) = pct("dScalePct") {
-                self.pinna_d_scale = v as f32;
-            }
-            if let Some(v) = pct("depthPct") {
-                self.pinna_depth = v as f32;
-            }
-        } else {
-            if let Some(v) = pct("freqScalePct") {
-                self.prtf_freq_scale = v as f32;
-            }
-            if let Some(v) = pct("depthPct") {
-                self.prtf_depth = v as f32;
-            }
-        }
     }
 
     /// The Essentials view's HRTF group: the source, its file and what was
@@ -164,7 +220,7 @@ impl StudioSpike {
             live.app.binaural.clone()
         };
         let doc = doc.as_ref();
-        self.adopt_hrir_params(doc);
+        self.profile_edits.hrtf.adopt(doc);
         self.hrtf_block(ui, doc, BinauralPath::of(doc), false);
     }
 
@@ -319,7 +375,7 @@ impl StudioSpike {
         if !full {
             return;
         }
-        let mut eq = flag(doc, &["diffuseFieldEq"], false);
+        let mut eq = flag(doc, &["diffuseFieldEq"], true);
         if widgets::switch_row_help(
             ui,
             t("binaural.diffuseFieldEq"),
@@ -383,13 +439,13 @@ impl StudioSpike {
 
         // The parametric sources carry their settings inside the source
         // string; the renderer echoes them in `hrirParams`, which
-        // `adopt_hrir_params` takes into these fields.
+        // `ParametricHrtf::adopt` takes into the panel's.
         if source == "pinna" {
             let presets = [
                 ("pbnh", "binaural.pinnaPreset.pbnh"),
                 ("rd", "binaural.pinnaPreset.rd"),
             ];
-            let current = self.pinna_preset.clone();
+            let current = self.profile_edits.hrtf.pinna_preset.clone();
             let mut chosen = current.clone();
             widgets::label_row_help(
                 ui,
@@ -414,8 +470,8 @@ impl StudioSpike {
                 },
             );
             let mut changed = chosen != current;
-            self.pinna_preset = chosen;
-            let mut d_scale = self.pinna_d_scale;
+            self.profile_edits.hrtf.pinna_preset = chosen;
+            let mut d_scale = self.profile_edits.hrtf.pinna_d_scale;
             changed |= widgets::value_slider_help(
                 ui,
                 t("binaural.pinnaDScale"),
@@ -425,8 +481,8 @@ impl StudioSpike {
                 5.0,
                 |v| format!("{v:.0}"),
             );
-            self.pinna_d_scale = d_scale;
-            let mut depth = self.pinna_depth;
+            self.profile_edits.hrtf.pinna_d_scale = d_scale;
+            let mut depth = self.profile_edits.hrtf.pinna_depth;
             changed |= widgets::value_slider_help(
                 ui,
                 t("binaural.pinnaDepth"),
@@ -436,12 +492,12 @@ impl StudioSpike {
                 5.0,
                 |v| format!("{v:.0}"),
             );
-            self.pinna_depth = depth;
+            self.profile_edits.hrtf.pinna_depth = depth;
             if changed {
                 self.send_hrir_source("pinna");
             }
         } else if source == "prtf" {
-            let mut depth = self.prtf_depth;
+            let mut depth = self.profile_edits.hrtf.prtf_depth;
             let mut changed = widgets::value_slider_help(
                 ui,
                 t("binaural.prtfDepth"),
@@ -451,8 +507,8 @@ impl StudioSpike {
                 5.0,
                 |v| format!("{v:.0}"),
             );
-            self.prtf_depth = depth;
-            let mut freq_scale = self.prtf_freq_scale;
+            self.profile_edits.hrtf.prtf_depth = depth;
+            let mut freq_scale = self.profile_edits.hrtf.prtf_freq_scale;
             changed |= widgets::value_slider_help(
                 ui,
                 t("binaural.prtfFreqScale"),
@@ -462,7 +518,7 @@ impl StudioSpike {
                 5.0,
                 |v| format!("{v:.0}"),
             );
-            self.prtf_freq_scale = freq_scale;
+            self.profile_edits.hrtf.prtf_freq_scale = freq_scale;
             if changed {
                 self.send_hrir_source("prtf");
             }
@@ -605,25 +661,27 @@ impl StudioSpike {
         ) {
             cmd::control_brir_tail_floor(&self.host, floor);
         }
+        // The registry carries the optimistic value until the echo.
+        let mut room =
+            self.host
+                .read()
+                .option_f64("brir_room_level_db")
+                .unwrap_or_else(|| number(doc, &["brir", "roomLevelDb"], 0.0)) as f32;
+        if widgets::value_slider_help(
+            ui,
+            t("binaural.brirRoomLevel"),
+            "help.binaural.brirRoomLevel",
+            &mut room,
+            -30.0..=6.0,
+            0.5,
+            |v| format!("{v:+.1} dB"),
+        ) {
+            cmd::control_brir_room_level(&self.host, room);
+        }
     }
 
-    /// The parametric sources encode their parameters in the source string.
     fn send_hrir_source(&mut self, source: &str) {
-        let value = match source {
-            "pinna" => format!(
-                "pinna:{}:{}:{}",
-                self.pinna_preset,
-                self.pinna_d_scale.round() as i64,
-                self.pinna_depth.round() as i64
-            ),
-            "prtf" => format!(
-                "prtf:{}:{}",
-                self.prtf_freq_scale.round() as i64,
-                self.prtf_depth.round() as i64
-            ),
-            other => other.to_owned(),
-        };
-        cmd::control_hrir_source(&self.host, value);
+        send_source(&self.host, &self.profile_edits, source);
     }
 
     fn distance_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>, path: BinauralPath) {
@@ -860,6 +918,36 @@ impl StudioSpike {
         }
     }
 
+    /// The LFE's level over a main channel's bass, in dB (the registry option
+    /// `binaural_lfe_gain_db`, +10 by default). Drawn only for a renderer that
+    /// declares it.
+    fn lfe_block(&mut self, ui: &mut Ui) {
+        const KEY: &str = "binaural_lfe_gain_db";
+        let mut db = {
+            let live = self.host.read();
+            if !live.declares_option(KEY) {
+                return;
+            }
+            live.option_f64(KEY).unwrap_or(10.0) as f32
+        };
+        let changed = Group::new(t("binaural.lfeTitle"))
+            .help("help.binaural.lfeGain")
+            .show(ui, |ui| {
+                widgets::value_slider_help(
+                    ui,
+                    t("binaural.lfeGain"),
+                    "help.binaural.lfeGain",
+                    &mut db,
+                    -20.0..=15.0,
+                    0.5,
+                    |v| format!("{v:+.1} dB"),
+                )
+            });
+        if changed {
+            self.set_option(KEY, serde_json::json!(db));
+        }
+    }
+
     fn tracking_block(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>) {
         let step = number(doc, &["tracking", "calibrationStep"], 0.0) as usize;
         let (mut calibrate, mut recenter) = (false, false);
@@ -948,13 +1036,8 @@ impl StudioSpike {
             Ok(source) => source.helper_help_key(),
             Err(_) => Some("help.binaural.trackSource"),
         };
-        // The renderer session and profile these fields edit. It is part of
-        // each field's identity, so a profile switch or a new session starts
-        // a fresh draft and undo history, and the core refuses a commit whose
-        // context is no longer current.
-        let context = SessionToken::new(&self.host);
         match helper_help {
-            None => self.tracking_osc_rows(ui, doc, &context),
+            None => self.tracking_osc_rows(ui, doc),
             Some(help) => {
                 tracker_status(ui, &HelperStatus::from_state(doc), help);
                 if source == Ok(TrackingSource::Sony) {
@@ -966,7 +1049,8 @@ impl StudioSpike {
                         |ui| {
                             self.tracker_port_edit.show(
                                 ui,
-                                ("tracker-sony-port", &context),
+                                self.profile_edits.context(),
+                                "tracker-sony-port",
                                 &port,
                                 &DEFAULT_SONY_PORT.to_string(),
                                 64.0,
@@ -977,7 +1061,9 @@ impl StudioSpike {
                     if let Some(typed) = typed {
                         // A value that is not a port is not sent; the field
                         // then shows the engine's port again.
-                        cmd::control_head_tracking_sony_port(&self.host, &context, &typed);
+                        typed.commit(&self.host, |typed| {
+                            cmd::control_head_tracking_sony_port(&self.host, &typed)
+                        });
                     }
                 }
             }
@@ -1024,12 +1110,7 @@ impl StudioSpike {
 
     /// The OSC source's rows: the address the orientation arrives on and how
     /// it is encoded.
-    fn tracking_osc_rows(
-        &mut self,
-        ui: &mut Ui,
-        doc: Option<&serde_json::Value>,
-        context: &SessionToken,
-    ) {
+    fn tracking_osc_rows(&mut self, ui: &mut Ui, doc: Option<&serde_json::Value>) {
         let address = text(doc, &["tracking", "address"]).unwrap_or_default();
         let edited = widgets::label_row_help(
             ui,
@@ -1038,7 +1119,8 @@ impl StudioSpike {
             |ui| {
                 self.head_address_edit.show(
                     ui,
-                    ("tracking-address", context),
+                    self.profile_edits.context(),
+                    "tracking-address",
                     &address,
                     "/android/rotationvector",
                     170.0,
@@ -1047,7 +1129,9 @@ impl StudioSpike {
             },
         );
         if let Some(address) = edited {
-            cmd::control_head_tracking_address(&self.host, context, address);
+            address.commit(&self.host, |address| {
+                cmd::control_head_tracking_address(&self.host, address)
+            });
         }
 
         let format = text(doc, &["tracking", "format"]).unwrap_or_else(|| "auto".to_owned());
@@ -1148,4 +1232,71 @@ fn euler_degrees(w: f32, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     let pitch = (2.0 * (w * x - z * y)).clamp(-1.0, 1.0).asin();
     let roll = (2.0 * (w * y + z * x)).atan2(1.0 - 2.0 * (x * x + y * y));
     (yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::send_source;
+
+    /// B plays a source without settings and reports none: picking a parametric
+    /// one there sent it the settings of A.
+    #[test]
+    fn parametric_settings_stay_in_their_profile() {
+        use crate::osc::{dispatch, parser::OscEvent};
+        use crate::ui::profile_edits::{ProfileEdits, test_host};
+        let (host, live, _rx) = test_host::new();
+        let reports = |params: &str| {
+            let value = format!(r#"{{"binaural":{{"hrirSource":"x","hrirParams":{params}}}}}"#);
+            dispatch::apply_event(&mut live.lock().unwrap(), OscEvent::StateRenderer { value });
+        };
+        let ctx = egui::Context::default();
+        let frame = |edits: &mut ProfileEdits| {
+            edits.follow(&host, &ctx);
+            let doc = host.read().app.binaural.clone();
+            edits.hrtf.adopt(doc.as_ref());
+            edits.hrtf.source("pinna")
+        };
+        let of_a = r#"{"preset":"rd","dScalePct":80,"depthPct":40}"#;
+        test_host::announce(&live, "A");
+        reports(of_a);
+        let mut edits = ProfileEdits::new(&host);
+        assert_eq!(frame(&mut edits), "pinna:rd:80:40");
+        reports("null");
+        assert_eq!(frame(&mut edits), "pinna:rd:80:40", "kept within A");
+        reports(of_a);
+
+        // Between the announcement and B's state, and after it.
+        test_host::announce(&live, "B");
+        assert_eq!(frame(&mut edits), "pinna:pbnh:100:100");
+        reports("null");
+        assert_eq!(frame(&mut edits), "pinna:pbnh:100:100");
+
+        // A profile with the same settings as the last does show them.
+        test_host::announce(&live, "A");
+        reports(of_a);
+        assert_eq!(frame(&mut edits), "pinna:rd:80:40");
+        test_host::announce(&live, "B");
+        reports(of_a);
+        assert_eq!(frame(&mut edits), "pinna:rd:80:40");
+    }
+
+    /// The source is picked in a frame drawn for A; B is announced before the
+    /// pick is sent.
+    #[test]
+    fn a_parametric_source_is_sent_to_the_profile_its_settings_are_of() {
+        use crate::ui::profile_edits::{ProfileEdits, test_host};
+        let (host, live, rx) = test_host::new();
+        test_host::announce(&live, "A");
+        let mut edits = ProfileEdits::new(&host);
+        let doc = serde_json::json!({ "hrirParams": { "freqScalePct": 90, "depthPct": 30 } });
+        edits.hrtf.adopt(Some(&doc));
+        send_source(&host, &edits, "prtf");
+        let sent = test_host::sent(&rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("prtf:90:30"), "{sent:?}");
+
+        test_host::announce(&live, "B");
+        send_source(&host, &edits, "prtf");
+        assert!(test_host::sent(&rx).is_empty());
+    }
 }

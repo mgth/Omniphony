@@ -36,6 +36,10 @@ pub struct SourcePosition {
     /// that predate the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// "Mute static objects" mutes it: it is on, and this source is not
+    /// moving (a bed channel never does).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
@@ -771,6 +775,19 @@ pub struct AppState {
     pub object_mutes: HashMap<String, u8>,
     #[serde(rename = "sourceBounds")]
     pub source_bounds: SourceBounds,
+    /// Whether the renderer mutes everything that is not moving
+    /// (`/state/mute_static_objects`). Transient, like a mute: the renderer
+    /// starts with it off and never saves it.
+    #[serde(rename = "muteStaticObjects")]
+    pub mute_static_objects: bool,
+    /// How long an object still moves after its last move, in ms, as the
+    /// renderer holds it.
+    #[serde(rename = "staticObjectsHoldMs")]
+    pub static_objects_hold_ms: f32,
+    /// The two above as the renderer last echoed them: what a refused
+    /// command falls back to (the model takes a command's values at once).
+    #[serde(skip)]
+    pub static_objects_confirmed: (bool, f32),
     #[serde(rename = "speakerMutes")]
     pub speaker_mutes: HashMap<String, u8>,
     /// How the renderer loaded each speaker's room correction filter, keyed
@@ -1156,6 +1173,18 @@ impl AppState {
         }
     }
 
+    /// The room the selected speakers are rendered in, and so the one their
+    /// distances in metres are measured in: a BRIR set's loudspeakers stand
+    /// in its measured room when the renderer publishes it (`brir_room`),
+    /// any other layout in the live room. Unlike [`Self::speaker_frame`],
+    /// never the direct headphone path's unit cube: that is the frame the
+    /// reference layout is drawn in there, but the layout's metres and
+    /// delays are those of the room it plays in (#906).
+    pub fn speaker_room(&self) -> RoomRatio {
+        self.brir_room()
+            .map_or_else(|| self.room_ratio.clone(), |room| room.ratio)
+    }
+
     /// Whether the renderer reads positions on the listener's sphere
     /// (`binaural.sphereCoordinates`, #773): the option, on the direct
     /// headphone path, the one that reads a direction off a position (the
@@ -1219,13 +1248,28 @@ impl AppState {
     /// differ. An engine that advertises none predates revisions and counts
     /// as 0. `None` until the capabilities arrive.
     pub fn contract_mismatch(&self) -> Option<ContractMismatch> {
-        let caps = self.producer_capabilities.as_ref()?;
-        let engine = caps
-            .get("contractRevision")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX));
+        let engine = self.engine_contract_revision()?;
         let studio = crate::osc_contract::CONTRACT_REVISION;
         (engine != studio).then_some(ContractMismatch { engine, studio })
+    }
+
+    /// The engine's OSC contract revision; `None` until the capabilities
+    /// arrive. An engine that advertises none predates revisions: 0.
+    pub fn engine_contract_revision(&self) -> Option<u32> {
+        let caps = self.producer_capabilities.as_ref()?;
+        Some(
+            caps.get("contractRevision")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(0, |revision| u32::try_from(revision).unwrap_or(u32::MAX)),
+        )
+    }
+
+    /// Whether the connected engine knows "mute static objects": an older
+    /// one refuses the control and never says it is on.
+    pub fn supports_mute_static_objects(&self) -> bool {
+        self.engine_contract_revision().is_some_and(|revision| {
+            revision >= crate::osc_contract::MUTE_STATIC_OBJECTS_SINCE_REVISION
+        })
     }
 
     /// The current stream's dialogue tag, when it codes its dialogue apart
@@ -1341,10 +1385,6 @@ impl AppState {
         self.audio.audio_output_file_format = value.filter(|v| !v.trim().is_empty());
     }
 
-    pub fn set_audio_sample_format(&mut self, value: String) {
-        self.audio.audio_sample_format = Some(value);
-    }
-
     pub fn set_audio_output_host(&mut self, value: &str) {
         self.audio.audio_output_host = if value.trim().is_empty() {
             None
@@ -1374,6 +1414,9 @@ impl Default for AppState {
             speaker_gains: HashMap::new(),
             object_mutes: HashMap::new(),
             source_bounds: SourceBounds::default(),
+            mute_static_objects: false,
+            static_objects_hold_ms: 250.0,
+            static_objects_confirmed: (false, 250.0),
             speaker_mutes: HashMap::new(),
             speaker_corrections: HashMap::new(),
             speaker_live_corrections: Default::default(),
@@ -1805,6 +1848,60 @@ pub struct RenderBridge {
     pub families: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod speaker_room_tests {
+    use super::{AppState, RoomRatio};
+
+    /// On the direct headphone path the scene draws the speakers in the
+    /// binaural unit cube, but their metres are still the live room's.
+    #[test]
+    fn the_speakers_are_measured_in_the_live_room_on_every_path() {
+        let mut app = AppState::new(Vec::new());
+        app.room_ratio = RoomRatio {
+            length: 1.2,
+            rear: 0.6,
+            ..RoomRatio::unit(2.0)
+        };
+        assert_eq!(app.speaker_room(), app.room_ratio);
+        app.binaural = Some(serde_json::json!({
+            "outputMode": "binaural",
+            "mode": "direct",
+            "unitScaleM": 3.0,
+        }));
+        assert_eq!(app.speaker_frame().scale_m, 3.0);
+        assert_eq!(app.speaker_room(), app.room_ratio);
+    }
+
+    /// A BRIR set's loudspeakers are measured in the room they were
+    /// measured in, when the renderer publishes it, and in the live room
+    /// when it does not.
+    #[test]
+    fn a_brir_sets_speakers_are_measured_in_their_measured_room() {
+        let mut app = AppState::new(Vec::new());
+        app.room_ratio = RoomRatio::unit(2.0);
+        app.brir_speakers = Some(Vec::new());
+        app.binaural = Some(serde_json::json!({
+            "outputMode": "binaural",
+            "mode": "cascaded",
+        }));
+        assert_eq!(app.speaker_room(), app.room_ratio);
+        app.binaural = Some(serde_json::json!({
+            "outputMode": "binaural",
+            "mode": "cascaded",
+            "brir": { "room": {
+                "ratio": {
+                    "width": 1.0, "length": 1.4, "height": 0.8, "rear": 0.7,
+                    "lower": 0.5, "centerBlend": 0.5, "scaleM": 2.5,
+                },
+                "boxM": [[-2.5, -1.75, -1.25], [2.5, 3.5, 2.0]],
+            }},
+        }));
+        let room = app.speaker_room();
+        assert_eq!((room.length, room.scale_m), (1.4, 2.5));
+        assert_eq!(app.speaker_room(), app.brir_room().unwrap().ratio);
+    }
 }
 
 #[cfg(test)]

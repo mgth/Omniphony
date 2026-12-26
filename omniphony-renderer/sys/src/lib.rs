@@ -1,17 +1,18 @@
 pub mod input;
+pub mod private_file;
 pub mod shutdown;
+pub mod trust;
 
 #[cfg(windows)]
 pub mod windows;
 
-pub use input::InputReader;
 pub use shutdown::ShutdownHandle;
 
 /// Platform-agnostic shutdown signal for interrupt-aware I/O.
 ///
-/// Created via [`ShutdownHandle::shutdown_signal()`]. Pass to
-/// `InputReader::process_chunks_with_shutdown` so that blocking reads
-/// can be interrupted immediately when a shutdown or reload is requested.
+/// Created via [`ShutdownHandle::shutdown_signal()`], for an I/O loop that
+/// waits on its descriptor or event so that a blocking read is interrupted
+/// as soon as a shutdown or reload is requested.
 pub struct ShutdownSignal {
     /// Unix: read end of the self-pipe (for poll(2)).
     #[cfg(unix)]
@@ -30,6 +31,48 @@ pub fn try_start_service(_app: fn() -> anyhow::Result<()>) -> bool {
     #[cfg(windows)]
     {
         return windows::try_start_service(_app);
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// The renderer's Windows service (`omniphony-renderer`), as this machine
+/// has it when asked. There is none off Windows.
+///
+/// Remote control on a Windows machine with the service installed is the
+/// service's (`docs/remote-control.md`): another engine there does not open
+/// an authenticated listener of its own, and this says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererService {
+    /// Not installed (or not on Windows).
+    NotInstalled,
+    /// Installed, and stopped or stopping.
+    Stopped,
+    /// Installed, and running, starting, paused or resuming: its process is
+    /// there.
+    Running,
+    /// Installed as far as can be told: the service manager could not be
+    /// asked. Treated as installed, so another engine stays off.
+    Unknown,
+}
+
+/// The renderer's Windows service, as the service manager has it now.
+/// Always [`RendererService::NotInstalled`] off Windows.
+pub fn renderer_service() -> RendererService {
+    #[cfg(windows)]
+    {
+        windows::renderer_service()
+    }
+    #[cfg(not(windows))]
+    RendererService::NotInstalled
+}
+
+/// Whether this process is the renderer's Windows service (the service
+/// manager started it). Always `false` off Windows.
+pub fn is_renderer_service() -> bool {
+    #[cfg(windows)]
+    {
+        windows::running_as_service()
     }
     #[cfg(not(windows))]
     false

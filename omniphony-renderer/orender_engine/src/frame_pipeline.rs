@@ -157,9 +157,14 @@ impl FramePipeline {
                 self.stream
                     .plan_object_frame(&frame.channel_labels, meta, &conf, renderer);
             }
+            self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             if !(want_osc || overlay_active) {
+                // What was shown is stale from here: a client attaching
+                // before the next payload is sent nothing of it.
+                self.stream.forget_shown();
                 continue;
             }
+            let coordinate_format = self.stream.osc_coordinate_format();
             let objects = self.stream.object_frame_metas(renderer, &conf);
             if want_osc && let Some(osc) = osc.as_deref_mut() {
                 // Object frames and timestamps carry the bridge's own sample
@@ -167,14 +172,14 @@ impl FramePipeline {
                 osc.send_object_frame(
                     meta.sample_pos,
                     meta.ramp_duration,
-                    self.stream.osc_coordinate_format(),
-                    &objects,
+                    coordinate_format,
+                    objects,
                 );
                 let seconds = meta.sample_pos as f64 / sample_rate as f64;
                 osc.send_timestamp(meta.sample_pos, seconds);
             }
             if overlay_active {
-                overlay::update_positions(overlay_positions(&objects));
+                overlay::update_positions(overlay_positions(objects));
             }
         }
         Ok(())
@@ -293,7 +298,9 @@ impl FramePipeline {
             // but never seen.
             let want_osc = osc.as_deref().is_some_and(OscSender::has_osc_clients);
             if want_osc || overlay_active {
-                let shown = self.stream.bed_frame_metas(&control, labels, &topology);
+                let shown = self
+                    .stream
+                    .bed_frame_metas(renderer, &control, labels, &topology);
                 if !shown.is_empty() {
                     if want_osc && let Some(osc) = osc.as_deref_mut() {
                         osc.send_object_frame(sample_pos, 0, 0, &shown);
@@ -354,6 +361,26 @@ impl FramePipeline {
         self.stream.frame_events.clear();
         let frame_ms = sample_count as f32 / sample_rate as f32 * 1000.0;
         let render_smoothed_ms = self.render_duty.update(render_ms, frame_ms);
+
+        // "Mute static objects" changes with the render, not with the
+        // payloads: a hold running out, or the switch turned, between two of
+        // them is shown from the block it takes effect in. Only the slots
+        // that changed are sent (the sender's deltas); the frame carries the
+        // last payload's timing and ramp, so if it supersedes that payload's
+        // frame before it is sent, the move keeps its ramp.
+        if objects
+            && let Some(osc) = osc.as_deref_mut()
+            && osc.has_osc_clients()
+            && self.stream.refresh_still(renderer)
+        {
+            let (shown_at, ramp_duration) = self.stream.shown_timing;
+            osc.send_object_frame(
+                shown_at,
+                ramp_duration,
+                self.stream.osc_coordinate_format(),
+                self.stream.shown_objects(),
+            );
+        }
 
         // The width of what was rendered, never a fresh
         // `output_channel_count()`: that re-reads the live output mode, which
@@ -436,7 +463,7 @@ fn overlay_positions(objects: &[ObjectMeta]) -> Vec<(u32, f64, f64, f64, String)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer_build::{SpatialRendererParams, build_spatial_renderer};
+    use crate::renderer_build::{HostBuildOptions, build_spatial_renderer};
     use abi_stable::std_types::{ROption, RVec};
     use bridge_api::{REvent, RMetadataFrame, RObjectChannel};
     use renderer::live_params::ChannelRenderMode;
@@ -456,7 +483,7 @@ mod tests {
 
     fn renderer() -> SpatialRenderer {
         build_spatial_renderer(
-            &SpatialRendererParams::from_render_config(None),
+            &HostBuildOptions::default(),
             SpeakerLayout::preset("7.1.4").expect("preset layout"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -626,6 +653,370 @@ mod tests {
         };
         let (left, right) = (energy(&samples, channels, 0), energy(&samples, channels, 1));
         assert!(left > 100.0 * right.max(1e-12), "L {left} R {right}");
+    }
+
+    /// An object frame of objects 20 and 21 on channels 0 and 1 (in that
+    /// declaration whatever the payload's order), 20 at `x`, 21 at rest.
+    fn two_objects(x: f64, payload_order: [u32; 2]) -> RDecodedFrame {
+        let mut object_frame = frame(
+            &[RChannelLabel::Object, RChannelLabel::Object],
+            &[1 << 22, 1 << 22],
+        );
+        let event = |id: u32| REvent {
+            id,
+            sample_pos: 0,
+            has_pos: true,
+            pos: if id == 20 {
+                [x, 1.0, 0.0]
+            } else {
+                [0.0, -1.0, 0.0]
+            },
+            gain_db: 0,
+            size: [0.0; 3],
+            ramp_duration: 0,
+        };
+        object_frame.metadata = RVec::from(vec![RMetadataFrame {
+            events: RVec::from(payload_order.map(event).to_vec()),
+            object_channels: RVec::from(vec![
+                RObjectChannel { id: 20, channel: 0 },
+                RObjectChannel { id: 21, channel: 1 },
+            ]),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        }]);
+        object_frame
+    }
+
+    /// "Mute static objects" as shown: each object by the channel its
+    /// declaration routes it to, whatever its place in the payload, and
+    /// brought up to date between payloads — a hold running out, the switch
+    /// turned off.
+    #[test]
+    fn still_objects_are_shown_by_their_channel_and_between_payloads() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        renderer.renderer_control().live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 0.04);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let frame_at =
+            |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer, f: &RDecodedFrame| {
+                pipeline
+                    .prepare(f, 0, Some(renderer), None)
+                    .expect("prepare");
+                render(pipeline, renderer, f, true);
+            };
+        for step in 0..4 {
+            frame_at(
+                &mut pipeline,
+                &mut renderer,
+                &two_objects(-0.5 + 0.2 * f64::from(step), [20, 21]),
+            );
+        }
+        // Shown once in the declaration's order (whether `prepare` showed
+        // them depends on the overlay, which other tests drive and which
+        // counts as watched for the first second of the process), then a
+        // payload in the other order.
+        let conf = Configuration::from(&two_objects(0.1, [20, 21]).metadata[0]);
+        pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let conf = Configuration::from(&two_objects(0.1, [21, 20]).metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let still = |shown: &[ObjectMeta], name: &str| {
+            shown
+                .iter()
+                .find(|o| o.name == name)
+                .map(|o| o.still)
+                .expect(name)
+        };
+        assert_eq!(
+            shown[0].name, "Obj_20",
+            "each object keeps its place, whatever the payload's order"
+        );
+        assert!(still(shown, "Obj_21"), "at rest on channel 1");
+        assert!(!still(shown, "Obj_20"), "moving on channel 0");
+
+        // No payload for longer than the hold: Obj_20 is shown at rest.
+        let empty = frame(
+            &[RChannelLabel::Object, RChannelLabel::Object],
+            &[1 << 22, 1 << 22],
+        );
+        let mut changes = 0;
+        for _ in 0..20 {
+            frame_at(&mut pipeline, &mut renderer, &empty);
+            changes += usize::from(pipeline.stream.refresh_still(&renderer));
+        }
+        assert_eq!(changes, 1, "one change, published once");
+        assert!(still(pipeline.stream.shown_objects(), "Obj_20"));
+
+        renderer.renderer_control().live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(false, 0.04);
+        frame_at(&mut pipeline, &mut renderer, &empty);
+        assert!(pipeline.stream.refresh_still(&renderer), "turned off");
+        assert!(pipeline.stream.shown_objects().iter().all(|o| !o.still));
+    }
+
+    /// An object frame with the declaration `channels` (id, channel) and an
+    /// event for each of `placed` (id, x).
+    fn declared(channels: &[(u32, u32)], placed: &[(u32, f64)]) -> RDecodedFrame {
+        let mut object_frame = frame(
+            &[RChannelLabel::Object, RChannelLabel::Object],
+            &[1 << 22, 1 << 22],
+        );
+        object_frame.metadata = RVec::from(vec![RMetadataFrame {
+            events: RVec::from(
+                placed
+                    .iter()
+                    .map(|&(id, x)| REvent {
+                        id,
+                        sample_pos: 0,
+                        has_pos: true,
+                        pos: [x, 1.0, 0.0],
+                        gain_db: 0,
+                        size: [0.0; 3],
+                        ramp_duration: 0,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            object_channels: RVec::from(
+                channels
+                    .iter()
+                    .map(|&(id, channel)| RObjectChannel { id, channel })
+                    .collect::<Vec<_>>(),
+            ),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 4096,
+            ramp_duration: 960,
+        }]);
+        object_frame
+    }
+
+    /// A declaration that hands channels to other objects hands them over
+    /// with no motion, even to an object the payload does not place; a
+    /// sparse payload keeps the declared objects it leaves out in view; a
+    /// payload's timing is what its flags are refreshed with.
+    #[test]
+    fn a_declaration_hands_channels_over_and_sparse_payloads_keep_objects() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        renderer.renderer_control().live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 1.0);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let step =
+            |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer, f: &RDecodedFrame| {
+                pipeline
+                    .prepare(f, 0, Some(renderer), None)
+                    .expect("prepare");
+                render(pipeline, renderer, f, true);
+            };
+        let at_rest = [(20, 0), (21, 1)];
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&at_rest, &[(20, -0.5), (21, 0.5)]),
+        );
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&at_rest, &[(20, 0.0), (21, 0.5)]),
+        );
+        assert!(!renderer.channel_muted_as_static(0), "20 moves, a 1 s hold");
+        assert_eq!(pipeline.stream.shown_timing, (4096, 960));
+
+        // 21 takes channel 0 and is not placed: it inherits nothing.
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&[(20, 1), (21, 0)], &[(20, 0.0)]),
+        );
+        assert!(renderer.channel_muted_as_static(0), "21 is at rest");
+
+        // Shown in full once (whether `prepare` showed them depends on the
+        // overlay, which other tests drive), then a sparse payload.
+        let full = declared(&[(20, 1), (21, 0)], &[(20, 0.0), (21, 0.5)]);
+        let _ = pipeline
+            .stream
+            .object_frame_metas(Some(&renderer), &Configuration::from(&full.metadata[0]));
+        let conf = Configuration::from(&declared(&[(20, 1), (21, 0)], &[(21, 0.5)]).metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Obj_20", "Obj_21"], "20 kept, in its place");
+
+        // A name update for 21 in a payload that places only 20.
+        let mut renamed = declared(&[(20, 1), (21, 0)], &[(20, 0.0)]);
+        renamed.metadata[0].name_updates = RVec::from(vec![bridge_api::RNameUpdate {
+            id: 21,
+            name: "Dialogue".into(),
+        }]);
+        pipeline.stream.note_object_metadata(&renamed.metadata[0]);
+        let conf = Configuration::from(&renamed.metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Obj_20", "Dialogue"], "renamed though not placed");
+
+        let conf = Configuration::from(&declared(&[(21, 0)], &[(21, 0.5)]).metadata[0]);
+        pipeline
+            .stream
+            .note_object_metadata(&declared(&[(21, 0)], &[]).metadata[0]);
+        let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
+        let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["Dialogue"], "20 no longer declared");
+    }
+
+    /// A channel a declaration drops keeps nothing of its object: one that
+    /// comes back on it, somewhere else, is placed, not moving.
+    #[test]
+    fn a_dropped_channel_keeps_no_motion() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        renderer.renderer_control().live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 1.0);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let step =
+            |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer, f: &RDecodedFrame| {
+                pipeline
+                    .prepare(f, 0, Some(renderer), None)
+                    .expect("prepare");
+                render(pipeline, renderer, f, true);
+            };
+        let both = [(20, 0), (21, 1)];
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&both, &[(20, 0.0), (21, -0.5)]),
+        );
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&both, &[(20, 0.0), (21, 0.5)]),
+        );
+        assert!(!renderer.channel_muted_as_static(1), "21 moves, a 1 s hold");
+
+        // 21 leaves, then comes back on channel 1 somewhere else.
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&[(20, 0)], &[(20, 0.0)]),
+        );
+        step(
+            &mut pipeline,
+            &mut renderer,
+            &declared(&both, &[(20, 0.0), (21, -0.9)]),
+        );
+        assert!(
+            renderer.channel_muted_as_static(1),
+            "placed anew: no hold, no move from where it was"
+        );
+    }
+
+    /// "Mute static objects" as shown for fixed channels and synthesized
+    /// objects: every bed slot of a channel stream, and the objects the
+    /// stages synthesize from it (which never move), are shown muted while
+    /// the switch is on, each synthesized one by its own channel; the fixed
+    /// prefix of an object stream likewise, its objects by their channels.
+    #[test]
+    fn fixed_channels_and_synthesized_objects_are_shown_still_while_on() {
+        let _overlay = overlay_lock();
+        use RChannelLabel::{C, L, LFE, Ls, Object, R, Rs};
+        let mut renderer = renderer();
+        let control = renderer.renderer_control();
+        {
+            let mut live = control.live.write();
+            live.options.synthetic_objects_enabled = true;
+            live.options.object_generator_id = "copy_up".to_string();
+            live.static_objects = renderer::live_params::StaticObjectMute::new(true, 0.04);
+        }
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let labels = [L, R, C, LFE, Ls, Rs];
+        let bed = frame(&labels, &[1 << 20; 6]);
+        let step = |pipeline: &mut FramePipeline, renderer: &mut SpatialRenderer| {
+            pipeline
+                .prepare(&bed, 0, Some(renderer), None)
+                .expect("prepare");
+            render(pipeline, renderer, &bed, false);
+        };
+        for _ in 0..3 {
+            step(&mut pipeline, &mut renderer);
+        }
+        let topology = control.active_topology();
+        let shown = pipeline
+            .stream
+            .bed_frame_metas(&renderer, &control, &labels, &topology);
+        let synthesized: Vec<&ObjectMeta> = shown.iter().filter(|o| !o.fixed).collect();
+        assert!(!synthesized.is_empty(), "the generator synthesized objects");
+        assert!(
+            shown.iter().filter(|o| o.fixed).count() >= 5,
+            "the bed is shown"
+        );
+        assert!(shown.iter().all(|o| o.still), "all at rest");
+        for index in 0..synthesized.len() {
+            assert!(
+                renderer.channel_muted_as_static(labels.len() + index),
+                "synthesized object {index} by its own channel"
+            );
+        }
+
+        control.live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(false, 0.04);
+        step(&mut pipeline, &mut renderer);
+        let shown = pipeline
+            .stream
+            .bed_frame_metas(&renderer, &control, &labels, &topology);
+        assert!(
+            shown.iter().all(|o| !o.still),
+            "off: nothing is shown muted"
+        );
+
+        // An object stream with a fixed prefix: the prefix is still, the
+        // objects follow their channels.
+        control.live.write().static_objects =
+            renderer::live_params::StaticObjectMute::new(true, 1.0);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let prefixed = |x: f64| {
+            let mut f = frame(&[L, R, Object, Object], &[1 << 20; 4]);
+            f.metadata = RVec::from(vec![RMetadataFrame {
+                events: RVec::from(
+                    [(20, x), (21, 0.5)]
+                        .map(|(id, x)| REvent {
+                            id,
+                            sample_pos: 0,
+                            has_pos: true,
+                            pos: [x, 1.0, 0.0],
+                            gain_db: 0,
+                            size: [0.0; 3],
+                            ramp_duration: 0,
+                        })
+                        .to_vec(),
+                ),
+                object_channels: RVec::from(vec![
+                    RObjectChannel { id: 20, channel: 2 },
+                    RObjectChannel { id: 21, channel: 3 },
+                ]),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: 0,
+                ramp_duration: 0,
+            }]);
+            f
+        };
+        for x in [-0.5, 0.0] {
+            let f = prefixed(x);
+            pipeline
+                .prepare(&f, 0, Some(&mut renderer), None)
+                .expect("prepare");
+            render(&mut pipeline, &mut renderer, &f, true);
+        }
+        let last = prefixed(0.0);
+        let shown = pipeline
+            .stream
+            .object_frame_metas(Some(&renderer), &Configuration::from(&last.metadata[0]));
+        let fixed: Vec<&ObjectMeta> = shown.iter().filter(|o| o.fixed).collect();
+        assert_eq!(fixed.len(), 2, "the L/R prefix");
+        assert!(fixed.iter().all(|o| o.still), "the prefix is still");
+        let still = |name: &str| shown.iter().find(|o| o.name == name).expect(name).still;
+        assert!(!still("Obj_20"), "20 moves on channel 2");
+        assert!(still("Obj_21"), "21 rests on channel 3");
     }
 
     /// The `host` channel render mode renders nothing: the decoded channels

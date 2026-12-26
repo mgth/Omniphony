@@ -375,6 +375,65 @@ fn occupied_port_is_a_fatal_error_status() {
     assert!(!status.success(), "{status:?}");
 }
 
+/// Where this build has no Bluetooth source (another platform, or no `nx`
+/// feature), asking for it is a fatal error status with its reason, not a
+/// panic and not a helper that waits for nothing.
+#[cfg(not(all(any(target_os = "linux", windows, target_os = "macos"), feature = "nx")))]
+#[test]
+fn the_bluetooth_source_where_there_is_none_is_a_fatal_error_status() {
+    let mut helper = Helper::spawn_with(&["--source", "nx"]);
+    assert_eq!(helper.next_status()["state"], "starting");
+    let error = helper.next_status();
+    assert_eq!(error["state"], "error");
+    let message = error["message"].as_str().unwrap();
+    let expected = if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
+        "built without the `nx` feature"
+    } else {
+        "Bluetooth source not available on this platform in this build"
+    };
+    assert!(message.contains(expected), "{error}");
+    let status = helper.wait_exit();
+    assert!(!status.success(), "{status:?}");
+}
+
+/// The Bluetooth source of Windows and macOS: where there is no radio (a CI
+/// runner, Wine) it ends with a fatal error status, not a panic nor a helper
+/// that waits for nothing; where it can scan, it does, and the end of stdin
+/// ends it within the shutdown bound. (Windows runners have no radio: only
+/// the first half runs there. A macOS runner may report one it cannot use,
+/// and scan for nothing.)
+#[cfg(all(any(windows, target_os = "macos"), feature = "nx"))]
+#[test]
+fn the_bluetooth_source_fails_cleanly_or_scans_until_stdin_ends() {
+    let mut helper = Helper::spawn_with(&["--source", "nx"]);
+    assert_eq!(helper.next_status()["state"], "starting");
+    let next = helper.next_status();
+    match next["state"].as_str() {
+        Some("error") => {
+            // The Bluetooth source's own error (no radio, no adapter), not
+            // a build without it.
+            let message = next["message"].as_str().unwrap_or_default();
+            assert!(!message.is_empty(), "{next}");
+            assert!(
+                !message.contains("without the `nx` feature")
+                    && !message.contains("not available on this platform"),
+                "{next}"
+            );
+            let status = helper.wait_exit();
+            assert!(!status.success(), "{status:?}");
+        }
+        Some("scanning") => {
+            let closed = Instant::now();
+            drop(helper.stdin.take());
+            let status = helper.wait_exit();
+            let took = closed.elapsed();
+            assert!(status.success(), "{status:?}");
+            assert!(took < BLOCKED_EXIT_BOUND, "took {took:?}");
+        }
+        _ => panic!("neither an error nor a scan: {next}"),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn exits_cleanly_on_sigterm() {

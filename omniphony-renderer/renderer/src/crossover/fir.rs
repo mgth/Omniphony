@@ -90,6 +90,11 @@ impl Default for FirCrossoverSpec {
 
 /// Zeroth-order modified Bessel function of the first kind (series expansion,
 /// converges quickly for the β range Kaiser designs use).
+///
+/// Not shared with the two other copies, in `output_correction` and in
+/// `audio_rt::resampler`: each computes the terms of the series with other
+/// operations, and this one stops earlier (`1e-16` instead of `1e-17`), so the
+/// results differ in their last bits.
 fn bessel_i0(x: f64) -> f64 {
     let half = x / 2.0;
     let mut sum = 1.0;
@@ -158,6 +163,8 @@ pub struct FirCrossoverBank {
     plan: ConvolutionPlan,
     /// Partitioned lowpass kernels, one per cutoff.
     lowpasses: Vec<PartitionedKernel>,
+    /// Only skip empty history when zero times every bin is zero.
+    finite: bool,
 }
 
 /// Per-channel streaming state for [`FirCrossoverBank`]. All buffers are
@@ -170,10 +177,8 @@ pub struct FirCrossoverState {
     /// Last `kernel_delay` input samples, feeding the top band's delayed-input
     /// term (`δ_D − LP`).
     delay_hist: Vec<f32>,
-    /// Scratch concatenation of `delay_hist` and the current block.
-    delay_work: Vec<f32>,
-    /// Lowpass block outputs, `[lowpass][sample]`.
-    lp_out: Vec<Vec<f32>>,
+    /// Number of initialized input spectra, capped at the ring capacity.
+    filled: usize,
     /// Current band output blocks, `[band][sample]`, read by `read_idx`.
     out: Vec<Vec<f32>>,
     read_idx: usize,
@@ -245,6 +250,7 @@ impl FirCrossoverBank {
             kernel_delay: (taps - 1) / 2,
             partitions: plan.partitions_for(taps),
             plan,
+            finite: lowpasses.iter().all(PartitionedKernel::is_finite),
             lowpasses,
         }
     }
@@ -281,14 +287,22 @@ impl FirCrossoverBank {
             input: self.plan.make_input(self.partitions),
             scratch: self.plan.make_scratch(),
             delay_hist: vec![0.0; self.kernel_delay],
-            delay_work: vec![0.0; self.kernel_delay + BLOCK],
-            lp_out: vec![vec![0.0; BLOCK]; self.num_bands - 1],
+            filled: 0,
             out: vec![vec![0.0; BLOCK]; self.num_bands],
             read_idx: 0,
             phase,
         };
         state.enter_phase();
         state
+    }
+
+    /// Touch the FFT scratch, input history and band outputs on the
+    /// preparation thread. Zeroed allocations can still fault on the first
+    /// write. Discard this silent hop and restore the channel's exact phase.
+    pub(crate) fn warm_up(&self, state: &mut FirCrossoverState) {
+        while !state.input.push(0.0) {}
+        self.process_pending(state);
+        state.reset();
     }
 
     /// Split `input` into `num_bands` band samples using the per-channel
@@ -321,10 +335,32 @@ impl FirCrossoverBank {
         for band in bands_out.iter_mut().take(self.num_bands) {
             band.resize(input_len, 0.0);
         }
-        for sample_idx in 0..input_len {
-            let split = self.process_sample(sample_at(sample_idx), state);
-            for band_idx in 0..self.num_bands {
-                bands_out[band_idx][sample_idx] = split.get(band_idx);
+        // A completed hop makes the new output available on the very
+        // sample that filled it. Copy the preceding run from the old
+        // buffers before processing that last sample.
+        let mut offset = 0;
+        while offset < input_len {
+            let before_hop = BLOCK - state.input.pending_len() - 1;
+            let len = before_hop.min(input_len - offset);
+            let end = offset + len;
+            state
+                .input
+                .extend_pending((offset..end).map(&mut sample_at));
+            let read = state.read_idx;
+            for (dst, src) in bands_out.iter_mut().zip(&state.out) {
+                dst[offset..end].copy_from_slice(&src[read..read + len]);
+            }
+            state.read_idx += len;
+            offset = end;
+            if offset < input_len {
+                let ready = state.input.push(sample_at(offset));
+                debug_assert!(ready);
+                self.process_pending(state);
+                for (dst, src) in bands_out.iter_mut().zip(&state.out) {
+                    dst[offset] = src[0];
+                }
+                state.read_idx = 1;
+                offset += 1;
             }
         }
     }
@@ -336,8 +372,7 @@ impl FirCrossoverBank {
             input,
             scratch,
             delay_hist,
-            delay_work,
-            lp_out,
+            filled,
             out,
             read_idx,
             phase: _,
@@ -345,32 +380,38 @@ impl FirCrossoverBank {
 
         // Overlap-save forward transform of [previous block | new block].
         self.plan.analyze(input);
-        for (kernel, lp_out) in self.lowpasses.iter().zip(lp_out.iter_mut()) {
-            self.plan.synthesize(input, kernel, scratch, lp_out);
-        }
-
-        // Input delayed by the kernel group delay, for the top band.
-        let d = self.kernel_delay;
-        delay_work[..d].copy_from_slice(delay_hist);
-        delay_work[d..].copy_from_slice(input.last_block());
-        delay_hist.copy_from_slice(&delay_work[BLOCK..]);
-
-        // Band outputs telescope so their sum is exactly the delayed input.
-        let n = self.num_bands;
-        out[0].copy_from_slice(&lp_out[0]);
-        // Slices walked together rather than indexed: a block is then one
-        // pass the compiler widens, whatever it decides to inline here.
-        for (out, pair) in out[1..n - 1].iter_mut().zip(lp_out.windows(2)) {
-            for ((out, &upper), &lower) in out.iter_mut().zip(&pair[1]).zip(&pair[0]) {
-                *out = upper - lower;
+        *filled = (*filled + 1).min(self.partitions);
+        let (top, lowpasses) = out.split_last_mut().unwrap();
+        for (kernel, lp) in self.lowpasses.iter().zip(lowpasses.iter_mut()) {
+            if *filled < self.partitions && self.finite {
+                self.plan
+                    .synthesize_prefix(input, kernel, *filled, scratch, lp);
+            } else {
+                self.plan.synthesize(input, kernel, scratch, lp);
             }
         }
-        for ((out, &delayed), &lower) in out[n - 1]
-            .iter_mut()
-            .zip(&delay_work[..BLOCK])
-            .zip(&lp_out[n - 2])
-        {
-            *out = delayed - lower;
+
+        // Delay the input in the top band's buffer. A short delay
+        // straddles the previous and current block.
+        let block = input.last_block();
+        let d = self.kernel_delay;
+        if d < BLOCK {
+            top[..d].copy_from_slice(delay_hist);
+            top[d..].copy_from_slice(&block[..BLOCK - d]);
+            delay_hist.copy_from_slice(&block[BLOCK - d..]);
+        } else {
+            top.copy_from_slice(&delay_hist[..BLOCK]);
+            delay_hist.copy_within(BLOCK.., 0);
+            delay_hist[d - BLOCK..].copy_from_slice(block);
+        }
+
+        // Telescope in place, high to low so the lower band is still
+        // its original lowpass when subtracted from the band above.
+        for b in (1..out.len()).rev() {
+            let (lower, upper) = out.split_at_mut(b);
+            for (sample, &low) in upper[0].iter_mut().zip(&lower[b - 1]) {
+                *sample -= low;
+            }
         }
 
         *read_idx = 0;
@@ -392,6 +433,7 @@ impl FirCrossoverState {
     /// never splices into the previous one's tail.
     pub fn reset(&mut self) {
         self.input.reset();
+        self.filled = 0;
         self.delay_hist.fill(0.0);
         for band in &mut self.out {
             band.fill(0.0);
@@ -426,6 +468,117 @@ mod tests {
                 (s >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    fn startup_matches_full_convolution_and_separate_band_buffers() {
+        // Group delays shorter than, equal to and longer than a hop.
+        for taps in [63, 2047, 2049, 2051, 8193] {
+            let bank = FirCrossoverBank::with_taps(&[90., 600., 3000.], 48_000, taps, 100.);
+            assert!(bank.finite);
+            for phase in [0, 213, BLOCK - 1] {
+                let mut state = bank.make_state_at_phase(phase);
+                bank.warm_up(&mut state);
+                for _ in 0..2 {
+                    assert_eq!(state.filled, 0);
+                    assert_eq!(state.input.pending_len(), phase);
+                    let mut padded = noise((bank.partitions + 2) * BLOCK);
+                    padded[..phase].fill(0.0);
+                    padded[phase] = -0.0;
+                    let mut input = bank.plan.make_input(bank.partitions);
+                    let mut scratch = bank.plan.make_scratch();
+                    let mut upper = vec![0.0; BLOCK];
+                    for (hop, block) in padded.as_chunks::<BLOCK>().0.iter().enumerate() {
+                        for &x in block {
+                            input.push(x);
+                        }
+                        bank.plan.analyze(&mut input);
+                        for &x in &block[state.input.pending_len()..] {
+                            state.input.push(x);
+                        }
+                        bank.process_pending(&mut state);
+
+                        let mut lower = vec![0.0; BLOCK];
+                        for (b, kernel) in bank.lowpasses.iter().enumerate() {
+                            bank.plan
+                                .synthesize(&input, kernel, &mut scratch, &mut upper);
+                            for (i, &sample) in upper.iter().enumerate() {
+                                let expected = if b == 0 { sample } else { sample - lower[i] };
+                                assert_eq!(state.out[b][i].to_bits(), expected.to_bits());
+                            }
+                            std::mem::swap(&mut lower, &mut upper);
+                        }
+                        for (i, &sample) in lower.iter().enumerate() {
+                            let delayed = (hop * BLOCK + i)
+                                .checked_sub(bank.kernel_delay)
+                                .map_or(0.0, |j| padded[j]);
+                            assert_eq!(
+                                state.out.last().unwrap()[i].to_bits(),
+                                (delayed - sample).to_bits()
+                            );
+                        }
+                    }
+                    state.reset();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_runs_match_sample_processing_at_hop_boundaries() {
+        let input = noise(12 * BLOCK);
+        for cutoffs in [
+            &[120.0][..],
+            &[80.0, 200.0, 500.0],
+            &[50.0, 100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0],
+        ] {
+            let bank = FirCrossoverBank::with_taps(cutoffs, 48_000, 3073, 90.0);
+            let last_phase = (0..BLOCK).find(|&c| hop_phase(c) == BLOCK - 1).unwrap();
+            for channel in [0, 1, 7, 31, last_phase] {
+                let mut reference = bank.make_state_for_channel(channel);
+                let mut batched = bank.make_state_for_channel(channel);
+                let mut bands: [Vec<f32>; 8] = std::array::from_fn(|_| Vec::new());
+                for _ in 0..2 {
+                    let mut offset = 0;
+                    for len in [
+                        0,
+                        1,
+                        39,
+                        40,
+                        BLOCK - 1,
+                        BLOCK,
+                        BLOCK + 1,
+                        3 * BLOCK + 37,
+                        1,
+                        0,
+                        257,
+                    ] {
+                        let mut calls = 0;
+                        bank.process_block(len, &mut batched, &mut bands, |i| {
+                            assert_eq!(i, calls);
+                            calls += 1;
+                            input[offset + i]
+                        });
+                        assert_eq!(calls, len);
+                        for (i, &sample) in input[offset..offset + len].iter().enumerate() {
+                            let expected = bank.process_sample(sample, &mut reference);
+                            for (b, band) in bands.iter().enumerate().take(bank.num_bands) {
+                                assert_eq!(
+                                    band[i].to_bits(),
+                                    expected.get(b).to_bits(),
+                                    "channel {channel}, band {b}, sample {i} of {len}"
+                                );
+                            }
+                        }
+                        assert_eq!(batched.read_idx, reference.read_idx);
+                        assert_eq!(batched.input.pending_len(), reference.input.pending_len());
+                        offset += len;
+                    }
+                    batched.reset();
+                    reference.reset();
+                }
+            }
+        }
     }
 
     /// The defining property: bands sum to a pure delay of the input, exact

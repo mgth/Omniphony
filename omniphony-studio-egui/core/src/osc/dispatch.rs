@@ -131,6 +131,14 @@ pub struct Live {
     pub snapshot_epoch: u64,
     /// Layout imports must not outlive a transport reset or local profile intent.
     pub(crate) layout_context_generation: u64,
+    /// The last profile the renderer said it runs, and how many times that
+    /// was another one than before. Both outlive a reconnection, which says
+    /// the same profile again: work that goes on across one (an upload) tells
+    /// a change of profile from it.
+    pub(crate) announced_profile: Option<String>,
+    pub(crate) profile_changes: u64,
+    /// What a two-step profile action still has to send.
+    pub(crate) profile_step: Option<crate::host::services::profile_steps::Pending>,
     /// Latest reserved DNS intent and latest reconnect not yet drained by the
     /// transport. Kept separately: a newer DNS failure must not make an older
     /// queued reconnect look complete to a native file picker.
@@ -166,6 +174,10 @@ pub struct Live {
     pub peak_hold_db: HashMap<String, f64>,
     /// Log ring shown by the log overlay (`src/log.js`, 120 entries).
     pub log: VecDeque<LogLine>,
+    /// What the renderer has said it is: what commands are issued under.
+    pub(crate) said: crate::osc::issued::Said,
+    /// The stops of a test signal, until they are known to have been applied.
+    pub(crate) test_stops: crate::host::services::test_stops::TestStops,
     /// Whether the state held is the engine's, by its state generation.
     pub state_sync: crate::osc::state_sync::StateSync,
     /// The last control refusal logged, so a control re-sent on a timer is
@@ -197,6 +209,35 @@ pub struct Live {
     pub object_test_clip: Option<serde_json::Value>,
     /// Script files declared by each backend, and the last one fetched.
     pub backend_files: HashMap<String, Vec<String>>,
+    /// The files of the engine's own stores (`hrtf`, `filters`, `clips`), by
+    /// store: what a Studio on another machine selects in place of a path.
+    pub engine_files: HashMap<String, Vec<EngineFile>>,
+    /// How the last uploads into a store ended (every client's: the engine
+    /// tells them all), each with its place in [`Self::file_upload_seq`].
+    /// Several, so that an uploader polling for its own does not miss it
+    /// behind another one received meanwhile.
+    pub file_uploads: std::collections::VecDeque<(u64, FileUploadOutcome)>,
+    /// Counts the outcomes received, so an uploader tells the ones after its
+    /// `begin` from earlier ones.
+    pub file_upload_seq: u64,
+    /// The engine's refusals of this Studio's upload `begin` (its role may
+    /// not send one, say), each with its place in
+    /// [`Self::upload_refusal_seq`]: they come as control errors, with no
+    /// outcome of the upload, and the uploader stops on them.
+    pub upload_refusals: std::collections::VecDeque<(u64, String)>,
+    /// Counts the refusals received, as [`Self::file_upload_seq`] does.
+    pub upload_refusal_seq: u64,
+    /// Whether the engine proved it is on this file system (its `locality`
+    /// capability): a path chosen here then means the same file to it. `None`
+    /// until its capabilities arrive, or when it gives no proof.
+    pub engine_shares_files: Option<bool>,
+    /// The probe the engine advertises (`locality`: its path and token),
+    /// read off the event loop by `engine_files::engine_shares_files`,
+    /// which then fills `engine_shares_files`.
+    pub locality_probe: Option<(String, String)>,
+    /// The probe being read off the UI thread for
+    /// `engine_files::engine_shares_files_now`, while it is.
+    pub locality_check: Option<(String, String)>,
     pub backend_file_content: Option<BackendFile>,
     pub backend_file_error: Option<BackendFileError>,
 }
@@ -545,6 +586,42 @@ impl Live {
         self.latency_window.stats(now_ms, LATENCY_RAW_WINDOW_MS)
     }
 
+    /// What is shown may not be the renderer's: before its next state, forget
+    /// what that would not correct. A layout equal to the last one received is
+    /// skipped, an object's mute is announced only while it is on, and what an
+    /// edit is waited for is not the renderer's to say.
+    pub(crate) fn distrust(&mut self) {
+        self.nothing_awaited();
+        // A list that was sent differs from the one loaded, which shows by
+        // itself that a restart is due.
+        self.app.render_bridges_edited = false;
+        self.app.last_layout_state_hash = None;
+        // The test source is Studio's own.
+        let own = crate::host::services::object_test::SOURCE_ID;
+        self.app.object_mutes.retain(|id, _| id == own);
+    }
+
+    /// No recompute is to be expected of a renderer that was sent nothing.
+    pub(crate) fn nothing_awaited(&mut self) {
+        self.recompute_deadline = None;
+        self.recompute_timed_out = false;
+        if self.app.vbap_recomputing == Some(true) {
+            self.app.vbap_recomputing = Some(false);
+        }
+    }
+
+    /// [`StateSync::refresh_due`], for an edit that was not applied too.
+    ///
+    /// [`StateSync::refresh_due`]: crate::osc::state_sync::StateSync::refresh_due
+    pub(crate) fn refresh_due(&mut self, now: Instant) -> bool {
+        let not_applied = self.state_sync.refetch_due();
+        let due = self.state_sync.refresh_due(now);
+        if due && not_applied {
+            self.distrust();
+        }
+        due
+    }
+
     /// `pushLog`: drop empty messages, coerce the level, keep the newest 120.
     pub fn push_log(&mut self, level: &str, target: &str, message: impl Into<String>) {
         let message: String = message.into();
@@ -566,6 +643,8 @@ impl Live {
     pub fn new(app: AppState) -> Self {
         Self {
             app,
+            said: Default::default(),
+            test_stops: Default::default(),
             state_sync: Default::default(),
             last_control_error: None,
             master_reported: false,
@@ -603,6 +682,14 @@ impl Live {
             recompute_timed_out: false,
             object_test_clip: None,
             backend_files: HashMap::new(),
+            engine_files: HashMap::new(),
+            file_uploads: std::collections::VecDeque::new(),
+            file_upload_seq: 0,
+            upload_refusals: std::collections::VecDeque::new(),
+            upload_refusal_seq: 0,
+            engine_shares_files: None,
+            locality_check: None,
+            locality_probe: None,
             backend_file_content: None,
             backend_file_pending: None,
             backend_file_error: None,
@@ -617,6 +704,9 @@ impl Live {
             last_frame_reset: None,
             snapshot_epoch: 0,
             layout_context_generation: 0,
+            announced_profile: None,
+            profile_changes: 0,
+            profile_step: None,
             pending_connection_request: None,
             queued_connection_request: None,
             started: Instant::now(),
@@ -649,6 +739,12 @@ impl Live {
         src.direct_speaker_index
             .and_then(|i| self.selected_speakers().get(i as usize))
             .map_or([src.x, src.y, src.z], |s| [s.x, s.y, s.z])
+    }
+
+    /// Whether "mute static objects" leaves `src` out of the render: it is
+    /// on, and `src` is not moving, as the renderer says.
+    pub fn muted_as_static(&self, src: &crate::model::app_state::SourcePosition) -> bool {
+        self.app.mute_static_objects && src.still
     }
 
     /// Whether the source box leaves `src` out of the render: it is on,
@@ -817,6 +913,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             label,
             generation,
             kind,
+            still,
         } => {
             let s = &mut live.app;
             let current_generation = s.current_content_generation;
@@ -824,6 +921,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             entry.fixed = Some(fixed);
             entry.label = label;
             entry.kind = kind;
+            entry.still = still;
             if entry.generation.is_none() {
                 entry.generation = generation.or(current_generation);
             }
@@ -961,6 +1059,14 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             }
             Change::Scene
         }
+        OscEvent::StateMuteStaticObjects { on, hold_ms } => {
+            live.app.mute_static_objects = on;
+            if let Some(hold_ms) = hold_ms {
+                live.app.static_objects_hold_ms = hold_ms;
+            }
+            live.app.static_objects_confirmed = (on, live.app.static_objects_hold_ms);
+            Change::Scene
+        }
         OscEvent::StateSourceBounds { enabled, min, max } => {
             live.app.source_bounds = crate::model::app_state::SourceBounds { enabled, min, max };
             Change::Scene
@@ -989,7 +1095,14 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 return Change::None;
             };
             let changed = live.app.producer_capabilities.as_ref() != Some(&caps);
+            if changed {
+                // Only parsed here: the file is read when a choice needs it,
+                // never under this lock.
+                live.engine_shares_files = None;
+                live.locality_probe = crate::host::commands::engine_files::locality_probe(&caps);
+            }
             live.app.producer_capabilities = Some(caps);
+            live.said.capabilities(live.app.engine_contract_revision());
             snapshot_if(changed)
         }
         OscEvent::StateSession { value } => {
@@ -1063,7 +1176,34 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(apply_monitoring_domain_state(&mut live.app, &value))
         }
         OscEvent::StateProfiles { value } => {
-            snapshot_if(apply_profiles_domain_state(&mut live.app, &value))
+            let before = live.app.active_profile.clone();
+            let applied = apply_profiles_domain_state(&mut live.app, &value);
+            // Another engine, heard before its heartbeat acknowledgement
+            // resets the model: what is being edited was the other one's.
+            if live.said.profiles(&value) {
+                live.test_stops = Default::default();
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+            }
+            // Another profile is another editing context, and stays one when
+            // the first comes back before a frame was drawn in between: its
+            // values were loaded again. A repeated announcement is neither.
+            if live.app.active_profile != before {
+                live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
+                // The settings of a parametric HRTF source are the outgoing
+                // profile's until the state that follows brings its own: a
+                // panel must not take them for the new one's.
+                if let Some(binaural) = live.app.binaural.as_mut().and_then(|b| b.as_object_mut()) {
+                    binaural.remove("hrirParams");
+                }
+            }
+            let active = &live.app.active_profile;
+            if active.is_some() && *active != live.announced_profile {
+                if live.announced_profile.is_some() {
+                    live.profile_changes += 1;
+                }
+                live.announced_profile.clone_from(active);
+            }
+            snapshot_if(applied)
         }
         OscEvent::StateDebugSpeakerGaintableMeta { value } => {
             gaintable_on_meta(&value);
@@ -1084,6 +1224,8 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         }
         OscEvent::StateSnapshotComplete => {
             live.app.osc_snapshot_ready = true;
+            live.said.snapshot_complete(live.state_sync.is_counted());
+            live.state_sync.on_snapshot_complete();
             Change::Snapshot
         }
         OscEvent::StateGeneration {
@@ -1104,15 +1246,49 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             code,
             message,
         } => {
+            // A refused upload `begin`: its uploader stops on it, whether or
+            // not the log line below repeats. A refused chunk or end says
+            // nothing more (a `begin` refused is refused first), and may be
+            // an earlier attempt's, late: it must not end a newer one.
+            if address == crate::osc_contract::CONTROL_FILE_UPLOAD_BEGIN {
+                live.upload_refusal_seq += 1;
+                if live.upload_refusals.len() >= RECENT_FILE_UPLOADS {
+                    live.upload_refusals.pop_front();
+                }
+                live.upload_refusals
+                    .push_back((live.upload_refusal_seq, message.clone()));
+            }
+            // Issued for a renderer or a profile that is not the current one.
+            // It was shown when it was given, so the state is asked for again;
+            // and what must not be lost is sent again by its service, which
+            // the change wakes even if the log line does not repeat.
+            let stale = code == crate::osc_contract::CONTROL_ERROR_STALE_DESTINATION;
+            if stale {
+                live.said.refused();
+                live.state_sync.refetch(live.app.osc_snapshot_ready);
+            }
             // In the log rather than a dialog: a control that does nothing is
             // what this replaces, and the log line says which and why.
             let now = Instant::now();
             let repeated = live.last_control_error.as_ref().is_some_and(|(a, c, at)| {
                 *a == address && *c == code && now.duration_since(*at) < CONTROL_ERROR_REPEAT
             });
+            // A refused "mute static objects" changed nothing: the switch and
+            // the hold go back to what the renderer last said.
+            let rolled_back = address == crate::osc_contract::CONTROL_MUTE_STATIC_OBJECTS;
+            if rolled_back {
+                (
+                    live.app.mute_static_objects,
+                    live.app.static_objects_hold_ms,
+                ) = live.app.static_objects_confirmed;
+            }
             live.last_control_error = Some((address.clone(), code.clone(), now));
             if repeated {
-                return Change::None;
+                return if rolled_back || stale {
+                    Change::Scene
+                } else {
+                    Change::None
+                };
             }
             let address = if address.is_empty() {
                 "(undecodable)"
@@ -1120,6 +1296,15 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 address.as_str()
             };
             log::warn!("[osc] control not applied: {address}: {message} ({code})");
+            if stale {
+                live.push_log(
+                    "warn",
+                    "control",
+                    "a change was not applied: the renderer or its profile changed \
+                     before it arrived",
+                );
+                return Change::Snapshot;
+            }
             live.push_log(
                 "warn",
                 "control",
@@ -1371,6 +1556,34 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         }
 
         // ── panels: backend script files (editor phase) ──────────────────
+        OscEvent::StateFileList { store, json } => {
+            let files: Vec<EngineFile> = serde_json::from_str(&json).unwrap_or_default();
+            live.engine_files.insert(store, files);
+            Change::Snapshot
+        }
+        OscEvent::StateFileUpload {
+            store,
+            name,
+            status,
+            message,
+            id,
+        } => {
+            live.file_upload_seq += 1;
+            if live.file_uploads.len() >= RECENT_FILE_UPLOADS {
+                live.file_uploads.pop_front();
+            }
+            live.file_uploads.push_back((
+                live.file_upload_seq,
+                FileUploadOutcome {
+                    store,
+                    name,
+                    stored: status == "stored",
+                    message,
+                    id,
+                },
+            ));
+            Change::Snapshot
+        }
         OscEvent::StateBackendFileList { backend, json } => {
             let names: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
             live.backend_files.insert(backend, names);
@@ -1440,6 +1653,28 @@ fn snapshot_if(changed: bool) -> Change {
     }
 }
 
+/// A file of one of the engine's stores (`/state/file/list`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct EngineFile {
+    pub name: String,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// How many upload outcomes are kept ([`Live::file_uploads`]).
+pub const RECENT_FILE_UPLOADS: usize = 16;
+
+/// How an upload into one of the engine's stores ended (`/state/file/upload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUploadOutcome {
+    pub store: String,
+    pub name: String,
+    pub stored: bool,
+    pub message: String,
+    /// The uploader's id for it, empty from an engine that echoes none.
+    pub id: String,
+}
+
 #[cfg(test)]
 mod panel_event_tests {
     use super::*;
@@ -1496,6 +1731,53 @@ mod panel_event_tests {
             !live.outside_source_bounds(&object),
             "off leaves nothing out"
         );
+    }
+
+    /// "Mute static objects" leaves out what the renderer holds as static,
+    /// only while it is on.
+    #[test]
+    fn mute_static_objects_leaves_out_the_still_objects_while_on() {
+        use crate::model::app_state::SourcePosition;
+        let mut live = live();
+        let still = SourcePosition {
+            still: true,
+            ..SourcePosition::default()
+        };
+        let moving = SourcePosition::default();
+        assert!(!live.muted_as_static(&still), "off");
+        live.app.mute_static_objects = true;
+        assert!(live.muted_as_static(&still));
+        assert!(!live.muted_as_static(&moving));
+    }
+
+    /// The switch and the hold the renderer echoes are what a refused
+    /// command falls back to: an older engine's `unknown_address`, or a
+    /// `not_allowed`, leaves the switch as the renderer has it.
+    #[test]
+    fn a_refused_mute_static_objects_falls_back_to_the_renderers_word() {
+        let mut live = live();
+        apply_event(
+            &mut live,
+            OscEvent::StateMuteStaticObjects {
+                on: true,
+                hold_ms: Some(1200.0),
+            },
+        );
+        for code in ["unknown_address", "not_allowed", "not_allowed"] {
+            // What a command takes at once.
+            live.app.mute_static_objects = false;
+            live.app.static_objects_hold_ms = 250.0;
+            apply_event(
+                &mut live,
+                OscEvent::StateControlError {
+                    address: crate::osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
+                    code: code.to_string(),
+                    message: String::new(),
+                },
+            );
+            assert!(live.app.mute_static_objects, "{code}");
+            assert_eq!(live.app.static_objects_hold_ms, 1200.0, "{code}");
+        }
     }
 
     /// A renderer that does not declare an option refuses a write to it, so

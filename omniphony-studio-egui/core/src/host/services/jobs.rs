@@ -44,6 +44,12 @@ impl Jobs {
         Ok(())
     }
 
+    /// Whether Studio is closing: it waits for the work under way, which
+    /// then has nothing to wait for.
+    pub(crate) fn closing(&self) -> bool {
+        self.0.lock().unwrap().closing
+    }
+
     pub fn shutdown(&self) {
         let workers = {
             let mut state = self.0.lock().unwrap();
@@ -67,6 +73,13 @@ fn join(worker: JoinHandle<()>) {
     // That worker is already returning; joining itself would deadlock.
     if worker.thread().id() != thread::current().id() && worker.join().is_err() {
         log::error!("Studio background operation panicked");
+    }
+}
+
+impl SharedState {
+    /// Start `work` on a worker, when there is room for one more.
+    pub(crate) fn jobs_start(&self, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        self.jobs.start(work)
     }
 }
 

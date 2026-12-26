@@ -92,8 +92,9 @@ pub struct RunArgs {
 /// the other source.
 #[derive(Args)]
 pub struct NxRunArgs {
-    /// nx: force the device by address instead of discovering it by name: the
-    /// MAC address, or on macOS the peripheral UUID that `scan` shows.
+    /// nx: force the device by its address (its MAC address; on macOS the
+    /// identifier the Mac gives it), as a name-based run logs it, instead of
+    /// discovering it by name.
     #[arg(long = "nx-address", alias = "address")]
     pub address: Option<String>,
 

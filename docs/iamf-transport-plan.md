@@ -9,7 +9,7 @@ implemented 2026-10-12 and 13. Built: the burst format (`spdif::burst`,
 decode of the burst type (harletty-bridge, `bridge-family-iamf::iec61937`),
 the sender in the mpv fork (`--ad=iamf-iec61937`, on both tracks and in both
 patch sets of mpv-omniphony), and the receiver's carrier input (the sink's
-linear PCM, `sync_host::carrier`). Not done: everything that needs the audio
+linear PCM, `audio_input::carrier`). Not done: everything that needs the audio
 machine and the real link (step 5 of "Order of work", with what to do there).
 
 ## Original problem (before the private transport)
@@ -55,12 +55,12 @@ resampling cutover (#830) replaced since, which say what is there now.
 | Piece | Where | State |
 |---|---|---|
 | IEC 61937 parser | `omniphony-renderer/spdif/src/parser.rs` | Codec-agnostic. The data type only decides whether `Pd` counts bits (AC-3, DTS core) or bytes (everything else). A new type needs no parser change. Bursts carry an absolute `start_byte` for the transport timeline. |
-| Transport timeline | `omniphony-renderer/src/cli/sync_host/`, [resampling-rework-plan.md](resampling-rework-plan.md) | The sync host counts a burst stream's input time in carrier bytes from the first burst; the carrier byte rate comes from the data type. Raw streams keep the decoded-frame count. |
+| Transport timeline | `omniphony-renderer/src/cli/sync_host/`, [resampling-rework-plan.md](archive/resampling-rework-plan.md) | The sync host counts a burst stream's input time in carrier bytes from the first burst; the carrier byte rate comes from the data type. Raw streams keep the decoded-frame count. |
 | Transport ABI | `omniphony-renderer/bridge_api/src/lib.rs` | `RInputTransport { Raw, Iec61937 }` plus `data_type: u8` on every `push_packet`. Adding a data type is not an ABI change. |
 | Bridge dispatch | `harletty-bridge/bridge/src/bridge.rs` | `Raw`: codec sniffed on the first chunk (`sniff_raw_codec`: IAMF sequence header at offset 0, TrueHD major sync, DTS, E-AC-3), or forced by `configure("input_codec", …)`, or continued while `iamf.has_sequence()`. Falls back to TrueHD when nothing matches. `Iec61937`: Dolby and DTS by data type, IAMF refused. |
 | IAMF family | `harletty-bridge/bridge-family-iamf/src/lib.rs` | Frames OBUs itself (any chunking), collects descriptors up to the first temporal unit, ignores redundant descriptor copies once configured, keeps descriptors across a reset so decoding resumes without a new sequence header. A non-redundant sequence header starts a new sequence. |
-| Pipe input | `omniphony-renderer/src/cli/sync_host/reader.rs`, `mod.rs` (`feed_chunk`) | Per chunk: an IEC 61937 sync word anywhere switches to the parser, otherwise the chunk goes as `Raw`. Path from `render.input_pipe`. |
-| PipeWire input sink | `omniphony-renderer/src/cli/sync_host/own_sink.rs`, `audio_input/src/pipewire_pods.rs` | Advertises IEC958 formats (`iec958.codecs` = TrueHD, E-AC-3, AC-3, DTS, DTS-HD; 2 or 8 channels) **and** a float PCM alternative (8 channels, 48 kHz). It runs on orender's own timer driver, in a node group of its own ([resampling-rework-plan.md](resampling-rework-plan.md) §6.1). |
+| Pipe input | `omniphony-renderer/audio_input/src/reader.rs`, `src/cli/sync_host/mod.rs` (`feed_chunk`) | Per chunk: an IEC 61937 sync word anywhere switches to the parser, otherwise the chunk goes as `Raw`. Path from `render.input_pipe`. |
+| PipeWire input sink | `omniphony-renderer/audio_input/src/own_sink.rs`, `audio_input/src/pipewire_pods.rs` | Advertises IEC958 formats (`iec958.codecs` = TrueHD, E-AC-3, AC-3, DTS, DTS-HD; 2 or 8 channels) **and** a float PCM alternative (8 channels, 48 kHz). It runs on orender's own timer driver, in a node group of its own ([resampling-rework-plan.md](archive/resampling-rework-plan.md) §6.1). |
 | Engine config | `omniphony-renderer/orender_engine/src/engine.rs` | `input_codec` forwarded to the bridge as the forced raw codec. |
 | mpv sender | `mpv/audio/decode/ad_orender.c`, `ad_spdif.c`, `ao_pcm.c` | In-process only: descriptors from `CodecPrivate` (IAConfigurationBox payload), re-sent after every engine reset; one temporal unit per `process()`. `ad_spdif` wraps AAC, AC-3, DTS, E-AC-3, MP3 and TrueHD through libavformat's `spdif` muxer; spdif-flagged frames bypass the filter chain. `ao_pcm` has a timed mode whose reported delay is `--ao-pcm-latency`. |
 | Link between the machines | PipeWire `netjack2-driver` on the player, `netjack2-manager` on the audio machine | 16 float channels, uncompressed. The manager's cycle clocks the player's graph: every stream into `nj2-sink` runs on the audio machine's clock. |
@@ -208,7 +208,7 @@ sample (`word / 32768`, which a 32-bit float holds exactly).
 - **`spdif::pcm`** turns the floats back into words and finds the bursts: a
   burst starts on a frame of the carrier, so its preamble is the first four
   samples of a frame. A sample that is not a 16-bit word is counted.
-- **`sync_host::carrier`** is a gate on the sink's linear PCM, in the
+- **`audio_input::carrier`** is a gate on the sink's linear PCM, in the
   capture's pump (not in the realtime callback). While bursts come, each
   chunk is handed to the host as its words, as an IEC 958 carrier with the
   capture's exact transport count: the host deframes it, places each burst

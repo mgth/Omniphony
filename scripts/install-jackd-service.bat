@@ -6,7 +6,7 @@
 ::
 :: Pourquoi un service ?
 :: --------------------
-:: orender tourne en Session 0 (LocalSystem) quand il est lancé comme service
+:: orender tourne en Session 0 (compte NT SERVICE\omniphony-renderer) quand il est lancé comme service
 :: Windows. jackd tourne normalement en Session 1 (session interactive de
 :: l'utilisateur). Ces deux sessions sont isolées : les named pipes et la
 :: shared memory JACK ne sont pas partagés entre sessions, ce qui empêche

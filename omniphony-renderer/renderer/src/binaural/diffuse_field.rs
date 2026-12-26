@@ -27,10 +27,25 @@ const FFT_LEN: usize = 4096;
 const SMOOTH_OCT: f64 = 1.0 / 6.0;
 /// Bound on the correction, in dB either way.
 const MAX_GAIN_DB: f64 = 12.0;
-/// Below the lower edge and above the upper one the correction fades to
-/// unity over the transition: outside the band the diffuse-field estimate
-/// is dominated by measurement noise (top) or by nothing at all (bottom).
-const BAND_LO_HZ: (f64, f64) = (150.0, 250.0);
+/// Bottom of the band whose mean power is the reference the correction is
+/// centred on, so the set's level stays where the normalisation puts it.
+const REF_LO_HZ: f64 = 250.0;
+/// Bottom of the band the correction follows the diffuse-field estimate
+/// on. Below it the correction holds the value it has here, where the
+/// smoothing has too few bins to estimate anything.
+///
+/// The correction used to fade to unity over 150-250 Hz, on the ground that
+/// the estimate there is "dominated by nothing at all". It is not: the bass
+/// of a set is its level with the head transparent, flat and the same from
+/// every direction. Left unequalised, it stayed at the level the broadband
+/// normalisation gave it, under the equalised rest: with KEMAR, a high-pass
+/// 8 dB deep below 250 Hz (#891). The bound on the correction
+/// ([`MAX_GAIN_DB`]) keeps a set whose bass is missing from its data from
+/// being boosted without limit.
+const BAND_LO_HZ: f64 = 40.0;
+/// Above the lower edge of this pair the correction fades to unity over
+/// the transition: there the diffuse-field estimate is dominated by
+/// measurement noise.
 const BAND_HI_HZ: (f64, f64) = (14_000.0, 18_000.0);
 /// Length of the minimum-phase equaliser convolved into every kernel.
 pub const EQ_TAPS: usize = 256;
@@ -43,36 +58,76 @@ pub fn diffuse_field_power(
     len: usize,
     sample_rate: u32,
 ) -> Vec<(f32, f32)> {
+    power_from_ears(
+        grid.iter().map(|p| (&p.left[..len], &p.right[..len])),
+        weights,
+        sample_rate,
+    )
+}
+
+pub(super) fn power_from_ears<'a>(
+    grid: impl Iterator<Item = (&'a [f32], &'a [f32])>,
+    weights: &[f32],
+    sample_rate: u32,
+) -> Vec<(f32, f32)> {
+    // The weighted sum of the responses' power spectra is the transform of
+    // the weighted sum of their autocorrelations. Those are summed through
+    // a transform of twice the longest response (`ACF_LEN`), where a
+    // circular autocorrelation equals the linear one, then one transform of
+    // the sum to `FFT_LEN` gives the same power, bin for bin, as one
+    // `FFT_LEN` transform per response.
+    const ACF_LEN: usize = 2 * HRIR_LEN;
+    const _: () = assert!(ACF_LEN <= FFT_LEN);
     let mut planner = RealFftPlanner::<f64>::new();
-    let fft = planner.plan_fft_forward(FFT_LEN);
-    let mut x = fft.make_input_vec();
-    let mut spec = fft.make_output_vec();
-    let mut power = vec![0.0f64; FFT_LEN / 2 + 1];
+    let short = planner.plan_fft_forward(ACF_LEN);
+    let mut xs = short.make_input_vec();
+    let mut ss = short.make_output_vec();
+    let mut psd = vec![0.0f64; ss.len()];
     let mut wsum = 0.0f64;
-    for (pair, &w) in grid.iter().zip(weights) {
+    for ((left, right), &w) in grid.zip(weights) {
         if w <= 0.0 {
             continue;
         }
-        for ear in [&pair.left, &pair.right] {
-            x.fill(0.0);
-            for (d, &s) in x.iter_mut().zip(&ear[..len]) {
+        for ear in [left, right] {
+            debug_assert!(ear.len() <= HRIR_LEN, "a response longer than a kernel");
+            xs.fill(0.0);
+            for (d, &s) in xs.iter_mut().zip(&ear[..ear.len().min(HRIR_LEN)]) {
                 *d = s as f64;
             }
-            fft.process(&mut x, &mut spec).expect("forward FFT");
-            for (p, c) in power.iter_mut().zip(&spec) {
+            short.process(&mut xs, &mut ss).expect("forward FFT");
+            for (p, c) in psd.iter_mut().zip(&ss) {
                 *p += w as f64 * c.norm_sqr();
             }
             wsum += w as f64;
         }
     }
-    let scale = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
-    power
+    let inverse = planner.plan_fft_inverse(ACF_LEN);
+    let mut spec_short: Vec<Complex<f64>> = psd.iter().map(|&p| Complex::new(p, 0.0)).collect();
+    inverse
+        .process(&mut spec_short, &mut xs)
+        .expect("inverse FFT");
+    // Unnormalised inverse: lag `l` is `xs[l] / ACF_LEN`.
+    let acf: Vec<f64> = xs[..=HRIR_LEN]
         .iter()
+        .map(|&r| r / ACF_LEN as f64)
+        .collect();
+    let fft = planner.plan_fft_forward(FFT_LEN);
+    let mut x = fft.make_input_vec();
+    let mut spec = fft.make_output_vec();
+    x[0] = acf[0];
+    for lag in 1..acf.len() {
+        x[lag] = acf[lag];
+        x[FFT_LEN - lag] = acf[lag];
+    }
+    fft.process(&mut x, &mut spec).expect("forward FFT");
+    let scale = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
+    spec.iter()
         .enumerate()
-        .map(|(k, &p)| {
+        .map(|(k, c)| {
             (
                 k as f32 * sample_rate as f32 / FFT_LEN as f32,
-                (p * scale) as f32,
+                // Real and non-negative up to rounding: clamp the rounding.
+                (c.re.max(0.0) * scale) as f32,
             )
         })
         .collect()
@@ -102,27 +157,23 @@ fn smooth_log(power: &[f32], sample_rate: u32) -> Vec<f64> {
     out
 }
 
-/// 0 outside the band, 1 inside, linear in log frequency across each edge.
+/// How much of the correction applies at `f`: all of it up to the upper
+/// edge, none above it, linear in log frequency across the transition.
 fn band_weight(f: f64) -> f64 {
-    let ramp = |(a, b): (f64, f64)| -> f64 {
-        if f <= a {
-            0.0
-        } else if f >= b {
-            1.0
-        } else {
-            (f.ln() - a.ln()) / (b.ln() - a.ln())
-        }
-    };
-    if f < BAND_HI_HZ.0 {
-        ramp(BAND_LO_HZ)
+    let (a, b) = BAND_HI_HZ;
+    if f <= a {
+        1.0
+    } else if f >= b {
+        0.0
     } else {
-        1.0 - ramp(BAND_HI_HZ)
+        (b.ln() - f.ln()) / (b.ln() - a.ln())
     }
 }
 
 /// The equaliser for `grid`: a minimum-phase FIR of [`EQ_TAPS`] taps whose
 /// magnitude is the bounded, smoothed inverse of the diffuse-field response
-/// within the band (unity outside it). `None` when the grid is silent.
+/// within the band, held below it and faded to unity above it. `None` when
+/// the grid is silent.
 pub fn design(
     grid: &[HrirPair],
     weights: &[f32],
@@ -149,7 +200,7 @@ fn design_from_power(power: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
     let (mut ref_acc, mut ref_n) = (0.0f64, 0usize);
     for (k, &p) in smooth.iter().enumerate() {
         let f = k as f64 * bin_hz;
-        if f >= BAND_LO_HZ.1 && f <= BAND_HI_HZ.0 && p > 0.0 {
+        if f >= REF_LO_HZ && f <= BAND_HI_HZ.0 && p > 0.0 {
             ref_acc += p.ln();
             ref_n += 1;
         }
@@ -159,17 +210,23 @@ fn design_from_power(power: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
     }
     let ref_power = (ref_acc / ref_n as f64).exp();
     let max_gain = 10f64.powf(MAX_GAIN_DB / 20.0);
+    let correction = |p: f64| {
+        if p > 0.0 {
+            (ref_power / p).sqrt().clamp(1.0 / max_gain, max_gain)
+        } else {
+            max_gain
+        }
+    };
+    // Below the band, the correction of its lower edge.
+    let edge = ((BAND_LO_HZ / bin_hz).ceil() as usize).min(smooth.len() - 1);
+    let held = correction(smooth[edge]);
     let mut gain: Vec<Complex<f64>> = smooth
         .iter()
         .enumerate()
         .map(|(k, &p)| {
             let f = k as f64 * bin_hz;
-            let g = if p > 0.0 {
-                (ref_power / p).sqrt().clamp(1.0 / max_gain, max_gain)
-            } else {
-                max_gain
-            };
-            // Fade the correction to unity outside the band, in dB.
+            let g = if k < edge { held } else { correction(p) };
+            // Fade the correction to unity above the band, in dB.
             Complex::new(g.ln().mul_add(band_weight(f), 0.0).exp(), 0.0)
         })
         .collect();
@@ -196,21 +253,32 @@ fn design_from_power(power: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
 /// Convolve every kernel of `grid` with `eq`, keeping `len` taps of the
 /// result (the tail past `len` is faded before the cut, like a provider's).
 pub fn apply(grid: &mut [HrirPair], eq: &[f32], len: usize) {
-    let mut acc = [0.0f32; HRIR_LEN + EQ_TAPS];
+    // Only the first `len` taps of each convolution are kept: compute those
+    // alone, then fade them as a cut does (the product runs past `len`
+    // whenever the response and the filter are longer than one tap).
+    let mut acc = [0.0f32; HRIR_LEN];
+    // Taps up to the filter's last non-zero one: past it, a product is 0.
+    let reach = eq.iter().rposition(|&e| e != 0.0).map_or(0, |i| i + 1);
     for pair in grid.iter_mut() {
         for ear in [&mut pair.left, &mut pair.right] {
-            acc.fill(0.0);
+            let mut cut = false;
+            acc[..len].fill(0.0);
             for (n, &h) in ear[..len].iter().enumerate() {
                 if h == 0.0 {
                     continue;
                 }
-                for (k, &e) in eq.iter().enumerate() {
-                    acc[n + k] += h * e;
+                cut |= n + reach > len;
+                for (a, &e) in acc[n..len].iter_mut().zip(eq) {
+                    *a += h * e;
                 }
             }
             ear.fill(0.0);
-            ear[..HRIR_LEN].copy_from_slice(&acc[..HRIR_LEN]);
-            super::hrir::truncate_with_fade(ear, len);
+            ear[..len].copy_from_slice(&acc[..len]);
+            // `truncate_with_fade` sees nothing past a full-capacity kernel
+            // (192 kHz): the product was cut there without a fade.
+            if cut && len < HRIR_LEN {
+                super::hrir::fade_cut_end(ear, len);
+            }
         }
     }
 }
@@ -233,6 +301,71 @@ mod tests {
     use crate::binaural::hrir::HrirSet;
     use crate::binaural::measured::MeasuredHrirData;
 
+    /// The set's power is the weighted mean of each response's own
+    /// `FFT_LEN` power spectrum, whatever the response length up to a full
+    /// kernel: the summed-autocorrelation route is exact, not an estimate.
+    #[test]
+    fn the_set_power_is_the_mean_of_each_response_power() {
+        // Deterministic, decaying, broadband responses.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        for len in [64usize, 128, 300, HRIR_LEN] {
+            let ears: Vec<(Vec<f32>, Vec<f32>)> = (0..12)
+                .map(|_| {
+                    let mut ear = || -> Vec<f32> {
+                        (0..len)
+                            .map(|n| noise() * (-(n as f32) / (len as f32 / 6.0)).exp())
+                            .collect()
+                    };
+                    (ear(), ear())
+                })
+                .collect();
+            let weights: Vec<f32> = (0..ears.len()).map(|i| (i % 4) as f32 * 0.5).collect();
+            let got = power_from_ears(
+                ears.iter().map(|(l, r)| (l.as_slice(), r.as_slice())),
+                &weights,
+                48_000,
+            );
+
+            let mut planner = RealFftPlanner::<f64>::new();
+            let fft = planner.plan_fft_forward(FFT_LEN);
+            let mut x = fft.make_input_vec();
+            let mut spec = fft.make_output_vec();
+            let mut want = vec![0.0f64; spec.len()];
+            let mut wsum = 0.0f64;
+            for ((l, r), &w) in ears.iter().zip(&weights) {
+                if w <= 0.0 {
+                    continue;
+                }
+                for ear in [l, r] {
+                    x.fill(0.0);
+                    for (d, &s) in x.iter_mut().zip(ear) {
+                        *d = s as f64;
+                    }
+                    fft.process(&mut x, &mut spec).unwrap();
+                    for (p, c) in want.iter_mut().zip(&spec) {
+                        *p += w as f64 * c.norm_sqr();
+                    }
+                    wsum += w as f64;
+                }
+            }
+            let peak = want.iter().cloned().fold(0.0f64, f64::max) / wsum;
+            assert_eq!(got.len(), want.len());
+            for (k, (&(_, g), &w)) in got.iter().zip(&want).enumerate() {
+                let w = w / wsum;
+                assert!(
+                    (g as f64 - w).abs() <= 1e-5 * w + 1e-9 * peak,
+                    "length {len}, bin {k}: {g} against {w}"
+                );
+            }
+        }
+    }
+
     /// Peak-to-peak spread (dB) of the diffuse-field power between `lo` and
     /// `hi` Hz, on the set's own grid.
     fn spread_db(set: &HrirSet, lo: f32, hi: f32) -> f32 {
@@ -249,11 +382,9 @@ mod tests {
         (max - min) as f32
     }
 
-    /// The equalised KEMAR set is spectrally flat on average across the
-    /// band the kernel length can hold — a 128-tap kernel (2.7 ms at
-    /// 48 kHz) cannot carry a correction finer than a few hundred hertz,
-    /// so the octaves below 1 kHz are only partly corrected; the raw set is
-    /// not flat anywhere.
+    /// The equalised KEMAR set is spectrally flat on average from 300 Hz to
+    /// 12 kHz, where the raw set is not flat anywhere. Its bass, down to
+    /// 40 Hz, is checked by `equalisation_keeps_the_bass_level_with_the_rest`.
     #[test]
     fn equalised_kemar_is_flat_in_the_diffuse_field() {
         let raw = HrirSet::new(&*MeasuredHrirData::saf_kemar_shared(48_000), 48_000);
@@ -276,6 +407,38 @@ mod tests {
         );
         assert!(before > 4.0, "the raw set should be coloured: {before} dB");
         assert!(after < 2.5, "equalised set not flat: {after} dB");
+    }
+
+    /// The bass is equalised with the rest (#891): the equalised KEMAR set's
+    /// diffuse field is as loud from 40 Hz to 250 Hz as in the octaves above,
+    /// where it used to sit 8 dB under them, a high-pass the equaliser drew
+    /// by fading its correction to unity below 250 Hz.
+    #[test]
+    fn equalisation_keeps_the_bass_level_with_the_rest() {
+        let raw = HrirSet::new(&*MeasuredHrirData::saf_kemar_shared(48_000), 48_000);
+        let eq = HrirSet::build(&*MeasuredHrirData::saf_kemar_shared(48_000), 48_000, true);
+        let level_db = |set: &HrirSet, lo: f32, hi: f32| -> f64 {
+            let resp = set.diffuse_field_response();
+            let in_band: Vec<f64> = resp
+                .iter()
+                .filter(|(f, _)| *f >= lo && *f <= hi)
+                .map(|(_, p)| 10.0 * (*p as f64).max(1e-20).log10())
+                .collect();
+            in_band.iter().sum::<f64>() / in_band.len() as f64
+        };
+        let tilt = |set: &HrirSet| level_db(set, 40.0, 150.0) - level_db(set, 500.0, 4_000.0);
+        let (before, after) = (tilt(&raw), tilt(&eq));
+        println!("[measure] KEMAR bass re 0.5-4 kHz: raw {before:.1} dB, equalised {after:.1} dB");
+        assert!(
+            before < -4.0,
+            "the raw set should lack bass: {before:.1} dB"
+        );
+        assert!(after.abs() < 1.0, "equalised bass off by {after:.1} dB");
+        let spread = spread_db(&eq, 40.0, 1_000.0);
+        assert!(
+            spread < 1.5,
+            "equalised set not flat from 40 Hz to 1 kHz: {spread:.1} dB"
+        );
     }
 
     /// Both ears get the same filter: the interaural level difference of a

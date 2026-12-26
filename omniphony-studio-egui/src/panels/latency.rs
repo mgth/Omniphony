@@ -1,6 +1,6 @@
 //! The Latency section: the latency meter with its markers, the trace of the
 //! latency and of the rate that holds it, the target latency, and the
-//! settings of the loop (`docs/resampling-rework-plan.md`).
+//! settings of the loop (`docs/latency-regulation.md`).
 //!
 //! Each number is typed and applied on its own: a new target or loop setting
 //! reopens the output, which is not something a drag should do on the way.
@@ -8,9 +8,11 @@
 use egui::{Color32, Ui};
 
 use crate::app::StudioSpike;
+use crate::host::commands::SharedState;
 use crate::host::commands::resampling::{self, SyncSetting};
 use crate::i18n::{t, tf};
 use crate::model::app_state::AppState;
+use crate::ui::profile_edits::ProfileEdits;
 use crate::ui::section::Section;
 use crate::ui::{theme, widgets};
 
@@ -48,48 +50,13 @@ impl StudioSpike {
                 // says where the latency is now, the plot how it got there.
                 self.resample_plot(ui);
                 ui.add_enabled_ui(policy.renderer_ready, |ui| {
-                    self.target_latency_row(ui, target)
+                    target_latency_row(ui, &self.host, &mut self.profile_edits, target)
                 });
                 raised_target_banner(ui, &state);
                 if self.advanced {
                     ui.add_enabled_ui(policy.renderer_ready, |ui| self.sync_rows(ui));
                 }
             });
-    }
-
-    /// The latency to hold, from the source's samples to the device's
-    /// output: typed, then applied.
-    fn target_latency_row(&mut self, ui: &mut Ui, target: Option<i64>) {
-        let mut value = self
-            .latency_target_edit
-            .unwrap_or_else(|| target.unwrap_or(500).max(1) as f64);
-        widgets::label_row_help(
-            ui,
-            t("audio.targetLatency"),
-            "help.audio.targetLatency",
-            |ui| {
-                let dirty = self.latency_target_edit.is_some();
-                if ui
-                    .add_enabled(dirty, egui::Button::new(t("common.apply")))
-                    .clicked()
-                {
-                    resampling::set_latency_target(&self.host, value.round() as i64);
-                    self.latency_target_edit = None;
-                }
-                if ui
-                    .add_sized(
-                        egui::vec2(72.0, ui.spacing().interact_size.y),
-                        egui::DragValue::new(&mut value)
-                            .speed(1.0)
-                            .range(1.0..=f64::MAX)
-                            .suffix(" ms"),
-                    )
-                    .changed()
-                {
-                    self.latency_target_edit = Some(value);
-                }
-            },
-        );
     }
 
     /// The loop's two settings, each typed and applied like the target
@@ -140,15 +107,18 @@ impl StudioSpike {
         for (index, (setting, label, help, speed, decimals, suffix)) in ROWS.into_iter().enumerate()
         {
             let (min, max) = setting.range();
-            let mut value = self.sync_edits[index].unwrap_or_else(|| setting.get(&self.host));
+            let mut value =
+                self.profile_edits.sync[index].unwrap_or_else(|| setting.get(&self.host));
             widgets::label_row_help(ui, t(label), help, |ui| {
-                let dirty = self.sync_edits[index].is_some();
+                let dirty = self.profile_edits.sync[index].is_some();
                 if ui
                     .add_enabled(dirty, egui::Button::new(t("common.apply")))
                     .clicked()
                 {
-                    resampling::set_sync_setting(&self.host, setting, value);
-                    self.sync_edits[index] = None;
+                    self.profile_edits.commit(&self.host, || {
+                        resampling::set_sync_setting(&self.host, setting, value)
+                    });
+                    self.profile_edits.sync[index] = None;
                 }
                 if ui
                     .add_sized(
@@ -161,11 +131,53 @@ impl StudioSpike {
                     )
                     .changed()
                 {
-                    self.sync_edits[index] = Some(value);
+                    self.profile_edits.sync[index] = Some(value);
                 }
             });
         }
     }
+}
+
+/// The latency to hold, from the source's samples to the device's
+/// output: typed, then applied.
+fn target_latency_row(
+    ui: &mut Ui,
+    host: &SharedState,
+    edits: &mut ProfileEdits,
+    target: Option<i64>,
+) {
+    let mut value = edits
+        .latency_target
+        .unwrap_or_else(|| target.unwrap_or(500).max(1) as f64);
+    widgets::label_row_help(
+        ui,
+        t("audio.targetLatency"),
+        "help.audio.targetLatency",
+        |ui| {
+            let dirty = edits.latency_target.is_some();
+            if ui
+                .add_enabled(dirty, egui::Button::new(t("common.apply")))
+                .clicked()
+            {
+                edits.commit(host, || {
+                    resampling::set_latency_target(host, value.round() as i64)
+                });
+                edits.latency_target = None;
+            }
+            if ui
+                .add_sized(
+                    egui::vec2(72.0, ui.spacing().interact_size.y),
+                    egui::DragValue::new(&mut value)
+                        .speed(1.0)
+                        .range(1.0..=f64::MAX)
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                edits.latency_target = Some(value);
+            }
+        },
+    );
 }
 
 /// The header's reading: the instant latency, or the placeholder when the
@@ -319,7 +331,7 @@ impl LatencyView {
 
 #[cfg(test)]
 mod tests {
-    use super::{READOUT_ADVANCES, reading};
+    use super::{ProfileEdits, READOUT_ADVANCES, reading, target_latency_row};
 
     /// The reading's box is a fixed number of advances so the bar beside it
     /// never moves. Every latency worth calling one fits in it — and past
@@ -335,5 +347,55 @@ mod tests {
         }
         assert!(reading(None).chars().count() <= box_chars);
         assert!(reading(Some(1_000_000)).chars().count() > box_chars);
+    }
+
+    /// Apply, pressed in the frame in which the listener announces another
+    /// profile: the row it is drawn from still holds the first one's number.
+    #[test]
+    fn a_target_applied_as_the_profile_changes_is_not_sent() {
+        use crate::ui::profile_edits::test_host;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Which widget has the focus after `tabs` is the row's business: Apply
+        // is among them, as the first assertion shows.
+        let sent_with = |switch: bool| -> usize {
+            (1..=4)
+                .map(|tabs| {
+                    let (host, live, rx) = test_host::new();
+                    test_host::announce(&live, "A");
+                    let mut edits = ProfileEdits::new(&host);
+                    edits.latency_target = Some(300.0);
+                    let ctx = egui::Context::default();
+                    let mut run = |event: Option<egui::Event>, switch: bool| {
+                        let input = egui::RawInput {
+                            events: event.into_iter().collect(),
+                            ..Default::default()
+                        };
+                        let mut output = ctx.run_ui(input, |ui| {
+                            edits.follow(&host, ui.ctx());
+                            if switch {
+                                test_host::announce(&live, "B");
+                            }
+                            target_latency_row(ui, &host, &mut edits, Some(500));
+                        });
+                        output.textures_delta.clear();
+                    };
+                    run(None, false);
+                    for _ in 0..tabs {
+                        run(Some(key(egui::Key::Tab)), false);
+                    }
+                    run(None, false);
+                    run(Some(key(egui::Key::Enter)), switch);
+                    test_host::sent(&rx).len()
+                })
+                .sum()
+        };
+        assert!(sent_with(false) > 0, "Apply sends the target");
+        assert_eq!(sent_with(true), 0, "but not to another profile");
     }
 }

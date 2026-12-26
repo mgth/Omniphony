@@ -47,14 +47,18 @@ files belongs in a core job.
 
 ## Checking CJK text
 
-On Windows, automatic font discovery prefers Microsoft YaHei, then SimSun,
-then MS Gothic. MS Gothic alone lacks many simplified Chinese glyphs: the
-translation can be correct in the accessibility tree while the rendered label
-shows missing-glyph boxes. To check the font independently of a build, start
-Studio with `--cjk-font C:\Windows\Fonts\msyh.ttc`, select Simplified Chinese,
-and compare the actual labels with the default launch. The startup log names
-the selected fallback face. `--cjk-font` remains an explicit override on every
-platform.
+Glyphs that egui's bundled fonts lack (CJK and any other script) come from
+the system's fonts (`src/ui/fonts.rs`). Han characters are drawn differently
+in Simplified Chinese and Japanese, so the face for the Studio's language is
+installed up front, ahead of anything egui's own discovery finds. The core
+finds it once, in the background, at startup (`core/src/fonts.rs`): the
+system's Han fallback for that language, never a generic family, moved to the
+language's regional variant when the system ranked another region's first
+(`Noto Sans CJK KR` → `Noto Sans CJK JP`). The startup log names each face
+(`[fonts] Han face for ja: …`). To check it, start the Studio in Japanese and
+in Simplified Chinese on a system with faces for both: they differ.
+`--cjk-font path` adds an explicit face ahead of it, on every platform (a
+file egui cannot load is ignored with a warning).
 
 ## Where a change belongs
 
@@ -86,6 +90,10 @@ open while the active profile changes.
 3. Keep editable strings in `TextDraft` or the panel's explicit draft state.
    Define when Enter, blur, Escape, entity selection and panel closure commit
    or abandon the draft. Never reconstruct the draft from the model each frame.
+   What waits for an Apply, or is held for the current profile in any other
+   way, goes in `ProfileEdits` (`src/ui/profile_edits.rs`): another profile or
+   renderer session drops it. Send either through its `commit`, which refuses
+   a value typed for another profile.
 4. Add a focused regression test that fails for the original bug. Drive
    multiple input frames for typing/focus; drive injected time for deadlines;
    inspect emitted commands for no-op echoes, stale results and rejected input.
@@ -119,27 +127,33 @@ CI also rejects UI crates in the core's dependency graph and toolkits in the
 scene's graph. A failed dependency inspection must fail the check, not yield
 an empty list treated as success.
 
-Two catalogue checks live in `scripts/`, plain Node with no `npm install`:
+Two catalogue checks are tests of their own:
 
 ```sh
-node omniphony-studio-egui/scripts/check-i18n.mjs --strict
-cargo run -q -p renderer --example dump_options_schema --locked \
-  --manifest-path omniphony-renderer/Cargo.toml > options-schema.json
-node omniphony-studio-egui/scripts/check-options-schema.mjs options-schema.json
+# from omniphony-studio-egui/
+I18N_STRICT=1 cargo test -p omniphony-studio-core --locked --test i18n_report -- --nocapture
+# from omniphony-renderer/
+cargo test -p host_audio --locked --test options_schema_contract
 ```
 
 The first compares every locale with `i18n/en.json`; CI runs it without
-`--strict`, as a diagnostic report with a heuristic for English leftovers.
+`I18N_STRICT`, as a diagnostic report with a heuristic for English leftovers.
 Missing keys, orphaned keys and mismatched `{placeholder}` sets are hard gates
 in the core's `every_catalogue_matches_english_structure` test. All locales
 are complete: add or remove keys in every catalogue together, and preserve
 the English placeholders when translating (their order may change). The test
 reads the raw JSON before the runtime English fallback can hide a gap. Run it with
 `cargo test -p omniphony-studio-core --locked i18n::tests` from this directory.
-The second script is a hard gate: every option the engine
-declares must resolve its label and help keys in `i18n/en.json`. CI runs it
-on the engine's schema and on the standalone host's (`host_audio`'s
-`dump_host_options_schema`).
+
+The core uses `mgth-i18n` for JSON parsing, English fallback, validation and
+substitution. Keep language preferences and regional matching in Studio.
+Use `tf` for named arguments. Names must be nonempty and contain no whitespace
+or braces. Each value is inserted literally, so a device called `USB {rate}`
+keeps its name. If an argument is supplied twice, the last value wins.
+
+The second is a hard gate: every option the engine or the standalone host
+(`host_audio`) declares must resolve its label and help keys in
+`i18n/en.json`. It runs with the renderer workspace's tests.
 
 ## Upgrade a dependency or compiler
 

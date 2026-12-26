@@ -76,7 +76,7 @@ mod rate_tests {
 
     fn renderer_at(rate: u32) -> renderer::spatial_renderer::SpatialRenderer {
         crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             renderer::speaker_layout::SpeakerLayout::preset("7.1.4").expect("preset"),
             rate,
             bridge_api::RVbapCartesianDefaults {

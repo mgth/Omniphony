@@ -28,6 +28,8 @@ pub enum Purpose {
     /// A room correction filter (mono WAV) for the speaker at this index.
     CorrectionFilter {
         speaker: usize,
+        /// The names of all the speakers, as listed then.
+        rows: Vec<String>,
     },
 }
 pub struct PendingPicker {
@@ -109,6 +111,30 @@ impl StudioSpike {
                 navigation,
                 Arc::new(picker.session),
             ),
+            // Files the engine reads: its own path when Studio shares its
+            // file system, an upload into the engine's store otherwise.
+            purpose @ (Purpose::ObjectClip | Purpose::Brir | Purpose::CorrectionFilter { .. }) => {
+                use crate::host::commands::engine_files::{self, FileUse};
+                let file_use = match purpose {
+                    Purpose::ObjectClip => FileUse::ObjectClip,
+                    Purpose::Brir => FileUse::Brir,
+                    Purpose::CorrectionFilter { speaker, rows } => FileUse::CorrectionFilter {
+                        speaker: speaker as i32,
+                        rows,
+                    },
+                    _ => unreachable!("matched above"),
+                };
+                let accepted = picker.session.with_current(&self.host, || {
+                    engine_files::use_file(&self.host, file_use, path)
+                });
+                if accepted.is_none() {
+                    self.log(
+                        "warn",
+                        "files",
+                        "File choice discarded: renderer session or profile changed",
+                    );
+                }
+            }
             purpose => {
                 let accepted = picker
                     .session
@@ -121,23 +147,10 @@ impl StudioSpike {
                                 Some(backend),
                             )
                         }
-                        Purpose::ObjectClip => {
-                            crate::host::commands::gain::control_object_test_clip(&self.host, path)
-                        }
-                        Purpose::Brir => {
-                            crate::host::commands::binaural::control_brir_file(&self.host, &path)
-                        }
                         Purpose::Bridge => crate::host::commands::bridges::apply(
                             &self.host,
                             crate::host::commands::bridges::Action::Add(path),
                         ),
-                        Purpose::CorrectionFilter { speaker } => {
-                            crate::host::commands::speakers::control_speaker_correction_filter(
-                                &self.host,
-                                speaker as i32,
-                                Some(path),
-                            )
-                        }
                         _ => {}
                     });
                 if accepted.is_none() {

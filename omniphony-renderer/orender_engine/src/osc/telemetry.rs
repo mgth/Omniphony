@@ -934,6 +934,7 @@ mod tests {
             fixed: false,
             label: String::new(),
             kind: Default::default(),
+            still: false,
         }
     }
 
@@ -946,7 +947,7 @@ mod tests {
 
     fn fixture_control() -> Arc<RendererControl> {
         crate::renderer_build::build_spatial_renderer(
-            &crate::renderer_build::SpatialRendererParams::from_render_config(None),
+            &crate::renderer_build::HostBuildOptions::default(),
             renderer::speaker_layout::SpeakerLayout::preset_stereo().expect("preset"),
             48_000,
             bridge_api::RVbapCartesianDefaults {
@@ -1106,6 +1107,34 @@ mod tests {
         let again = flushed(&mut sender, &socket);
         assert!(again.iter().any(|m| m.addr == osc_contract::SPATIAL_FRAME));
         assert!(!again.iter().any(|m| m.addr == "/omniphony/object/0/xyz"));
+    }
+
+    /// An object the renderer holds as static says so in its `/meta`, last
+    /// argument; it is sent again when that changes, and only then.
+    #[test]
+    fn a_still_object_says_so_in_its_meta_when_that_changes() {
+        let (mut sender, socket) = sender_to_test_socket();
+        let still = |still: bool| ObjectMeta {
+            still,
+            ..object_at(0.5)
+        };
+        let meta_still = |messages: &[OscMessage]| {
+            messages
+                .iter()
+                .find(|m| m.addr == "/omniphony/object/0/meta")
+                .map(|m| m.args.get(4).cloned())
+        };
+        sender.send_object_frame(0, 0, 0, &[still(true)]);
+        let first = flushed(&mut sender, &socket);
+        assert_eq!(meta_still(&first), Some(Some(OscType::Int(1))), "{first:?}");
+
+        sender.send_object_frame(40, 0, 0, &[still(true)]);
+        let unchanged = flushed(&mut sender, &socket);
+        assert_eq!(meta_still(&unchanged), None, "{unchanged:?}");
+
+        sender.send_object_frame(80, 0, 0, &[still(false)]);
+        let moved = flushed(&mut sender, &socket);
+        assert_eq!(meta_still(&moved), Some(Some(OscType::Int(0))), "{moved:?}");
     }
 
     /// A full queue drops events instead of blocking the render path.

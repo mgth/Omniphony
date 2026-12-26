@@ -27,7 +27,7 @@ impl StudioSpike {
             path_badge(&live.app)
         };
         let left = layout.effective_width(crate::ui::layout::Side::Left) + SIDE_GAP;
-        let clicked = egui::Area::new(egui::Id::new("path-badge"))
+        let clicked = egui::Area::new(egui::Id::unique("path-badge"))
             .anchor(Align2::LEFT_BOTTOM, [left, super::scene_fx::BOTTOM_OFFSET])
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
@@ -80,8 +80,16 @@ impl StudioSpike {
             if layout.right.collapsed {
                 layout.toggle_collapsed(Side::Right, ctx.content_rect().width());
             }
-            section::request_open(ctx, "listeningSection");
-            section::request_open(ctx, "rendererSection");
+            // Only the section this view draws: a request for the other
+            // would wait, and open and scroll to it at the next view switch.
+            section::request_open(
+                ctx,
+                if self.advanced {
+                    "rendererSection"
+                } else {
+                    "listeningSection"
+                },
+            );
             // On the speakers the section has no Binaural tab to turn to,
             // and the tab kept for the next room is left as it was chosen.
             if badge.path.is_binaural() {

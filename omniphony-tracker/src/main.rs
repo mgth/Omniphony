@@ -7,6 +7,8 @@
 
 mod cli;
 mod lines;
+#[cfg(all(feature = "nx", any(target_os = "linux", windows, target_os = "macos")))]
+mod nx;
 mod output;
 mod pipe;
 mod pose;
@@ -40,6 +42,8 @@ fn main() -> ExitCode {
 /// (see `shutdown.rs`): time for an orderly BLE disconnect, while bounding a
 /// backend call that never returns. Matters most in stdio mode, where the
 /// engine is the only supervisor and may already be gone.
+/// Below the engine supervisor's stop grace (`STOP_GRACE`), after which it
+/// kills the helper: checked by the test below.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1000);
 
 fn run(args: RunArgs) -> ExitCode {
@@ -110,6 +114,20 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
             std::thread::park();
         },
         Source::Sony => sony::run(args.sony_port, out, shutdown),
+        #[cfg(all(feature = "nx", any(target_os = "linux", windows, target_os = "macos")))]
+        Source::Nx => {
+            // Parsed once, before any search: a malformed address is an
+            // error now, not a tracker that is never found.
+            let address = args.nx.address.as_deref().map(str::parse).transpose()?;
+            let opts = nx::ble::ConnectOptions {
+                address,
+                name_contains: args.nx.name.clone(),
+                scan_secs: args.nx.scan_secs,
+                rate_hz: args.nx.rate,
+            };
+            nx::run(&opts, out, shutdown)
+        }
+        #[cfg(not(all(feature = "nx", any(target_os = "linux", windows, target_os = "macos"))))]
         Source::Nx => {
             let _ = (
                 &args.nx.address,
@@ -117,10 +135,19 @@ fn run_source(args: &RunArgs, out: &mut Output, shutdown: &Shutdown) -> Result<(
                 args.nx.scan_secs,
                 args.nx.rate,
             );
-            anyhow::bail!("this build has no Bluetooth support")
+            anyhow::bail!(NX_UNAVAILABLE)
         }
     }
 }
+
+/// Why `--source nx` ends at once in this build: reported as the `error`
+/// status, like any other fatal error.
+#[cfg(not(all(feature = "nx", any(target_os = "linux", windows, target_os = "macos"))))]
+const NX_UNAVAILABLE: &str = if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
+    "this build has no Bluetooth support (built without the `nx` feature)"
+} else {
+    "Bluetooth source not available on this platform in this build"
+};
 
 /// Background thread for `--output osc`: each line on stdin requests a
 /// recenter. EOF only stops the reader (standalone runs may have no stdin).
@@ -181,5 +208,41 @@ fn background_terminal_read(error: &std::io::Error) -> bool {
     {
         let _ = error;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine's supervisor kills a helper still running this long after
+    /// closing its stdin (`STOP_GRACE` in its `head_tracker/supervisor.rs`).
+    fn engine_stop_grace() -> Duration {
+        const SOURCE: &str =
+            include_str!("../../omniphony-renderer/orender_engine/src/head_tracker/supervisor.rs");
+        const DECLARATION: &str = "const STOP_GRACE: Duration = Duration::from_millis(";
+        let at = SOURCE
+            .find(DECLARATION)
+            .expect("the engine declares STOP_GRACE")
+            + DECLARATION.len();
+        let millis = SOURCE[at..]
+            .split(')')
+            .next()
+            .and_then(|n| n.trim().parse().ok())
+            .expect("STOP_GRACE in milliseconds");
+        Duration::from_millis(millis)
+    }
+
+    /// The helper's bound on its own shutdown leaves it time to exit before
+    /// the engine kills it, a scheduling hiccup's worth to spare: killed, it
+    /// would leave a link it made up.
+    #[test]
+    fn the_shutdown_ends_before_the_engine_kills_the_helper() {
+        let margin = Duration::from_millis(150);
+        assert!(
+            SHUTDOWN_GRACE + margin <= engine_stop_grace(),
+            "{SHUTDOWN_GRACE:?} + {margin:?} > {:?}",
+            engine_stop_grace()
+        );
     }
 }

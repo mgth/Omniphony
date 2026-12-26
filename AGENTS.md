@@ -1,5 +1,51 @@
 # Agent instructions
 
+## Working in this repository
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) is the contributor guide: the layout, the
+build and test commands, how to write a test, the DSP goldens, what CI gates.
+It applies to an agent as it does to a person, and
+[`docs/README.md`](docs/README.md) says what each design page is for. What
+follows is what an agent most often gets wrong.
+
+- **English only**: code, comments, commit messages, pull requests, docs. The
+  older history contains French; new work does not.
+- **Pull requests only.** One topic branch per concern (`feat/…`, `fix/…`,
+  `docs/…`, `ci/…`, `chore/…`), with a generic descriptive name; never push to
+  `main` or `release`. "For pull request authors" below says how a pull
+  request is opened and reviewed.
+- **The realtime path stays cheap.** In render, decode and output code: no
+  allocation, lock, hashmap lookup or repeated computation per sample or per
+  frame, and static decisions hoisted out of the loops. Malformed input is
+  refused or bounded, never a panic. The long-term target includes embedded
+  hardware: of two designs, take the one with the simpler steady-state cost
+  and the least memory churn, not the one that is quicker to write.
+- **Contracts are held by tests**: the pages under "Design" in
+  `docs/README.md`. Change the page, the code and the test together.
+- **The bridge describes the source; the renderer decides how to render it**
+  ([`docs/channel-object-contract.md`](docs/channel-object-contract.md)). Do
+  not fabricate metadata, positions, bed ids or objects for a fixed-channel
+  source.
+- **Persistence** follows
+  [`docs/persistence-policy.md`](docs/persistence-policy.md): display and
+  cosmetic state is kept the moment it changes; anything that changes what is
+  heard, or how the engine behaves, reaches `config.yaml` only through Save.
+  Classify a new setting or control before wiring it.
+- **Ratchets and tripwires only tighten**: the clippy baseline, the Studio's
+  architecture baseline, the persistence-policy tests. When one fails, change
+  the code. Do not raise a baseline or widen an allow-list to get a change
+  through, unless the maintainer asked for exactly that.
+- **The Studio is `omniphony-studio-egui`**, and the only one: the web (Tauri)
+  Studio was removed in 0.7.0 (#677) and is not to be reintroduced. Read
+  [`omniphony-studio-egui/AGENTS.md`](omniphony-studio-egui/AGENTS.md) before
+  touching it.
+- **Cryptography**: a change that touches it updates
+  [`docs/crypto-inventory.md`](docs/crypto-inventory.md) in the same pull
+  request.
+- **Test media stays anonymous** in everything tracked: no title, source file
+  name, local media path or content hash. Use neutral names (`input.mkv`),
+  configuration or environment variables.
+
 ## Review guidelines
 
 Every review posted on a pull request into `main` follows this contract. The
@@ -169,36 +215,47 @@ is accepted, and what would close it.
   is also a visible change the review would report. Closed by the same
   GitHub App, receiving review events directly.
 - **Studio command in flight across a profile or session change** (accepted
-  2026-12-04, mgth/Omniphony#916). The Studio validates an edit against
-  the renderer session and profile it was made for when it queues the
-  command. A command already queued, sent, or waiting in the renderer's
-  input when the renderer changes profile, restarts, or is replaced by
-  another instance is still applied by whichever renderer and profile
-  receives it; this includes the second command of a switch-and-delete or
-  create-and-switch pair, and an edit addressed by a speaker's index when
-  the layout is replaced meanwhile. It was already so before #916, which
-  narrows the window and cannot close it: only the receiver knows what is
-  current when the command is applied. Accepted because it needs a profile
-  or session change within the delivery of one command, usually made by a
-  second client. Closed by a check in the engine: a profile generation
-  published with the profiles' state, and a guard opening a bundle that
-  makes the engine refuse the bundle's commands when the epoch or the
-  generation they were validated for is no longer current.
+  2026-12-04, mgth/Omniphony#916; narrowed 2026-12-25). The Studio validates
+  what is typed, staged or chosen against the renderer session and profile it
+  was made for (mgth/Omniphony#1142, #1144, #1145, #1146 and #1151), and
+  sends each command in a bundle guarded for the engine instance and the
+  profile generation shown when it was given. An engine that checks guards
+  (contract revision 17, mgth/Omniphony#928) refuses it once either has
+  moved, wherever the command was by then; the second command of a
+  create-and-switch or switch-and-delete pair is sent only once the engine
+  has announced the first as done (mgth/Omniphony#1174). Left open, and still
+  applied by whichever renderer, profile or layout receives it: a command to
+  an engine older than revision 17, which gets plain messages; one queued for
+  such an engine and sent before the Studio notices that another has taken
+  its place; an edit addressed by a speaker's index when the layout is
+  replaced meanwhile in the same profile, since a layout change does not
+  move the generation; and `quit`, which is sent plain so that a renderer
+  can always be stopped. Accepted because it takes an older engine, or a
+  layout replaced within the delivery of one command, usually by a second
+  client. The first two close when engines older than revision 17 are no
+  longer supported; the speaker index would need the layout in what a guard
+  names.
 - **Studio edit over renderer state not yet confirmed** (accepted
   2026-12-04, mgth/Omniphony#916). The Studio lets an edit through on the
   state it holds, which can be behind the renderer's: the values of a
   profile just announced and not yet received, a snapshot older than one
-  already applied, a save flag or speaker permissions not yet published
-  for the new profile, a registration that ended without the Studio having
-  re-registered, a profile operation asked and not yet answered. #916
+  already applied, a save flag or speaker permissions not yet published for
+  the new profile, a registration that ended and that the Studio has not
+  noticed yet, a profile operation asked and not yet answered. The Studio
   binds drafts and choices to the session and profile shown and does not
-  wait for the renderer's state. Accepted because the windows are those of
-  a profile change in progress and the edit is visible and undoable from
-  the Studio, save for a switch that discards unsaved edits it did not
-  know of. Closed by mgth/Omniphony#922 (state synchronisation in the
-  Studio: waits settled by confirmed state, older snapshots rejected, a
-  three-state save flag) and by the engine check above, which makes an
-  edit validated for another generation harmless.
+  wait for the renderer's state. Accepted because the windows are those of a
+  profile change in progress and the edit is visible and undoable from the
+  Studio, save for a switch that discards unsaved edits it did not know of.
+  Closed only in part by the engine check above, which refuses an edit given
+  for an instance or a profile generation that is no longer current: one sent
+  while a profile operation was unanswered and has since been carried out,
+  or made over an older snapshot or an ended registration of another
+  generation or instance. It does not refuse an edit whose generation is
+  current: one made once the new profile is announced, over values, a save
+  flag or speaker permissions still to come, or over an older snapshot or an
+  ended registration of the same generation. Those are closed only by a
+  Studio that waits for the renderer's confirmed state, as
+  mgth/Omniphony#922 (closed, not merged) set out to do.
 - **Tracker helper: Windows non-byte stdio pipes** (accepted 2026-12-04,
   mgth/Omniphony#915). If a supervisor gives `omniphony-tracker` a stdin or
   stdout that is a `PIPE_NOWAIT` or message-mode named pipe, the helper can
@@ -242,42 +299,3 @@ is accepted, and what would close it.
   device's command format, and a longer `--secs` settles the doubt. Closed
   by a verdict based on the measured cadence, saying "inconclusive" when
   the observation is too short.
-- **Embedded host: decoder-less fallback after a yield** (accepted
-  2026-12-07, mgth/Omniphony#914). When an embedded host makes a standalone
-  engine yield from profile A and its decoder or bridge then fails to load,
-  the decoder-less fallback advertises A but runs the settings it read
-  before the yield (those of the file's active profile), and a Save then
-  writes them into A. Accepted because it needs a handoff with unsaved
-  state, a file whose active profile differs, and a decoder that fails to
-  load in the same start; the fallback takes its inputs outside what #914
-  changes, and the mix-up is visible in the Studio before a Save. Closed by
-  mgth/Omniphony#945 (the fallback takes the profile name, the settings and
-  the unsaved mark from one configuration), stacked on #914.
-- **Decoder-less runtime: the diagnostic layout can be saved** (accepted
-  2026-12-07, mgth/Omniphony#914). When the configured speaker-layout file
-  cannot be loaded at an embedded start, the decoder-less runtime shows a
-  7.1.4 layout to report the error; a Save, a save-and-switch, a profile
-  creation or a handoff from that runtime then stores those twelve speakers
-  in place of the configured link. Accepted because it predates #914 (on
-  main the decoder-less runtime already played 7.1.4 and Save embedded it),
-  needs a layout file missing at start and a save before the next restart,
-  and is repaired by restoring the link. Closed by mgth/Omniphony#949,
-  stacked on #914: a substituted layout is marked as such and is kept out
-  of saves, profile copies and handoffs until the configured layout loads
-  or one is chosen explicitly.
-- **Embedded host: room scale lost with a non-unit width ratio** (accepted
-  2026-12-07, mgth/Omniphony#914). A configuration saved from the command
-  line with a non-unit room ratio (`--room-ratio 2,3,1` for an 8 m room)
-  does not carry the physical scale: an embedded host that restarts from it
-  with an implicit layout, a restored layout link or an explicit host
-  layout comes back at a 1 m radius, and the next live Save writes the
-  shrunken dimensions (a 4 m width and a 3 m front distance where 16 m and
-  12 m were expected). An embedded layout or a working link keeps the
-  scale. Accepted because it needs a non-unit width ratio, a command-line
-  save and an embedded restart before the next live Save, a unit ratio
-  loses nothing, it predates #914 (on main every command-line save drops
-  the metres, whatever the ratio), and keeping the scale takes a stored
-  value of its own for every layout source, which is a new mechanism
-  rather than a fix to what #914 changes. Closed by mgth/Omniphony#955
-  (the scale is stored next to a room kept in ratios and read by every
-  layout source), stacked on #914.

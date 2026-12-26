@@ -7,6 +7,9 @@
 #   omniphony-studio-egui/target/release/omniphony-studio-egui[.exe]
 #   omniphony-renderer/target/release/orender[.exe] and the engine library
 #   (cargo build --release --locked, then -p orender_ffi, in omniphony-renderer)
+#   omniphony-renderer/target/release/omniphony-tracker[.exe], the head-tracker
+#   helper (cargo build --release --locked in omniphony-tracker, with
+#   CARGO_TARGET_DIR set to the renderer's target)
 # and cargo-packager on PATH. The packager configuration is
 # [package.metadata.packager] in omniphony-studio-egui/Cargo.toml.
 #
@@ -42,14 +45,49 @@ case "$os" in
   windows) lib_src=orender.dll;      lib_name=orender.dll; exe=.exe ;;
 esac
 cp "$renderer/orender$exe" "$release/orender$exe"
+# The head-tracker helper beside orender, where the engine looks for it
+# (orender_engine/src/head_tracker/resolve.rs).
+cp "$renderer/omniphony-tracker$exe" "$release/omniphony-tracker$exe"
 rm -rf "$release/engine"
 mkdir -p "$release/engine"
 cp "$renderer/$lib_src" "$release/engine/$lib_name"
 
+# cargo-packager 0.11.8 writes the tools it downloads with mode 0764, and its
+# build script copies AppRun into the AppDir as it is. appimagetool refuses an
+# AppRun that group and others cannot execute, as such an AppImage fails with
+# "Permission denied" for anyone but its packager. The packager keeps a tool
+# that is already in its cache, so AppRun is put there first (from the URL the
+# packager itself uses) and made executable by all.
+seed_apprun() {
+  local arch tools apprun
+  arch="$(uname -m)"
+  tools="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+  apprun="$tools/AppRun-$arch"
+  mkdir -p "$tools"
+  if [ ! -s "$apprun" ]; then
+    curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+      --retry 5 --retry-connrefused --output "$apprun.part" \
+      "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+    mv "$apprun.part" "$apprun"
+  fi
+  chmod 755 "$apprun"
+}
+
 rm -rf "$out"
 cd "$studio"
 case "$os" in
-  linux)   cargo packager --release -f deb -f appimage ;;
+  linux)
+    seed_apprun
+    cargo packager --release -f deb -f appimage
+    # What the seeding is for, checked on the tree the AppImage was made
+    # from: a packager that stops reading its cache would bring 0764 back.
+    apprun="$(find "$out/.cargo-packager/appimage" -maxdepth 2 -name AppRun -print -quit)"
+    [ -n "$apprun" ] || { echo "package.sh: no AppRun in the AppDir" >&2; exit 1; }
+    mode="$(stat -c %a "$apprun")"
+    [ "$mode" = 755 ] || {
+      echo "package.sh: AppRun has mode $mode, others could not run the AppImage" >&2
+      exit 1
+    } ;;
   windows) cargo packager --release -f nsis -f wix ;;
   macos)   cargo packager --release -f app ;;
 esac
@@ -64,6 +102,14 @@ if [ "$os" = macos ]; then
   # showing the "damaged" dialog (#201). Same choice as the Tauri bundle.
   codesign --force --deep --sign - "$app"
   codesign --verify --deep --strict "$app"
+  # Without it macOS kills the head-tracker helper at its first Bluetooth
+  # use; the packager itself never checks for it. Before the .dmg is made.
+  usage="$(plutil -extract NSBluetoothAlwaysUsageDescription raw \
+    "$app/Contents/Info.plist" 2>/dev/null)" || usage=
+  [ -n "$usage" ] || {
+    echo "package.sh: $app/Contents/Info.plist has no NSBluetoothAlwaysUsageDescription" >&2
+    exit 1
+  }
   version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
   dmg="$out/omniphony-studio-egui_${version}_aarch64.dmg"
   stage="$out/dmg-root"
@@ -85,11 +131,13 @@ check() {
 case "$os" in
   linux)
     tree="$(find "$out/.cargo-packager" -type d -path '*/data/usr' -print -quit)"
-    check "$tree/bin/orender" "$tree/lib/omniphony-studio-egui/engine/$lib_name" \
+    check "$tree/bin/orender" "$tree/bin/omniphony-tracker" \
+      "$tree/lib/omniphony-studio-egui/engine/$lib_name" \
       "$tree/lib/omniphony-studio-egui/layouts/7.1.4.yaml" \
       "$tree/lib/systemd/user/omniphony-renderer.service" ;;
   macos)
-    check "$app/Contents/MacOS/orender" "$app/Contents/Resources/engine/$lib_name" \
+    check "$app/Contents/MacOS/orender" "$app/Contents/MacOS/omniphony-tracker" \
+      "$app/Contents/Resources/engine/$lib_name" \
       "$app/Contents/Resources/layouts/7.1.4.yaml" ;;
 esac
 

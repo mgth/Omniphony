@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -36,11 +36,20 @@ pub struct Config {
     /// running on the defaults it fell back to because `config.yaml` failed
     /// to parse. The state it carries is still those defaults, whatever the
     /// file holds by the time the next instance restores it, so that instance
-    /// keeps `config_status = parse_error` (see [`boot_load_status`]) and
+    /// keeps `config_status = parse_error` (see [`live_load_status`]) and
     /// refuses to Save until a reload. A Save starts from `config.yaml`, never
     /// from a sidecar, so this never reaches the persistent file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_from_parse_error: bool,
+    /// Set only in a live-handoff sidecar written from a state with nothing
+    /// unsaved, by an engine that ran another profile than the one the file
+    /// has active: the sidecar carries which profile runs, so the next
+    /// instance runs it too, and is restored clean
+    /// ([`Config::load_or_default_with_live`] reports it as not restored).
+    /// Never written to the persistent file, like
+    /// [`Config::live_from_parse_error`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_saved: bool,
     /// Captures any top-level key not modelled above so a load → mutate
     /// → save round-trip preserves it verbatim. Without this, every
     /// embedder of the engine that triggers `persist::save_live_config`
@@ -130,8 +139,9 @@ pub struct RenderConfig {
     pub live_input: Option<LiveInputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_backend: Option<String>,
-    /// Destination for the `file` output backend: `-` (stdout) or a path to a
-    /// regular file or named pipe (FIFO).
+    /// Destination for the `file` output backend: `-` (stdout, as when the key
+    /// is absent) or a path to a regular file or named pipe (FIFO). Empty for
+    /// none: nothing is written until a client names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_file: Option<String>,
     /// Format for the `file` output backend: `raw_f32` or `caf`.
@@ -156,8 +166,27 @@ pub struct RenderConfig {
     /// Embedded current speaker layout (preferred over `speaker_layout` path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_layout: Option<crate::speaker_layout::SpeakerLayout>,
+    /// A gain table file (`orender generate-vbap`) the bands take their tables
+    /// from, `docs/from-file-evaluator-architecture.md`. Read at the start,
+    /// on a profile change, a reload and leaving standby; a save keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_table: Option<PathBuf>,
+    /// Run on the rendering settings `vbap_table` carries instead of this
+    /// section's: the layout, the room, the crossover, the distance model, the
+    /// backend and the evaluation grid. This section's are left as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbap_table_config: Option<bool>,
+    /// The settings changed on this device while it ran on those of the file,
+    /// which win over them. Written by a Save, beside this section's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbap_table_config_changes: Option<crate::gain_tables::file_config::FileConfigChanges>,
+    /// The file of `vbap_table` where it was read before the renderer was
+    /// built, in memory only.
+    #[serde(skip)]
+    pub table_read_ahead: Option<crate::gain_tables::ReadAhead>,
+    /// Set once the settings of the file are in this section, in memory only.
+    #[serde(skip)]
+    pub file_config: Option<Arc<crate::gain_tables::file_config::FileConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vbap_azimuth_resolution: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +247,15 @@ pub struct RenderConfig {
     pub room_height_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_lower_m: Option<f32>,
+    /// The room scale in metres per ratio unit (the layout radius), for a
+    /// room kept in the `room_ratio*` keys: a width other than 1, which the
+    /// metre fields cannot hold (their width is the scale). Whichever layout
+    /// the section plays on gets this radius
+    /// ([`RenderConfig::fit_layout_to_room`]). Ignored next to
+    /// `room_width_m`, which carries the scale itself; absent in a config
+    /// written before it existed, whose scale is its layout's own radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_scale_m: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +272,15 @@ pub struct RenderConfig {
     pub osc_rx_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub osc_bind: Option<String>,
+    /// Port of the authenticated control listener for clients on other
+    /// machines (`docs/remote-control.md`); absent or 0, there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_port: Option<u16>,
+    /// Address that listener binds (default every interface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_control_bind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osc_port: Option<u16>,
     #[serde(
@@ -494,6 +541,10 @@ pub struct BinauralConfig {
     /// (default 60).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brir_tail_floor_db: Option<f32>,
+    /// Level of a BRIR's room against its direct sound in decibels, above
+    /// 150 Hz (default 0 = as measured; negative dries the room).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brir_room_level_db: Option<f32>,
     /// Head-tracking input wiring (SensorsOSC). Consumed from M2; stored now so
     /// the section round-trips.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -507,7 +558,8 @@ pub struct BinauralConfig {
     /// Distance low-pass on the direct path (air absorption). Default true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub air_absorption: Option<bool>,
-    /// Diffuse-field equalisation of the HRIR set. Default false.
+    /// Diffuse-field equalisation of the HRIR set. Default true
+    /// (`live_params::DEFAULT_DIFFUSE_FIELD_EQ`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffuse_field_eq: Option<bool>,
     /// Read room coordinates on the listener's sphere on the direct path
@@ -765,7 +817,7 @@ pub struct LiveInputConfig {
 impl RenderConfig {
     /// The keys this section sets that nothing reads any more: the tuning of
     /// the adaptive resampler the renderer regulated its output with before
-    /// it held an end-to-end latency (`docs/resampling-rework-plan.md`), and
+    /// it held an end-to-end latency (`docs/latency-regulation.md`), and
     /// the parts of the live input that went with it or that no host ever
     /// read. They are kept as they are when the config is saved; a host says
     /// once that it ignores them.
@@ -986,31 +1038,69 @@ impl RenderConfig {
     /// renderer-facing ratios + the layout radius from them so the rest of the
     /// pipeline keeps consuming `room_ratio` + `current_layout.radius_m`
     /// unchanged. Width is the reference: `radius = Width/2` (so width ratio is
-    /// always 1). A no-op when the metre fields are absent (legacy config).
+    /// always 1). A room kept in ratios with a scale of its own
+    /// (`room_scale_m`) keeps its ratios and gives the layout that scale. A
+    /// no-op when both are absent (legacy config).
     pub fn normalize_room_meters(&mut self) {
-        let Some(derived) = self.room_ratios_from_meters() else {
-            return;
-        };
-        self.room_ratio = Some(derived.ratio);
-        self.room_ratio_rear = Some(derived.rear);
-        self.room_ratio_lower = Some(derived.lower);
-        if let Some(layout) = self.current_layout.as_mut() {
-            layout.radius_m = derived.radius;
+        if let Some(derived) = self.room_ratios_from_meters() {
+            self.room_ratio = Some(derived.ratio);
+            self.room_ratio_rear = Some(derived.rear);
+            self.room_ratio_lower = Some(derived.lower);
         }
+        if let Some(scale) = self.room_scale()
+            && let Some(layout) = self.current_layout.as_mut()
+        {
+            layout.radius_m = scale;
+        }
+    }
+
+    /// Give `layout`, whichever this section plays on (its own, a file it
+    /// links, the host's, 7.1.4), the radius its room stands for
+    /// ([`Self::room_scale`]). Unchanged when the section stores no scale.
+    pub fn fit_layout_to_room(&self, layout: &mut crate::speaker_layout::SpeakerLayout) {
+        if let Some(scale) = self.room_scale() {
+            layout.radius_m = scale;
+        }
+    }
+
+    /// The room scale this section stores, in metres per ratio unit: half
+    /// the width of a room in metres, else `room_scale_m` (a room kept in
+    /// ratios). `None` when the section stores neither: its scale is then
+    /// the radius of the layout it plays on. A finite length between
+    /// [`MIN_ROOM_SCALE_M`] and [`MAX_ROOM_SCALE_M`]: a width or a scale
+    /// that is no length (infinite, not a number, a scale of 0 or below) is
+    /// ignored, one beyond the bounds is brought to them.
+    pub fn room_scale(&self) -> Option<f32> {
+        if let Some(derived) = self.room_ratios_from_meters() {
+            return Some(derived.radius);
+        }
+        self.room_scale_m
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .map(|scale| scale.clamp(MIN_ROOM_SCALE_M, MAX_ROOM_SCALE_M))
     }
 
     /// The ratio keys and layout radius the metre fields stand for, without
     /// writing them (see [`Self::normalize_room_meters`]). `None` when the
-    /// room is not stored in metres.
+    /// room is not stored in metres, or its width is no length (infinite,
+    /// not a number). An extent that is no length reads as absent; every
+    /// one is bounded, so the ratios are finite.
     pub fn room_ratios_from_meters(&self) -> Option<RoomFromMeters> {
-        let width_m = self.room_width_m?;
-        let radius = (width_m / 2.0).max(0.01);
-        let front = self.room_front_m.unwrap_or(2.0 * radius).max(0.0);
-        let rear = self.room_rear_m.unwrap_or(radius).max(0.0);
-        let height = self.room_height_m.unwrap_or(radius).max(0.0);
-        let lower = self.room_lower_m.unwrap_or(0.5 * radius).max(0.0);
+        let width_m = self.room_width_m.filter(|width| width.is_finite())?;
+        let radius = (width_m / 2.0).clamp(MIN_ROOM_SCALE_M, MAX_ROOM_SCALE_M);
+        let extent = |stored: Option<f32>, default: f32| {
+            stored
+                .filter(|metres| metres.is_finite())
+                .unwrap_or(default)
+                .clamp(0.0, MAX_ROOM_EXTENT_M)
+        };
+        let front = extent(self.room_front_m, 2.0 * radius);
+        let rear = extent(self.room_rear_m, radius);
+        let height = extent(self.room_height_m, radius);
+        let lower = extent(self.room_lower_m, 0.5 * radius);
         Some(RoomFromMeters {
-            ratio: format!("1.0,{:.6},{:.6}", front / radius, height / radius),
+            // Shortest exact form, so a room saved in metres reads back as
+            // it was saved.
+            ratio: format!("1.0,{},{}", front / radius, height / radius),
             rear: (rear / radius).max(0.01),
             lower: (lower / radius).max(0.01),
             radius,
@@ -1018,12 +1108,26 @@ impl RenderConfig {
     }
 }
 
+/// Floor of a stored room scale (half a room width in metres, or
+/// `room_scale_m`).
+pub(crate) const MIN_ROOM_SCALE_M: f32 = 0.01;
+
+/// Ceiling of a stored room scale: a room 2 km wide. Within it, a room
+/// ratio (at most `config_fields::room::MAX_RATIO`) times the scale is a
+/// finite length.
+pub(crate) const MAX_ROOM_SCALE_M: f32 = 1000.0;
+
+/// Ceiling of a room extent in metres: the largest room ratio at the
+/// largest scale, so a room saved in metres reads back as it played, and an
+/// extent over the floor of the scale stays finite.
+const MAX_ROOM_EXTENT_M: f32 = crate::config_fields::room::MAX_RATIO * MAX_ROOM_SCALE_M;
+
 /// The renderer-facing room derived from the metre fields
 /// ([`RenderConfig::room_ratios_from_meters`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomFromMeters {
-    /// The `room_ratio` string (`"1.0,length,height"`, six decimals — the
-    /// width is the reference).
+    /// The `room_ratio` string (`"1.0,length,height"`, each in its shortest
+    /// exact form — the width is the reference).
     pub ratio: String,
     pub rear: f32,
     pub lower: f32,
@@ -1048,6 +1152,16 @@ pub enum ConfigLoadStatus {
 }
 
 impl ConfigLoadStatus {
+    /// Whether the state came from a file read as it is (loaded, or a newer
+    /// build's read as far as this one understands it), not from the
+    /// defaults a missing or broken file falls back to.
+    pub fn read_a_file(self) -> bool {
+        matches!(
+            self,
+            ConfigLoadStatus::Loaded | ConfigLoadStatus::NewerSchema
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ConfigLoadStatus::Loaded => "loaded",
@@ -1069,12 +1183,26 @@ impl ConfigLoadStatus {
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        // A regular file within a bound far above any config.
+        let content = crate::bounded_read::read_to_string(path, 64 << 20)?;
         let mut config: Self = serde_yaml_ng::from_str(&content)?;
+        config.resolve_active_render();
         if let Some(render) = config.render.as_mut() {
             render.normalize_room_meters();
         }
         Ok(config)
+    }
+
+    /// A file that names its active profile without a `render:` section (one
+    /// edited by hand) runs that profile's `profiles` entry: every load reads
+    /// it into `render`, so a start, a reload, a handoff and the command
+    /// line's own fold all run, and write back, the same section.
+    fn resolve_active_render(&mut self) {
+        if self.render.is_none()
+            && let Some(entry) = self.profiles.get(self.active_profile_name())
+        {
+            self.render = Some(entry.clone());
+        }
     }
 
     /// Read `path` once: `Ok(None)` when there is no file, an error when it is
@@ -1242,6 +1370,136 @@ impl Config {
         }
     }
 
+    /// [`Config::profiles_info`] for a host running profile `running`, which
+    /// the file may not have active, or not have at all: the view names it
+    /// active, and lists it with the file's profiles.
+    pub fn profiles_info_running(&self, running: &str) -> crate::live_params::ProfilesInfo {
+        let mut names = self.profile_names();
+        if !names.iter().any(|n| n == running) {
+            names.push(running.to_string());
+            names.sort();
+        }
+        crate::live_params::ProfilesInfo {
+            active: running.to_string(),
+            names,
+        }
+    }
+
+    /// Profile `name`'s section of this file: `render` for the active one,
+    /// its `profiles` entry for another. `None` when the file has no such
+    /// profile, or names the active one without a `render`.
+    ///
+    /// The file's active profile named without a `render` is its `profiles`
+    /// entry, if it has one (a file edited by hand).
+    pub fn profile_render(&self, name: &str) -> Option<&RenderConfig> {
+        if self.active_profile_name() == name {
+            self.render.as_ref().or_else(|| self.profiles.get(name))
+        } else {
+            self.profiles.get(name)
+        }
+    }
+
+    /// [`Config::profile_render`] to write into, for a host running profile
+    /// `name` on this file: a live write lands in the profile the host runs,
+    /// which the file may not have active (docs/persistence-policy.md).
+    /// `None` when the file has no profile `name`; the active one always has
+    /// a section, made if the file has none yet.
+    pub fn profile_render_mut(&mut self, name: &str) -> Option<&mut RenderConfig> {
+        if self.active_profile_name() == name {
+            Some(self.active_render_mut())
+        } else {
+            self.profiles.get_mut(name)
+        }
+    }
+
+    /// [`Config::profile_render_mut`] for a write of the whole live state
+    /// (the Save): a profile the file does not have is made, from what a new
+    /// file starts from ([`Config::for_new_file`]) and nothing of the file's
+    /// active profile, which is another setup.
+    pub fn profile_render_or_new(&mut self, name: &str) -> &mut RenderConfig {
+        if self.active_profile_name() == name {
+            return self.active_render_mut();
+        }
+        self.profiles
+            .entry(name.to_string())
+            .or_insert_with(|| Self::for_new_file().render.unwrap_or_default())
+    }
+
+    /// The active profile's `render`, made from its `profiles` entry when
+    /// the file names it without one ([`Config::profile_render`]), else
+    /// from the defaults.
+    fn active_render_mut(&mut self) -> &mut RenderConfig {
+        if self.render.is_none() {
+            self.render = Some(
+                self.profiles
+                    .get(self.active_profile_name())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        self.render.get_or_insert_with(Default::default)
+    }
+
+    /// Turn this file, in memory, into what a host running profile `name`
+    /// hands over (the live-handoff sidecar): `render` is `name`'s section
+    /// ([`Config::profile_render_or_new`]) and `active_profile` names it,
+    /// while the profile the file has active stays as its `profiles` entry.
+    /// The machine-level input plumbing is the file's, carried over as a
+    /// switch carries it ([`carry_input_plumbing`]): it is not the
+    /// profile's. Nothing changes when the file already has `name` active.
+    pub fn seat_profile(&mut self, name: &str) {
+        if self.active_profile_name() == name {
+            return;
+        }
+        let machine = self.active_render_mut().clone();
+        self.sync_active_profile();
+        let mut render = self.profile_render_or_new(name).clone();
+        carry_input_plumbing(&machine, &mut render);
+        self.render = Some(render);
+        self.active_profile = Some(name.to_string());
+    }
+
+    /// Write the machine-level input plumbing of profile `from`'s section
+    /// ([`carry_input_plumbing`]) into the file's active `render`, where every
+    /// start, reload and switch reads the machine's plumbing from. For a Save
+    /// of a running profile the file does not have active: the plumbing it
+    /// saved is the machine's, not that profile's. The input pipe and the
+    /// bridge paths are carried always (every host records them); with
+    /// `host_fields`, when a host wrote them into the saved section
+    /// (`amend_saved_config`), also the input mode and the live input's
+    /// node, description and carrier channels — what the command line's host
+    /// writes there, its other settings being the file's. A host that has no
+    /// input of its own (the embedded one) leaves there what the file once
+    /// held, so nothing more is carried from it.
+    /// Nothing changes when `from` is the active profile or the file lacks
+    /// it.
+    pub fn carry_plumbing_to_active(&mut self, from: &str, host_fields: bool) {
+        if self.active_profile_name() == from {
+            return;
+        }
+        let Some(plumbing) = self.profiles.get(from).cloned() else {
+            return;
+        };
+        let active = self.active_render_mut();
+        active.input_pipe = plumbing.input_pipe;
+        active.bridge_path = plumbing.bridge_path;
+        active.bridge_paths = plumbing.bridge_paths;
+        if host_fields {
+            // The mode the host runs, over the file's own: an input mode only
+            // a newer build knows, kept in the file's `extra`, stays unless
+            // the host chose another (the precedence every save applies), and
+            // one kept in `from`'s section is that section's, not the host's.
+            active.input_mode = plumbing.input_mode;
+            if let Some(saved) = plumbing.live_input {
+                let live_input = active.live_input.get_or_insert_with(Default::default);
+                live_input.node = saved.node;
+                live_input.description = saved.description;
+                live_input.carrier_channels = saved.carrier_channels;
+            }
+        }
+        self.sync_active_profile();
+    }
+
     /// Mirror the active profile: `render:` is authoritative for the active
     /// profile's content, so keep `profiles[active]` aligned with it. On a
     /// flat legacy file this materialises the implicit `"default"` profile.
@@ -1258,8 +1516,10 @@ impl Config {
     /// Switch the active profile to `name`: mirror the current `render:` into
     /// the outgoing profile, install the target profile's content as the new
     /// `render:` — carrying over the machine-level input plumbing
-    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`), which
-    /// belongs to the machine, not to a listening setup — and point
+    /// (`input_mode`, `input_pipe`, `live_input`, `bridge_path`) and who may
+    /// reach the engine (`osc`, `osc_rx_port`, `osc_bind`,
+    /// `remote_control_port`, `remote_control_bind`), which belong to the machine, not to a
+    /// listening setup — and point
     /// `active_profile` at it. Fails without touching anything if the target
     /// does not exist. The caller re-seeds the live state and rebuilds the
     /// topology from the new `render:` (see docs/config-profiles.md).
@@ -1269,6 +1529,9 @@ impl Config {
             anyhow::bail!("profile name is empty");
         }
         if name == self.active_profile_name() {
+            // A file that names its active profile without a `render:`
+            // section runs that profile's `profiles` entry.
+            self.active_render_mut();
             return Ok(());
         }
         if !self.profiles.contains_key(name) {
@@ -1282,18 +1545,21 @@ impl Config {
             anyhow::bail!("unknown profile '{name}'");
         };
         if let Some(outgoing) = self.render.as_ref() {
-            incoming.input_mode = outgoing.input_mode.clone();
-            // An input mode only a newer build knows is kept in `extra`
-            // (`live_input` carries its own along).
-            match outgoing.extra.get("input_mode") {
-                Some(kept) => incoming.extra.insert("input_mode".into(), kept.clone()),
-                None => incoming.extra.shift_remove("input_mode"),
-            };
-            incoming.input_pipe = outgoing.input_pipe.clone();
-            incoming.live_input = outgoing.live_input.clone();
-            incoming.bridge_path = outgoing.bridge_path.clone();
-            incoming.bridge_paths = outgoing.bridge_paths.clone();
+            carry_input_plumbing(outgoing, &mut incoming);
         }
+        // Who may reach the engine is the machine's too: a profile saved
+        // before these were set must not close the authenticated listener,
+        // nor one saved with them reopen a port. Whether the control server
+        // runs at all is part of it (a profile saved with `osc: false` must
+        // not turn this machine's listeners off, nor one saved with it on
+        // turn them on), and so is the port local controllers and pairing
+        // reach it on. A file with no `render:` section has the default
+        // listener settings, which a profile does not replace either (the
+        // input plumbing above is only carried over from a section there).
+        copy_listener_settings(
+            self.render.as_ref().unwrap_or(&RenderConfig::default()),
+            &mut incoming,
+        );
         incoming.normalize_room_meters();
         self.render = Some(incoming);
         self.active_profile = Some(name.to_string());
@@ -1361,8 +1627,10 @@ impl Config {
 
     /// [`Config::load_or_default`] plus consume-once handling of the live
     /// handoff sidecar (see [`live_sidecar_path`]). Returns the config and
-    /// whether it came from a sidecar — callers should then mark the live
-    /// state dirty, since a restored overlay is by definition unsaved.
+    /// whether it came from a sidecar with unsaved state — callers should
+    /// then mark the live state dirty. A sidecar that only carries which
+    /// profile ran ([`Config::live_saved`]) is applied and reported as not
+    /// restored: what it holds is saved.
     ///
     /// The first call that finds a fresh sidecar parses it, deletes the file
     /// and caches the result for the rest of the process, so the several
@@ -1380,15 +1648,7 @@ impl Config {
         // destroy→create cycle) must win over the older cached overlay.
         let sidecar = live_sidecar_path(path);
         if sidecar.exists() {
-            let fresh = std::fs::metadata(&sidecar)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|mtime| mtime.elapsed().ok())
-                .map(|age| age < ttl)
-                // Unreadable or future mtime: assume fresh rather than drop
-                // a handoff over filesystem clock noise.
-                .unwrap_or(true);
-            let parsed = if fresh {
+            let parsed = if sidecar_fresh(&sidecar, ttl) {
                 Self::load(&sidecar).ok()
             } else {
                 None
@@ -1396,22 +1656,54 @@ impl Config {
             // Consume-once: the file goes away whether applied, stale or corrupt.
             let _ = std::fs::remove_file(&sidecar);
             if let Some(cfg) = parsed {
-                log::info!(
-                    "restored live state from {} (unsaved until an explicit save)",
-                    sidecar.display()
-                );
                 LIVE_OVERLAY
                     .lock()
                     .unwrap()
                     .insert(path.to_path_buf(), cfg.clone());
-                return (cfg, true);
+                let (cfg, unsaved) = restore_overlay(&cfg, path);
+                log::info!(
+                    "restored live state from {} ({})",
+                    sidecar.display(),
+                    if unsaved {
+                        "unsaved until an explicit save"
+                    } else {
+                        "saved: it carries the profile that ran"
+                    }
+                );
+                return (cfg, unsaved);
             }
         }
-        if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get(path) {
-            return (cfg.clone(), true);
+        let overlay = LIVE_OVERLAY.lock().unwrap().get(path).cloned();
+        match overlay {
+            Some(overlay) => restore_overlay(&overlay, path),
+            None => (Self::load_or_default(path), false),
         }
-        (Self::load_or_default(path), false)
     }
+
+    /// The settings of how and where the engine listens and answers, from
+    /// `base` (the file): they are the machine's, read from the file at each
+    /// start, and never taken from a handed-over live state. A live state
+    /// written before the user edited them would otherwise open a listener
+    /// the file now closes (`remote_control_port: 0`), or keep it on the
+    /// port it moved from, until a second restart.
+    fn take_listener_settings_from(&mut self, base: &Self) {
+        let from = base.render.clone().unwrap_or_default();
+        if self.render.is_none() && base.render.is_none() {
+            return;
+        }
+        copy_listener_settings(&from, self.render.get_or_insert_with(Default::default));
+    }
+}
+
+/// The machine's listener settings, from `from` to `to`: whether the control
+/// server runs, the port and address it listens on, and the authenticated
+/// listener's. Neither a profile nor a handed-over live state brings its own.
+fn copy_listener_settings(from: &RenderConfig, to: &mut RenderConfig) {
+    to.osc = from.osc;
+    to.osc_rx_port = from.osc_rx_port;
+    to.osc_bind = from.osc_bind.clone();
+    to.remote_control_port = from.remote_control_port;
+    to.remote_control_bind = from.remote_control_bind.clone();
 }
 
 /// Backup path for `path`: `config.yaml` → `config.yaml.bak`.
@@ -1629,16 +1921,114 @@ pub fn live_sidecar_path(config_path: &Path) -> PathBuf {
 static LIVE_OVERLAY: Mutex<BTreeMap<PathBuf, Config>> = Mutex::new(BTreeMap::new());
 
 /// Whether a consumed live overlay is active for `config_path` (cache only,
-/// no disk access). Hosts use this to mark the restored state as unsaved.
+/// no disk access). Not for a host deciding what it runs: the cache can change
+/// after its read, so a host takes the unsaved mark from the `restored` flag
+/// its own [`Config::load_or_default_with_live`] returned.
 pub fn live_overlay_active(config_path: &Path) -> bool {
     LIVE_OVERLAY.lock().unwrap().contains_key(config_path)
 }
 
-/// The `config_status` a host booting on `config_path` publishes: the file's
-/// own [`Config::load_status`], unless the live state it restored from a
-/// handoff sidecar was the parse-error fallback of the previous instance
-/// ([`Config::live_from_parse_error`]). Call it after the sidecar was consumed
-/// ([`Config::load_or_default_with_live`]).
+/// Whether a consumed live overlay with unsaved state is active for
+/// `config_path`: [`live_overlay_active`], less an overlay that only carries
+/// which profile ran ([`Config::live_saved`]).
+pub fn live_overlay_unsaved(config_path: &Path) -> bool {
+    let overlay = LIVE_OVERLAY.lock().unwrap().get(config_path).cloned();
+    overlay.is_some_and(|overlay| restore_overlay(&overlay, config_path).1)
+}
+
+/// Whether the sidecar at `sidecar` is younger than `ttl`, as a start that
+/// finds it decides whether to restore it. An unreadable or future mtime
+/// counts as fresh rather than drop a handoff over filesystem clock noise.
+fn sidecar_fresh(sidecar: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(sidecar)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|age| age < ttl)
+        .unwrap_or(true)
+}
+
+/// The live state a host on `config_path` runs from a handed-over `overlay`,
+/// and whether it is unsaved, against the file as it is now.
+///
+/// An overlay is one profile's state, the one that ran (its `render`), and
+/// which profile that was: the rest of the file is the file's, as it is now,
+/// never the copy taken when the previous host left — its other profiles, a
+/// profile the user added, every top-level key ([`Config::seat_profile`]).
+/// One that only carried which profile ran ([`Config::live_saved`]) is the
+/// file itself with that profile running, saved, its room read as a load
+/// reads the active section's ([`RenderConfig::normalize_room_meters`]); one
+/// with unsaved state runs that `render` whole, the input plumbing it ran
+/// with included, unsaved, and so does a saved one whose profile the file no
+/// longer has (deleted since, or the file gone): the overlay is all that
+/// holds it. With the file gone, that profile is all there is: the overlay's
+/// copy of the rest of the file (other profiles, top-level keys) went with
+/// the file, as it would have with the previous host still running.
+/// Over a file that fails to parse the overlay is taken whole, as it was
+/// written (that file is refused until a Reload anyway). Either way the
+/// machine's listener settings are the file's
+/// ([`Config::take_listener_settings_from`]).
+fn restore_overlay(overlay: &Config, config_path: &Path) -> (Config, bool) {
+    let name = overlay.active_profile_name();
+    match Config::load_if_present(config_path) {
+        Ok(Some(base)) => {
+            let unsaved = !(overlay.live_saved && base.has_profile(name));
+            let mut cfg = base.clone();
+            cfg.seat_profile(name);
+            if unsaved && let Some(render) = &overlay.render {
+                cfg.render = Some(render.clone());
+            } else if let Some(render) = cfg.render.as_mut() {
+                // A `profiles` entry, which a load does not normalize.
+                render.normalize_room_meters();
+            }
+            cfg.live_from_parse_error = overlay.live_from_parse_error;
+            cfg.take_listener_settings_from(&base);
+            (cfg, unsaved)
+        }
+        Ok(None) => {
+            let mut cfg = Config {
+                active_profile: overlay.active_profile.clone(),
+                render: overlay.render.clone(),
+                live_from_parse_error: overlay.live_from_parse_error,
+                ..Config::default()
+            };
+            cfg.take_listener_settings_from(&Config::default());
+            (cfg, true)
+        }
+        Err(_) => {
+            let mut cfg = overlay.clone();
+            let unsaved = !cfg.live_saved;
+            cfg.live_saved = false;
+            cfg.take_listener_settings_from(&Config::default());
+            (cfg, unsaved)
+        }
+    }
+}
+
+/// Carry the machine-level input plumbing (`input_mode`, `input_pipe`,
+/// `live_input`, the bridge paths) from `from` into `to`: it belongs to the
+/// machine, not to a profile (docs/config-profiles.md).
+fn carry_input_plumbing(from: &RenderConfig, to: &mut RenderConfig) {
+    to.input_mode = from.input_mode.clone();
+    // An input mode only a newer build knows is kept in `extra`
+    // (`live_input` carries its own along).
+    match from.extra.get("input_mode") {
+        Some(kept) => to.extra.insert("input_mode".into(), kept.clone()),
+        None => to.extra.shift_remove("input_mode"),
+    };
+    to.input_pipe = from.input_pipe.clone();
+    to.live_input = from.live_input.clone();
+    to.bridge_path = from.bridge_path.clone();
+    to.bridge_paths = from.bridge_paths.clone();
+}
+
+/// The `config_status` of the live state this process cached for
+/// `config_path`: the file's own [`Config::load_status`], unless the state it
+/// restored from a handoff sidecar was the parse-error fallback of the
+/// previous instance ([`Config::live_from_parse_error`]). Call it after the
+/// sidecar was consumed ([`Config::load_or_default_with_live`]). A host
+/// publishing the status of what it runs uses [`live_load_status`] with its
+/// own read instead: the cache can change after that read.
 pub fn boot_load_status(config_path: &Path) -> ConfigLoadStatus {
     let overlay = LIVE_OVERLAY.lock().unwrap().get(config_path).cloned();
     match overlay {
@@ -1675,17 +2065,24 @@ pub fn clear_live_overlay_cache(config_path: &Path) {
 /// consumed one this process caches and a sidecar still waiting on disk — so
 /// the pending unsaved state carries the written value instead of the stale
 /// one it was taken with. Everything else in the overlay is left alone.
-pub fn amend_live_overlay(config_path: &Path, amend: impl Fn(&mut Config)) {
+/// `amend` reports whether it changed anything: a sidecar it leaves as it was
+/// is not written again, so its age, which decides whether the next instance
+/// still restores it, stays its own.
+pub fn amend_live_overlay(config_path: &Path, amend: impl Fn(&mut Config) -> bool) {
     if let Some(cfg) = LIVE_OVERLAY.lock().unwrap().get_mut(config_path) {
         amend(cfg);
     }
     let sidecar = live_sidecar_path(config_path);
-    if !sidecar.exists() {
+    // An expired one is left to expire: amending it would make it fresh, and
+    // the next start would restore it.
+    if !sidecar.exists() || !sidecar_fresh(&sidecar, LIVE_SIDECAR_TTL) {
         return;
     }
     match Config::load(&sidecar) {
         Ok(mut cfg) => {
-            amend(&mut cfg);
+            if !amend(&mut cfg) {
+                return;
+            }
             if let Err(e) = cfg.save_without_backup(&sidecar) {
                 log::warn!("failed to amend {}: {e}", sidecar.display());
             }
@@ -1711,7 +2108,7 @@ pub fn discard_live_sidecar(config_path: &Path) {
 /// - Windows: `%ProgramData%\omniphony\config.yaml`  (fallback: `C:\ProgramData\omniphony\config.yaml`)
 ///
 /// On Windows the config is machine-wide so that the user-mode renderer and a
-/// LocalSystem service resolve the *same* file — `%ProgramData%` is account
+/// service resolve the *same* file — `%ProgramData%` is account
 /// independent, unlike `%APPDATA%` which differs between the logged-in user and
 /// the service's system profile.
 pub fn default_config_path() -> Option<PathBuf> {
@@ -1821,7 +2218,7 @@ mod tests {
         rc.normalize_room_meters();
         // radius = Width / 2 = 2, so width ratio = 1 and the others = m / radius.
         assert_eq!(rc.current_layout.as_ref().unwrap().radius_m, 2.0);
-        assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2.000000,1.000000"));
+        assert_eq!(rc.room_ratio.as_deref(), Some("1.0,2,1"));
         assert_eq!(rc.room_ratio_rear, Some(1.0));
         assert_eq!(rc.room_ratio_lower, Some(0.5));
     }
@@ -2030,6 +2427,47 @@ render:
         (&["live_input", "lfe_mode"], "bass_shaker"),
         (&["placement", "generic", "mode"], "hemisphere"),
     ];
+
+    /// mgth/Omniphony#1083, review round 1: the input mode a Save of
+    /// another profile carries to the file's active section is the host's
+    /// choice over that section's own, an input mode only a newer build
+    /// knows included (the precedence every save applies).
+    #[test]
+    fn the_carried_input_mode_keeps_the_active_sections_unknown_mode() {
+        // (file's active b, running a as the host left it, the mode b saves)
+        let cases = [
+            ("carrier_pigeon", "pipe_bridge", "carrier_pigeon"),
+            ("carrier_pigeon", "pipewire", "pipewire"),
+            ("pipe_bridge", "carrier_pigeon", "pipe_bridge"),
+            ("pipewire", "carrier_pigeon", "pipe_bridge"),
+        ];
+        for (b, a, saved) in cases {
+            let text = format!(
+                "active_profile: b\nrender:\n  input_mode: {b}\nprofiles:\n  a:\n    input_mode: {a}\n"
+            );
+            let mut config: Config = serde_yaml_ng::from_str(&text).unwrap();
+            // The command line's host writes the mode it runs, a known one,
+            // into the section it saves.
+            let host_mode = if a == "pipewire" {
+                InputModeConfig::Pipewire
+            } else {
+                InputModeConfig::Bridge
+            };
+            config.profiles.get_mut("a").unwrap().input_mode = Some(host_mode);
+            config.carry_plumbing_to_active("a", true);
+            let out = serde_yaml_ng::to_string(&config).unwrap();
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+            let mode = |section: &serde_yaml_ng::Value| {
+                section
+                    .get("input_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pipe_bridge")
+                    .to_string()
+            };
+            assert_eq!(mode(&value["render"]), saved, "b {b}, a {a}: {out}");
+            assert_eq!(mode(&value["profiles"]["b"]), saved, "b {b}, a {a}: {out}");
+        }
+    }
 
     #[test]
     fn an_unknown_enum_value_falls_back_without_failing_the_file() {
@@ -2407,6 +2845,57 @@ render:
         assert_eq!(bridge_of(&base).as_deref(), Some("/tmp/base.so"));
     }
 
+    /// The listener settings come from the file, not from a handed-over
+    /// live state written before they were edited: enabling or disabling
+    /// remote control, or moving a port, takes effect at the first restart.
+    #[test]
+    fn a_handoff_keeps_the_files_listener_settings() {
+        for (live_port, file_port) in [(Some(9443), Some(0)), (None, Some(9443))] {
+            let dir = sidecar_test_dir(&format!("listener-{file_port:?}"));
+            let config = dir.join("config.yaml");
+            let sidecar = live_sidecar_path(&config);
+            let with = |bridge: &str, remote: Option<u16>, rx: u16| Config {
+                render: Some(RenderConfig {
+                    bridge_path: Some(PathBuf::from(bridge)),
+                    remote_control_port: remote,
+                    remote_control_bind: remote.map(|_| "0.0.0.0".to_string()),
+                    osc_rx_port: Some(rx),
+                    osc_bind: Some("127.0.0.1".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            with("/tmp/base.so", file_port, 9100).save(&config).unwrap();
+            with("/tmp/live.so", live_port, 9000)
+                .save_without_backup(&sidecar)
+                .unwrap();
+
+            let (cfg, restored) = Config::load_or_default_with_live(&config);
+            assert!(restored);
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(
+                bridge_of(&cfg).as_deref(),
+                Some("/tmp/live.so"),
+                "the live state"
+            );
+            assert_eq!(render.remote_control_port, file_port, "the file's listener");
+            assert_eq!(
+                render.remote_control_bind.is_some(),
+                file_port.is_some(),
+                "the file's bind"
+            );
+            assert_eq!(render.osc_rx_port, Some(9100), "the file's port");
+            // From the cached overlay too, after the file changed again.
+            with("/tmp/base.so", None, 9200).save(&config).unwrap();
+            let (cfg, restored) = Config::load_or_default_with_live(&config);
+            assert!(restored);
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.remote_control_port, None);
+            assert_eq!(render.osc_rx_port, Some(9200));
+            assert_eq!(bridge_of(&cfg).as_deref(), Some("/tmp/live.so"));
+        }
+    }
+
     #[test]
     fn stale_sidecar_is_deleted_without_being_applied() {
         let dir = sidecar_test_dir("stale");
@@ -2482,6 +2971,9 @@ render:
 }
 
 #[cfg(test)]
+mod room_scale_tests;
+
+#[cfg(test)]
 mod profile_tests {
     use super::*;
 
@@ -2552,6 +3044,86 @@ mod profile_tests {
         assert_eq!(
             cfg.profiles["headphones"].render_backend.as_deref(),
             Some("barycenter")
+        );
+    }
+
+    /// A profile from before the listeners were configured, or saved with
+    /// other ones, takes nothing of them: the machine's stay.
+    #[test]
+    fn switching_profiles_keeps_the_machines_listeners() {
+        let mut cfg = Config {
+            render: Some(RenderConfig {
+                render_backend: Some("vbap".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.create_profile("old").unwrap();
+        cfg.profiles.get_mut("old").unwrap().osc_bind = Some("0.0.0.0".into());
+        cfg.profiles.get_mut("old").unwrap().osc = Some(false);
+        cfg.profiles.get_mut("old").unwrap().osc_rx_port = Some(9100);
+        let render = cfg.render.as_mut().unwrap();
+        render.osc_rx_port = Some(9900);
+        render.osc_bind = Some("127.0.0.1".into());
+        render.remote_control_port = Some(9443);
+        render.remote_control_bind = Some("192.168.1.5".into());
+
+        cfg.switch_profile("old").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(render.osc_rx_port, Some(9900), "the machine's port");
+        assert_eq!(render.osc_bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(render.remote_control_port, Some(9443));
+        assert_eq!(render.remote_control_bind.as_deref(), Some("192.168.1.5"));
+        assert_eq!(
+            render.osc, None,
+            "the profile's osc: false does not come along"
+        );
+
+        cfg.switch_profile(DEFAULT_PROFILE).unwrap();
+        assert_eq!(cfg.render.as_ref().unwrap().remote_control_port, Some(9443));
+    }
+
+    /// A file with profiles but no `render:` section has the default
+    /// listener settings, and switching to a profile saved with others
+    /// keeps them, as `render: {}` does (review remark 67).
+    #[test]
+    fn switching_from_a_file_without_render_keeps_the_default_listeners() {
+        let listening = RenderConfig {
+            osc: Some(true),
+            osc_rx_port: Some(9099),
+            osc_bind: Some("0.0.0.0".into()),
+            remote_control_port: Some(9443),
+            remote_control_bind: Some("0.0.0.0".into()),
+            ..Default::default()
+        };
+        for render in [None, Some(RenderConfig::default())] {
+            let form = if render.is_some() {
+                "render: {}"
+            } else {
+                "no render"
+            };
+            let mut cfg = Config {
+                render,
+                ..Default::default()
+            };
+            cfg.profiles.insert("desk".into(), listening.clone());
+            cfg.switch_profile("desk").unwrap();
+            let render = cfg.render.as_ref().unwrap();
+            assert_eq!(render.osc, None, "{form}");
+            assert_eq!(render.osc_rx_port, None, "{form}");
+            assert_eq!(render.osc_bind, None, "{form}");
+            assert_eq!(render.remote_control_port, None, "{form}");
+            assert_eq!(render.remote_control_bind, None, "{form}");
+        }
+        // As the file reads them.
+        let parsed: Config = serde_yaml_ng::from_str("profiles:\n  desk:\n    osc: true\n    osc_rx_port: 9099\n    remote_control_port: 9443\n").unwrap();
+        let mut cfg = parsed;
+        assert!(cfg.render.is_none());
+        cfg.switch_profile("desk").unwrap();
+        let render = cfg.render.as_ref().unwrap();
+        assert_eq!(
+            (render.osc, render.osc_rx_port, render.remote_control_port),
+            (None, None, None)
         );
     }
 

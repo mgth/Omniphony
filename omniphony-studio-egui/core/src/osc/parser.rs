@@ -1,6 +1,8 @@
+use std::borrow::Cow;
+
+use crate::osc_contract;
 use omniphony_geometry::f64 as geometry;
 use rosc::OscType;
-use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoordinateFormat {
@@ -79,9 +81,33 @@ fn infer_object_kind(name: Option<&str>) -> Option<String> {
     None
 }
 
+/// An address in lowercase, as every comparison here takes it. The addresses
+/// the contract declares are already so, and borrowed: only a sender that
+/// writes them otherwise costs an allocation.
+fn lowercase(address: &str) -> Cow<'_, str> {
+    if address
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(address)
+    } else {
+        Cow::Owned(address.to_lowercase())
+    }
+}
+
+/// The segments of an address; empty ones (a doubled or trailing slash) are
+/// skipped.
+fn segments(address: &str) -> impl Iterator<Item = &str> {
+    address.split('/').filter(|segment| !segment.is_empty())
+}
+
+/// Segments kept on the stack; a longer address is split into a `Vec`. The
+/// longest the renderer sends is a band's gains, with 7.
+const INLINE_SEGMENTS: usize = 8;
+
 fn find_id_in_address(parts: &[&str]) -> Option<String> {
     let anchors = ["source", "sources", "object", "obj", "track", "channel"];
-    let reserved: std::collections::HashSet<&str> = [
+    let reserved = [
         "position",
         "pos",
         "xyz",
@@ -93,15 +119,12 @@ fn find_id_in_address(parts: &[&str]) -> Option<String> {
         "delete",
         "off",
         "meta",
-    ]
-    .iter()
-    .copied()
-    .collect();
+    ];
 
     for i in 0..parts.len().saturating_sub(1) {
         if anchors.contains(&parts[i]) {
             let candidate = parts[i + 1];
-            if !reserved.contains(candidate) {
+            if !reserved.contains(&candidate) {
                 return Some(candidate.to_string());
             }
         }
@@ -111,30 +134,22 @@ fn find_id_in_address(parts: &[&str]) -> Option<String> {
 
 // ── return types ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Position {
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    #[serde(rename = "coordMode")]
     pub coord_mode: String,
-    #[serde(rename = "azimuthDeg", skip_serializing_if = "Option::is_none")]
     pub azimuth_deg: Option<f64>,
-    #[serde(rename = "elevationDeg", skip_serializing_if = "Option::is_none")]
     pub elevation_deg: Option<f64>,
-    #[serde(rename = "distanceM", skip_serializing_if = "Option::is_none")]
     pub distance_m: Option<f64>,
-    #[serde(rename = "gainDb", skip_serializing_if = "Option::is_none")]
     pub gain_db: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
-    #[serde(rename = "directSpeakerIndex", skip_serializing_if = "Option::is_none")]
     pub direct_speaker_index: Option<u32>,
-    #[serde(rename = "sourceTag", skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct LogEntry {
     pub seq: u64,
     pub level: String,
@@ -142,176 +157,135 @@ pub struct LogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum OscEvent {
-    #[serde(rename = "spatial:frame")]
     SpatialFrame {
-        #[serde(rename = "samplePos")]
         sample_pos: i64,
         generation: u64,
-        #[serde(rename = "objectCount")]
         object_count: u32,
-        #[serde(rename = "coordinateFormat")]
         coordinate_format: u8,
     },
 
-    #[serde(rename = "update")]
     Update {
         id: String,
         position: Position,
-        #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    #[serde(rename = "update:meta")]
     UpdateMeta {
         id: String,
         fixed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         /// `"height"`, `"phantom"`, or absent for an ordinary object.
-        #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The renderer holds it as static (`false` from a renderer that
+        /// predates the field).
+        still: bool,
     },
-    #[serde(rename = "update:size")]
     UpdateSize {
         id: String,
         size: [f32; 3],
-        #[serde(skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
     },
-    #[serde(rename = "remove")]
     Remove {
         id: String,
     },
 
-    #[serde(rename = "meter:object")]
     MeterObject {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
         /// Per-crossover-band RMS (extra args after peak/rms), band order
         /// matching the band gain table. Empty when no crossover is active.
-        #[serde(rename = "bandRmsDbfs", skip_serializing_if = "Vec::is_empty")]
         band_rms_dbfs: Vec<f64>,
     },
 
-    #[serde(rename = "meter:object:gains")]
     MeterObjectGains {
         id: String,
         gains: Vec<f64>,
     },
 
-    #[serde(rename = "meter:object:band_gains")]
     MeterObjectBandGains {
         id: String,
         band: usize,
         gains: Vec<f64>,
     },
 
-    #[serde(rename = "meter:speaker")]
     MeterSpeaker {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:ear")]
     MeterEar {
         id: String,
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:master")]
     MeterMaster {
-        #[serde(rename = "peakDbfs")]
         peak_dbfs: f64,
-        #[serde(rename = "rmsDbfs")]
         rms_dbfs: f64,
     },
 
-    #[serde(rename = "meter:drc_gain")]
     MeterDrcGain {
         value: f64,
     },
 
-    #[serde(rename = "state:speaker:gain")]
     StateSpeakerGain {
         id: String,
         gain: f64,
     },
-    #[serde(rename = "state:speaker:delay")]
     StateSpeakerDelay {
         id: String,
         delay_ms: f64,
     },
-    #[serde(rename = "state:object:mute")]
     StateObjectMute {
         id: String,
         muted: bool,
     },
-    #[serde(rename = "state:object:source_tag")]
     StateObjectSourceTag {
         id: String,
         source_tag: String,
     },
-    #[serde(rename = "state:speaker:mute")]
     StateSpeakerMute {
         id: String,
         muted: bool,
     },
-    #[serde(rename = "state:speaker:spatialize")]
     StateSpeakerSpatialize {
         id: String,
         spatialize: bool,
     },
-    #[serde(rename = "state:speaker:name")]
     StateSpeakerName {
         id: String,
         name: String,
     },
-    #[serde(rename = "state:speaker:freq_low")]
     StateSpeakerFreqLow {
         id: String,
         freq_low: Option<f32>,
     },
-    #[serde(rename = "state:speaker:freq_high")]
     StateSpeakerFreqHigh {
         id: String,
         freq_high: Option<f32>,
     },
 
-    #[serde(rename = "state:capabilities")]
     StateCapabilities {
         value: String,
     },
-    #[serde(rename = "state:renderer")]
     StateRenderer {
         value: String,
     },
-    #[serde(rename = "state:head_pose")]
     StateHeadPose {
         w: f32,
         x: f32,
         y: f32,
         z: f32,
     },
-    #[serde(rename = "state:clip")]
     StateClip {
         speaker: i32,
     },
     /// The output a measurement companion plays level noise on (`-1`: none)
     /// and whether that noise skips the output's gain.
-    #[serde(rename = "state:measurement_noise")]
     StateMeasurementNoise {
         output: i32,
         gain_bypassed: bool,
@@ -321,60 +295,46 @@ pub enum OscEvent {
     StateOverlay {
         json: String,
     },
-    #[serde(rename = "state:audio")]
     StateAudio {
         value: String,
     },
-    #[serde(rename = "state:layout")]
     StateLayout {
         value: String,
     },
-    #[serde(rename = "state:speakers")]
     StateSpeakers {
         value: String,
     },
-    #[serde(rename = "state:input")]
     StateInput {
         value: String,
     },
-    #[serde(rename = "state:loudness")]
     StateLoudness {
         value: String,
     },
-    #[serde(rename = "state:monitoring")]
     StateMonitoring {
         value: String,
     },
-    #[serde(rename = "state:profiles")]
     StateProfiles {
         value: String,
     },
-    #[serde(rename = "state:session")]
     StateSession {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:meta")]
     StateDebugSpeakerGaintableMeta {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:chunk")]
     StateDebugSpeakerGaintableChunk {
         bytes: Vec<u8>,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:unavailable")]
     StateDebugSpeakerGaintableUnavailable {
         value: String,
     },
-    #[serde(rename = "state:debug:speaker_gaintable:uptodate")]
     StateDebugSpeakerGaintableUptodate {
         version: i32,
     },
-    #[serde(rename = "state:snapshot_complete")]
     StateSnapshotComplete,
     /// `/state/generation`: where the state the engine sent stands; `full`
     /// in each datagram of a snapshot, with that datagram's index and the
     /// snapshot's count (osc-contract `STATE_GENERATION`).
-    #[serde(rename = "state:generation")]
     StateGeneration {
         generation: i32,
         full: bool,
@@ -382,77 +342,68 @@ pub enum OscEvent {
         parts: u32,
     },
     /// `/state/control_error`: a control this client sent was not applied.
-    #[serde(rename = "state:control_error")]
     StateControlError {
         address: String,
         code: String,
         message: String,
     },
-    #[serde(rename = "state:realtime:master_gain")]
     StateRealtimeMasterGain {
         value: f64,
         seq: i32,
     },
-    #[serde(rename = "state:realtime:speaker_gain")]
     StateRealtimeSpeakerGain {
         id: String,
         value: f64,
         seq: i32,
     },
-    #[serde(rename = "state:latency")]
     StateLatency {
         value: f64,
     },
-    #[serde(rename = "state:latency:instant")]
     StateLatencyInstant {
         value: f64,
     },
-    #[serde(rename = "state:latency:target")]
     StateLatencyTarget {
         value: f64,
     },
-    #[serde(rename = "state:latency:target_requested")]
     StateLatencyTargetRequested {
         value: f64,
     },
-    #[serde(rename = "state:diag:schema")]
     StateDiagSchema {
         value: String,
     },
-    #[serde(rename = "state:diag:values")]
     StateDiagValues {
         value: String,
     },
-    #[serde(rename = "state:object_generators")]
     StateObjectGenerators {
         value: String,
     },
-    #[serde(rename = "state:phantom")]
     StatePhantom {
         value: String,
     },
-    #[serde(rename = "state:options_schema")]
     StateOptionsSchema {
         value: String,
     },
-    #[serde(rename = "state:host_options")]
     StateHostOptions {
         value: String,
     },
-    #[serde(rename = "state:decode_time_ms")]
     StateDecodeTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:render_time_ms")]
     StateRenderTimeMs {
         value: f64,
     },
     /// The box sources must sit in to be heard, as the renderer clamped it.
-    #[serde(rename = "state:source_bounds")]
     StateSourceBounds {
         enabled: bool,
         min: [f32; 3],
         max: [f32; 3],
+    },
+    /// Whether the renderer mutes everything that is not moving, and how long
+    /// an object still moves after its last move (absent from a renderer that
+    /// predates the hold).
+    StateMuteStaticObjects {
+        on: bool,
+        hold_ms: Option<f32>,
     },
     /// Where the object test's source is right now, orbit and clamp applied.
     /// Published by the renderer because it owns the orbit phase — an interface
@@ -464,164 +415,140 @@ pub enum OscEvent {
         peak_dbfs: f64,
         rms_dbfs: f64,
     },
-    #[serde(rename = "state:crossover_time_ms")]
     StateCrossoverTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:write_time_ms")]
     StateWriteTimeMs {
         value: f64,
     },
-    #[serde(rename = "state:frame_duration_ms")]
     StateFrameDurationMs {
         value: f64,
     },
-    #[serde(rename = "state:resample_ratio")]
     StateResampleRatio {
         value: f64,
     },
-    #[serde(rename = "state:render:bridge_path")]
     StateRenderBridgePath {
         value: String,
     },
-    #[serde(rename = "state:render:config_path")]
     StateRenderConfigPath {
         value: String,
     },
-    #[serde(rename = "state:render:config_status")]
     StateRenderConfigStatus {
         value: String,
     },
-    #[serde(rename = "state:render:version")]
     StateRenderVersion {
         value: String,
     },
     StateRenderExecutable {
         value: String,
     },
-    #[serde(rename = "state:render:abi")]
     StateRenderAbi {
         value: String,
     },
-    #[serde(rename = "state:render:bridge_api")]
     StateRenderBridgeApi {
         value: String,
     },
-    #[serde(rename = "state:render:bridge_error")]
     StateRenderBridgeError {
         value: String,
     },
     /// JSON: the bridges asked for, then each one loaded or failed.
-    #[serde(rename = "state:render:bridges")]
     StateRenderBridges {
         value: String,
     },
-    #[serde(rename = "state:input_pipe")]
     StateInputPipe {
         value: String,
     },
     /// JSON describing the object test's clip, or its refusal. Passed straight
     /// through: the shape belongs to the renderer, and re-modelling it here
     /// would be one more place to update when a field is added.
-    #[serde(rename = "state:object_test:clip")]
     StateObjectTestClip {
         value: String,
     },
-    #[serde(rename = "state:osc:metering")]
     StateOscMetering {
         enabled: bool,
     },
-    #[serde(rename = "state:osc:diag")]
     StateOscDiag {
         enabled: bool,
     },
-    #[serde(rename = "state:render_evaluation:object_size_intervals")]
     StateRenderEvaluationObjectSizeIntervals {
         value: u32,
     },
-    #[serde(rename = "state:log_level")]
     StateLogLevel {
         value: String,
     },
-    #[serde(rename = "log")]
     Log {
         entry: LogEntry,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:x_size")]
     StateRenderEvaluationCartesianXSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:y_size")]
     StateRenderEvaluationCartesianYSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:z_size")]
     StateRenderEvaluationCartesianZSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:cartesian:z_neg_size")]
     StateRenderEvaluationCartesianZNegSize {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:azimuth_resolution")]
     StateRenderEvaluationPolarAzimuthResolution {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:elevation_resolution")]
     StateRenderEvaluationPolarElevationResolution {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:distance_res")]
     StateRenderEvaluationPolarDistanceRes {
         value: u32,
     },
-    #[serde(rename = "state:render_evaluation:polar:distance_max")]
     StateRenderEvaluationPolarDistanceMax {
         value: f64,
     },
-    #[serde(rename = "state:render_evaluation:position_interpolation")]
     StateRenderEvaluationPositionInterpolation {
         enabled: bool,
     },
-    #[serde(rename = "state:vbap:allow_negative_z")]
     StateVbapAllowNegativeZ {
         enabled: bool,
     },
-    #[serde(rename = "state:speakers:recomputing")]
     StateSpeakersRecomputing {
         enabled: bool,
     },
-    #[serde(rename = "state:speakers:recompute_error")]
     StateSpeakersRecomputeError {
         message: String,
     },
-    #[serde(rename = "state:backend:file:content")]
     StateBackendFileContent {
         backend: String,
         key: String,
         name: String,
         content: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    #[serde(rename = "state:backend:file:list")]
     StateBackendFileList {
         backend: String,
         json: String,
     },
-    #[serde(rename = "state:backend:file:error")]
+    /// The files of one of the engine's stores (`hrtf`, `filters`, `clips`).
+    StateFileList {
+        store: String,
+        json: String,
+    },
+    /// How an upload into a store ended: `status` is `stored` or `error`.
+    StateFileUpload {
+        store: String,
+        name: String,
+        status: String,
+        message: String,
+        /// The id the uploader gave it at `begin`, echoed (empty if none).
+        id: String,
+    },
     StateBackendFileError {
         backend: String,
         key: String,
         message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    #[serde(rename = "state:config:save_error")]
     StateConfigSaveError {
         message: String,
     },
-    #[serde(rename = "state:config:saved")]
     StateConfigSaved {
         saved: bool,
     },
@@ -765,8 +692,9 @@ fn parse_omniphony_object_size(
 }
 
 /// `/omniphony/object/{id}/meta` — fixed-channel flag + canonical label
-/// ([Int fixed, String label, Long generation]). Additive companion of the
-/// positional message (`docs/channel-object-contract.md`, phase 4).
+/// ([Int fixed, String label, Long generation, String kind, Int still]).
+/// Additive companion of the positional message
+/// (`docs/channel-object-contract.md`, phase 4).
 fn parse_omniphony_object_meta(
     parts: &[&str],
     args: &[f64],
@@ -794,12 +722,19 @@ fn parse_omniphony_object_meta(
         .map(|k| k.trim().to_ascii_lowercase())
         .filter(|k| matches!(k.as_str(), "height" | "phantom"))
         .or_else(|| infer_object_kind(label.as_deref()));
+    // Appended after `kind`: 1 while the renderer holds the object as static.
+    let still = args
+        .get(4)
+        .copied()
+        .and_then(to_number)
+        .is_some_and(|v| v != 0.0);
     Some(OscEvent::UpdateMeta {
         id,
         fixed,
         label,
         generation,
         kind,
+        still,
     })
 }
 
@@ -854,68 +789,140 @@ fn parse_omniphony_log(parts: &[&str], raw_args: &[OscType]) -> Option<OscEvent>
     })
 }
 
+/// How the one argument of a scalar state message is read, and the event it
+/// becomes. A message without a readable argument is not an event, except
+/// under [`Scalar::TextOrEmpty`].
+enum Scalar {
+    Number(fn(f64) -> OscEvent),
+    /// A negative number reads as 0.
+    NonNegative(fn(f64) -> OscEvent),
+    /// Any number but zero is `true`.
+    Flag(fn(bool) -> OscEvent),
+    /// Truncated; a negative one reads as 0.
+    Count(fn(u32) -> OscEvent),
+    Text(fn(String) -> OscEvent),
+    /// A missing or mistyped text reads as the empty one.
+    TextOrEmpty(fn(String) -> OscEvent),
+}
+
+impl Scalar {
+    fn event(&self, args: &[f64], raw_args: &[OscType]) -> Option<OscEvent> {
+        let number = || args.first().copied().and_then(to_number);
+        let text = || raw_args.first().and_then(unwrap_string);
+        Some(match self {
+            Scalar::Number(event) => event(number()?),
+            Scalar::NonNegative(event) => event(number()?.max(0.0)),
+            Scalar::Flag(event) => event(number()? != 0.0),
+            Scalar::Count(event) => event(number()?.max(0.0) as u32),
+            Scalar::Text(event) => event(text()?),
+            Scalar::TextOrEmpty(event) => event(text().unwrap_or_default()),
+        })
+    }
+}
+
+/// [`SCALAR_STATE`], one line per address: how its argument is read, then the
+/// event's variant and field.
+macro_rules! scalar_state {
+    ($($address:ident => $kind:ident($event:ident.$field:ident),)*) => {
+        &[$((
+            osc_contract::$address,
+            Scalar::$kind(|$field| OscEvent::$event { $field }),
+        ),)*]
+    };
+}
+
+/// The state addresses that carry one plain value. Those with several
+/// arguments, an id in the address, a rule of their own or no constant in the
+/// contract are arms of [`parse_omniphony_state`].
+const SCALAR_STATE: &[(&str, Scalar)] = scalar_state! {
+    STATE_LATENCY => Number(StateLatency.value),
+    STATE_LATENCY_INSTANT => Number(StateLatencyInstant.value),
+    STATE_LATENCY_TARGET => Number(StateLatencyTarget.value),
+    STATE_DIAG_SCHEMA => Text(StateDiagSchema.value),
+    STATE_OBJECT_GENERATORS => Text(StateObjectGenerators.value),
+    STATE_PHANTOM => Text(StatePhantom.value),
+    STATE_OPTIONS_SCHEMA => Text(StateOptionsSchema.value),
+    STATE_HOST_OPTIONS => Text(StateHostOptions.value),
+    STATE_DIAG_VALUES => Text(StateDiagValues.value),
+    STATE_DECODE_TIME_MS => Number(StateDecodeTimeMs.value),
+    STATE_RENDER_TIME_MS => Number(StateRenderTimeMs.value),
+    STATE_CROSSOVER_TIME_MS => Number(StateCrossoverTimeMs.value),
+    STATE_WRITE_TIME_MS => Number(StateWriteTimeMs.value),
+    STATE_FRAME_DURATION_MS => Number(StateFrameDurationMs.value),
+    STATE_RESAMPLE_RATIO => Number(StateResampleRatio.value),
+    STATE_LOG_LEVEL => Text(StateLogLevel.value),
+    STATE_CAPABILITIES => Text(StateCapabilities.value),
+    STATE_RENDERER => Text(StateRenderer.value),
+    STATE_OVERLAY => Text(StateOverlay.json),
+    STATE_AUDIO => Text(StateAudio.value),
+    STATE_LAYOUT => Text(StateLayout.value),
+    STATE_SPEAKERS => Text(StateSpeakers.value),
+    STATE_INPUT => Text(StateInput.value),
+    STATE_LOUDNESS => Text(StateLoudness.value),
+    STATE_MONITORING => Text(StateMonitoring.value),
+    STATE_PROFILES => Text(StateProfiles.value),
+    STATE_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS => Count(StateRenderEvaluationObjectSizeIntervals.value),
+    STATE_RENDER_EVALUATION_POSITION_INTERPOLATION => Flag(StateRenderEvaluationPositionInterpolation.enabled),
+    STATE_VBAP_ALLOW_NEGATIVE_Z => Flag(StateVbapAllowNegativeZ.enabled),
+    STATE_SPEAKERS_RECOMPUTING => Flag(StateSpeakersRecomputing.enabled),
+    STATE_SPEAKERS_RECOMPUTE_ERROR => TextOrEmpty(StateSpeakersRecomputeError.message),
+    STATE_CONFIG_SAVE_ERROR => TextOrEmpty(StateConfigSaveError.message),
+    STATE_CONFIG_SAVED => Flag(StateConfigSaved.saved),
+    STATE_RENDER_BRIDGE_PATH => Text(StateRenderBridgePath.value),
+    STATE_RENDER_CONFIG_PATH => Text(StateRenderConfigPath.value),
+    STATE_RENDER_CONFIG_STATUS => Text(StateRenderConfigStatus.value),
+    STATE_RENDER_VERSION => Text(StateRenderVersion.value),
+    // Path of the process serving the engine. Two checkouts of the same
+    // commit share a build fingerprint, so only this tells Studio whether
+    // the renderer answering is the one it would have launched.
+    STATE_RENDER_EXECUTABLE => Text(StateRenderExecutable.value),
+    // C-ABI version of the liborender shim hosting the engine
+    // ("major.minor"); empty when the engine is linked as a Rust crate.
+    STATE_RENDER_ABI => Text(StateRenderAbi.value),
+    // The bridge_api version the engine was built against: a decoder
+    // bridge loads only if it was built against the same minor.
+    STATE_RENDER_BRIDGE_API => Text(StateRenderBridgeApi.value),
+    STATE_RENDER_BRIDGE_ERROR => Text(StateRenderBridgeError.value),
+    STATE_RENDER_BRIDGES => Text(StateRenderBridges.value),
+    STATE_OBJECT_TEST_CLIP => Text(StateObjectTestClip.value),
+    STATE_OSC_METERING => Flag(StateOscMetering.enabled),
+    STATE_OSC_DIAG => Flag(StateOscDiag.enabled),
+    STATE_RENDER_EVALUATION_CARTESIAN_X_SIZE => Count(StateRenderEvaluationCartesianXSize.value),
+    STATE_RENDER_EVALUATION_CARTESIAN_Y_SIZE => Count(StateRenderEvaluationCartesianYSize.value),
+    STATE_RENDER_EVALUATION_CARTESIAN_Z_SIZE => Count(StateRenderEvaluationCartesianZSize.value),
+    STATE_RENDER_EVALUATION_CARTESIAN_Z_NEG_SIZE => Count(StateRenderEvaluationCartesianZNegSize.value),
+    STATE_RENDER_EVALUATION_POLAR_AZIMUTH_RESOLUTION => Count(StateRenderEvaluationPolarAzimuthResolution.value),
+    STATE_RENDER_EVALUATION_POLAR_ELEVATION_RESOLUTION => Count(StateRenderEvaluationPolarElevationResolution.value),
+    STATE_RENDER_EVALUATION_POLAR_DISTANCE_RES => Count(StateRenderEvaluationPolarDistanceRes.value),
+    STATE_INPUT_PIPE => Text(StateInputPipe.value),
+    STATE_DEBUG_SPEAKER_GAINTABLE_META => Text(StateDebugSpeakerGaintableMeta.value),
+    STATE_DEBUG_SPEAKER_GAINTABLE_UNAVAILABLE => Text(StateDebugSpeakerGaintableUnavailable.value),
+    STATE_RENDER_EVALUATION_POLAR_DISTANCE_MAX => NonNegative(StateRenderEvaluationPolarDistanceMax.value),
+};
+
+/// The [`SCALAR_STATE`] row of an address split into lowercase segments.
+fn scalar_state(parts: &[&str]) -> Option<&'static Scalar> {
+    let leaf = parts.last()?;
+    SCALAR_STATE
+        .iter()
+        // The leaf alone rules out nearly every row without splitting it.
+        .filter(|(address, _)| address.ends_with(leaf))
+        .find(|(address, _)| segments(address).eq(parts.iter().copied()))
+        .map(|(_, scalar)| scalar)
+}
+
 fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> Option<OscEvent> {
     if parts.len() < 3 || parts[0] != "omniphony" || parts[1] != "state" {
         return None;
     }
 
+    if let Some(scalar) = scalar_state(parts) {
+        return scalar.event(args, raw_args);
+    }
+
     match (parts.len(), parts[2]) {
-        (3, "latency") => Some(OscEvent::StateLatency {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "latency_instant") => Some(OscEvent::StateLatencyInstant {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "latency_target") => Some(OscEvent::StateLatencyTarget {
-            value: to_number(*args.first()?)?,
-        }),
         (3, "latency_target_requested") => Some(OscEvent::StateLatencyTargetRequested {
             value: to_number(*args.first()?)?,
-        }),
-        (3, "diag_schema") => Some(OscEvent::StateDiagSchema {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "object_generators") => Some(OscEvent::StateObjectGenerators {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "phantom") => Some(OscEvent::StatePhantom {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "options_schema") => Some(OscEvent::StateOptionsSchema {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "host_options") => Some(OscEvent::StateHostOptions {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "diag_values") => Some(OscEvent::StateDiagValues {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "decode_time_ms") => Some(OscEvent::StateDecodeTimeMs {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "render_time_ms") => Some(OscEvent::StateRenderTimeMs {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "crossover_time_ms") => Some(OscEvent::StateCrossoverTimeMs {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "write_time_ms") => Some(OscEvent::StateWriteTimeMs {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "frame_duration_ms") => Some(OscEvent::StateFrameDurationMs {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "resample_ratio") => Some(OscEvent::StateResampleRatio {
-            value: to_number(*args.first()?)?,
-        }),
-        (3, "log_level") => Some(OscEvent::StateLogLevel {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "capabilities") => Some(OscEvent::StateCapabilities {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "renderer") => Some(OscEvent::StateRenderer {
-            value: raw_args.first().and_then(unwrap_string)?,
         }),
         // Lightweight ~30 Hz head-pose channel (w, x, y, z) for the 3D head;
         // the full renderer state stays at 10 Hz.
@@ -925,6 +932,10 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             y: to_number(args[2])? as f32,
             z: to_number(args[3])? as f32,
         }),
+        (3, "mute_static_objects") => Some(OscEvent::StateMuteStaticObjects {
+            on: to_number(*args.first()?)? != 0.0,
+            hold_ms: args.get(1).copied().and_then(to_number).map(|v| v as f32),
+        }),
         (3, "source_bounds") => {
             let side = |i: usize| Some(to_number(*args.get(i)?)? as f32);
             Some(OscEvent::StateSourceBounds {
@@ -933,29 +944,11 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
                 max: [side(2)?, side(4)?, side(6)?],
             })
         }
-        (3, "overlay") => Some(OscEvent::StateOverlay {
-            json: match raw_args.first() {
-                Some(OscType::String(v)) => v.clone(),
-                _ => return None,
-            },
-        }),
         (3, "clip") => Some(OscEvent::StateClip {
             speaker: match raw_args.first() {
                 Some(OscType::Int(v)) => *v,
                 _ => -1,
             },
-        }),
-        (3, "audio") => Some(OscEvent::StateAudio {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "layout") => Some(OscEvent::StateLayout {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "speakers") => Some(OscEvent::StateSpeakers {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "input") => Some(OscEvent::StateInput {
-            value: raw_args.first().and_then(unwrap_string)?,
         }),
         (3, "session") => Some(OscEvent::StateSession {
             value: raw_args.first().and_then(unwrap_string)?,
@@ -987,15 +980,6 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             code: raw_args.get(1).and_then(unwrap_string)?,
             message: raw_args.get(2).and_then(unwrap_string).unwrap_or_default(),
         }),
-        (3, "loudness") => Some(OscEvent::StateLoudness {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "monitoring") => Some(OscEvent::StateMonitoring {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "profiles") => Some(OscEvent::StateProfiles {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
         (4, "object_test") if parts[3] == "position" => {
             Some(OscEvent::StateObjectTestPosition {
                 x: to_number(args.first().copied()?)?,
@@ -1020,12 +1004,6 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             _ => None,
         },
         (5, "debug") if parts[3] == "speaker_gaintable" => match parts[4] {
-            "meta" => Some(OscEvent::StateDebugSpeakerGaintableMeta {
-                value: raw_args.first().and_then(unwrap_string)?,
-            }),
-            "unavailable" => Some(OscEvent::StateDebugSpeakerGaintableUnavailable {
-                value: raw_args.first().and_then(unwrap_string)?,
-            }),
             "chunk" => Some(OscEvent::StateDebugSpeakerGaintableChunk {
                 bytes: raw_args.first().and_then(unwrap_blob)?,
             }),
@@ -1034,60 +1012,22 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             }),
             _ => None,
         },
-        (5, "render_evaluation") if parts[3] == "cartesian" => {
-            let value = to_number(*args.first()?)?.max(0.0) as u32;
-            match parts[4] {
-                "x_size" => Some(OscEvent::StateRenderEvaluationCartesianXSize { value }),
-                "y_size" => Some(OscEvent::StateRenderEvaluationCartesianYSize { value }),
-                "z_size" => Some(OscEvent::StateRenderEvaluationCartesianZSize { value }),
-                "z_neg_size" => Some(OscEvent::StateRenderEvaluationCartesianZNegSize { value }),
-                _ => None,
-            }
-        }
-        (4, "render_evaluation") if parts[3] == "object_size_intervals" => {
-            Some(OscEvent::StateRenderEvaluationObjectSizeIntervals {
-                value: to_number(*args.first()?)?.max(0.0) as u32,
-            })
-        }
-        (4, "render_evaluation") if parts[3] == "position_interpolation" => {
-            Some(OscEvent::StateRenderEvaluationPositionInterpolation {
-                enabled: to_number(*args.first()?)? != 0.0,
-            })
-        }
-        (5, "render_evaluation") if parts[3] == "polar" => match parts[4] {
-            "azimuth_resolution" => {
-                let value = to_number(*args.first()?)?.max(0.0) as u32;
-                Some(OscEvent::StateRenderEvaluationPolarAzimuthResolution { value })
-            }
-            "elevation_resolution" => {
-                let value = to_number(*args.first()?)?.max(0.0) as u32;
-                Some(OscEvent::StateRenderEvaluationPolarElevationResolution { value })
-            }
-            "distance_res" => Some(OscEvent::StateRenderEvaluationPolarDistanceRes {
-                value: to_number(*args.first()?)?.max(0.0) as u32,
-            }),
-            "distance_max" => Some(OscEvent::StateRenderEvaluationPolarDistanceMax {
-                value: to_number(*args.first()?)?.max(0.0),
-            }),
-            _ => None,
-        },
-        (4, "vbap") if parts[3] == "allow_negative_z" => Some(OscEvent::StateVbapAllowNegativeZ {
-            enabled: to_number(*args.first()?)? != 0.0,
-        }),
         (4, "measurement") if parts[3] == "noise" => Some(OscEvent::StateMeasurementNoise {
             output: to_number(*args.first()?)? as i32,
             gain_bypassed: to_number(*args.get(1)?)? != 0.0,
         }),
-        (4, "speakers") if parts[3] == "recomputing" => Some(OscEvent::StateSpeakersRecomputing {
-            enabled: to_number(*args.first()?)? != 0.0,
+        // [store, json array of {name, bytes}]
+        (4, "file") if parts[3] == "list" => Some(OscEvent::StateFileList {
+            store: raw_args.first().and_then(unwrap_string)?,
+            json: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
         }),
-        (4, "speakers") if parts[3] == "recompute_error" => {
-            Some(OscEvent::StateSpeakersRecomputeError {
-                message: raw_args.first().and_then(unwrap_string).unwrap_or_default(),
-            })
-        }
-        (4, "config") if parts[3] == "save_error" => Some(OscEvent::StateConfigSaveError {
-            message: raw_args.first().and_then(unwrap_string).unwrap_or_default(),
+        // [store, name, status, message, id?]
+        (4, "file") if parts[3] == "upload" => Some(OscEvent::StateFileUpload {
+            store: raw_args.first().and_then(unwrap_string)?,
+            name: raw_args.get(1).and_then(unwrap_string).unwrap_or_default(),
+            status: raw_args.get(2).and_then(unwrap_string).unwrap_or_default(),
+            message: raw_args.get(3).and_then(unwrap_string).unwrap_or_default(),
+            id: raw_args.get(4).and_then(unwrap_string).unwrap_or_default(),
         }),
         (5, "backend") if parts[3] == "file" => match parts[4] {
             // [backend_id, key, name, content]
@@ -1112,56 +1052,6 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
             }),
             _ => None,
         },
-        (4, "config") if parts[3] == "saved" => Some(OscEvent::StateConfigSaved {
-            saved: to_number(*args.first()?)? != 0.0,
-        }),
-        (4, "render") if parts[3] == "bridge_path" => Some(OscEvent::StateRenderBridgePath {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (4, "render") if parts[3] == "config_path" => Some(OscEvent::StateRenderConfigPath {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (4, "render") if parts[3] == "config_status" => Some(OscEvent::StateRenderConfigStatus {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (4, "render") if parts[3] == "version" => Some(OscEvent::StateRenderVersion {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        // Path of the process serving the engine. Two checkouts of the same
-        // commit share a build fingerprint, so only this tells Studio whether
-        // the renderer answering is the one it would have launched.
-        (4, "render") if parts[3] == "executable" => Some(OscEvent::StateRenderExecutable {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        // C-ABI version of the liborender shim hosting the engine
-        // ("major.minor"); empty when the engine is linked as a Rust crate.
-        (4, "render") if parts[3] == "abi" => Some(OscEvent::StateRenderAbi {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        // The bridge_api version the engine was built against: a decoder
-        // bridge loads only if it was built against the same minor.
-        (4, "render") if parts[3] == "bridge_api" => Some(OscEvent::StateRenderBridgeApi {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (4, "render") if parts[3] == "bridge_error" => Some(OscEvent::StateRenderBridgeError {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (4, "render") if parts[3] == "bridges" => Some(OscEvent::StateRenderBridges {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (4, "object_test") if parts[3] == "clip" => Some(OscEvent::StateObjectTestClip {
-            value: raw_args.first().and_then(unwrap_string)?,
-        }),
-        (3, "input_pipe") => {
-            let value = raw_args.first().and_then(unwrap_string)?;
-            Some(OscEvent::StateInputPipe { value })
-        }
-        (4, "osc") if parts[3] == "metering" => Some(OscEvent::StateOscMetering {
-            enabled: to_number(*args.first()?)? != 0.0,
-        }),
-        (4, "osc") if parts[3] == "diag" => Some(OscEvent::StateOscDiag {
-            enabled: to_number(*args.first()?)? != 0.0,
-        }),
         (5, kind) if kind == "object" || kind == "speaker" => match parts[4] {
             "gain" if kind == "speaker" => {
                 let id = parts[3].parse::<u32>().ok()?.to_string();
@@ -1224,6 +1114,13 @@ fn parse_omniphony_state(parts: &[&str], args: &[f64], raw_args: &[OscType]) -> 
     }
 }
 
+/// The most crossover bands a meter message may name. The renderer splits a
+/// speaker into a handful; the bound is what keeps a datagram from sizing
+/// the per-object band list (`apply` resizes it to the band named), which
+/// an address naming band 2^64 - 1 turned into an allocation failure, and a
+/// crash of the listener while it held the live state's lock.
+pub const MAX_METER_BANDS: usize = 64;
+
 fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     let meter_idx = parts.iter().position(|&p| p == "meter")?;
     let after = &parts[meter_idx..];
@@ -1231,7 +1128,7 @@ fn parse_meter(parts: &[&str], args: &[f64]) -> Option<OscEvent> {
     // band gains: meter / object / {id} / band / {b} / gains
     if after.len() >= 6 && after[1] == "object" && after[3] == "band" && after[5] == "gains" {
         let id = after[2].to_string();
-        let band: usize = after[4].parse().ok()?;
+        let band: usize = after[4].parse().ok().filter(|&b| b < MAX_METER_BANDS)?;
         let gains: Vec<f64> = args.iter().map(|&v| v.max(0.0)).collect();
         return Some(OscEvent::MeterObjectBandGains { id, band, gains });
     }
@@ -1442,6 +1339,25 @@ mod tests {
         ));
     }
 
+    /// A band index past the bound is dropped, not handed on to size a list.
+    #[test]
+    fn a_band_index_past_the_bound_is_dropped() {
+        let gains = |band: &str| {
+            parse_osc_message(
+                &format!("/omniphony/meter/object/1/band/{band}/gains"),
+                &[OscType::Float(0.5)],
+                CoordinateFormat::Cartesian,
+            )
+        };
+        assert!(matches!(
+            gains("3"),
+            Some(OscEvent::MeterObjectBandGains { band: 3, .. })
+        ));
+        for refused in ["64", "4294967296", "18446744073709551615", "-1"] {
+            assert!(gains(refused).is_none(), "band {refused}");
+        }
+    }
+
     #[test]
     fn object_meter_without_band_args_keeps_an_empty_band_list() {
         let parsed = parse_osc_message(
@@ -1490,6 +1406,37 @@ mod tests {
         ));
     }
 
+    /// The fifth `/meta` argument says the renderer holds the object as
+    /// static; a renderer that predates it sends four, read as not static.
+    #[test]
+    fn parses_the_still_flag_of_an_object_meta() {
+        let meta = |args: &[OscType]| match parse_osc_message(
+            "/omniphony/object/12/meta",
+            args,
+            CoordinateFormat::Cartesian,
+        ) {
+            Some(OscEvent::UpdateMeta { still, .. }) => Some(still),
+            _ => None,
+        };
+        let head = [
+            OscType::Int(0),
+            OscType::String(String::new()),
+            OscType::Long(3),
+            OscType::String(String::new()),
+        ];
+        assert_eq!(meta(&[&head[..], &[OscType::Int(1)]].concat()), Some(true));
+        assert_eq!(meta(&[&head[..], &[OscType::Int(0)]].concat()), Some(false));
+        assert_eq!(meta(&head), Some(false));
+        assert!(matches!(
+            parse_osc_message(
+                osc_contract::STATE_MUTE_STATIC_OBJECTS,
+                &[OscType::Int(1), OscType::Float(250.0)],
+                CoordinateFormat::Cartesian,
+            ),
+            Some(OscEvent::StateMuteStaticObjects { on: true, hold_ms: Some(h) }) if h == 250.0
+        ));
+    }
+
     #[test]
     fn parses_state_source_bounds_as_min_max_pairs() {
         let parsed = parse_osc_message(
@@ -1520,47 +1467,54 @@ pub fn parse_osc_message(
     raw_args: &[OscType],
     coordinate_format: CoordinateFormat,
 ) -> Option<OscEvent> {
-    let parts_owned: Vec<String> = address
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
-        .collect();
-    let parts: Vec<&str> = parts_owned.iter().map(|s| s.as_str()).collect();
+    let address = lowercase(address);
+    let mut inline = [""; INLINE_SEGMENTS];
+    let spilled: Vec<&str>;
+    let count = segments(&address).count();
+    let parts: &[&str] = if count <= INLINE_SEGMENTS {
+        for (slot, segment) in inline.iter_mut().zip(segments(&address)) {
+            *slot = segment;
+        }
+        &inline[..count]
+    } else {
+        spilled = segments(&address).collect();
+        &spilled
+    };
 
     let args: Vec<f64> = raw_args.iter().map(|a| unwrap_arg(a)).collect();
 
     // omniphony object position (xyz or aed)
-    if let Some(ev) = parse_omniphony_object_position(&parts, &args, raw_args, coordinate_format) {
+    if let Some(ev) = parse_omniphony_object_position(parts, &args, raw_args, coordinate_format) {
         return Some(ev);
     }
 
     // omniphony object size
-    if let Some(ev) = parse_omniphony_object_size(&parts, &args, raw_args) {
+    if let Some(ev) = parse_omniphony_object_size(parts, &args, raw_args) {
         return Some(ev);
     }
 
     // omniphony object meta (fixed-channel flag + label)
-    if let Some(ev) = parse_omniphony_object_meta(&parts, &args, raw_args) {
+    if let Some(ev) = parse_omniphony_object_meta(parts, &args, raw_args) {
         return Some(ev);
     }
 
     // omniphony spatial frame
-    if let Some(ev) = parse_omniphony_spatial_frame(&parts, &args) {
+    if let Some(ev) = parse_omniphony_spatial_frame(parts, &args) {
         return Some(ev);
     }
 
-    if let Some(ev) = parse_omniphony_log(&parts, raw_args) {
+    if let Some(ev) = parse_omniphony_log(parts, raw_args) {
         return Some(ev);
     }
 
     // omniphony state
-    if let Some(ev) = parse_omniphony_state(&parts, &args, raw_args) {
+    if let Some(ev) = parse_omniphony_state(parts, &args, raw_args) {
         return Some(ev);
     }
 
     // meters
     if parts.contains(&"meter") {
-        return parse_meter(&parts, &args);
+        return parse_meter(parts, &args);
     }
 
     // remove
@@ -1573,13 +1527,13 @@ pub fn parse_osc_message(
         } else {
             None
         };
-        let id = id_from_arg.or_else(|| find_id_in_address(&parts))?;
+        let id = id_from_arg.or_else(|| find_id_in_address(parts))?;
         return Some(OscEvent::Remove { id });
     }
 
     // generic position (cartesian / spherical)
     let id = {
-        let from_addr = find_id_in_address(&parts);
+        let from_addr = find_id_in_address(parts);
         if from_addr.is_none() && args.len() >= 4 {
             Some(args[0].to_string())
         } else {
@@ -1587,7 +1541,7 @@ pub fn parse_osc_message(
         }
     }?;
 
-    let numeric_args: Vec<f64> = if find_id_in_address(&parts).is_none() && raw_args.len() >= 4 {
+    let numeric_args: Vec<f64> = if find_id_in_address(parts).is_none() && raw_args.len() >= 4 {
         args[1..]
             .iter()
             .copied()
@@ -1649,7 +1603,7 @@ pub fn parse_osc_message(
 }
 
 pub fn is_heartbeat_address(address: &str) -> HeartbeatResponse {
-    let lower = address.to_lowercase();
+    let lower = lowercase(address);
     if lower == "/omniphony/heartbeat/ack" {
         HeartbeatResponse::Ack
     } else if lower == "/omniphony/heartbeat/unknown" {
@@ -1703,7 +1657,7 @@ mod untrusted_input_tests {
 
     /// Addresses with an id or a field in them, which the contract lists only
     /// as prefixes: one instance of each shape the parser matches.
-    const TEMPLATED: &[&str] = &[
+    pub(super) const TEMPLATED: &[&str] = &[
         "/omniphony/object/1/xyz",
         "/omniphony/object/1/aed",
         "/omniphony/object/1/size",
@@ -1729,7 +1683,7 @@ mod untrusted_input_tests {
 
     /// Argument lists a sender may get wrong: none at all, too few, the wrong
     /// type, a non-finite number, and many.
-    fn argument_lists() -> Vec<Vec<OscType>> {
+    pub(super) fn argument_lists() -> Vec<Vec<OscType>> {
         vec![
             vec![],
             vec![OscType::Int(1)],
@@ -1817,7 +1771,7 @@ mod contract_conformance_tests {
         ),
     ];
 
-    fn sample(kind: Arg) -> OscType {
+    pub(super) fn sample(kind: Arg) -> OscType {
         match kind {
             Arg::Int => OscType::Int(1),
             Arg::Float => OscType::Float(1.0),
@@ -1858,6 +1812,130 @@ mod contract_conformance_tests {
                 let args: Vec<OscType> = shape[..len].iter().copied().map(sample).collect();
                 let _ = parse_osc_message(address, &args, CoordinateFormat::Cartesian);
             }
+        }
+    }
+}
+
+/// What each address becomes, whatever the way it is spelled.
+#[cfg(test)]
+mod event_tests {
+    use super::contract_conformance_tests::sample;
+    use super::untrusted_input_tests::{TEMPLATED, argument_lists};
+    use super::{CoordinateFormat, SCALAR_STATE, lowercase, parse_osc_message};
+    use crate::osc_contract::shapes;
+    use rosc::OscType;
+    use std::borrow::Cow;
+
+    fn event(address: &str, args: &[OscType]) -> String {
+        format!(
+            "{:?}",
+            parse_osc_message(address, args, CoordinateFormat::Cartesian)
+        )
+    }
+
+    /// `parser_events.txt` holds the event of every state address of the
+    /// contract: for the arguments its shape gives, for one negative
+    /// fractional number and for none. A state row that names the wrong event
+    /// or reads its argument another way shows up as a changed line. A
+    /// message that is not an event has no line.
+    #[test]
+    fn every_state_address_becomes_its_own_event() {
+        let mut got = Vec::new();
+        for (address, shape) in shapes::STATE {
+            let shaped: Vec<OscType> = shape.iter().copied().map(sample).collect();
+            for args in [shaped, vec![OscType::Float(-3.75)], vec![]] {
+                let event = event(address, &args);
+                if event != "None" {
+                    got.push(format!("{address} {args:?} => {event}"));
+                }
+            }
+        }
+        got.sort();
+        let want: Vec<&str> = include_str!("parser_events.txt").lines().collect();
+        assert!(want.len() > shapes::STATE.len(), "an empty snapshot");
+        let missing: Vec<_> = want
+            .iter()
+            .filter(|w| !got.iter().any(|g| g == *w))
+            .collect();
+        let new: Vec<_> = got.iter().filter(|g| !want.contains(&g.as_str())).collect();
+        assert!(
+            missing.is_empty() && new.is_empty(),
+            "no longer produced: {missing:#?}\nnot in parser_events.txt: {new:#?}"
+        );
+    }
+
+    /// Case and empty segments do not count.
+    #[test]
+    fn the_spelling_of_an_address_does_not_change_its_event() {
+        let state = shapes::STATE.iter().map(|(address, _)| *address);
+        let mut events = 0;
+        for address in state.chain(TEMPLATED.iter().copied()) {
+            for args in argument_lists() {
+                let want = event(address, &args);
+                events += usize::from(want != "None");
+                for spelled in [
+                    address.to_uppercase(),
+                    address.replace('o', "O"),
+                    // The Kelvin sign: lowercase makes it an ASCII `k`.
+                    address.replace('k', "\u{212a}"),
+                    format!("{address}/"),
+                    address.replace('/', "//"),
+                    // Enough empty segments to pass the inline ones.
+                    address.replace('/', "//////////"),
+                    address[1..].to_string(),
+                ] {
+                    assert_eq!(event(&spelled, &args), want, "{spelled} {args:?}");
+                }
+            }
+        }
+        assert!(events > 300, "too few events to mean anything: {events}");
+    }
+
+    /// An extra, a missing or a different segment makes another address.
+    #[test]
+    fn a_scalar_state_address_is_matched_whole() {
+        let mut inner = 0;
+        for (address, _) in SCALAR_STATE {
+            let args = [OscType::Float(1.0)];
+            let text = [OscType::String("x".into())];
+            let longer = format!("{address}/more");
+            // Past the segments kept on the stack.
+            let long = format!("{address}/a/b/c/d/e/f/g/h");
+            let other_root = address.replacen("/state/", "/other/", 1);
+            let mut wrong_addresses = vec![longer, long, other_root];
+            // `/omniphony/state/<group>/…/<leaf>`: without its group, and
+            // under another one.
+            let tail = address.strip_prefix("/omniphony/state/").unwrap();
+            if let Some((_, rest)) = tail.split_once('/') {
+                inner += 1;
+                wrong_addresses.push(format!("/omniphony/state/other/{rest}"));
+                let without = format!("/omniphony/state/{rest}");
+                // `object_test/clip` without its group is `clip`, another
+                // address of the contract.
+                if shapes::state(&without).is_none() {
+                    wrong_addresses.push(without);
+                }
+            }
+            for wrong in wrong_addresses {
+                assert_eq!(event(&wrong, &args), "None", "{wrong}");
+                assert_eq!(event(&wrong, &text), "None", "{wrong}");
+            }
+        }
+        assert!(inner > 20, "too few grouped addresses: {inner}");
+    }
+
+    /// An address longer than the inline segments is still read.
+    #[test]
+    fn an_address_of_many_segments_keeps_them_all() {
+        let got = event("/a/b/c/d/e/f/g/h/i/object/7/remove", &[]);
+        assert_eq!(got, r#"Some(Remove { id: "7" })"#);
+    }
+
+    #[test]
+    fn a_contract_address_is_lowercase_without_a_copy() {
+        let state = shapes::STATE.iter().map(|(address, _)| *address);
+        for address in state.chain(TEMPLATED.iter().copied()) {
+            assert!(matches!(lowercase(address), Cow::Borrowed(_)), "{address}");
         }
     }
 }

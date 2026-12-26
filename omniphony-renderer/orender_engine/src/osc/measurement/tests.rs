@@ -538,6 +538,24 @@ fn profile_settings_are_absolute_atomic_and_revision_guarded() {
         "invalid_settings",
     );
     assert_eq!(service.snapshot(), before, "no partial write");
+    // Above the gain ceiling every control shares: refused whole, never
+    // clamped into a level the client did not ask for.
+    let mut too_loud = settings.clone();
+    too_loud[0].gain_db = 18.0;
+    assert_error(
+        command(
+            &mut service,
+            &owner,
+            1,
+            Command::SetOutputs {
+                expected_revision: before.revision.clone(),
+                settings: too_loud,
+            },
+            now,
+        ),
+        "invalid_settings",
+    );
+    assert_eq!(service.snapshot(), before, "no partial write");
     let Reply::Snapshot { snapshot: after } =
         command(&mut service, &owner, 2, request.clone(), now)
     else {
@@ -1789,4 +1807,163 @@ fn a_bass_managed_sweep_may_start_below_the_output_band_and_is_echoed() {
     };
     assert!(progress.bass_managed);
     assert_eq!(progress.output_id, snapshot.outputs[0].id);
+}
+
+/// mgth/Omniphony#965: speakers calibrated, or filters applied, by a
+/// measurement client on a layout that stands in for one that did not load
+/// make that layout the user's own; a refused command does not.
+mod stand_in_layout {
+    use super::*;
+    use renderer::live_params::SubstituteLayout;
+
+    fn standing_in() -> Arc<RendererControl> {
+        let control = fixture_control();
+        control.set_layout_substitute(Some(SubstituteLayout {
+            link: Some("room.yaml".into()),
+            reason: "did not load".into(),
+        }));
+        control
+    }
+
+    #[test]
+    fn a_calibration_makes_the_layout_the_users() {
+        let control = standing_in();
+        let mut service = Service::new(control.clone(), 42, None);
+        let (owner, _client) = peer();
+        let before = service.snapshot();
+        let setting = |delay_ms| OutputSetting {
+            output_id: before.outputs[0].id.clone(),
+            gain_db: -3.0,
+            delay_ms,
+        };
+        let refused = command(
+            &mut service,
+            &owner,
+            1,
+            Command::SetOutputs {
+                expected_revision: before.revision.clone(),
+                settings: vec![setting(MAX_DELAY_MS + 1.0)],
+            },
+            Instant::now(),
+        );
+        assert_error(refused, "invalid_settings");
+        assert!(control.layout_substitute().is_some(), "refused: no edit");
+
+        let reply = command(
+            &mut service,
+            &owner,
+            2,
+            Command::SetOutputs {
+                expected_revision: before.revision.clone(),
+                settings: vec![setting(1.5)],
+            },
+            Instant::now(),
+        );
+        let Reply::Snapshot { snapshot: after } = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(control.layout_substitute(), None);
+
+        // The values the snapshot shows, sent back, are no edit.
+        control.set_layout_substitute(Some(SubstituteLayout {
+            link: Some("room.yaml".into()),
+            reason: "did not load".into(),
+        }));
+        let reply = command(
+            &mut service,
+            &owner,
+            3,
+            Command::SetOutputs {
+                expected_revision: after.revision.clone(),
+                settings: after
+                    .outputs
+                    .iter()
+                    .map(|o| OutputSetting {
+                        output_id: o.id.clone(),
+                        gain_db: o.gain_db,
+                        delay_ms: o.delay_ms,
+                    })
+                    .collect(),
+            },
+            Instant::now(),
+        );
+        assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
+        assert!(control.layout_substitute().is_some(), "unchanged: no edit");
+    }
+
+    /// mgth/Omniphony#1088, review round 3: an output without a live entry
+    /// (a speaker added, or kept over a layout that did not load) plays its
+    /// layout's gain and delay, and is compared with them: those values
+    /// sent back are no edit, another gain is one.
+    #[test]
+    fn a_calibration_is_compared_with_what_the_output_plays() {
+        for (tag, gain_db, delay_ms, adopts) in [
+            ("same", -6.0_f32, 2.0_f32, false),
+            ("gain", 0.0, 2.0, true),
+            ("delay", -6.0, 0.0, true),
+        ] {
+            let mut layout = renderer::speaker_layout::SpeakerLayout::preset("7.1.4").unwrap();
+            layout.speakers[0].gain_db = -6.0;
+            layout.speakers[0].delay_ms = 2.0;
+            let control = renderer::spatial_renderer::SpatialRenderer::new(
+                renderer::test_support::small_grid_spec(layout),
+            )
+            .unwrap()
+            .renderer_control();
+            control.set_layout_substitute(Some(SubstituteLayout {
+                link: Some("room.yaml".into()),
+                reason: "did not load".into(),
+            }));
+            control.live.write().speakers.remove(&0);
+            let mut service = Service::new(control.clone(), 42, None);
+            let (owner, _client) = peer();
+            let before = service.snapshot();
+            assert_eq!(
+                (before.outputs[0].gain_db, before.outputs[0].delay_ms),
+                (-6.0, 2.0),
+                "{tag}: the layout's values shown"
+            );
+            let reply = command(
+                &mut service,
+                &owner,
+                1,
+                Command::SetOutputs {
+                    expected_revision: before.revision.clone(),
+                    settings: vec![OutputSetting {
+                        output_id: before.outputs[0].id.clone(),
+                        gain_db,
+                        delay_ms,
+                    }],
+                },
+                Instant::now(),
+            );
+            assert!(matches!(reply, Reply::Snapshot { .. }), "{tag}: {reply:?}");
+            assert_eq!(control.layout_substitute().is_none(), adopts, "{tag}");
+        }
+    }
+
+    #[test]
+    fn applied_filters_make_the_layout_the_users() {
+        let control = standing_in();
+        let mut service = Service::new(control.clone(), 42, None);
+        let (owner, _client) = peer();
+        let done = upload(&mut service, &owner, 1, 48_000, &decaying(64), 64);
+        let before = service.snapshot();
+
+        let reply = command(
+            &mut service,
+            &owner,
+            20,
+            Command::SetOutputFilters {
+                expected_revision: before.revision.clone(),
+                outputs: vec![OutputFilterSetting {
+                    output_id: before.outputs[0].id.clone(),
+                    filter: Some(done.upload_id.clone()),
+                }],
+            },
+            Instant::now(),
+        );
+        assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
+        assert_eq!(control.layout_substitute(), None);
+    }
 }

@@ -13,15 +13,18 @@
 
 pub mod apply;
 pub mod dispatch;
+pub(crate) mod issued;
 mod link;
+pub mod pairing_desk;
+pub(crate) use link::LOST_PAIRING;
 #[allow(dead_code)]
 pub mod parser;
 mod playout;
+pub mod secure;
 pub mod state_sync;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +32,8 @@ use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder
 
 use crate::host::runtime::{StopToken, Worker};
 use dispatch::{Change, Live, apply_event};
+pub use issued::{ControlTx, Outbox, control_queue};
+use issued::{Encoder, Queued, Sending};
 use link::{Backoff, Link, Received};
 use parser::{CoordinateFormat, HeartbeatResponse, is_heartbeat_address, parse_osc_message};
 use playout::{Offer, Playout};
@@ -46,6 +51,19 @@ const READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// which would change the socket's timeout (a syscall) on every pass; a
 /// quarter of a 60 Hz frame is as late as a release can be.
 const PLAYOUT_TICK: Duration = Duration::from_millis(4);
+/// How long one turn of the listener goes on sending control messages (one
+/// always goes): an upload keeps the control channel full, and a link
+/// slowed down by the engine would otherwise keep the listener sending,
+/// with no turn left for what it receives (the acknowledgements) or for its
+/// heartbeat.
+const CONTROL_TURN: Duration = Duration::from_millis(20);
+/// While control messages are still queued, what is received goes first:
+/// the channel is sent from only once nothing more is waiting, or after
+/// this many turns that each received something.
+const RECEIVE_FIRST: u32 = 64;
+/// How long the listener waits on the link when control messages are still
+/// queued: barely, so that they go on at the link's pace.
+const CONTROL_YIELD: Duration = Duration::from_millis(1);
 /// While `osc_snapshot_ready` is false, re-register this often (host value).
 const SNAPSHOT_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const RECV_BUF: usize = 65_536;
@@ -101,6 +119,9 @@ pub struct OscStats {
     pub upload_link: UploadLink,
     /// The renderer's last goodbye, for the auto-start watchdog.
     pub goodbye: Goodbye,
+    /// The engines this Studio is paired with, and the authenticated
+    /// session's state (`secure`).
+    pub remote: secure::Remote,
 }
 
 /// When the renderer last said goodbye (`STATE_SHUTDOWN`). A renderer that
@@ -226,12 +247,52 @@ impl SendWindow {
 pub struct UploadLink {
     state: Mutex<UploadLinkState>,
     moved: std::sync::Condvar,
+    /// Held while a choice takes its ticket and selects its file, and while
+    /// a finished upload checks its ticket and selects: an older upload's
+    /// selection never lands after a newer choice's. Taken before any other
+    /// lock a selection takes, and never while one is held.
+    choice: Mutex<()>,
+}
+
+/// The setting a file is chosen for: a choice supersedes earlier choices
+/// for the same setting only (clearing one speaker's filter leaves another
+/// speaker's upload alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    ObjectClip,
+    CorrectionFilter(i32),
+    /// The binaural source: SOFA, BRIR or a built-in one.
+    Hrir,
+}
+
+/// A choice of a file for a [`Setting`] ([`UploadLink::ticket`],
+/// [`UploadLink::choose`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    n: u64,
+    setting: Setting,
+}
+
+impl Ticket {
+    /// Its number, unique in this run.
+    pub fn number(self) -> u64 {
+        self.n
+    }
 }
 
 #[derive(Default)]
 struct UploadLinkState {
     /// The transfer in progress: the last one begun.
     transfer: u64,
+    /// The setting the transfer in progress (or last done) is for.
+    transfer_for: Option<Setting>,
+    /// Where ticket numbers come from.
+    next: u64,
+    /// The last upload the user asked for ([`UploadLink::ticket`]): only it
+    /// may begin a transfer (the engine takes one at a time).
+    latest_ticket: u64,
+    /// The last choice made for each setting: only it may select its file.
+    choices: Vec<(Setting, u64)>,
     /// Its messages the listener has dealt with, sent or not.
     handled: u32,
     /// One of them was not sent on the link of its `begin`.
@@ -258,14 +319,156 @@ pub enum UploadFate {
 }
 
 impl UploadLink {
-    /// Begin a transfer: the number its messages carry.
+    /// A new upload the user asked for: from now on only it may begin a
+    /// transfer ([`Self::begin_as`]), so an older one retrying never
+    /// supersedes it.
+    pub fn ticket(&self, setting: Setting) -> Ticket {
+        let mut state = self.state.lock().unwrap();
+        let ticket = Self::chosen_locked(&mut state, setting);
+        state.latest_ticket = ticket.n;
+        ticket
+    }
+
+    /// A new choice for `setting`: the last one for it from now on.
+    fn chosen_locked(state: &mut UploadLinkState, setting: Setting) -> Ticket {
+        state.next += 1;
+        let n = state.next;
+        match state.choices.iter_mut().find(|(s, _)| *s == setting) {
+            Some(entry) => entry.1 = n,
+            None => state.choices.push((setting, n)),
+        }
+        Ticket { n, setting }
+    }
+
+    fn is_latest_choice(state: &UploadLinkState, ticket: Ticket) -> bool {
+        state
+            .choices
+            .iter()
+            .any(|&(s, n)| s == ticket.setting && n == ticket.n)
+    }
+
+    /// A choice the user made now for `setting` that needs no upload (a
+    /// path the engine reads, a built-in source, a filter cleared): `select`
+    /// runs before any upload for that setting that finishes meanwhile may
+    /// select its own file, and a transfer under way for it is over (an
+    /// engine that activates a file on its `end` must not get it).
+    pub fn choose<R>(&self, setting: Setting, select: impl FnOnce(Ticket) -> R) -> R {
+        let _choice = self.choice.lock().unwrap();
+        let ticket = {
+            let mut state = self.state.lock().unwrap();
+            let ticket = Self::chosen_locked(&mut state, setting);
+            self.end_transfer_for_locked(&mut state, setting);
+            ticket
+        };
+        select(ticket)
+    }
+
+    /// A transfer under way for `setting` is over: nothing more of it is
+    /// sent, its `end` included.
+    fn end_transfer_for_locked(&self, state: &mut UploadLinkState, setting: Setting) {
+        if state.transfer_for == Some(setting) {
+            state.transfer += 1;
+            state.handled = 0;
+            state.lost = false;
+            self.moved.notify_all();
+        }
+    }
+
+    /// A choice made earlier (a download chosen then) whose file needs no
+    /// upload, made effective now: as [`Self::choose`], if it is still the
+    /// last choice for its setting. Whether `select` ran.
+    pub fn enact(&self, ticket: Ticket, select: impl FnOnce()) -> bool {
+        let _choice = self.choice.lock().unwrap();
+        {
+            let mut state = self.state.lock().unwrap();
+            if !Self::is_latest_choice(&state, ticket) {
+                return false;
+            }
+            self.end_transfer_for_locked(&mut state, ticket.setting);
+        }
+        select();
+        true
+    }
+
+    /// A choice for `setting` made now whose file is not there yet (a
+    /// download): it supersedes earlier choices for the setting, and begins
+    /// nothing until [`Self::renew`]ed.
+    pub fn reserve(&self, setting: Setting) -> Ticket {
+        Self::chosen_locked(&mut self.state.lock().unwrap(), setting)
+    }
+
+    /// A choice taken earlier (a download chosen then, done now) that is
+    /// still the last for its setting becomes an upload asked for now: it
+    /// may begin a transfer. `None` once chosen over.
+    pub fn renew(&self, ticket: Ticket) -> Option<Ticket> {
+        let mut state = self.state.lock().unwrap();
+        if !Self::is_latest_choice(&state, ticket) {
+            return None;
+        }
+        let renewed = Self::chosen_locked(&mut state, ticket.setting);
+        state.latest_ticket = renewed.n;
+        Some(renewed)
+    }
+
+    /// Run `select` if `ticket` is still the last choice made for its
+    /// setting, and say whether it ran. No newer choice can be made while it
+    /// runs.
+    pub fn select_if_latest(&self, ticket: Ticket, select: impl FnOnce()) -> bool {
+        let _choice = self.choice.lock().unwrap();
+        if !Self::is_latest_choice(&self.state.lock().unwrap(), ticket) {
+            return false;
+        }
+        select();
+        true
+    }
+
+    /// The pairing the transfer in progress was sent under is forgotten: it
+    /// is over, and no upload asked for before may begin again (over a link
+    /// in the clear, it would resend the whole file there).
+    pub(crate) fn revoke(&self) {
+        // Not while a finished upload selects: one that passed its check
+        // before the revocation has queued its selection before Forget's.
+        let _choice = self.choice.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.next += 1;
+        state.latest_ticket = state.next;
+        state.choices.clear();
+        state.transfer += 1;
+        state.handled = 0;
+        state.lost = false;
+        self.moved.notify_all();
+    }
+
+    /// Begin a transfer for upload `ticket`, if it is still the latest one
+    /// asked for: the number its messages carry. `None` once a newer upload
+    /// was asked for. Checked and begun under one lock.
+    /// Nor once another choice was made for its setting.
+    pub fn begin_as(&self, ticket: Ticket) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        if state.latest_ticket != ticket.n || !Self::is_latest_choice(&state, ticket) {
+            return None;
+        }
+        state.transfer_for = Some(ticket.setting);
+        Some(Self::begin_locked(&mut state, &self.moved))
+    }
+
+    /// Begin a transfer for a new upload: the number its messages carry.
+    /// Ticket and transfer are taken under one lock: no newer upload asked
+    /// for meanwhile is superseded by it.
     pub fn begin(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
+        state.next += 1;
+        state.latest_ticket = state.next;
+        state.transfer_for = None;
+        Self::begin_locked(&mut state, &self.moved)
+    }
+
+    fn begin_locked(state: &mut UploadLinkState, moved: &std::sync::Condvar) -> u64 {
         state.transfer += 1;
         state.handled = 0;
         state.lost = false;
         state.stream = false;
-        self.moved.notify_all();
+        moved.notify_all();
         state.transfer
     }
 
@@ -361,6 +564,7 @@ impl OscStats {
             send_window: SendWindow::default(),
             upload_link: UploadLink::default(),
             goodbye: Goodbye::default(),
+            remote: secure::Remote::default(),
         })
     }
 
@@ -399,8 +603,9 @@ pub struct ListenerConfig {
 /// subscriptions of the energy volumes.
 #[derive(Debug, Clone)]
 pub enum Control {
-    /// One OSC message to the registered renderer (dropped when there is no
-    /// target). Every `control_*` command of the host ends up here.
+    /// One OSC message to the registered renderer, sent for the owner it was
+    /// issued under (see [`issued`]), or not sent. Every `control_*` command of
+    /// the host ends up here.
     Send {
         address: String,
         args: Vec<OscType>,
@@ -438,9 +643,22 @@ pub enum Control {
         speaker_index: i32,
     },
     UnsubscribeGainTable,
+    /// A pairing was forgotten: lift the holds on `release`. Queued behind
+    /// every control the user gave before Forget, so all of them meet the
+    /// engine still held (offline, or its revoked stream: nothing goes in
+    /// the clear), and only what follows Forget may reach it without
+    /// authentication.
+    Forgotten {
+        release: Vec<SocketAddr>,
+    },
 }
 
-pub type ControlTx = Sender<Control>;
+/// What the listener does with [`Control::Forgotten`]: the holds go.
+pub(crate) fn forgotten(stats: &OscStats, release: &[SocketAddr]) {
+    for addr in release {
+        stats.remote.release(*addr);
+    }
+}
 
 /// Resolve a `host:port` spec to the renderer's address.
 ///
@@ -489,13 +707,17 @@ pub fn spawn_listener(
     stats: Arc<OscStats>,
     cfg: ListenerConfig,
 ) -> std::io::Result<(u16, ControlTx, Worker)> {
-    let socket = UdpSocket::bind(("0.0.0.0", cfg.listen_port))?;
+    let socket = UdpSocket::bind((listen_address(cfg.register), cfg.listen_port))?;
     // Every control message leaves through this socket, backend files included.
     ensure_send_buffer(&socket);
     let port = socket.local_addr()?.port();
     socket.set_read_timeout(Some(READ_TIMEOUT))?;
     stats.listen_port.store(u64::from(port), Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx, shown) = {
+        let model = live.lock().unwrap();
+        let (tx, rx) = control_queue(&model);
+        (tx, rx, model.said.shown())
+    };
     let worker = Worker::spawn("osc-listener", move |stop| {
         listener_loop(
             socket,
@@ -507,6 +729,7 @@ pub fn spawn_listener(
             cfg.metering,
             cfg.playout_sync,
             rx,
+            shown,
             stop,
         )
     })?;
@@ -515,15 +738,16 @@ pub fn spawn_listener(
 
 #[allow(clippy::too_many_arguments)]
 fn listener_loop(
-    socket: UdpSocket,
-    port: u16,
+    mut socket: UdpSocket,
+    mut port: u16,
     live: SharedLive,
     waker: Waker,
     stats: Arc<OscStats>,
     register: Option<SocketAddr>,
     metering: bool,
     playout_sync: bool,
-    control: Receiver<Control>,
+    control: Outbox,
+    shown: Arc<issued::Shown>,
     stop: StopToken,
 ) {
     let mut buf = vec![0u8; RECV_BUF];
@@ -549,9 +773,29 @@ fn listener_loop(
     // The upload in progress and where its `begin` went: the transfer, the
     // link (`Link::id`) and the renderer. See `UploadLink`.
     let mut upload_on: Option<(u64, u64, SocketAddr)> = None;
+    // An authenticated stream was closed for its forgotten pairing: the
+    // controls queued until the next drain were queued under it (or right
+    // after Forget, before the listener saw it), and none of them is sent,
+    // in the clear or otherwise.
+    let mut drop_queued_sends = false;
+    // Control messages left in the channel by the last turn's burst, and
+    // the turns since one was sent from.
+    let mut control_backlog = false;
+    let mut turns_without_control = 0u32;
+    let mut encoder = Encoder::default();
+    // Something not applied is shown: the state is to be asked for again.
+    let mut refetch = false;
 
     if let Some(addr) = register {
-        register_with(&mut link, &backoff, &socket, addr, port, metering);
+        register_with(
+            &mut link,
+            &mut backoff,
+            &stats.remote,
+            &socket,
+            addr,
+            port,
+            metering,
+        );
     }
 
     loop {
@@ -563,13 +807,27 @@ fn listener_loop(
                 Some((&stream_packet[..], from))
             }
             Ok(Received::Timeout) => None,
-            Ok(Received::StreamClosed) => {
+            Ok(closed @ (Received::StreamClosed | Received::Revoked)) => {
+                if matches!(closed, Received::Revoked) {
+                    drop_queued_sends = true;
+                    // Nor is an upload begun again after it.
+                    stats.upload_link.revoke();
+                }
                 // The renderer went away, or the port was not an engine's:
                 // register again, which tries the stream again when allowed.
                 stats.registered.store(false, Ordering::Relaxed);
+                link_lost(&mut live.lock().unwrap());
                 repaint_pending = true;
                 if let Some(addr) = register {
-                    register_with(&mut link, &backoff, &socket, addr, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        addr,
+                        port,
+                        metering,
+                    );
                 }
                 None
             }
@@ -579,6 +837,9 @@ fn listener_loop(
                 None
             }
         };
+        // Only the engine's packets go before the control channel: anyone
+        // else's (dropped below) must not hold it back.
+        let received = incoming.is_some_and(|(_, from)| accepts_sender(register, from));
         match incoming {
             // Replies use a separate ephemeral socket; reject other IPs
             // without starving control draining or shutdown below.
@@ -608,7 +869,8 @@ fn listener_loop(
                             // Asked here, where the model is locked anyway:
                             // packets keep coming (meters, the heartbeat
                             // acks), so a lost reply is asked again soon.
-                            outcome.refresh = model.state_sync.refresh_due(Instant::now());
+                            outcome.refresh = model.refresh_due(Instant::now());
+                            outcome.counted = model.state_sync.is_counted();
                         }
                         // A state update went missing: the snapshot again,
                         // and nothing else.
@@ -616,12 +878,13 @@ fn listener_loop(
                             && let Some(addr) = register
                         {
                             log::debug!("[osc] state generation fell behind, asking for a refresh");
-                            send_int(
+                            ask_for_state(
                                 &mut link,
                                 &socket,
                                 addr,
-                                crate::osc_contract::CONTROL_STATE_REFRESH,
-                                i32::from(port),
+                                port,
+                                metering,
+                                outcome.counted,
                             );
                         }
                         if outcome.reregister
@@ -641,7 +904,15 @@ fn listener_loop(
                                     "[osc] renderer does not know this client; re-registering"
                                 );
                             }
-                            register_with(&mut link, &backoff, &socket, addr, port, metering);
+                            register_with(
+                                &mut link,
+                                &mut backoff,
+                                &stats.remote,
+                                &socket,
+                                addr,
+                                port,
+                                metering,
+                            );
                         }
                         if outcome.ack {
                             last_ack = Instant::now();
@@ -687,6 +958,9 @@ fn listener_loop(
         if playout.next_due_in(Instant::now()).is_some() {
             wanted = wanted.min(PLAYOUT_TICK);
         }
+        if control_backlog {
+            wanted = wanted.min(CONTROL_YIELD);
+        }
         if wanted != read_timeout {
             match socket.set_read_timeout(Some(wanted)) {
                 Ok(()) => read_timeout = wanted,
@@ -696,10 +970,37 @@ fn listener_loop(
 
         // Drain the control channel. `Reconnect` works without a target;
         // everything else needs one and is dropped otherwise (the host does
-        // the same: no socket target, no send).
-        while let Ok(msg) = control.try_recv() {
+        // the same: no socket target, no send). A burst at a time, so that
+        // what is received and the heartbeat get their turn; but all of it
+        // when it is dropped (a revoked stream's queue), which is quick and
+        // must not reach the next link.
+        let turn = Instant::now();
+        // Closing: whatever is queued goes first, all of it (a last stop of
+        // the test signal among it), as before the turns were bounded.
+        let stopping = stop.cancelled();
+        let send_now = !control_backlog
+            || stopping
+            || drop_queued_sends
+            || !received
+            || turns_without_control + 1 >= RECEIVE_FIRST;
+        let mut next_control = if send_now {
+            turns_without_control = 0;
+            control_backlog = false;
+            control.next()
+        } else {
+            turns_without_control += 1;
+            None
+        };
+        while let Some(Queued {
+            issued,
+            control: msg,
+        }) = next_control.take()
+        {
             match msg {
                 Control::Reconnect { target, request } => {
+                    let same_address = register == Some(target);
+                    // What follows is for the engine now chosen.
+                    drop_queued_sends = false;
                     // An upload does not go on across a registration.
                     upload_on = None;
                     register = Some(target);
@@ -712,17 +1013,34 @@ fn listener_loop(
                     playout.reset();
                     {
                         let mut model = live.lock().unwrap();
+                        let stops = std::mem::take(&mut model.test_stops);
                         apply_connection_reset(&mut model, request);
+                        if same_address {
+                            // A test it plays is still ours to stop.
+                            model.test_stops = stops;
+                        }
                     }
                     repaint_pending = true;
                     // Another renderer: its own stream, if it serves one.
                     link.close();
                     backoff.reset();
-                    register_with(&mut link, &backoff, &socket, target, port, metering);
+                    // And its own reach: a renderer on another machine
+                    // cannot answer a socket bound to loopback.
+                    port = rebind_for_target(&mut socket, target, port, read_timeout);
+                    stats.listen_port.store(u64::from(port), Ordering::Relaxed);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        target,
+                        port,
+                        metering,
+                    );
                 }
                 Control::SetMetering { enabled } => {
                     metering = enabled;
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_ints(
                             &mut link,
                             &socket,
@@ -733,9 +1051,62 @@ fn listener_loop(
                     }
                 }
                 Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
-                Control::Send { address, args } => {
+                Control::Forgotten { release } => {
+                    forgotten(&stats, &release);
+                    // What follows Forget was given after it: sent.
+                    drop_queued_sends = false;
+                    // Reached as the user now chose: register again, on
+                    // whatever link its pairing (or none) gives it. Until
+                    // that link acknowledges and sends its state, Studio is
+                    // not connected: the stream that answered is gone.
+                    upload_on = None;
                     if let Some(addr) = register {
-                        send_args(&mut link, &socket, addr, &address, args);
+                        stats.registered.store(false, Ordering::Relaxed);
+                        {
+                            let mut model = live.lock().unwrap();
+                            link_lost(&mut model);
+                            model.app.osc_snapshot_ready = false;
+                        }
+                        last_snapshot_request = Instant::now();
+                        repaint_pending = true;
+                        link.close();
+                        backoff.reset();
+                        register_with(
+                            &mut link,
+                            &mut backoff,
+                            &stats.remote,
+                            &socket,
+                            addr,
+                            port,
+                            metering,
+                        );
+                    }
+                }
+                // The queue of a revoked stream (see `drop_queued_sends`).
+                Control::Send { .. } if drop_queued_sends => {}
+                Control::Send { address, args } => {
+                    let now = shown.issued();
+                    match (register, issued::route(issued, now, &address)) {
+                        (Some(addr), Some(sending)) => {
+                            let message = OscPacket::Message(OscMessage {
+                                addr: address,
+                                args,
+                            });
+                            send_control(&mut link, &socket, addr, &mut encoder, sending, &message);
+                        }
+                        (None, Some(_)) => {}
+                        (_, None) => {
+                            let mut model = live.lock().unwrap();
+                            let ready = model.app.osc_snapshot_ready;
+                            model.state_sync.refetch(ready);
+                            model.test_stops.not_sent(&address, &args);
+                            model.nothing_awaited();
+                            if model.said.first_unsent() {
+                                model.push_log("warn", "control", unsent(issued, now, &address));
+                            }
+                            refetch = true;
+                            repaint_pending = true;
+                        }
                     }
                 }
                 Control::SendUpload {
@@ -747,9 +1118,11 @@ fn listener_loop(
                 } => {
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
-                    let sent = match register {
+                    let now = shown.issued();
+                    let sending = issued::route(issued, now, &address);
+                    let sent = match register.filter(|_| !drop_queued_sends).zip(sending) {
                         // Nothing of a transfer another one has replaced.
-                        Some(addr) if stats.upload_link.is_current(transfer) => {
+                        Some((addr, sending)) if stats.upload_link.is_current(transfer) => {
                             let here = (transfer, link.id(), addr);
                             if first {
                                 upload_on = Some(here);
@@ -757,7 +1130,18 @@ fn listener_loop(
                             // Not on another link than its `begin`: the
                             // renderer would take it for another sender's.
                             let sent = upload_on == Some(here) && {
-                                let taken = send_args(&mut link, &socket, addr, &address, args);
+                                let message = OscPacket::Message(OscMessage {
+                                    addr: address,
+                                    args,
+                                });
+                                let taken = send_control(
+                                    &mut link,
+                                    &socket,
+                                    addr,
+                                    &mut encoder,
+                                    sending,
+                                    &message,
+                                );
                                 refused_by_stream = on_stream && !taken;
                                 taken
                             };
@@ -783,7 +1167,7 @@ fn listener_loop(
                     have_version,
                     speaker_index,
                 } => {
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_ints(
                             &mut link,
                             &socket,
@@ -794,7 +1178,7 @@ fn listener_loop(
                     }
                 }
                 Control::UnsubscribeGainTable => {
-                    if let Some(addr) = register {
+                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
                         send_ints(
                             &mut link,
                             &socket,
@@ -805,10 +1189,38 @@ fn listener_loop(
                     }
                 }
             }
+            if turn.elapsed() >= CONTROL_TURN && !drop_queued_sends && !stopping {
+                control_backlog = true;
+                break;
+            }
+            next_control = control.next();
+        }
+        if control_backlog && read_timeout > CONTROL_YIELD {
+            match socket.set_read_timeout(Some(CONTROL_YIELD)) {
+                Ok(()) => read_timeout = CONTROL_YIELD,
+                Err(e) => log::debug!("[osc] set_read_timeout({CONTROL_YIELD:?}): {e}"),
+            }
+        }
+        // The queue as it was when the revoked stream closed is gone.
+        drop_queued_sends = false;
+        // Now rather than with the next packet, which may be seconds away.
+        // Not while a snapshot is arriving: its end is a packet.
+        if refetch && let Some(addr) = register {
+            let (due, counted) = {
+                let mut model = live.lock().unwrap();
+                let due = model.state_sync.refetch_due() && model.refresh_due(Instant::now());
+                refetch = model.state_sync.refetch_due();
+                (due, model.state_sync.is_counted())
+            };
+            if due {
+                ask_for_state(&mut link, &socket, addr, port, metering, counted);
+            }
         }
 
         stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
-        if stop.cancelled() {
+        // Closing with messages left by a turn bounded before it knew: one
+        // more turn sends them.
+        if stop.cancelled() && !control_backlog {
             stats.registered.store(false, Ordering::Relaxed);
             stats.stream_link.store(false, Ordering::Relaxed);
             stats.send_window.close();
@@ -816,7 +1228,8 @@ fn listener_loop(
             link.close();
             return;
         }
-        if let Some(addr) = register {
+        // The turn left to a closing listener only sends what is queued.
+        if let Some(addr) = register.filter(|_| !stop.cancelled()) {
             let now = Instant::now();
             // On datagrams with a renderer on this machine: try the stream
             // again on a timer of its own. Nothing else would once the
@@ -824,9 +1237,17 @@ fn listener_loop(
             // register again.
             if !link.is_stream() && now >= next_tcp_probe {
                 next_tcp_probe = now + TCP_PROBE_INTERVAL;
-                if link.prepare(addr, &backoff) {
+                if link.prepare(addr, &mut backoff, &stats.remote) {
                     last_snapshot_request = now;
-                    register_with(&mut link, &backoff, &socket, addr, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        addr,
+                        port,
+                        metering,
+                    );
                 }
             }
             // Until the renderer's state bundle has fully arrived, keep asking
@@ -836,7 +1257,15 @@ fn listener_loop(
             {
                 last_snapshot_request = now;
                 log::debug!("[osc] snapshot not ready yet, re-requesting the live state bundle");
-                register_with(&mut link, &backoff, &socket, addr, port, metering);
+                register_with(
+                    &mut link,
+                    &mut backoff,
+                    &stats.remote,
+                    &socket,
+                    addr,
+                    port,
+                    metering,
+                );
             }
             if now.duration_since(last_heartbeat) >= HEARTBEAT_INTERVAL {
                 last_heartbeat = now;
@@ -852,10 +1281,19 @@ fn listener_loop(
                 {
                     log::warn!("[osc] heartbeat timeout, re-registering");
                     stats.registered.store(false, Ordering::Relaxed);
+                    link_lost(&mut live.lock().unwrap());
                     repaint_pending = true;
                     // A stream that stopped answering is dead too.
                     link.close();
-                    register_with(&mut link, &backoff, &socket, addr, port, metering);
+                    register_with(
+                        &mut link,
+                        &mut backoff,
+                        &stats.remote,
+                        &socket,
+                        addr,
+                        port,
+                        metering,
+                    );
                 }
             }
             // Recover lost gain-table chunks (remote renderer case).
@@ -878,6 +1316,65 @@ fn listener_loop(
     }
 }
 
+/// Where the listener binds: loopback when the renderer it talks to is on
+/// this machine, so nothing from the network reaches the parser at all;
+/// every interface for a renderer elsewhere, or none named (listen-only),
+/// where datagrams may come from another machine. Only the sender's address
+/// is checked then ([`accepts_sender`]): the renderer replies from a port of
+/// its own choosing, not the one it listens on.
+fn listen_address(target: Option<SocketAddr>) -> std::net::IpAddr {
+    match target {
+        Some(target) if target.ip().is_loopback() => std::net::Ipv4Addr::LOCALHOST.into(),
+        _ => std::net::Ipv4Addr::UNSPECIFIED.into(),
+    }
+}
+
+/// Move the listener to the address its new target calls for
+/// ([`listen_address`]), on the same port: opened for a renderer on this
+/// machine it is bound to loopback, where a renderer elsewhere can send it
+/// nothing, and back on a local renderer it must stop hearing the network.
+/// Returns the port it listens on, the one registered with the renderer.
+///
+/// The two addresses cannot hold one port together, so the old socket is
+/// closed before the new one is bound; a spare socket stands in between, and
+/// stays if neither address can be bound again, on a port of its own, which
+/// is then the one returned. What waited in the old socket is lost with it:
+/// it came from the renderer being left.
+fn rebind_for_target(
+    socket: &mut UdpSocket,
+    target: SocketAddr,
+    port: u16,
+    read_timeout: Duration,
+) -> u16 {
+    let wanted = listen_address(Some(target));
+    let current = match socket.local_addr() {
+        Ok(addr) if addr.ip() != wanted => addr.ip(),
+        _ => return port,
+    };
+    let spare = match UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
+        Ok(spare) => spare,
+        Err(e) => {
+            log::warn!("[osc] could not move the listener to {wanted}: {e}");
+            return port;
+        }
+    };
+    drop(std::mem::replace(socket, spare));
+    match UdpSocket::bind((wanted, port)).or_else(|e| {
+        log::warn!("[osc] could not listen on {wanted}:{port} ({e}); staying on {current}");
+        UdpSocket::bind((current, port))
+    }) {
+        Ok(rebound) => *socket = rebound,
+        Err(e) => log::warn!("[osc] port {port} was lost ({e}); listening on another one"),
+    }
+    ensure_send_buffer(socket);
+    if let Err(e) = socket.set_read_timeout(Some(read_timeout)) {
+        log::debug!("[osc] set_read_timeout({read_timeout:?}): {e}");
+    }
+    let port = socket.local_addr().map_or(port, |addr| addr.port());
+    log::info!("[osc] listening on {wanted}:{port} for {target}");
+    port
+}
+
 fn accepts_sender(target: Option<SocketAddr>, sender: SocketAddr) -> bool {
     target.is_none_or(|target| target.ip() == sender.ip())
 }
@@ -893,6 +1390,29 @@ fn accepts_sender(target: Option<SocketAddr>, sender: SocketAddr) -> bool {
 fn decode_datagram(datagram: &[u8]) -> Result<OscPacket, OscError> {
     crate::osc_contract::nesting::check(datagram).map_err(OscError::BadPacket)?;
     decoder::decode_udp(datagram).map(|(_, packet)| packet)
+}
+
+/// The renderer stopped answering, or does not know this client: what is there
+/// next may be another one. If it has to say again what it is before commands
+/// are sent to it (`Said::link_lost`), its state is asked for until it has. And
+/// what was given since the loss, which is noticed late, went nowhere.
+fn link_lost(model: &mut Live) {
+    if model.said.link_lost() {
+        model.app.osc_snapshot_ready = false;
+        model.distrust();
+        model.test_stops.link_lost(Instant::now());
+    }
+}
+
+/// What the log says of a command that is not sent.
+fn unsent(issued: issued::Issued, now: issued::Issued, address: &str) -> String {
+    let reason = match (issued, now) {
+        (issued::Issued::Unknown, _) => "the renderer has not said yet what it is",
+        // The same one may well come back.
+        (_, issued::Issued::Unknown) => "the link to the renderer was lost",
+        _ => "it was given for the renderer that was there before",
+    };
+    format!("{address} not sent: {reason}; its own settings are shown when they arrive")
 }
 
 fn apply_connection_reset(model: &mut Live, request: u64) {
@@ -911,6 +1431,7 @@ fn reset_connection_model(model: &mut Live) {
         crate::model::app_state::AppState::new(Vec::new()),
     );
     let mut fresh = Live::new(app);
+    fresh.said = model.said.of_next_renderer();
     // Terminal outcomes must survive until the view consumes them, even if
     // several producers come and go while the window is hidden.
     fresh.backend_file_error = model
@@ -936,8 +1457,14 @@ fn reset_connection_model(model: &mut Live) {
     fresh.resampling.restart();
     fresh.resample_wanted = model.resample_wanted;
     fresh.log = std::mem::take(&mut model.log);
+    if let Some(step) = model.profile_step.take() {
+        let message = step.given_up("another renderer answers, or the same one started again");
+        fresh.push_log("warn", "studio", message);
+    }
     fresh.snapshot_epoch = model.snapshot_epoch.wrapping_add(1);
     fresh.layout_context_generation = model.layout_context_generation.wrapping_add(1);
+    fresh.announced_profile = model.announced_profile.take();
+    fresh.profile_changes = model.profile_changes;
     fresh.pending_connection_request = model.pending_connection_request;
     fresh.queued_connection_request = model.queued_connection_request;
     *model = fresh;
@@ -953,8 +1480,11 @@ struct PacketOutcome {
     lost_registration: bool,
     /// Another renderer answers now: nothing held is about its stream.
     producer_changed: bool,
-    /// The state generation fell behind: ask for the snapshot.
+    /// The state generation fell behind, or an edit shown was not applied:
+    /// ask for the snapshot.
     refresh: bool,
+    /// The engine counts its state, so it knows a refresh.
+    counted: bool,
 }
 
 impl Default for Change {
@@ -994,6 +1524,7 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
         // After the registration is dropped: the watchdog it wakes must find
         // the link down.
         stats.goodbye.heard(Instant::now());
+        link_lost(live);
         live.app.osc_snapshot_ready = false;
         out.change = out.change.max(Change::Snapshot);
         return;
@@ -1040,6 +1571,7 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
             // Remember whether this reply ends a registered episode, so the
             // loop logs the transition once and the retries at `debug`.
             out.lost_registration = stats.registered.swap(false, Ordering::Relaxed);
+            link_lost(live);
             out.reregister = true;
             out.change = out.change.max(Change::Snapshot);
             return;
@@ -1072,13 +1604,14 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
 /// heartbeat interval for it.
 fn register_with(
     link: &mut Link,
-    backoff: &Backoff,
+    backoff: &mut Backoff,
+    remote: &secure::Remote,
     socket: &UdpSocket,
     to: SocketAddr,
     listen_port: u16,
     metering: bool,
 ) {
-    link.prepare(to, backoff);
+    link.prepare(to, backoff, remote);
     send_register(link, socket, to, listen_port, metering);
     if link.is_stream() {
         send_int(
@@ -1119,6 +1652,29 @@ fn send_register(
     log::debug!("[osc] register sent to {to} (listen_port={listen_port}, metering={metering})");
 }
 
+/// Ask for the whole state again. `counted`: the engine counts its state, and
+/// so knows a refresh; an older one sends its state on a registration only.
+fn ask_for_state(
+    link: &mut Link,
+    socket: &UdpSocket,
+    to: SocketAddr,
+    listen_port: u16,
+    metering: bool,
+    counted: bool,
+) {
+    if counted {
+        send_int(
+            link,
+            socket,
+            to,
+            crate::osc_contract::CONTROL_STATE_REFRESH,
+            i32::from(listen_port),
+        );
+    } else {
+        send_register(link, socket, to, listen_port, metering);
+    }
+}
+
 fn send_int(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, value: i32) {
     send_ints(link, socket, to, addr, &[value]);
 }
@@ -1131,6 +1687,29 @@ fn send_ints(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, va
         addr,
         values.iter().map(|v| OscType::Int(*v)).collect(),
     );
+}
+
+/// Send one command as `sending` says, and say whether the link took it, as
+/// [`send_args`] does for the listener's own requests.
+fn send_control(
+    link: &mut Link,
+    socket: &UdpSocket,
+    to: SocketAddr,
+    encoder: &mut Encoder,
+    sending: Sending,
+    message: &OscPacket,
+) -> bool {
+    match link.send(socket, to, encoder.encode(sending, message)) {
+        Ok(()) => true,
+        Err(e) => {
+            let addr = match message {
+                OscPacket::Message(message) => message.addr.as_str(),
+                OscPacket::Bundle(_) => "a bundle",
+            };
+            log::warn!("[osc] send {addr} to {to} failed: {e}");
+            false
+        }
+    }
 }
 
 /// Send one message, and say whether the link took it (which, for a
@@ -1290,960 +1869,17 @@ pub fn spawn_synthetic(
     })
 }
 
-/// The contract's bound on nesting, where the Studio's datagrams arrive.
 #[cfg(test)]
-mod nesting_tests {
-    use super::*;
-    use crate::osc_contract::nesting::{MAX_NESTING, nested_arrays, nested_bundles};
-
-    #[test]
-    fn the_decoder_refuses_what_nests_past_the_contracts_limit() {
-        for nested in [nested_bundles, nested_arrays] {
-            assert!(decode_datagram(&nested(MAX_NESTING)).is_ok());
-            let refused = decode_datagram(&nested(MAX_NESTING + 1)).unwrap_err();
-            assert!(refused.to_string().contains("nested too deep"), "{refused}");
-        }
-    }
-
-    /// Datagrams nested thousands of levels deep, in bundles and in arrays,
-    /// are dropped and the listener goes on listening. Decoded, either one
-    /// overflows the listener thread's stack, which aborts the whole process.
-    /// A datagram one level past the limit is dropped the same way; one at
-    /// the limit is decoded and its message handled.
-    #[test]
-    fn a_deeply_nested_datagram_does_not_take_the_listener_down() {
-        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let stats = OscStats::new();
-        let (port, _control, mut worker) = spawn_listener(
-            Arc::new(Mutex::new(Live::new(
-                crate::model::app_state::AppState::new(Vec::new()),
-            ))),
-            Arc::new(|| {}),
-            stats.clone(),
-            ListenerConfig {
-                listen_port: 0,
-                register: Some(renderer.local_addr().unwrap()),
-                metering: false,
-                playout_sync: false,
-            },
-        )
-        .unwrap();
-
-        // Any socket at the renderer's address is listened to.
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // The two large datagrams have the same send limit to get past as
-        // the Studio's own.
-        ensure_send_buffer(&sender);
-        let awaited = |what: &str, counter: &AtomicU64, count: u64| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while counter.load(Ordering::Relaxed) != count {
-                assert!(Instant::now() < deadline, "{what}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        // One at a time, so that none waits in the socket's buffer behind
-        // another and all of them reach the decoder.
-        let mut sent = 0;
-        let mut send = |datagram: &[u8]| {
-            sender.send_to(datagram, ("127.0.0.1", port)).unwrap();
-            sent += 1;
-            awaited("the listener receives the datagram", &stats.packets, sent);
-        };
-
-        for nested in [nested_bundles(3_000), nested_arrays(30_000)] {
-            assert_eq!(nested.len(), 60_008);
-            send(&nested);
-        }
-        send(&nested_bundles(MAX_NESTING + 1));
-        send(&nested_arrays(MAX_NESTING + 1));
-        send(&nested_bundles(MAX_NESTING));
-        send(&nested_arrays(MAX_NESTING));
-        let ack = encoder::encode(&OscPacket::Message(OscMessage {
-            addr: crate::osc_contract::HEARTBEAT_ACK.into(),
-            args: vec![],
-        }))
-        .unwrap();
-        send(&ack);
-
-        awaited("the ack is handled", &stats.heartbeat_acks, 1);
-        // The one message of each datagram at the limit, and the ack: nothing
-        // of the four refused ones was handled.
-        assert_eq!(stats.messages.load(Ordering::Relaxed), 3);
-        worker.shutdown();
-    }
-}
-
+mod connection_tests;
 #[cfg(test)]
-mod connection_tests {
-    use super::*;
-
-    #[test]
-    fn listener_shutdown_flushes_final_commands_and_releases_its_port() {
-        for _ in 0..4 {
-            let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
-            renderer
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            let live = Arc::new(Mutex::new(Live::new(
-                crate::model::app_state::AppState::new(Vec::new()),
-            )));
-            let (port, tx, mut worker) = spawn_listener(
-                live.clone(),
-                Arc::new(|| {}),
-                OscStats::new(),
-                ListenerConfig {
-                    listen_port: 0,
-                    register: Some(renderer.local_addr().unwrap()),
-                    metering: false,
-                    playout_sync: true,
-                },
-            )
-            .unwrap();
-            tx.send(Control::Send {
-                address: "/test/final-stop".into(),
-                args: vec![],
-            })
-            .unwrap();
-            worker.shutdown();
-            let mut observed = false;
-            let mut buffer = [0; 2048];
-            // Two registration messages precede the final command.
-            for _ in 0..3 {
-                let (size, _) = renderer.recv_from(&mut buffer).unwrap();
-                if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buffer[..size]) {
-                    observed |= message.addr == "/test/final-stop";
-                }
-            }
-            assert!(observed);
-            assert_eq!(Arc::strong_count(&live), 1);
-            let rebound = UdpSocket::bind(("0.0.0.0", port)).unwrap();
-            drop(rebound);
-        }
-    }
-
-    #[test]
-    fn replies_from_a_separate_renderer_socket_are_accepted() {
-        let control = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let replies = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        replies
-            .send_to(b"reply", client.local_addr().unwrap())
-            .unwrap();
-        let (_, sender) = client.recv_from(&mut [0; 64]).unwrap();
-        assert_ne!(control.local_addr().unwrap().port(), sender.port());
-        assert!(accepts_sender(Some(control.local_addr().unwrap()), sender));
-        assert!(!accepts_sender(
-            Some("127.0.0.2:9000".parse().unwrap()),
-            sender
-        ));
-        assert!(accepts_sender(None, sender));
-    }
-
-    #[test]
-    fn registration_epochs_ignore_repeated_acks_and_track_producer_swaps() {
-        let stats = OscStats::new();
-        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-        assert_eq!(stats.connection_state(), ConnectionState::Initializing);
-        *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
-        assert_eq!(stats.connection_state(), ConnectionState::Reconnecting);
-        let ack = |epoch| OscMessage {
-            addr: "/omniphony/heartbeat/ack".into(),
-            args: vec![OscType::Int(epoch)],
-        };
-        handle_message(&ack(1), &mut live, &stats, &mut PacketOutcome::default());
-        assert_eq!(stats.connection_state(), ConnectionState::Connected);
-        assert_eq!(stats.connection_epoch.load(Ordering::Relaxed), 1);
-        let mut unchanged = PacketOutcome::default();
-        handle_message(&ack(1), &mut live, &stats, &mut unchanged);
-        assert_eq!(unchanged.change, Change::None);
-        assert_eq!(stats.connection_epoch.load(Ordering::Relaxed), 1);
-        live.app.orender_input_pipe = Some("stale".into());
-        let mut swapped = PacketOutcome::default();
-        handle_message(&ack(2), &mut live, &stats, &mut swapped);
-        assert!(swapped.reregister);
-        assert!(live.app.orender_input_pipe.is_none());
-        assert_eq!(live.app.producer_epoch, Some(2));
-        assert_eq!(stats.connection_epoch.load(Ordering::Relaxed), 2);
-        handle_message(
-            &OscMessage {
-                addr: "/omniphony/heartbeat/unknown".into(),
-                args: vec![],
-            },
-            &mut live,
-            &stats,
-            &mut PacketOutcome::default(),
-        );
-        assert_eq!(stats.connection_state(), ConnectionState::Reconnecting);
-    }
-
-    /// The review's loss case, through the real parser and dispatch: the
-    /// first datagram of a two-part snapshot is lost and the last one arrives,
-    /// `snapshot_complete` and all. The acknowledgement that follows reports
-    /// the snapshot's generation, and the client still asks again, and is
-    /// current once the refresh is in.
-    #[test]
-    fn a_split_snapshot_missing_its_first_part_is_asked_again() {
-        use crate::osc_contract;
-        let stats = OscStats::new();
-        *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
-        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-        let message = |addr: &str, args: Vec<OscType>| OscMessage {
-            addr: addr.into(),
-            args,
-        };
-        let generation = |part, parts| {
-            message(
-                osc_contract::STATE_GENERATION,
-                vec![
-                    OscType::Int(4),
-                    OscType::Int(1),
-                    OscType::Int(part),
-                    OscType::Int(parts),
-                ],
-            )
-        };
-        let mut handle = |m: &OscMessage, live: &mut Live| {
-            handle_message(m, live, &stats, &mut PacketOutcome::default())
-        };
-        // Part 0 of 2, carrying the log level, never arrives.
-        handle(&generation(1, 2), &mut live);
-        handle(
-            &message(osc_contract::STATE_SNAPSHOT_COMPLETE, vec![OscType::Int(1)]),
-            &mut live,
-        );
-        handle(
-            &message(
-                osc_contract::HEARTBEAT_ACK,
-                vec![OscType::Int(7), OscType::Int(4)],
-            ),
-            &mut live,
-        );
-        assert!(live.app.osc_snapshot_ready);
-        assert_ne!(
-            live.app.log_level.as_deref(),
-            Some("debug"),
-            "the lost part's state is missing"
-        );
-        assert!(
-            live.state_sync.refresh_due(Instant::now()),
-            "and the client knows it"
-        );
-
-        // The refresh: the same generation, whole.
-        for m in [
-            generation(0, 1),
-            message(
-                osc_contract::STATE_LOG_LEVEL,
-                vec![OscType::String("debug".into())],
-            ),
-            message(osc_contract::STATE_SNAPSHOT_COMPLETE, vec![OscType::Int(1)]),
-        ] {
-            handle(&m, &mut live);
-        }
-        assert_eq!(live.app.log_level.as_deref(), Some("debug"));
-        assert!(!live.state_sync.is_stale());
-    }
-
-    #[test]
-    fn graceful_shutdown_disconnects_immediately_after_a_fresh_ack() {
-        let stats = OscStats::new();
-        *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
-        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-        handle_message(
-            &OscMessage {
-                addr: "/omniphony/heartbeat/ack".into(),
-                args: vec![],
-            },
-            &mut live,
-            &stats,
-            &mut PacketOutcome::default(),
-        );
-        let mut outcome = PacketOutcome::default();
-        handle_message(
-            &OscMessage {
-                addr: crate::osc_contract::STATE_SHUTDOWN.into(),
-                args: vec![],
-            },
-            &mut live,
-            &stats,
-            &mut outcome,
-        );
-        assert_eq!(stats.connection_state(), ConnectionState::Reconnecting);
-        assert_eq!(outcome.change, Change::Snapshot);
-    }
-
-    #[test]
-    fn a_goodbye_is_kept_for_the_watchdog_until_a_renderer_registers_again() {
-        let stats = OscStats::new();
-        *stats.target.lock().unwrap() = Some("127.0.0.1:9000".parse().unwrap());
-        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-        let mut handle = |addr: &str| {
-            handle_message(
-                &OscMessage {
-                    addr: addr.into(),
-                    args: vec![],
-                },
-                &mut live,
-                &stats,
-                &mut PacketOutcome::default(),
-            )
-        };
-        let ack = crate::osc_contract::HEARTBEAT_ACK;
-        handle(ack);
-        assert_eq!(stats.goodbye.at(), None, "a registration is no goodbye");
-        let before = Instant::now();
-        handle(crate::osc_contract::STATE_SHUTDOWN);
-        let heard = stats.goodbye.at().expect("the goodbye is recorded");
-        assert!(heard >= before);
-        // The watchdog thread, parked on its next pass, is woken for it.
-        let woken = Arc::new(AtomicBool::new(false));
-        let waiter = std::thread::spawn({
-            let woken = woken.clone();
-            move || {
-                std::thread::park();
-                woken.store(true, Ordering::Relaxed);
-            }
-        });
-        stats.goodbye.wake(Some(waiter.thread().clone()));
-        handle(crate::osc_contract::STATE_SHUTDOWN);
-        waiter.join().unwrap();
-        assert!(woken.load(Ordering::Relaxed));
-        stats.goodbye.wake(None);
-        // A renderer answers again: the goodbye is forgotten.
-        handle(ack);
-        assert_eq!(stats.connection_state(), ConnectionState::Connected);
-        assert_eq!(stats.goodbye.at(), None);
-    }
-
-    #[test]
-    fn a_goodbye_forgotten_by_the_watchdog_is_only_the_one_it_saw() {
-        let goodbye = Goodbye::default();
-        let first = Instant::now();
-        goodbye.heard(first);
-        let second = first + Duration::from_millis(10);
-        goodbye.heard(second);
-        goodbye.forget_if(first);
-        assert_eq!(goodbye.at(), Some(second));
-        goodbye.forget_if(second);
-        assert_eq!(goodbye.at(), None);
-    }
-
-    #[test]
-    fn input_pipe_is_applied_and_repaints_only_on_change() {
-        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-        let event = || parser::OscEvent::StateInputPipe {
-            value: "input.pipe".into(),
-        };
-        assert_eq!(apply_event(&mut live, event()), Change::Snapshot);
-        assert_eq!(live.app.orender_input_pipe.as_deref(), Some("input.pipe"));
-        assert_eq!(apply_event(&mut live, event()), Change::None);
-    }
-    #[test]
-    fn native_file_choices_wait_for_the_matching_transport_transition() {
-        use crate::host::commands::{app, layout_io::SessionToken};
-        let state = crate::host::commands::tests::state();
-        app::connect_to(&state, "127.0.0.1", 9000).unwrap();
-        let request = state.read().queued_connection_request.unwrap();
-        let queued_choice = SessionToken::new(&state);
-        assert!(!queued_choice.is_current(&state));
-        apply_connection_reset(&mut state.inner.lock().unwrap(), request);
-        assert!(!queued_choice.is_current(&state));
-        assert!(SessionToken::new(&state).is_current(&state));
-
-        app::connect_to(&state, "127.0.0.2", 9000).unwrap();
-        let queued = state.read().queued_connection_request.unwrap();
-        let dns = app::begin_connection(&state);
-        // A producer restart on the old endpoint cannot finish either phase.
-        reset_connection_model(&mut state.inner.lock().unwrap());
-        assert_eq!(state.read().pending_connection_request, Some(dns));
-        assert_eq!(state.read().queued_connection_request, Some(queued));
-        apply_connection_reset(&mut state.inner.lock().unwrap(), queued);
-        assert_eq!(state.read().queued_connection_request, None);
-        assert_eq!(state.read().pending_connection_request, Some(dns));
-        assert!(!SessionToken::new(&state).is_current(&state));
-    }
-
-    #[test]
-    fn draining_an_old_reconnect_does_not_release_a_newer_queued_transition() {
-        use crate::host::commands::{app, layout_io::SessionToken};
-        let state = crate::host::commands::tests::state();
-        app::connect_to(&state, "127.0.0.1", 9000).unwrap();
-        let first = state.read().queued_connection_request.unwrap();
-        app::connect_to(&state, "127.0.0.2", 9000).unwrap();
-        let last = state.read().queued_connection_request.unwrap();
-        apply_connection_reset(&mut state.inner.lock().unwrap(), first);
-        assert_eq!(state.read().queued_connection_request, Some(last));
-        assert!(!SessionToken::new(&state).is_current(&state));
-        apply_connection_reset(&mut state.inner.lock().unwrap(), last);
-        assert!(SessionToken::new(&state).is_current(&state));
-    }
-
-    #[test]
-    fn transport_reset_invalidates_native_file_choices_before_new_ack() {
-        let state = crate::host::commands::tests::state();
-        crate::host::commands::app::begin_connection(&state);
-        let token = crate::host::commands::layout_io::SessionToken::new(&state);
-        reset_connection_model(&mut state.inner.lock().unwrap());
-        assert!(!token.is_current(&state));
-    }
-    #[test]
-    fn resampler_arrivals_survive_no_frames_and_reconnect_resets_the_trace() {
-        let state = crate::host::commands::tests::state();
-        crate::host::diagnostics::select_resample(&state, true);
-        let mut trace = crate::host::diagnostics::Trace::default();
-        {
-            let mut live = state.inner.lock().unwrap();
-            for value in [10.0, 20.0, 30.0] {
-                apply_event(&mut live, parser::OscEvent::StateLatencyInstant { value });
-            }
-            apply_event(
-                &mut live,
-                parser::OscEvent::StateResampleRatio { value: 1.001 },
-            );
-            live.resampling.copy_to(&mut trace);
-            live.resampling.copy_to(&mut trace);
-            assert_eq!(trace.series["latency"].len(), 3);
-            assert_eq!(trace.series["ppm"].len(), 1);
-            reset_connection_model(&mut live);
-            apply_event(
-                &mut live,
-                parser::OscEvent::StateLatencyInstant { value: 40.0 },
-            );
-            live.resampling.copy_to(&mut trace);
-            assert_eq!(trace.series["latency"].len(), 1);
-            assert_eq!(trace.series["latency"][0].1, 40.0);
-            assert!(trace.series["ppm"].is_empty());
-        }
-        crate::host::diagnostics::select_resample(&state, false);
-        crate::host::diagnostics::select_resample(&state, true);
-        state.read().resampling.copy_to(&mut trace);
-        assert!(trace.series.values().all(|samples| samples.is_empty()));
-    }
-
-    #[test]
-    fn reconnect_keeps_diagnostic_selection_without_a_ui_frame() {
-        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
-        live.diagnostics
-            .select(&std::collections::BTreeSet::from(["x".into()]));
-        apply_event(
-            &mut live,
-            parser::OscEvent::StateDiagValues {
-                value: "{\"x\":1}".into(),
-            },
-        );
-        let mut trace = crate::host::diagnostics::Trace::default();
-        live.diagnostics.copy_to(&mut trace);
-        reset_connection_model(&mut live);
-        apply_event(
-            &mut live,
-            parser::OscEvent::StateDiagValues {
-                value: "{\"x\":2}".into(),
-            },
-        );
-        live.diagnostics.copy_to(&mut trace);
-        assert_eq!(trace.series["x"].len(), 1);
-        assert_eq!(trace.series["x"][0].1, 2.0);
-    }
-    #[test]
-    fn file_request_outcomes_survive_repeated_resets_until_consumed() {
-        use crate::host::{commands::app, services::backend_files};
-        use dispatch::BackendFileFailure;
-        for complete in 0..3 {
-            let state = crate::host::commands::tests::state();
-            backend_files::begin(&state, "script", "file");
-            if complete == 1 {
-                let due = state.read().backend_file_pending.as_ref().unwrap().due;
-                backend_files::tick(&state, due);
-            } else if complete == 2 {
-                apply_event(
-                    &mut state.inner.lock().unwrap(),
-                    parser::OscEvent::StateBackendFileContent {
-                        backend: "script".into(),
-                        key: "file".into(),
-                        name: "file.lua".into(),
-                        content: "saved".into(),
-                        request_id: None,
-                    },
-                );
-            }
-            reset_connection_model(&mut state.inner.lock().unwrap());
-            reset_connection_model(&mut state.inner.lock().unwrap());
-            let failure = app::take_backend_file_error(&state, "script", "file").unwrap();
-            assert!(matches!(
-                (complete, failure),
-                (1, BackendFileFailure::TimedOut) | (0 | 2, BackendFileFailure::ConnectionChanged)
-            ));
-            assert!(app::take_backend_file_error(&state, "script", "file").is_none());
-        }
-    }
-}
-
-/// What the two sending sockets must get past the operating system. macOS and
-/// the BSDs refuse a UDP send larger than the socket's send buffer, which
-/// starts at 9,216 bytes there, so these only pass on them when the socket has
-/// had it raised.
+mod guarded_tests;
 #[cfg(test)]
-mod send_size_tests {
-    use super::*;
-
-    /// The largest file the renderer accepts in a `backend/file/put` (its
-    /// `BACKEND_FILE_MAX_BYTES`).
-    const LARGEST_BACKEND_FILE: usize = 60_000;
-    /// `net.inet.udp.maxdgram` as macOS ships it.
-    const MACOS_DEFAULT_SEND_BUFFER: usize = 9_216;
-
-    fn send_buffer(socket: &UdpSocket) -> usize {
-        socket2::SockRef::from(socket).send_buffer_size().unwrap()
-    }
-
-    fn socket_with_send_buffer(size: usize) -> UdpSocket {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket2::SockRef::from(&socket)
-            .set_send_buffer_size(size)
-            .unwrap();
-        socket
-    }
-
-    /// "At least", since Linux reports twice what it was asked for.
-    #[test]
-    fn a_small_send_buffer_is_raised() {
-        let socket = socket_with_send_buffer(8_192);
-        assert!(send_buffer(&socket) < SEND_BUF);
-        ensure_send_buffer(&socket);
-        assert!(send_buffer(&socket) >= SEND_BUF);
-    }
-
-    /// Asking for the minimum on a socket already past it would shrink it,
-    /// which is what a plain `set` does to the Linux default.
-    #[test]
-    fn a_large_send_buffer_is_left_alone() {
-        let socket = socket_with_send_buffer(2 * SEND_BUF);
-        let before = send_buffer(&socket);
-        assert!(before > SEND_BUF);
-        ensure_send_buffer(&socket);
-        assert_eq!(send_buffer(&socket), before);
-    }
-
-    #[test]
-    fn a_maximum_size_backend_file_put_leaves_the_listener_socket() {
-        let renderer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        renderer
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let live = Arc::new(Mutex::new(Live::new(
-            crate::model::app_state::AppState::new(Vec::new()),
-        )));
-        let (_, tx, mut worker) = spawn_listener(
-            live,
-            Arc::new(|| {}),
-            OscStats::new(),
-            ListenerConfig {
-                listen_port: 0,
-                register: Some(renderer.local_addr().unwrap()),
-                metering: false,
-                playout_sync: true,
-            },
-        )
-        .unwrap();
-        let content = "x".repeat(LARGEST_BACKEND_FILE);
-        tx.send(Control::Send {
-            address: crate::osc_contract::CONTROL_BACKEND_FILE_PUT.into(),
-            args: vec![
-                OscType::String("script".into()),
-                OscType::String("file".into()),
-                OscType::String("big.lua".into()),
-                OscType::String(content.clone()),
-                OscType::String("request".into()),
-            ],
-        })
-        .unwrap();
-        // Shutting down sends what is still queued.
-        worker.shutdown();
-
-        let mut buf = vec![0u8; RECV_BUF];
-        let mut sent = None;
-        // The registration messages come first.
-        while let Ok(len) = renderer.recv(&mut buf) {
-            if let Ok((_, OscPacket::Message(message))) = decoder::decode_udp(&buf[..len])
-                && message.addr == crate::osc_contract::CONTROL_BACKEND_FILE_PUT
-            {
-                sent = Some(message);
-                break;
-            }
-        }
-        let sent = sent.expect("the put reaches the renderer");
-        assert_eq!(sent.args.get(3), Some(&OscType::String(content)));
-    }
-
-    #[test]
-    fn a_synthetic_bundle_over_the_default_send_buffer_leaves_the_feed_socket() {
-        // Every tick's bundle is then several times that default, and still
-        // one datagram.
-        const OBJECTS: u32 = 256;
-        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
-        listener
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut worker = spawn_synthetic(OBJECTS, 50.0, port, None).unwrap();
-
-        let mut buf = vec![0u8; RECV_BUF];
-        let received = listener.recv(&mut buf);
-        worker.shutdown();
-
-        let len = received.expect("a bundle reaches the listener");
-        let Ok((_, OscPacket::Bundle(bundle))) = decoder::decode_udp(&buf[..len]) else {
-            panic!("the feed sends bundles");
-        };
-        let positions = bundle
-            .content
-            .iter()
-            .filter(|packet| matches!(packet, OscPacket::Message(m) if m.addr.ends_with("/xyz")))
-            .count();
-        assert_eq!(positions, OBJECTS as usize);
-        assert!(len > 2 * MACOS_DEFAULT_SEND_BUFFER, "only {len} bytes");
-    }
-}
-
-/// The stream transport from Studio's side (#680, step 2), against a fake
-/// engine: a UDP socket and, when the test wants one, a TCP listener on the
-/// same port number.
+mod issued_tests;
 #[cfg(test)]
-mod stream_link_tests {
-    use super::*;
-    use crate::osc_contract::stream::{MAX_PACKET, frame, read_frame};
-    use std::net::{TcpListener, TcpStream};
-
-    struct FakeEngine {
-        udp: UdpSocket,
-        tcp: Option<TcpListener>,
-    }
-
-    impl FakeEngine {
-        /// A UDP socket and, with `stream`, a TCP listener on its port number
-        /// (another port is taken when that number is busy over UDP).
-        ///
-        /// A port free over both protocols is looked for three ways in turn,
-        /// because Windows reserves ranges of ports per protocol (Hyper-V,
-        /// WinNAT) inside the range it hands out, and a run of ephemeral
-        /// ports of one protocol can sit entirely in a range reserved for
-        /// the other: a UDP port refused over TCP 16 times in a row on CI,
-        /// then a TCP port refused over UDP 64 times in a row. So: the port
-        /// TCP picks, the port UDP picks, and one drawn below the range the
-        /// system hands out, where nothing is reserved.
-        fn new(stream: bool) -> Self {
-            let timed = |udp: UdpSocket| {
-                udp.set_read_timeout(Some(Duration::from_millis(100)))
-                    .unwrap();
-                udp
-            };
-            if !stream {
-                return Self {
-                    udp: timed(UdpSocket::bind("127.0.0.1:0").unwrap()),
-                    tcp: None,
-                };
-            }
-            let seed = std::process::id()
-                ^ std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.subsec_nanos());
-            let mut last_error = None;
-            for attempt in 0..96u32 {
-                let (tcp, udp) = match attempt % 3 {
-                    0 => {
-                        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-                        let port = tcp.local_addr().unwrap().port();
-                        (Ok(tcp), UdpSocket::bind(("127.0.0.1", port)))
-                    }
-                    1 => {
-                        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-                        let port = udp.local_addr().unwrap().port();
-                        (TcpListener::bind(("127.0.0.1", port)), Ok(udp))
-                    }
-                    _ => {
-                        let drawn = seed.wrapping_add(attempt.wrapping_mul(7919)) % 25_000;
-                        let port = 20_000 + drawn as u16;
-                        (
-                            TcpListener::bind(("127.0.0.1", port)),
-                            UdpSocket::bind(("127.0.0.1", port)),
-                        )
-                    }
-                };
-                match (tcp, udp) {
-                    (Ok(tcp), Ok(udp)) => {
-                        return Self {
-                            udp: timed(udp),
-                            tcp: Some(tcp),
-                        };
-                    }
-                    (Err(e), _) | (_, Err(e)) => last_error = Some(e),
-                }
-            }
-            panic!("no port free over both TCP and UDP; last refusal: {last_error:?}");
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.udp.local_addr().unwrap()
-        }
-
-        fn accept(&self, within: Duration) -> Option<TcpStream> {
-            let tcp = self.tcp.as_ref()?;
-            tcp.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + within;
-            while Instant::now() < deadline {
-                if let Ok((stream, _)) = tcp.accept() {
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    return Some(stream);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            None
-        }
-
-        /// The address of the next datagram that arrives within `within`.
-        fn datagram(&self, within: Duration) -> Option<String> {
-            let deadline = Instant::now() + within;
-            let mut buf = [0u8; 4096];
-            while Instant::now() < deadline {
-                if let Ok((n, _)) = self.udp.recv_from(&mut buf) {
-                    if let Ok((_, OscPacket::Message(m))) = decoder::decode_udp(&buf[..n]) {
-                        return Some(m.addr);
-                    }
-                }
-            }
-            None
-        }
-    }
-
-    fn read_message(stream: &mut TcpStream) -> Option<OscMessage> {
-        let packet = read_frame(stream, MAX_PACKET).ok()??;
-        match decoder::decode_udp(&packet).ok()?.1 {
-            OscPacket::Message(m) => Some(m),
-            OscPacket::Bundle(_) => None,
-        }
-    }
-
-    fn send_message(stream: &mut TcpStream, addr: &str, args: Vec<OscType>) {
-        let bytes = encoder::encode(&OscPacket::Message(OscMessage {
-            addr: addr.into(),
-            args,
-        }))
-        .unwrap();
-        stream.write_all(&frame(&bytes).unwrap()).unwrap();
-    }
-
-    fn start(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker) {
-        let (stats, tx, worker, _) = start_with_model(engine);
-        (stats, tx, worker)
-    }
-
-    fn start_with_model(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker, SharedLive) {
-        let stats = OscStats::new();
-        let live: SharedLive = Arc::new(Mutex::new(Live::new(
-            crate::model::app_state::AppState::new(Vec::new()),
-        )));
-        let (_, tx, worker) = spawn_listener(
-            live.clone(),
-            Arc::new(|| {}),
-            stats.clone(),
-            ListenerConfig {
-                listen_port: 0,
-                register: Some(engine.addr()),
-                metering: false,
-                playout_sync: false,
-            },
-        )
-        .unwrap();
-        (stats, tx, worker, live)
-    }
-
-    fn wait_for(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            assert!(Instant::now() < deadline, "{what}");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    use std::io::Write;
-
-    /// An engine on this machine that serves the stream gets the
-    /// registration, the heartbeat and the controls over TCP, and nothing
-    /// over UDP; its heartbeat ack marks the client connected at once.
-    #[test]
-    fn a_local_engine_with_a_stream_is_reached_over_tcp() {
-        let engine = FakeEngine::new(true);
-        let (stats, tx, mut worker) = start(&engine);
-        let mut stream = engine
-            .accept(Duration::from_secs(5))
-            .expect("Studio connects over TCP");
-        let first: Vec<_> = (0..3)
-            .map(|_| read_message(&mut stream).expect("a framed message").addr)
-            .collect();
-        assert_eq!(
-            first,
-            [
-                crate::osc_contract::REGISTER,
-                crate::osc_contract::CONTROL_METERING,
-                crate::osc_contract::HEARTBEAT,
-            ]
-        );
-        send_message(
-            &mut stream,
-            crate::osc_contract::HEARTBEAT_ACK,
-            vec![OscType::Int(7), OscType::Int(0)],
-        );
-        wait_for("the ack over TCP registers the client", || {
-            stats.registered.load(Ordering::Relaxed)
-        });
-
-        tx.send(Control::Send {
-            address: "/test/over-the-stream".into(),
-            args: vec![],
-        })
-        .unwrap();
-        let mut seen = false;
-        for _ in 0..16 {
-            match read_message(&mut stream) {
-                Some(m) if m.addr == "/test/over-the-stream" => {
-                    seen = true;
-                    break;
-                }
-                Some(_) => {}
-                None => break,
-            }
-        }
-        assert!(seen, "controls go over the stream");
-        assert_eq!(
-            engine.datagram(Duration::from_millis(300)),
-            None,
-            "nothing by UDP"
-        );
-        worker.shutdown();
-    }
-
-    /// No stream at the engine's port: datagrams, as before revision 2.
-    #[test]
-    fn an_engine_without_a_stream_is_reached_by_datagrams() {
-        let engine = FakeEngine::new(false);
-        let (_stats, _tx, mut worker) = start(&engine);
-        assert_eq!(
-            engine.datagram(Duration::from_secs(2)).as_deref(),
-            Some(crate::osc_contract::REGISTER)
-        );
-        worker.shutdown();
-    }
-
-    /// The engine closes the stream (a restart, a handoff): the client is no
-    /// longer connected, and it connects again.
-    #[test]
-    fn a_closed_stream_is_opened_again() {
-        let engine = FakeEngine::new(true);
-        let (stats, _tx, mut worker) = start(&engine);
-        let mut stream = engine.accept(Duration::from_secs(5)).unwrap();
-        let _ = read_message(&mut stream);
-        send_message(
-            &mut stream,
-            crate::osc_contract::HEARTBEAT_ACK,
-            vec![OscType::Int(7), OscType::Int(0)],
-        );
-        wait_for("registered", || stats.registered.load(Ordering::Relaxed));
-        drop(stream);
-        wait_for("the close is noticed", || {
-            !stats.registered.load(Ordering::Relaxed)
-        });
-        let mut again = engine
-            .accept(Duration::from_secs(5))
-            .expect("Studio connects again");
-        assert_eq!(
-            read_message(&mut again).map(|m| m.addr).as_deref(),
-            Some(crate::osc_contract::REGISTER)
-        );
-        worker.shutdown();
-    }
-
-    /// Something that is not an engine owns the port number over TCP: it
-    /// accepts and never speaks OSC. Studio gives up on it and registers by
-    /// datagrams.
-    #[test]
-    fn a_silent_stream_is_left_for_datagrams() {
-        let engine = FakeEngine::new(true);
-        let (_stats, _tx, mut worker) = start(&engine);
-        let _held = engine.accept(Duration::from_secs(5)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut registered_by_udp = false;
-        while !registered_by_udp && Instant::now() < deadline {
-            registered_by_udp = engine.datagram(Duration::from_millis(200)).as_deref()
-                == Some(crate::osc_contract::REGISTER);
-        }
-        assert!(registered_by_udp, "datagrams once the stream proved silent");
-        worker.shutdown();
-    }
-
-    /// A session that was fully up over TCP (snapshot complete) loses its
-    /// stream and carries on over datagrams, answered there: nothing about
-    /// that session asks to register again, yet the stream is tried again
-    /// and taken back.
-    #[test]
-    fn an_initialized_session_goes_back_to_the_stream() {
-        let engine = FakeEngine::new(true);
-        let (stats, _tx, mut worker, live) = start_with_model(&engine);
-        let mut stream = engine.accept(Duration::from_secs(5)).unwrap();
-        let _ = read_message(&mut stream);
-        send_message(
-            &mut stream,
-            crate::osc_contract::HEARTBEAT_ACK,
-            vec![OscType::Int(7), OscType::Int(0)],
-        );
-        send_message(
-            &mut stream,
-            crate::osc_contract::STATE_SNAPSHOT_COMPLETE,
-            vec![],
-        );
-        wait_for("registered with the snapshot", || {
-            stats.registered.load(Ordering::Relaxed) && live.lock().unwrap().app.osc_snapshot_ready
-        });
-        drop(stream);
-
-        // The engine answers by datagrams from now on: every heartbeat or
-        // registration gets an ack and the snapshot's end, so the datagram
-        // session is healthy.
-        let udp = engine.udp.try_clone().unwrap();
-        let answering = Arc::new(AtomicBool::new(true));
-        let answer = {
-            let answering = answering.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                let reply = |addr: &str, args: Vec<OscType>| {
-                    encoder::encode(&OscPacket::Message(OscMessage {
-                        addr: addr.into(),
-                        args,
-                    }))
-                    .unwrap()
-                };
-                while answering.load(Ordering::Relaxed) {
-                    if let Ok((_, from)) = udp.recv_from(&mut buf) {
-                        let ack = reply(
-                            crate::osc_contract::HEARTBEAT_ACK,
-                            vec![OscType::Int(7), OscType::Int(0)],
-                        );
-                        let done = reply(crate::osc_contract::STATE_SNAPSHOT_COMPLETE, vec![]);
-                        let _ = udp.send_to(&ack, from);
-                        let _ = udp.send_to(&done, from);
-                    }
-                }
-            })
-        };
-        let again = engine.accept(Duration::from_secs(8));
-        answering.store(false, Ordering::Relaxed);
-        answer.join().unwrap();
-        assert!(again.is_some(), "the stream is taken back");
-        worker.shutdown();
-    }
-}
+mod nesting_tests;
+#[cfg(test)]
+mod send_size_tests;
+#[cfg(test)]
+mod stream_link_tests;
+#[cfg(test)]
+pub(crate) mod test_ports;

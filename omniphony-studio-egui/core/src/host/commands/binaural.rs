@@ -5,7 +5,6 @@
 //! Each command forwards a value to the renderer over OSC.
 
 use super::OscControlMsg;
-use super::layout_io::SessionToken;
 use super::{SharedState, send_control};
 use crate::model::binaural::{BRIR, OutputMode, TrackingSource, hrir_source};
 use crate::osc_contract;
@@ -26,7 +25,7 @@ pub fn select_output_mode(state: &SharedState, mode: OutputMode) {
         OutputMode::Speaker => control_output_mode(state, "speaker".into()),
         OutputMode::BinauralDirect => {
             if leaves_room {
-                control_hrir_source(state, "saf".into());
+                choose_hrir_source(state, "saf".into());
             }
             control_output_mode(state, "binaural".into());
             control_binaural_mode(state, "direct".into());
@@ -144,6 +143,16 @@ pub fn control_brir_max_length(state: &SharedState, seconds: f32) {
             address: osc_contract::CONTROL_BINAURAL_BRIR_MAX_LENGTH.to_string(),
             value: seconds.clamp(0.0, 10.0),
         },
+    );
+}
+
+pub fn control_brir_room_level(state: &SharedState, db: f32) {
+    // Level of the room against the direct sound, above 150 Hz (registry
+    // option `brir_room_level_db`; 0 dB = as measured).
+    super::engine::control_option(
+        state,
+        "brir_room_level_db".to_string(),
+        serde_json::json!(db.clamp(-30.0, 6.0)),
     );
 }
 
@@ -340,25 +349,15 @@ pub fn control_head_recenter(state: &SharedState) {
     );
 }
 
-/// The OSC address head poses arrive on, as typed in `context`. Text typed
-/// for one renderer session or profile is never sent to another; returns
-/// whether it was sent.
-pub fn control_head_tracking_address(
-    state: &SharedState,
-    context: &SessionToken,
-    value: String,
-) -> bool {
-    context
-        .with_current(state, || {
-            send_control(
-                &state.osc_tx,
-                OscControlMsg::SendString {
-                    address: osc_contract::CONTROL_HEAD_TRACKING_ADDRESS.to_string(),
-                    value: value.trim().to_string(),
-                },
-            )
-        })
-        .is_some()
+/// The OSC address head poses arrive on.
+pub fn control_head_tracking_address(state: &SharedState, value: String) {
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendString {
+            address: osc_contract::CONTROL_HEAD_TRACKING_ADDRESS.to_string(),
+            value: value.trim().to_string(),
+        },
+    );
 }
 
 pub fn control_head_tracking_format(state: &SharedState, value: String) {
@@ -407,28 +406,20 @@ pub fn control_head_tracking_source(state: &SharedState, source: TrackingSource)
     );
 }
 
-/// The Sony Head Tracker app's UDP port, as typed in `context`. Anything but
-/// a port in 1..=65535 is not sent, nor a port typed for another renderer
-/// session or profile; returns whether it was sent.
-pub fn control_head_tracking_sony_port(
-    state: &SharedState,
-    context: &SessionToken,
-    typed: &str,
-) -> bool {
+/// The Sony Head Tracker app's UDP port, as typed. Anything but a port in
+/// 1..=65535 is not sent; returns whether it was sent.
+pub fn control_head_tracking_sony_port(state: &SharedState, typed: &str) -> bool {
     let Some(port) = typed.trim().parse::<u16>().ok().filter(|p| *p != 0) else {
         return false;
     };
-    context
-        .with_current(state, || {
-            send_control(
-                &state.osc_tx,
-                OscControlMsg::SendInt {
-                    address: osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT.to_string(),
-                    value: i32::from(port),
-                },
-            )
-        })
-        .is_some()
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendInt {
+            address: osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT.to_string(),
+            value: i32::from(port),
+        },
+    );
+    true
 }
 
 #[cfg(test)]
@@ -437,16 +428,14 @@ mod tests {
     use crate::osc::Control;
     use rosc::OscType;
 
-    fn state_with(
-        binaural: serde_json::Value,
-    ) -> (SharedState, std::sync::mpsc::Receiver<Control>) {
+    fn state_with(binaural: serde_json::Value) -> (SharedState, crate::osc::Outbox) {
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         state.inner.lock().unwrap().app.binaural = Some(binaural);
         (state, rx)
     }
 
-    fn sent(rx: &std::sync::mpsc::Receiver<Control>) -> Vec<(String, String)> {
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, String)> {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => {
@@ -533,7 +522,7 @@ mod tests {
     }
 
     /// The source goes as its code; the port only when it is one, as an
-    /// int.
+    /// int; the address trimmed.
     #[test]
     fn the_tracker_helper_settings_send_what_the_engine_takes() {
         let (state, rx) = state_with(serde_json::json!({}));
@@ -546,14 +535,10 @@ mod tests {
             )]
         );
 
-        let context = SessionToken::new(&state);
         for bad in ["", "0", "65536", "-1", "port"] {
-            assert!(
-                !control_head_tracking_sony_port(&state, &context, bad),
-                "{bad}"
-            );
+            assert!(!control_head_tracking_sony_port(&state, bad), "{bad}");
         }
-        assert!(control_head_tracking_sony_port(&state, &context, " 5000 "));
+        assert!(control_head_tracking_sony_port(&state, " 5000 "));
         let ports: Vec<_> = rx
             .try_iter()
             .map(|control| match control {
@@ -568,39 +553,8 @@ mod tests {
                 vec![OscType::Int(5000)]
             )]
         );
-    }
 
-    /// Text typed while profile A was active is never sent once profile B
-    /// (or another renderer session) is: the field's context no longer
-    /// matches, whatever the field is.
-    #[test]
-    fn tracker_fields_typed_for_one_profile_never_reach_another() {
-        let (state, rx) = state_with(serde_json::json!({}));
-        state.inner.lock().unwrap().app.active_profile = Some("A".into());
-        let in_a = SessionToken::new(&state);
-        state.inner.lock().unwrap().app.active_profile = Some("B".into());
-        let in_b = SessionToken::new(&state);
-        assert_ne!(in_a, in_b, "the field identity follows the profile");
-        assert!(!control_head_tracking_sony_port(&state, &in_a, "6000"));
-        assert!(!control_head_tracking_address(
-            &state,
-            &in_a,
-            "/a/rotation".into()
-        ));
-        assert!(rx.try_recv().is_err(), "nothing typed in A reaches B");
-
-        crate::host::commands::app::begin_connection(&state);
-        assert!(!control_head_tracking_sony_port(&state, &in_b, "6000"));
-        assert!(rx.try_recv().is_err(), "nor a new renderer session");
-
-        let (state, rx) = state_with(serde_json::json!({}));
-        let current = SessionToken::new(&state);
-        assert_eq!(current, SessionToken::new(&state));
-        assert!(control_head_tracking_address(
-            &state,
-            &current,
-            " /b/rotation ".into()
-        ));
+        control_head_tracking_address(&state, " /b/rotation ".into());
         assert_eq!(
             sent(&rx),
             vec![(
@@ -609,4 +563,12 @@ mod tests {
             )]
         );
     }
+}
+
+/// The user chose a built-in HRIR source (or one the engine reads by path):
+/// a choice, so an HRTF upload or download still under way loses to it.
+pub fn choose_hrir_source(state: &SharedState, value: String) {
+    super::engine_files::choose(state, crate::osc::Setting::Hrir, |_| {
+        control_hrir_source(state, value)
+    });
 }

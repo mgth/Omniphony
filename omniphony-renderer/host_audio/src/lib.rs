@@ -30,22 +30,31 @@ use runtime_control::HostControlHandler;
 use runtime_control::command_table::{self, Command};
 use runtime_control::live_control::WireValue;
 use runtime_control::osc::{
-    BroadcastUpdate, BroadcastValue, ControlEffects, Notify, parse_json_string_arg,
+    BroadcastUpdate, BroadcastValue, ControlEffects, Notify, double_option, parse_json_string_arg,
 };
 use runtime_control::osc_contract;
 use serde::Deserialize;
 use serde_json::json;
 
 // ─── Patch structs (deserialised from /control/config/{audio,input} JSON) ──────
+//
+// A nullable field needs `double_option`: serde's derive alone reads `null` as
+// the outer `None`, the same as a field left out.
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AudioConfigPatch {
+    #[serde(default, deserialize_with = "double_option")]
     output_device: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     output_backend: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     output_file: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     output_file_format: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     sample_rate: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "double_option")]
     latency_target_ms: Option<Option<u32>>,
 }
 
@@ -54,7 +63,9 @@ struct AudioConfigPatch {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LiveInputPatch {
+    #[serde(default, deserialize_with = "double_option")]
     node: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     description: Option<Option<String>>,
 }
 
@@ -358,6 +369,29 @@ impl HostControlHandler for HostAudio {
         runtime_control::HostCapabilities { input: true }
     }
 
+    /// The output file and the backend that writes it are for a client on
+    /// this machine only (`runtime_control::remote_policy`): through the
+    /// audio JSON patch and through their own addresses alike.
+    fn remote_refusal(&self, addr: &str, msg: &OscMessage) -> Option<String> {
+        use runtime_control::remote_policy::{
+            LOCAL_ONLY_OPTIONS, option_write_is_local_only, refused,
+        };
+        if addr == osc_contract::CONTROL_CONFIG_AUDIO {
+            let patch = parse_json_string_arg::<AudioConfigPatch>(msg.args.first())?;
+            return (patch.output_file.is_some() || patch.output_backend.is_some())
+                .then(|| refused(&format!("{addr} with {}", LOCAL_ONLY_OPTIONS.join(" or "))));
+        }
+        let key = renderer::options::find_host_by_legacy_addr(self.rows(), addr)
+            .map(|spec| spec.key)
+            .or_else(|| {
+                options::EXTRA_ALIASES
+                    .iter()
+                    .find(|(alias, _)| *alias == addr)
+                    .map(|(_, key)| *key)
+            })?;
+        option_write_is_local_only(key, msg.args.first()).then(|| refused(&format!("option {key}")))
+    }
+
     fn handle(&self, addr: &str, msg: &OscMessage) -> Option<ControlEffects> {
         if let Some(run) = command_table::find(HOST_COMMANDS, addr) {
             return run(self, msg);
@@ -652,6 +686,50 @@ mod tests {
         OscType::String(v.into())
     }
 
+    /// The output file, and the backend that writes it, never from another
+    /// machine: through the JSON patch or their own addresses. The other
+    /// output settings stay open.
+    #[test]
+    fn the_output_file_is_refused_from_another_machine() {
+        let host = host();
+        let refusal = |addr: &str, args: Vec<OscType>| host.remote_refusal(addr, &msg(addr, args));
+        assert!(
+            refusal(
+                osc_contract::CONTROL_AUDIO_OUTPUT_FILE,
+                vec![s("/home/u/.bashrc")]
+            )
+            .is_some()
+        );
+        assert!(refusal(osc_contract::CONTROL_AUDIO_OUTPUT_BACKEND, vec![s("file")]).is_some());
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputFile":"/x"}"#)]
+            )
+            .is_some()
+        );
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputBackend":"file"}"#)]
+            )
+            .is_some()
+        );
+        // Unsetting either is a write like another.
+        for patch in [r#"{"outputFile":null}"#, r#"{"outputBackend":null}"#] {
+            assert!(refusal(osc_contract::CONTROL_CONFIG_AUDIO, vec![s(patch)]).is_some());
+        }
+        assert!(
+            refusal(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                vec![s(r#"{"outputDevice":"hw:0"}"#)]
+            )
+            .is_none()
+        );
+        assert!(refusal(osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE, vec![s("hw:0")]).is_none());
+        assert!(refusal(osc_contract::CONTROL_LATENCY_TARGET, vec![OscType::Int(40)]).is_none());
+    }
+
     #[test]
     fn the_host_table_is_declared_in_the_contract_and_claimed_once() {
         let core = runtime_control::command_table::core_addresses;
@@ -753,6 +831,105 @@ mod tests {
         assert_eq!(requested.latency_target_ms, Some(80));
     }
 
+    /// Every nullable field of the two JSON patches, sent on its own: `null`
+    /// unsets its option, and a field left out leaves it alone.
+    #[test]
+    fn a_null_unsets_its_option_and_an_absent_field_leaves_it() {
+        use serde_json::{Value, json};
+        let audio = osc_contract::CONTROL_CONFIG_AUDIO;
+        let input = osc_contract::CONTROL_CONFIG_INPUT;
+        // Address, field, option, a value to set, the option once unset.
+        let fields: [(&str, &str, &str, Value, Value); 8] = [
+            (
+                audio,
+                "outputDevice",
+                "output_device",
+                json!("hw:2"),
+                json!(""),
+            ),
+            (
+                audio,
+                "outputBackend",
+                "output_backend",
+                json!("file"),
+                json!(""),
+            ),
+            (
+                audio,
+                "outputFile",
+                "output_file",
+                json!("out.raw"),
+                json!(""),
+            ),
+            (
+                audio,
+                "outputFileFormat",
+                "output_file_format",
+                json!("wav"),
+                json!(""),
+            ),
+            (
+                audio,
+                "sampleRate",
+                "output_sample_rate",
+                json!(96_000),
+                Value::Null,
+            ),
+            (
+                audio,
+                "latencyTargetMs",
+                "latency_target",
+                json!(80),
+                Value::Null,
+            ),
+            (input, "node", "live_input_node", json!("den"), json!("")),
+            (
+                input,
+                "description",
+                "live_input_description",
+                json!("The den"),
+                json!(""),
+            ),
+        ];
+        let host = host();
+        let send = |addr: &str, fields: Value| {
+            let patch = if addr == input {
+                json!({ "liveInput": fields })
+            } else {
+                fields
+            };
+            host.handle(addr, &msg("", vec![s(&patch.to_string())]))
+                .expect("a host address")
+        };
+        for (addr, field, option, value, _) in &fields {
+            send(addr, json!({ *field: value }));
+            assert_eq!(host.options_json()[*option], *value, "{field} is set");
+        }
+        let all_set = host.options_json();
+        for (addr, field, ..) in &fields {
+            let effects = send(addr, json!({}));
+            assert_eq!(host.options_json(), all_set, "{field} left out");
+            assert!(!effects.mark_dirty, "{field} left out lights no Save");
+        }
+        let mut wrong = Vec::new();
+        for (addr, field, option, value, unset) in &fields {
+            // Its option alone is unset: every other field is left out.
+            let mut expected = all_set.clone();
+            expected.insert(option.to_string(), unset.clone());
+            let effects = send(addr, json!({ *field: null }));
+            if host.options_json() != expected || !effects.mark_dirty {
+                wrong.push(format!(
+                    "{field}: null left {}",
+                    host.options_json()[*option]
+                ));
+            }
+            let effects = send(addr, json!({ *field: null }));
+            assert!(!effects.mark_dirty, "{field} unset again changes nothing");
+            send(addr, json!({ *field: value }));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// The live input is staged: a patch (with the fields of an older client
     /// left out) changes what is asked for, and the apply is a command.
     #[test]
@@ -851,6 +1028,82 @@ mod tests {
             live.lfe_mode,
             Some(renderer::config::InputLfeModeConfig::Drop)
         );
+    }
+
+    /// The output's backend, file and format reach the file once asked for
+    /// live, and leave it once that is taken back; one nobody edited stays as
+    /// the file has it, a null it never needed included. A file taken back
+    /// from a `file` backend leaves an empty name: none, and not stdout.
+    #[test]
+    fn a_save_drops_a_cleared_output_request_and_keeps_an_unedited_one() {
+        use renderer::config::RenderConfig;
+        let stored = |render: &RenderConfig| {
+            [
+                render.output_backend.clone(),
+                render.output_file.clone(),
+                render.output_file_format.clone(),
+            ]
+        };
+        let launch = || RenderConfig {
+            output_backend: Some("file".into()),
+            output_file: Some("launch.caf".into()),
+            output_file_format: Some("caf".into()),
+            ..Default::default()
+        };
+        let fields = [
+            ("outputBackend", "asio", None),
+            ("outputFile", "out.w64", Some(String::new())),
+            ("outputFileFormat", "w64", None),
+        ];
+        for (edited, (field, value, cleared)) in fields.iter().enumerate() {
+            let host = host();
+            let send = |value: serde_json::Value| {
+                let patch = json!({ *field: value }).to_string();
+                host.handle(
+                    osc_contract::CONTROL_CONFIG_AUDIO,
+                    &msg("", vec![s(&patch)]),
+                )
+                .expect("a host address")
+            };
+            let mut render = launch();
+            let mut expected = stored(&render);
+
+            assert!(!send(json!(null)).mark_dirty, "{field}: nothing to unset");
+            host.amend_saved_config(&mut render);
+            assert_eq!(stored(&render), expected, "{field}: not edited");
+
+            send(json!(value));
+            host.amend_saved_config(&mut render);
+            expected[edited] = Some(value.to_string());
+            assert_eq!(stored(&render), expected, "{field}: asked for");
+
+            assert!(send(json!(null)).mark_dirty, "{field}: taken back");
+            // Sent again, it is still taken back.
+            send(json!(null));
+            expected[edited] = cleared.clone();
+            // The Save, and the next one.
+            for _ in 0..2 {
+                host.amend_saved_config(&mut render);
+                assert_eq!(stored(&render), expected, "{field}: taken back");
+            }
+
+            send(json!(value));
+            host.amend_saved_config(&mut render);
+            expected[edited] = Some(value.to_string());
+            assert_eq!(stored(&render), expected, "{field}: asked for again");
+        }
+
+        // No `file` backend: no name is needed to say that nothing is written.
+        let host = host();
+        for value in [RawOptionValue::Str("out.w64"), RawOptionValue::Null] {
+            host.apply_options(&[("output_file", value)]);
+        }
+        let mut render = RenderConfig {
+            output_file: Some("launch.caf".into()),
+            ..Default::default()
+        };
+        host.amend_saved_config(&mut render);
+        assert_eq!(render.output_file, None);
     }
 
     /// A carrier sink is asked for by its channels, staged like the rest of

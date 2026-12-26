@@ -344,7 +344,7 @@ pub fn build_renderer_state_json(
             // saved) rather than its own defaults.
             "hrirParams": hrir_params_json(&live.binaural.hrir_source),
             "hrtfSofaPath": match &live.binaural.hrir_source {
-                renderer::binaural::HrirSource::Sofa(p) => p.as_str(),
+                renderer::binaural::HrirSource::Sofa(p) => &**p,
                 _ => "",
             },
             // What is actually convolved: differs from `hrirSource` when the
@@ -353,7 +353,7 @@ pub fn build_renderer_state_json(
             "hrirEffective": hrir_status.effective.as_str(),
             "hrirError": hrir_status.error,
             "brirSofaPath": match &live.binaural.hrir_source {
-                renderer::binaural::HrirSource::Brir(p) => p.as_str(),
+                renderer::binaural::HrirSource::Brir(p) => &**p,
                 _ => "",
             },
             // The files last named for the two file sources, kept while
@@ -371,6 +371,7 @@ pub fn build_renderer_state_json(
                 },
                 "maxLengthS": live.binaural.brir.max_length_s,
                 "tailFloorDb": live.binaural.brir.tail_floor_db,
+                "roomLevelDb": live.binaural.brir.room_level_db,
                 "path": brir_status.path,
                 "loaded": brir_status.loaded.as_ref().map(brir_loaded_json),
                 "error": brir_status.error,
@@ -560,7 +561,7 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         domains.push("audio");
         // The output device and the latency target live in the audio-output
         // stage, with what regulates it. `sync` is the engine that holds an
-        // end-to-end latency (`docs/resampling-rework-plan.md`); a renderer
+        // end-to-end latency (`docs/latency-regulation.md`); a renderer
         // from before it said `adaptive_resampling` here, with the tuning
         // controls a client then showed.
         control_config.push("audio");
@@ -570,8 +571,13 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         domains.push("input");
         control_config.push("input");
     }
+    // What a client compares with its own file system, to know whether a
+    // path it holds means anything here (`crate::locality`).
+    let locality =
+        crate::locality::probe().map(|(path, token)| json!({ "path": path, "token": token }));
     json!({
         "producer": "renderer",
+        "locality": locality,
         "variant": if has_audio { "standalone" } else { "embedded" },
         "host": if has_audio { "cli" } else { "mpv" },
         "domains": domains,
@@ -579,6 +585,9 @@ fn build_renderer_capabilities_json(has_audio: bool, has_input: bool) -> String 
         "spatial": true,
         "metering": true,
         "fileRequestIds": true,
+        // Every /state/file/upload carries the upload_id its begin gave:
+        // a client that sent one never matches an outcome by name.
+        "uploadIds": true,
         "controlConfig": control_config,
         // What a client compares its own contract with (osc-contract).
         "contractRevision": crate::osc_contract::CONTRACT_REVISION
@@ -634,6 +643,7 @@ mod capability_tests {
                 v["contractRevision"],
                 crate::osc_contract::CONTRACT_REVISION
             );
+            assert_eq!(v["uploadIds"], true);
         }
     }
 
@@ -760,7 +770,7 @@ fn correction_json(
 /// are passed in (`has_audio`/`has_input`) by the engine wrapper, derived from
 /// whether a `HostControlHandler` is attached.
 /// JSON payload of [`crate::osc_contract::STATE_PROFILES`]:
-/// `{"active": "...", "names": ["..."]}`.
+/// `{"active": "...", "names": ["..."], "generation": n, "instance_epoch": e}`.
 /// `/omniphony/state/render/bridges`: the bridges asked for, then what the
 /// host loaded and what failed.
 pub fn bridges_state_json(control: &RendererControl) -> String {
@@ -776,10 +786,13 @@ pub fn bridges_state_json(control: &RendererControl) -> String {
 }
 
 pub fn profiles_state_json(control: &RendererControl) -> String {
-    let info = control.profiles_info();
+    let (info, generation) = control.profiles_view();
     json!({
         "active": info.active,
         "names": info.names,
+        // The pair a guard names (`osc_contract::CONTROL_GUARD`).
+        "generation": generation,
+        "instance_epoch": control.instance_epoch(),
     })
     .to_string()
 }
@@ -1098,6 +1111,10 @@ pub fn build_live_state_bundle_with_host(
     all_messages.push(OscPacket::Message(OscMessage {
         addr: crate::osc_contract::STATE_SOURCE_BOUNDS.to_string(),
         args: crate::osc::source_bounds_args(&live.source_bounds),
+    }));
+    all_messages.push(OscPacket::Message(OscMessage {
+        addr: crate::osc_contract::STATE_MUTE_STATIC_OBJECTS.to_string(),
+        args: crate::osc::mute_static_objects_args(&live.static_objects),
     }));
 
     for (&idx, obj) in &live.objects {

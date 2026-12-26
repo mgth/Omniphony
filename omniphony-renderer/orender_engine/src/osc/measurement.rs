@@ -5,6 +5,7 @@ use renderer::measurement::{Configuration, Route, Signal};
 use renderer::output_correction::{FilterSamples, FilterSource};
 use runtime_control::HostControlHandler;
 use runtime_control::osc_contract::measurement::*;
+use runtime_control::remote_policy::Role;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -369,7 +370,7 @@ impl Service {
             )
         } else if request_id == 0 {
             error("invalid_request", "request_id must be positive")
-        } else if !owner.is_stream() || !owner.is_loopback() {
+        } else if !owner.is_stream() || owner.role() != Role::Local {
             error(
                 "transport_required",
                 "measurement requires the local TCP control connection",
@@ -407,14 +408,16 @@ impl Service {
                 "expected a nonempty subset of physical outputs",
             );
         }
-        let mut indices = Vec::with_capacity(settings.len());
+        let mut indices: Vec<(u32, f32, f32)> = Vec::with_capacity(settings.len());
         for setting in settings {
             let Some(output) = snapshot.outputs.iter().find(|o| o.id == setting.output_id) else {
                 return error("unknown_output", "output is absent from this configuration");
             };
-            if indices.contains(&output.index)
+            if indices.iter().any(|(index, ..)| *index == output.index)
                 || !setting.gain_db.is_finite()
-                || !(-60.0..=24.0).contains(&setting.gain_db)
+                // The ceiling every gain path shares (+12.04 dB): above it
+                // the whole batch is refused, never applied in part.
+                || !(-60.0..=renderer::live_params::MAX_GAIN_DB).contains(&setting.gain_db)
                 || !setting.delay_ms.is_finite()
                 || !(0.0..=MAX_DELAY_MS).contains(&setting.delay_ms)
             {
@@ -423,14 +426,27 @@ impl Service {
                     "duplicate output or gain/delay outside limits",
                 );
             }
-            indices.push(output.index);
+            indices.push((output.index, output.gain_db, output.delay_ms));
         }
-        for (setting, index) in settings.iter().zip(indices) {
+        let mut calibrated = false;
+        for (setting, (index, shown_gain_db, shown_delay_ms)) in settings.iter().zip(indices) {
+            // Compared with what the output plays, as the snapshot shows it
+            // (its live gain and delay, else its layout's): a gain read back
+            // in dB and sent again unchanged need not come back
+            // bit-identical.
+            calibrated |= (shown_gain_db - setting.gain_db).abs() > 1e-3
+                || shown_delay_ms != setting.delay_ms;
             let params = live.speakers.entry(index as usize).or_default();
-            params.gain = renderer::live_params::speaker_gain_linear(setting.gain_db);
+            let gain = renderer::live_params::speaker_gain_linear(setting.gain_db);
+            params.gain = gain;
             params.delay_ms = setting.delay_ms;
         }
         drop(live);
+        // Speakers calibrated on a stand-in layout: the user's own now (a
+        // value sent unchanged is no edit).
+        if calibrated {
+            control.adopt_layout_in_use();
+        }
         control.mark_speaker_params_dirty();
         control.config_dirty.store(true, Ordering::Release);
         control.bump_live_state();
@@ -670,6 +686,8 @@ impl Service {
                     }
                 }
             });
+            // Filters measured on a stand-in layout: the user's own now.
+            control.adopt_layout_in_use();
             control.config_dirty.store(true, Ordering::Release);
             control.bump_live_state();
         }

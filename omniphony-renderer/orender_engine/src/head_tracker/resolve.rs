@@ -36,12 +36,12 @@
 //! This search is for a host that runs as the user who started it (a
 //! player, Studio, `orender` from a shell), whose environment already
 //! decides what that user runs. Standalone `orender` can also run as a
-//! Windows service (`run_as_service`, registered as LocalSystem by Studio's
-//! Install service action or the installer's `/ALLUSERS /SERVICE`), with
-//! more privileges than the accounts that reach its control port: there,
-//! `run_as_service` calls [`super::refuse_helper_launches`] and the
-//! supervisor starts no helper at all, so this search never runs as
-//! LocalSystem.
+//! Windows service (`run_as_service`, registered as
+//! `NT SERVICE\omniphony-renderer` by Studio's Install service action or the
+//! installer's `/ALLUSERS /SERVICE`), an account other than those that reach
+//! its control port: there, whatever the account, `run_as_service` calls
+//! [`super::refuse_helper_launches`] and the supervisor starts no helper at
+//! all, so this search never runs in the service.
 //!
 //! The search only looks in absolute directories: a bare library name in
 //! `$ORENDER_LIBRARY`, one the loader searches for, or a relative `PATH`
@@ -392,22 +392,23 @@ pub fn resolve_in(
 /// `AT_EACCESS`), so a file whose execute bit is someone else's is skipped
 /// like one with none; elsewhere every file is a candidate (`.exe` by its
 /// name).
+///
+/// Android's libc has no `AT_EACCESS` and rejects any flag with `EINVAL`.
+/// There the check runs with no flag, on the real ids: Android runs no
+/// setuid programs, so they are the effective ones.
 fn may_execute(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
+        #[cfg(not(target_os = "android"))]
+        const FLAGS: libc::c_int = libc::AT_EACCESS;
+        #[cfg(target_os = "android")]
+        const FLAGS: libc::c_int = 0;
         let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
         // SAFETY: `c_path` is a valid NUL-terminated string for the call.
-        unsafe {
-            libc::faccessat(
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-                libc::X_OK,
-                libc::AT_EACCESS,
-            ) == 0
-        }
+        unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::X_OK, FLAGS) == 0 }
     }
     #[cfg(not(unix))]
     {
