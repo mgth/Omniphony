@@ -1,12 +1,12 @@
 //! Binaural (headphone) output controls: output-mode toggle, HRIR source, and
-//! the Sensors2OSC head-tracking settings (address, format, smoothing, invert,
-//! recenter).
+//! the head-tracking settings (source, OSC address and format, Sony port,
+//! smoothing, invert, recenter).
 //!
 //! Each command forwards a value to the renderer over OSC.
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
-use crate::model::binaural::{BRIR, OutputMode, hrir_source};
+use crate::model::binaural::{BRIR, OutputMode, TrackingSource, hrir_source};
 use crate::osc_contract;
 
 /// The output-mode select's choice as one command: the output, the binaural
@@ -25,7 +25,7 @@ pub fn select_output_mode(state: &SharedState, mode: OutputMode) {
         OutputMode::Speaker => control_output_mode(state, "speaker".into()),
         OutputMode::BinauralDirect => {
             if leaves_room {
-                control_hrir_source(state, "saf".into());
+                choose_hrir_source(state, "saf".into());
             }
             control_output_mode(state, "binaural".into());
             control_binaural_mode(state, "direct".into());
@@ -143,6 +143,16 @@ pub fn control_brir_max_length(state: &SharedState, seconds: f32) {
             address: osc_contract::CONTROL_BINAURAL_BRIR_MAX_LENGTH.to_string(),
             value: seconds.clamp(0.0, 10.0),
         },
+    );
+}
+
+pub fn control_brir_room_level(state: &SharedState, db: f32) {
+    // Level of the room against the direct sound, above 150 Hz (registry
+    // option `brir_room_level_db`; 0 dB = as measured).
+    super::engine::control_option(
+        state,
+        "brir_room_level_db".to_string(),
+        serde_json::json!(db.clamp(-30.0, 6.0)),
     );
 }
 
@@ -339,6 +349,7 @@ pub fn control_head_recenter(state: &SharedState) {
     );
 }
 
+/// The OSC address head poses arrive on.
 pub fn control_head_tracking_address(state: &SharedState, value: String) {
     send_control(
         &state.osc_tx,
@@ -383,22 +394,48 @@ pub fn control_head_tracking_invert(state: &SharedState, enable: i32) {
     );
 }
 
+/// Where head poses come from. The hardware sources make the engine start
+/// its tracker helper; the OSC address and format stay as they are.
+pub fn control_head_tracking_source(state: &SharedState, source: TrackingSource) {
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendString {
+            address: osc_contract::CONTROL_HEAD_TRACKING_SOURCE.to_string(),
+            value: source.as_str().to_string(),
+        },
+    );
+}
+
+/// The Sony Head Tracker app's UDP port, as typed. Anything but a port in
+/// 1..=65535 is not sent; returns whether it was sent.
+pub fn control_head_tracking_sony_port(state: &SharedState, typed: &str) -> bool {
+    let Some(port) = typed.trim().parse::<u16>().ok().filter(|p| *p != 0) else {
+        return false;
+    };
+    send_control(
+        &state.osc_tx,
+        OscControlMsg::SendInt {
+            address: osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT.to_string(),
+            value: i32::from(port),
+        },
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::osc::Control;
     use rosc::OscType;
 
-    fn state_with(
-        binaural: serde_json::Value,
-    ) -> (SharedState, std::sync::mpsc::Receiver<Control>) {
+    fn state_with(binaural: serde_json::Value) -> (SharedState, crate::osc::Outbox) {
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
         state.inner.lock().unwrap().app.binaural = Some(binaural);
         (state, rx)
     }
 
-    fn sent(rx: &std::sync::mpsc::Receiver<Control>) -> Vec<(String, String)> {
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, String)> {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => {
@@ -483,4 +520,55 @@ mod tests {
             ]
         );
     }
+
+    /// The source goes as its code; the port only when it is one, as an
+    /// int; the address trimmed.
+    #[test]
+    fn the_tracker_helper_settings_send_what_the_engine_takes() {
+        let (state, rx) = state_with(serde_json::json!({}));
+        control_head_tracking_source(&state, TrackingSource::Nx);
+        assert_eq!(
+            sent(&rx),
+            vec![(
+                osc_contract::CONTROL_HEAD_TRACKING_SOURCE.to_owned(),
+                "nx".to_owned()
+            )]
+        );
+
+        for bad in ["", "0", "65536", "-1", "port"] {
+            assert!(!control_head_tracking_sony_port(&state, bad), "{bad}");
+        }
+        assert!(control_head_tracking_sony_port(&state, " 5000 "));
+        let ports: Vec<_> = rx
+            .try_iter()
+            .map(|control| match control {
+                Control::Send { address, args } => (address, args),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ports,
+            vec![(
+                osc_contract::CONTROL_HEAD_TRACKING_SONY_PORT.to_owned(),
+                vec![OscType::Int(5000)]
+            )]
+        );
+
+        control_head_tracking_address(&state, " /b/rotation ".into());
+        assert_eq!(
+            sent(&rx),
+            vec![(
+                osc_contract::CONTROL_HEAD_TRACKING_ADDRESS.to_owned(),
+                "/b/rotation".to_owned()
+            )]
+        );
+    }
+}
+
+/// The user chose a built-in HRIR source (or one the engine reads by path):
+/// a choice, so an HRTF upload or download still under way loses to it.
+pub fn choose_hrir_source(state: &SharedState, value: String) {
+    super::engine_files::choose(state, crate::osc::Setting::Hrir, |_| {
+        control_hrir_source(state, value)
+    });
 }

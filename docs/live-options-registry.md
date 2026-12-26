@@ -3,39 +3,39 @@
 Status: accepted — written after the Side/Back state-sync bug (see "The
 incident" below); related fix: `fix/studio-live-options-state-sync`.
 
-The web (Tauri) Studio this RFC refers to (its JS binder, `state.js`, the
-`src-tauri` mirror) was removed before 0.7.0 (#677); its sources are at
+The Studio is the native one (`omniphony-studio-egui`). The sections from
+"The problem" on are the RFC as written, when the Studio was a web (Tauri)
+application; that Studio was removed before 0.7.0 (#677), and its sources
+are at
 [commit 49372dd6](https://github.com/mgth/Omniphony/tree/49372dd6d10bffbcb2b182603b64f53a3e3a9897/omniphony-studio).
-The native Studio reads the same `options` block and schema.
 
 Progress:
 
 - **Phase 0 landed**: the live-options conformance net
-  (`omniphony-renderer/runtime_control/tests/live_options_conformance.rs`) and
-  the knip dead-code gate in the Studio CI.
+  (`omniphony-renderer/runtime_control/tests/live_options_conformance.rs`).
 - **Phase 1 landed**: the registry itself (`renderer/src/options.rs`) with the
   fixed-channel-source family migrated; the generic `/omniphony/control/option` setter
   (legacy addresses are aliases); one shared config seed used by BOTH the CLI
   bootstrap and `Engine::from_paths`; one shared store used by the full save
   and the targeted persists; the snapshot `options` block + the
-  `/state/options_schema` publication; the Tauri/JS `options` passthrough; and
-  the options-schema ↔ Studio i18n contract check in CI. The plan
+  `/state/options_schema` publication; and the options-schema ↔ Studio i18n
+  contract check
+  (`omniphony-renderer/host_audio/tests/options_schema_contract.rs`, on the
+  core's and the standalone host's schemas). The plan
   signatures compare `RendererControl::options_epoch` — bumped by
   `options::apply_to_control` only when a `REPLAN`-flagged option **actually
   changes value** (a redundant re-send must not re-prime the stages) — instead
   of enumerating options field by field, so a new re-planning option cannot be
   forgotten in a signature.
-- **Phase 2 landed**: the Studio `data-option` binder
-  ([`omniphony-studio/src/options-binder.js`](https://github.com/mgth/Omniphony/blob/49372dd6d10bffbcb2b182603b64f53a3e3a9897/omniphony-studio/src/options-binder.js)). A control declares its option in
-  markup (`data-option="surround_placement"` + `data-option-value` /
-  `data-option-on`/`-off` / `data-option-empty` by shape); the binder wires
-  both directions through the single generic `control_option` Tauri command.
-  The five per-option apply functions, listener blocks and Tauri commands are
-  deleted; the scalar fields left the typed `LiveOptionsState` mirror (the
-  document-valued companions stay); the hard-coded `state.js` defaults are
-  gone — values come from the snapshot's `options` block, pre-snapshot
-  defaults from the published `/state/options_schema`, and pre-connect the
-  controls keep their baked HTML default.
+- **Phase 2, in the Studio**: the Studio reads a declared option's value
+  from the snapshot's `options` block, falling back to the published
+  `/state/options_schema` default while the snapshot holds no value for it
+  (`Live::option`),
+  and writes it through the generic setter
+  (`commands::engine::control_option`; from a panel,
+  `StudioSpike::set_option`). Its controls are drawn by hand in the panel that
+  owns them, most with their ranges written there; some still write the
+  option's legacy alias. Both are counted by the ratchets below.
 - **Phase 3 (in progress)**: remaining `LiveParams` scalars fold in
   opportunistically, as they get touched. See "Current state" below for what
   the registry declares today.
@@ -55,9 +55,13 @@ Progress:
   `LegacyAddr::None`.
 - **Groups, step 4 landed**: host-declared options (`HostOptionSpec<H>`,
   published and set through `HostControlHandler`'s option methods) — the
-  standalone renderer's `audio_output` (live, restarts the output),
-  `adaptive_resampling` (live) and `live_input` (`Staged`, restarts the input
-  when applied) groups, 38 options; the JSON patches and their `/apply` as
+  standalone renderer's `audio_output` (live, restarts the output) and
+  `live_input` (`Staged`, restarts the input when applied) groups, with an
+  adaptive-resampling group the resampling rework has since removed; the
+  `sync` group (live, restarts the output) now holds the latency
+  regulation's loop settings (`docs/latency-regulation.md`; its
+  `latency_target` stays in `audio_output`), for 13 host options
+  in all (the host table below); the JSON patches and their `/apply` as
   aliases; `/control/options/apply`; `/state/host_options`; the
   `OptionalInt` kind, the `Unset` default and a `Null` raw value;
   `OptionFlags::EMBEDDED_ONLY` (`decode_thread`).
@@ -66,7 +70,7 @@ Progress:
   generic row (`panels/staged_apply.rs`) offers the Apply of a group while it
   holds staged values, through `/control/options/apply`. The Audio Input
   section shows it under its own Apply, which still sends the section's edits
-  as one document. (The web Studio, since removed, never had it.)
+  as one document.
 
 ### Current state
 
@@ -92,6 +96,7 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
 | `output_correction` | bool | `true` | — | — | — |
 | `dialogue_gain_db` | float [-12, 12], step 0.5 | `0` | — | — | — |
+| `binaural_lfe_gain_db` | float [-20, 15], step 0.5 | `10` | — | — | — |
 | `hrir_update_lattice` | `exact` \| `fine` \| `balanced` \| `coarse` | `"exact"` | `hrir_source` (live, reload) | — | `/control/binaural/hrir_update_lattice` |
 | `room_ratio` | 3 floats [0.01, 100], step 0.01 | `[1, 2, 1]` | `room` (live, topology) | — | `/control/room_ratio` |
 | `room_ratio_rear` | float [0.01, 100], step 0.01 | `2` | `room` (live, topology) | — | `/control/room_ratio_rear` |
@@ -128,10 +133,11 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `brir_head_tracking` | `auto` \| `on` \| `off` | `"auto"` | `brir` (live, reload) | — | `/control/binaural/brir/head_tracking` |
 | `brir_max_length_s` | float [0, 10], step 0.1 | `2` | `brir` (live, reload) | — | `/control/binaural/brir/max_length` |
 | `brir_tail_floor_db` | float [20, 120], step 1 | `60` | `brir` (live, reload) | — | `/control/binaural/brir/tail_floor` |
+| `brir_room_level_db` | float [-30, 6], step 0.5 | `0` | `brir` (live, reload) | — | — |
 | `binaural_unit_scale_m` | float [0.01, 100], step 0.01 | `1` | — | — | `/control/binaural/unit_scale` |
 | `binaural_head_radius_m` | float [0.05, 0.15], step 0.001 | `0.0875` | — | — | `/control/binaural/head_radius` |
 | `binaural_air_absorption` | bool | `true` | — | — | `/control/binaural/air_absorption` |
-| `binaural_diffuse_field_eq` | bool | `false` | — | — | `/control/binaural/diffuse_field_eq` |
+| `binaural_diffuse_field_eq` | bool | `true` | — | — | `/control/binaural/diffuse_field_eq` |
 | `binaural_sphere_coordinates` | bool | `false` | — | — | `/control/binaural/sphere_coordinates` |
 | `reflections_enabled` | bool | `false` | — | — | `/control/binaural/reflections/enabled` |
 | `reflections_level` | float [0, 1], step 0.01 | `0.5` | — | — | `/control/binaural/reflections/level` |
@@ -150,8 +156,10 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `head_tracking_invert` | bool | `false` | `head_tracking` (live, none) | — | `/control/head/tracking/invert` |
 | `head_tracking_osc_address` | string | `""` | `head_tracking` (live, none) | — | `/control/head/tracking/address` |
 | `head_tracking_format` | `auto` \| `quat` \| `rotvec` \| `euler` | `"auto"` | `head_tracking` (live, none) | — | `/control/head/tracking/format` |
+| `head_tracking_source` | `osc` \| `nx` \| `sony` | `"osc"` | `head_tracking` (live, none) | — | `/control/head/tracking/source` |
+| `head_tracking_sony_port` | int [1, 65535] | `4243` | `head_tracking` (live, none) | — | `/control/head/tracking/sony_port` |
 | `binaural_ear_gains` | 2 floats [0, 4], step 0.01 | `[1, 1]` | — | — | — |
-| `master_gain` | float [0, 1000], step 0.01 | `1` | — | — | `/control/gain` |
+| `master_gain` | float [0, 4], step 0.01 | `1` | — | — | `/control/gain` |
 <!-- END GENERATED live-options -->
 
 Generated from the registry (`renderer::options::doc_table`; a test fails
@@ -175,6 +183,10 @@ What the implementation settled on, where it differs from the proposal below:
   kind's `arity()`), `Int { min, max }` (a number rounded to the nearest
   integer, clamped) and `DynamicEnum { source }` (one of a set the host
   provides at runtime — `backends` — validated against the running host).
+  Published, every kind takes one shape, `options::SchemaKind`
+  (`options/schema_kind.rs`), the shape the backend, object-generator and
+  phantom parameter listings (`ParamKind`) publish; `/state/options_schema`
+  keeps its flat fields, converted at that edge (`SchemaKind::flat_fields`).
 - **Defaults**: `OptionDefault::Build` declares no fixed default — the value
   the renderer was built with (the cartesian grid the bridge suggests, the
   polar elevation count, which depends on whether negative elevations are
@@ -199,9 +211,12 @@ What the implementation settled on, where it differs from the proposal below:
   change what is heard, so every row reaches the file through the Save button
   only and is seeded from it at boot (`docs/persistence-policy.md`). An OSC
   set marks the config dirty only when the value actually changed.
-- **Setters**: `raw_bool` / `raw_str` / `raw_float` read a raw value by
-  shape; a `Float` row states its bounds once, in its `kind` constant, and
-  the setter (`raw_float`) and the seed (`clamp_to`) read them from there.
+- **Setters**: `raw_bool` / `raw_str` / `raw_float` / `raw_int` /
+  `raw_optional_int` read a raw value by shape, and `raw_float_if` refuses a
+  float its `accept` predicate rejects before clamping it (the binaural
+  handlers refused, rather than clamped, a zero room size or a negative
+  pre-delay); a `Float` row states its bounds once, in its `kind` constant,
+  and the setter (`raw_float`) and the seed (`clamp_to`) read them from there.
 - **Storage**: no store and no macro-generated `OptionId`. Options stay typed
   `LiveParams` fields read directly on the audio path; a row carries
   `set` / `get_json` / `config_store` / `config_seed` function pointers that
@@ -220,8 +235,31 @@ What the implementation settled on, where it differs from the proposal below:
   default; a config value is bounded like a client write). A row may
   replace any of them (`set:` / `store:` / `seed:`) for a legacy wire shape
   or a value always written. The other options sit inside a larger structure
-  (binaural, room, evaluation, hybrid) and stay hand-written rows
-  (`HAND_WIRED_ROWS`); `LIVE_OPTIONS` is the declared rows, then those.
+  (binaural, room, evaluation, hybrid) and are listed in `NESTED_ROWS`, each
+  declared through the macro's `@nested` form, which names the live field, or
+  the element of an array (a dimension of the listening room), and the saved
+  field. No row of the renderer is written by hand any more. A live value that
+  is no single field (the two ears' gains, the tracker's OSC address) names the
+  functions that read and write it instead; a row that sets, saves and seeds
+  its value itself names only the one that reads it (the HRIR source, the BRIR
+  head tracking).
+  An enum may be saved in a `String` field, a port in an `i64` one (so that one
+  out of range does not fail the file), and `options::nested_defaults` names
+  these rows' defaults for the readers outside the registry. A row saved or
+  seeded with others as a whole (the room), or in another unit (the master gain, in
+  decibels), or with a state of its own (the tracker source, of which the file
+  may hold one this build does not know; the HRIR source, with the files it
+  names), or in another shape (the BRIR head tracking, a boolean absent for
+  `auto`), is `save: joint` and gives its own
+  `store:` and `seed:`. A value of the evaluation grid is `save: grid`: written
+  only while the grid is forced, by a renderer that settled its grid against a
+  bridge, and seeded as the grid the config says
+  (`evaluation_grid::resolve_config`). A row without `= default` has none of
+  its own: its value is the one the renderer was built with. The polar grid is
+  `save: polar`: absent at its default, and seeded laid out as the build lays
+  it out (`configured_polar_grid`). A row whose schema gives another default
+  than the one a save omits says so with `published:` (the polar elevation).
+  `LIVE_OPTIONS` is the declared rows, then those.
 - **Per-row extras**: `help_i18n_key` is optional; `legacy_control_addr` names
   the pre-registry address kept as an alias.
 - **Profile switch**: `reset_live_to_defaults` puts every declared option (and
@@ -230,6 +268,15 @@ What the implementation settled on, where it differs from the proposal below:
   config pins — a skip-if-default key would otherwise keep the previous
   profile's value.
 - **Groups**: see "Groups" below.
+- **Ratchets** (`omniphony-renderer/tests/option_registry_ratchets.rs`):
+  counts that may only fall, against `tests/option-registry-baseline.txt` —
+  the hand-wired rows of each options file, the Studio core's writes to an
+  option's own address (its alias, or another address that sets it) rather
+  than the generic setter, and the exceptions to the check that
+  holds a Studio widget's range to the schema (known drifts, `unchecked`
+  rows of `UI_ROWS`, extra places in `UI_SITES`), its step and its default
+  (`option_registry_ratchets/steps_and_defaults.rs`). A count that falls is
+  recorded with `UPDATE_OPTION_REGISTRY_BASELINE=1`.
 - **Not built**: the phase-3 check "a config key outside the registry and the
   known legacy list fails" does not exist; the conformance net only proves
   that each declared (or hand-wired) option reaches every layer.
@@ -267,26 +314,32 @@ rebuilds.
 The profile switch and a config load already apply a whole config as one
 batch: `apply_render_config_live` resets and seeds every option, then
 `apply_switched_profile` triggers a single rebuild; at boot the renderer is
-built from the resolved config and seeded before its first rebuild.
+built from live settings the same rows seeded.
 
-The rows whose group asks for a rebuild must be in place before that first
-rebuild, and must say whether they call for it. `seed_control_from_render_config`
+There is one reading of a section. `options::construction_live_params` seeds
+the rows whose group asks for a rebuild, and the few others a renderer starts
+on, over the declared defaults and the first bridge's grid, and
+`SpatialRenderer::from_live` builds the first topology from that state. So a
+value the rows bound, or read against another key, is the one the renderer is
+built with. Only the backend rows wait: they need the backends the host
+registers on the control.
+
+These rows must also say whether they call for a rebuild. `seed_control_from_render_config`
 (the construction path, replayed by the profile switch) therefore runs
 `options::seed_rebuilding_rows_from_config`, which seeds those rows and
-returns the widest `Rebuild` their changes ask for: a backend, hybrid leg or
-metric the construction did not apply forces the models to be rebuilt, a
-realtime evaluation or object-size intervals the evaluation layer. What the
-construction already applied (the room, the distance model and diffuse, the
-grids — the polar grid laid out with the build's own quantization) seeds to
-the same values and asks for nothing, so a boot is not rebuilt twice
-(`renderer_build` tests: `the_seed_rebuilds_only_for_what_the_construction_left_out`,
+returns the widest `Rebuild` their changes ask for: at a boot, the topology
+for a backend or a hybrid setting. What the construction already applied (the
+room, the distance rows, the evaluation) seeds to the same values and asks for
+nothing, so a boot is not rebuilt twice
+(`renderer_build` tests: `the_seed_rebuilds_only_for_the_backends`,
 and `a_profile_switch_lands_where_a_boot_on_the_same_config_lands`).
 
 The binaural groups' effect is `Reload`: the HRIR grid, the BRIR set and
 the crossover bank are rebuilt by the stage that uses them when it sees the
 value change, so the engine has nothing to trigger — the effect is declared
 so a client knows the change is not instant. `head_tracking` has none: each
-incoming packet is matched against the address as it arrives. Rows whose
+incoming packet is matched against the address and source as it arrives.
+Rows whose
 pre-registry address takes another shape (one ear of the pair, by index)
 declare `LegacyAddr::None` and are reached through the generic setters only.
 
@@ -300,7 +353,7 @@ still seeds them) and the SOFA upload.
 
 The renderer crate knows nothing of audio devices, so the settings a host
 owns are declared by the host, in its own crate: `HostOptionSpec<H>` rows
-over its state `H` (`host_audio::options::HOST_OPTIONS`, over `HostAudio`).
+over its state `H` (`host_audio::options::HOST_OPTIONS`, over `HostIo`).
 A row has the same declaration as a core row (key, kind, default, flags,
 group, i18n, legacy alias) and functions reaching the host's state: `set`
 (the requested value), `get_json`, an optional `applied_json` (the value in
@@ -363,11 +416,19 @@ The schema entry of a grouped option carries its group:
 `"group": {"key", "mode", "effect", "i18nKey"}` — enough for Studio to draw a
 generic group header or, for a `Staged` group, an Apply button.
 
-The room keeps its file representation: `config_fields::room` writes metres
-against the layout radius (`store_ratio` / `store_rear` / `store_lower`) and
+The room keeps its file representation. Its four rows are declared once
+(`declared::nested`, `save: joint`); `config_fields::room::store` writes
+the whole room once, from `room_ratio`'s row (the rear and lower rows store
+nothing of their own), in metres against the layout radius, or in its ratio
+keys next to `room_scale_m` when a load would not read the metres back within
+the bounds (see `docs/persistence-policy.md`), and `config_fields::room`
 reads ratios back through `room::resolve`, the single reading shared by the
-renderer build, the live seed and the profile switch — so the dependent
-default (an absent rear follows the length) lives in one place.
+build's check, the live seed and the profile switch — so the dependent
+default (an absent rear follows the length) lives in one place. The scale
+those ratios play at is read once too, by `RenderConfig::room_scale` (half
+the width in metres, or `room_scale_m` next to a room kept in ratios), and
+every layout a section plays on is fitted to it
+(`RenderConfig::fit_layout_to_room`, `orender_engine::start_layout`).
 
 ### Command-line flags
 
@@ -377,15 +438,17 @@ registries (`src/cli/options.rs`): `--<key>` with `-` for `_`, or the pair
 array takes `n,n,n`, an optional integer takes `none`. Core rows offered on
 a host with audio I/O and the standalone host's rows (`HOST_OPTIONS`) are
 generated; `master_gain` stays a hand-written flag in decibels (the option's
-wire value is linear) and `adaptive_resampling_integral_discharge_ratio` has
-no flag. A value given goes into the run's config through its row, as a
+wire value is linear). A value given goes into the run's config through its row, as a
 save of the same live change writes it (`options::store_client_values`, on
 a scratch `LiveParams` seeded from the file; `host_audio::store_host_values`
 on a blank `HostIo`): validated and bounded as an OSC write, refused with an
 error naming the flag, kept by `--save-config`. A room flag is pinned as its
 ratio key rather than stored in metres as a save does: the metres carry a
 width other than 1 in the layout radius, folded in only when the file is
-loaded again, and a launch reads the ratio keys.
+loaded again, and a launch reads the ratio keys. `--save-config` stores a
+room so edited at the scale the file's room had: in metres for a width of 1,
+in the ratio keys next to `room_scale_m` otherwise; without a room flag the
+room stays as the file stored it.
 
 ### Outside the registry: the command tables
 
@@ -397,8 +460,8 @@ comparisons:
 | Table | Layer | What it holds |
 |---|---|---|
 | `LIVE_CONTROL_COMMANDS` | `runtime_control::live_control` | the generic setters and the group apply; the metering and diag cadences; the generator and phantom parameters; the placement |
-| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; the SOFA upload; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds |
-| `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export |
+| `SIMPLE_CONTROL_COMMANDS` | `runtime_control::osc` | layout and speaker patches; the test signals; ear gain and mute; the manual head pose, recenter and calibration; backend parameters and the spread aliases; the layout radius; the hybrid curve; object mutes; the source bounds; muting the static objects |
+| `ENGINE_COMMANDS` | `orender_engine::osc::dispatch` | the mpv overlay; metering, diag and gain-table subscriptions; the realtime gains; the bridge and input paths; the profiles; the backend files; the layout export; the SOFA upload |
 | `HOST_COMMANDS` | `host_audio` | the audio and input JSON patches and group applies; the device refresh; the input layout import; the resampling hold and reset |
 
 The process commands (save, reload, restart, quit, yield, resume, log
@@ -412,7 +475,7 @@ Why these are not options:
 - **Commands**: save, apply, refresh, upload, recenter, calibrate, a profile
   switch, a file get/put, an export. They do something; they hold no value.
 - **Transient state**: the test signals, speaker / ear / object mutes, the source
-  bounds, the manual head pose, the resampling hold. A listening gesture, published and
+  bounds, muting the static objects, the manual head pose, the resampling hold. A listening gesture, published and
   never saved (`docs/persistence-policy.md`).
 - **Per-client subscriptions**: metering, diag, gain tables. They belong to
   the client that asked, not to the renderer.
@@ -429,27 +492,46 @@ Why these are not options:
 ## Adding a live option today
 
 1. Add ONE row to `declared_options!` in `renderer/src/options/declared.rs`
-   (+ Studio i18n keys). It generates the live field, the config key, the
-   default and the registry row. (An option inside the binaural, room,
-   evaluation or hybrid structures is a hand-written `OptionSpec` in
-   `HAND_WIRED_ROWS`, next to the field it reaches.) Regenerate the options
+   (+ its i18n keys in `omniphony-studio-egui/i18n/`). It generates the live
+   field, the config key, the default and the registry row. (An option inside the binaural, room,
+   evaluation or hybrid structures is a row of the macro's `@nested` form,
+   which names its live field and its saved field, listed by name in
+   `NESTED_ROWS` at its place. The generated seed brings a saved value within
+   the row's kind and says so in the log; a `seed:` of the row's own must bound
+   what it reads too. A hand-written `OptionSpec` in the renderer fails the
+   ratchet.) Regenerate the options
    tables of this RFC and of the OSC contract:
    `UPDATE_DOC_TABLES=1 cargo test -p host_audio doc_tables` (the same test
    fails in CI when they drift).
-2. Add the control markup with its `data-option` attribute (a switch, a
-   toggle-btn pair or a select — no JS).
+2. Draw its control in the Studio panel that owns it
+   (`omniphony-studio-egui/src/panels/`): read the value with `Live::option`
+   and write it through the generic setter (`StudioSpike::set_option`).
+   That setter sends a string, a boolean or a number, and lowercases a
+   string: an array value (`room_ratio`) or a case-sensitive one
+   (`hrir_source`, which can hold a path) goes through a typed command of
+   its own (`commands::speakers::control_room_ratio`,
+   `commands::binaural::control_hrir_source`). A numeric option the Studio
+   writes needs a row in the ratchets' `UI_ROWS` saying where its range
+   comes from (a `widget` row, for example, whose literal range is then
+   held to the schema), or an `unchecked` row saying why it has none.
 3. Done: OSC (generic + schema), the `orender render --<key>` flag,
-   persistence, CLI/FFI seeding, replan
-   invalidation, the snapshot block, the UI wiring and the CI contract checks
-   all derive from the row + the markup. The conformance net fails if a layer
-   is missing, and derives its non-default sample from the row (only a
-   free-form string needs one listed). Only an option with bespoke UI side
-   effects needs code (one entry in the binder's `AFTER_SET`).
+   persistence, CLI/FFI seeding, replan invalidation, the snapshot block and
+   the CI contract checks all derive from the row. The conformance net fails
+   if a layer is missing, and derives its non-default sample from the row
+   for a boolean, a float, an integer or an enum of fixed values, each with
+   a fixed default. Any other row (a free-form string, an array, a dynamic
+   enum, a `Build` default) needs its sample listed in the test's
+   `non_default_samples`, or the test panics naming it. A free-form string
+   also needs a command-line sample in `src/cli/options.rs`
+   (`string_sample`), which the test of the generated flags
+   (`every_generated_flag_reaches_the_config_through_its_row`) panics
+   without.
 
 ## The problem
 
-Adding ONE live-tunable option (say `surround_placement`) currently means
-declaring it in up to **ten** places, each one silently optional:
+Before the registry, adding ONE live-tunable option (say
+`surround_placement`) meant declaring it in up to **ten** places, each one
+silently optional:
 
 | # | Layer | Where |
 |---|-------|-------|
@@ -570,9 +652,10 @@ Contributor cost for a new option: **one `OptionSpec` entry + i18n keys.**
 1. **Renderer conformance test**: iterate the registry; assert every key
    appears in the snapshot JSON, round-trips through config store/get, and is
    accepted by the OSC dispatcher. One test that grows automatically.
-2. **Studio contract check** (CI, node): the renderer build dumps
-   `options-schema.json`; a script asserts every key has i18n coverage and
-   either a bound control or an explicit "headless" annotation.
+2. **Studio contract check** (CI, Rust test
+   `omniphony-renderer/host_audio/tests/options_schema_contract.rs`): every
+   declared option must resolve its i18n keys. Still to do: that each also has
+   a bound control or an explicit "headless" annotation.
 3. **Dead-export lint**: add `knip` (or eslint `no-unused-modules`) to the
    Studio CI. The April orphaning of `runtime-audio-state.js` — the root
    enabler of the incident — would have failed CI the day it happened.
@@ -591,6 +674,8 @@ Contributor cost for a new option: **one `OptionSpec` entry + i18n keys.**
   The pattern is already proven in-repo at param scale.
 
 ## Migration plan (incremental, no big-bang)
+
+> Historical: the plan as proposed. "Progress" at the top says what landed.
 
 - **Phase 0** — safety nets: conformance test + schema dump + knip. Small PRs,
   immediate protection for the current hand-wired options.

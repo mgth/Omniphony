@@ -11,15 +11,16 @@
 //!   floor, and the realign / underrun / rephase counts), which the Studio's
 //!   diag plot discovers from the schema.
 //!
-//! The latency target is the contract (`docs/resampling-rework-plan.md`
-//! Phase 5): it is the constant `L` the host holds and the player is told,
-//! never the instantaneous measurement, which is published beside it.
+//! The latency target is the contract (`docs/latency-regulation.md`, "The
+//! contract"): it is the constant `L` the host holds and the player is told,
+//! never the instantaneous measurement, which is published beside it ("What
+//! a client sees").
 //!
-//! A target the pipeline cannot sustain is raised by the servo (plan §19).
-//! What is published as the target is then the latency held, a setpoint
-//! still; the configured one stays on its own channel, the raise is logged
-//! once, and the host keeps it for the streams that follow instead of
-//! learning it again at each of them.
+//! A target the pipeline cannot sustain is raised by the servo ("The
+//! contract" again). What is published as the target is then the latency
+//! held, a setpoint still; the configured one stays on its own channel, the
+//! raise is logged once, and the host keeps it for the streams that follow
+//! instead of learning it again at each of them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +68,8 @@ pub struct HostTelemetry {
     underruns: Arc<AtomicU64>,
     rephases: Arc<AtomicU64>,
     /// Frames lost and frames made up between the capture point and the
-    /// ring, for the life of the host (plan §25).
+    /// ring, for the life of the host (`docs/archive/resampling-rework-plan.md`
+    /// §25).
     frames_lost: Arc<AtomicU64>,
     frames_filled: Arc<AtomicU64>,
     lost_total: u64,

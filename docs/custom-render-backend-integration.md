@@ -9,7 +9,7 @@ and executed by the render pipeline.
 
 The goal of the current design is that adding a backend costs **one new file and
 one registration line** — no edits to any central enum, `match`, serde bridge,
-or Studio JavaScript. A buggy contributor backend is rejected at build time and
+or Studio code. A buggy contributor backend is rejected at build time and
 can never crash the audio thread.
 
 > **Starting point:** copy the `example_backend` crate
@@ -250,13 +250,19 @@ over OSC, or from the Studio dropdown — routes a topology rebuild through your
 factory. A later registration with the same id replaces an earlier one, so a host
 can override a built-in — the one registry rule of every plugin kind.
 
+Keep the line there, in `construct`: `build_spatial_renderer` seeds the config
+right after it, before it returns the renderer to its caller. A config that
+names a backend nobody registered (a typo, one from a newer build) runs on the
+default one, with a warning that names the field, and a save keeps the name
+until another backend than the default is chosen.
+
 ## Step 6 — It appears in Studio automatically
 
 The runtime snapshot
 ([`snapshot.rs`](../omniphony-renderer/runtime_control/src/snapshot.rs)) publishes
 the registry's `available_backends` (id, label, **and parameter schema**, the
 listing format every plugin kind publishes) plus the current param values. Studio populates its backend dropdown and generates the
-parameter controls from that snapshot — no per-backend JavaScript, no manual
+parameter controls from that snapshot — no per-backend UI code, no manual
 serde bridge. If your capabilities are correct, the surrounding UI sections adapt
 on their own.
 
@@ -306,3 +312,9 @@ builds inner backends by id. Contributor backends do **not** need a typed
 variant: `Dynamic` carries an arbitrary builder closure and is a first-class
 plan, prepared and reused exactly like the typed ones. Reach for a typed variant
 only if you are extending a built-in inside the `renderer` crate itself.
+
+The built-ins declare their parameters with the `backend_tuning!` macro
+(`renderer/src/backend_tuning.rs`): one entry per parameter gives the typed field
+the model is built from, its default, its `ParamSpec` and the reading of its
+stored value. The macro is private to the crate; what it publishes is an ordinary
+`param_schema`.

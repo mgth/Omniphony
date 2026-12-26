@@ -16,13 +16,12 @@ use crate::frame_pipeline::{FrameOutput, FramePipeline};
 use crate::object_gen;
 use crate::osc::OscSender;
 use crate::overlay;
-use crate::renderer_build::{SpatialRendererParams, build_spatial_renderer};
+use crate::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use anyhow::{Result, anyhow, bail};
 use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
 use renderer::metering::AudioMeter;
 use renderer::spatial_renderer::SpatialRenderer;
-use renderer::speaker_layout::SpeakerLayout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -50,6 +49,13 @@ pub struct OscOptions {
     /// Pre-subscribe the monitoring target to meter bundles (`render.osc_metering`),
     /// so it receives them without registering first.
     pub metering: bool,
+    /// Address the control port listens on: loopback unless the host or the
+    /// config opens it (`render.osc_bind`, see
+    /// [`crate::osc_settings::parse_osc_bind`]).
+    pub bind: std::net::Ipv4Addr,
+    /// Where the authenticated listener for clients on other machines
+    /// binds (`render.remote_control_port`); `None`, there is none.
+    pub remote_control: Option<std::net::SocketAddrV4>,
 }
 
 /// One block of rendered, interleaved multichannel `f32` PCM.
@@ -163,6 +169,9 @@ pub struct Engine {
     /// the retry with a larger buffer gets it back, since decoding again
     /// cannot recreate it.
     held: Option<(HeldFor, Vec<RenderedAudio>)>,
+    /// Raw input has come since the bridge was last told that it ended
+    /// (see [`Engine::finish`]).
+    raw_input_open: bool,
     /// The packet [`HeldFor::Packet`] output was rendered from.
     held_packet: Vec<u8>,
     /// Whether the host or the live option decides on the decode thread.
@@ -192,6 +201,12 @@ pub struct Engine {
     /// Opt-in per-frame perf accumulator (env `ORENDER_PERF_LOG`). `None` = off
     /// (zero overhead). Diagnostic only; safe to remove once perf work lands.
     perf: Option<PerfLog>,
+    /// The tie to the process-wide head-tracker helper supervisor
+    /// ([`crate::head_tracker`]), which runs the `omniphony-tracker` helper
+    /// while a hardware source is selected and the output is binaural. Here,
+    /// in the engine both hosts run, so a player tracks the head without
+    /// Studio and without the OSC server. The render thread never uses it.
+    head_tracker: crate::head_tracker::EngineLink,
 }
 
 /// Throttled (~1 Hz) aggregate of per-frame render/decode cost, correlated with
@@ -293,6 +308,20 @@ impl Drop for Engine {
         // so plain field-order drop would stop the threads last, leaving a
         // teardown window where a worker could read state mid-free. Explicit so
         // it can't regress if the field order changes.
+        //
+        // An OSC server that hands the port back to a standby renderer of
+        // another process (this was a player's last engine) wakes it as it
+        // goes: the head tracker is yielded first, the helper stopped and
+        // reaped now rather than after the linger meant for a same-process
+        // track change, so the resumed renderer's own helper finds the
+        // device or port free.
+        if self
+            .osc
+            .as_ref()
+            .is_some_and(OscSender::resumes_external_standby_on_drop)
+        {
+            self.head_tracker.standby();
+        }
         drop(self.osc.take());
         // Join the decode thread the same way, so the bridge it shares is
         // released here, by the engine's own thread, and not by that one.
@@ -304,8 +333,8 @@ impl Drop for Engine {
 }
 
 /// What a host that loaded the config itself hands the engine
-/// ([`Engine::from_host`]): [`Engine::from_config`]'s inputs, and the two
-/// renderer settings that are a command line's alone.
+/// ([`Engine::from_host`]): [`Engine::from_config`]'s inputs, and the renderer
+/// setting that is a command line's alone.
 pub struct HostSetup<'a> {
     pub config_yaml_path: Option<&'a Path>,
     pub config: Option<Config>,
@@ -314,8 +343,6 @@ pub struct HostSetup<'a> {
     pub bridge_paths: &'a [PathBuf],
     pub input_codec: Option<&'a str>,
     pub sample_rate: u32,
-    /// A precomputed VBAP table to load (`--vbap-table`).
-    pub vbap_table: Option<PathBuf>,
     /// Log the objects' positions as they are rendered.
     pub log_object_positions: bool,
 }
@@ -330,6 +357,10 @@ impl Engine {
         let log_level = std::mem::take(&mut bridge.log_level);
         let coordinate_format = bridge.bridge.coordinate_format();
         let bridge_has_objects = Arc::new(AtomicBool::new(bridge.bridge.has_objects()));
+        let head_tracker = crate::head_tracker::EngineLink::new(
+            crate::head_tracker::global(),
+            renderer.renderer_control(),
+        );
         let engine = Self {
             bridge: Arc::new(Mutex::new(bridge)),
             decode_worker: None,
@@ -348,6 +379,7 @@ impl Engine {
             held: None,
             held_packet: Vec::new(),
             decode_thread_mode: DecodeThreadMode::Off,
+            raw_input_open: false,
             input_pts_us: None,
             last_output_input_pts: None,
             osc: None,
@@ -358,6 +390,7 @@ impl Engine {
             perf: std::env::var_os("ORENDER_PERF_LOG")
                 .is_some()
                 .then(PerfLog::new),
+            head_tracker,
         };
         engine
             .pipeline
@@ -427,7 +460,7 @@ impl Engine {
 
         let target = SocketAddrV4::from_str(&format!("{}:{}", opts.host, opts.port_out))
             .map_err(|e| anyhow!("invalid OSC target {}:{}: {e}", opts.host, opts.port_out))?;
-        let mut sender = OscSender::new(target)?;
+        let mut sender = OscSender::listening_on(target, opts.bind)?;
         if opts.metering {
             sender.set_default_metering(true);
         }
@@ -435,7 +468,12 @@ impl Engine {
         if let Some(host) = host {
             sender.attach_host_handler(host);
         }
+        sender.set_remote_control(opts.remote_control);
         sender.start_listener(opts.port_in, true)?;
+        // Helper poses never cross the OSC listener: they reach the clients'
+        // `/state/head_pose` channel through this.
+        self.head_tracker
+            .set_pose_publisher(Some(sender.head_pose_publisher()));
         // Meter cadence reads the RendererControl atomic each poll (source of
         // truth, OSC-adjustable, persisted).
         self.audio_meter = Some(AudioMeter::new_with_rate_atomic(
@@ -511,9 +549,14 @@ impl Engine {
     }
 
     /// Release the OSC port and stop listening: the standby of a host that
-    /// yields the port to a player's embedded engine (`--osc-yield`). A no-op
-    /// without an OSC server.
+    /// yields the port to a player's embedded engine (`--osc-yield`). The
+    /// head tracker is yielded too, and first: this engine withdraws its
+    /// helper request and the helper is stopped and reaped (no handoff
+    /// linger) before the OSC port is released, so the player — which waits
+    /// for that port — finds the tracker's device or port free as well once
+    /// it has it. The OSC part is a no-op without an OSC server.
     pub fn osc_enter_standby(&mut self) {
+        self.head_tracker.standby();
         if let Some(osc) = self.osc.as_mut() {
             osc.enter_standby();
         }
@@ -521,10 +564,15 @@ impl Engine {
 
     /// Take the OSC port back after a standby. Whether the server listens
     /// again: `false` when the port is still held, and the host should stand
-    /// by again rather than run without a listener. `true` without an OSC
-    /// server, which has nothing to take back.
+    /// by again rather than run without a listener (the head tracker then
+    /// stays yielded). `true` without an OSC server, which has nothing to
+    /// take back. On `true` the head-tracker helper the options call for is
+    /// requested again, from the settings the player handed back: the OSC
+    /// server's resume returns once its listener has applied them, so a
+    /// player that switched to another source (or to `osc`) never sees the
+    /// pre-yield helper relaunched.
     pub fn osc_resume(&mut self) -> bool {
-        match self.osc.as_mut() {
+        let listening = match self.osc.as_mut() {
             Some(osc) => {
                 if let Err(e) = osc.resume() {
                     log::error!("standby resume: failed to re-bind the OSC port: {e}");
@@ -532,7 +580,11 @@ impl Engine {
                 osc.is_listening()
             }
             None => true,
+        };
+        if listening {
+            self.head_tracker.resume();
         }
+        listening
     }
 
     /// The output stage's latency and resampling figures, carried by every
@@ -606,7 +658,8 @@ impl Engine {
     /// itself and resolved its own overrides into it (the standalone
     /// renderer's command-line flags): `config` is used as given instead of
     /// being read from `config_yaml_path`, which stays the file Save writes
-    /// to. `live_restored`: the config came with a live-handoff sidecar, so
+    /// to. `live_restored`: the config carries the unsaved state of a live
+    /// handoff (a clean one, which only says which profile ran, does not), so
     /// what runs is unsaved.
     pub fn from_config(
         config_yaml_path: Option<&Path>,
@@ -625,7 +678,6 @@ impl Engine {
             bridge_paths,
             input_codec,
             sample_rate,
-            vbap_table: None,
             log_object_positions: false,
         })
     }
@@ -641,23 +693,35 @@ impl Engine {
             bridge_paths,
             input_codec,
             sample_rate,
-            vbap_table,
             log_object_positions,
         } = setup;
         let t_total = std::time::Instant::now();
         let loaded_cfg = config;
         // Client-visible profiles view (active name + list), applied to the
-        // control below once it exists; see docs/config-profiles.md.
+        // control below once it exists; see docs/config-profiles.md. The
+        // config's own: a restored handoff is built over the file as it is
+        // (its names, which every profile operation acts on), with the
+        // handed-over profile active.
         let profiles_info = loaded_cfg.as_ref().map(Config::profiles_info);
+        // Whether the config actually loaded, from the config this host runs
+        // and whether it came from a live handoff, as the decoder-less runtime
+        // takes it (`seed_host_state`): never a second look at the process's
+        // cached handoff, which can have changed since the host's read.
+        let load_status = config_yaml_path.map(|path| match loaded_cfg.as_ref() {
+            Some(cfg) => renderer::config::live_load_status(path, cfg, live_restored),
+            None => Config::load_status(path),
+        });
         let mut render_cfg = loaded_cfg.and_then(|c| c.render);
+        if let Some(render) = render_cfg.as_mut() {
+            crate::table_file::take_file_config_or_own(render, &Default::default());
+        }
 
-        let layout = if let Some(p) = speaker_layout_path {
-            SpeakerLayout::from_file(p)?
-        } else if let Some(l) = render_cfg.as_ref().and_then(|c| c.current_layout.clone()) {
-            l
-        } else {
-            SpeakerLayout::preset("7.1.4")?
-        };
+        // The host's own file, else the section's layout as a profile switch
+        // reads it (`section_start_layout`), at the room's scale; a link
+        // that does not load leaves a stand-in, never saved in its place
+        // (mgth/Omniphony#965).
+        let (layout, layout_substitute) =
+            crate::start_layout::start_layout(speaker_layout_path, render_cfg.as_ref())?;
 
         // Resolve the bridges with the shared strict policy (identical for
         // the CLI and this FFI/mpv host): explicitly requested paths (FFI
@@ -715,11 +779,11 @@ impl Engine {
             .migrated
         });
 
-        let mut params = SpatialRendererParams::from_render_config(render_cfg.as_ref());
-        params.vbap_table = vbap_table;
-        params.log_object_positions = log_object_positions;
+        let host_build = HostBuildOptions {
+            log_object_positions,
+        };
         let mut renderer = build_spatial_renderer(
-            &params,
+            &host_build,
             layout,
             sample_rate,
             vbap_defaults,
@@ -730,10 +794,10 @@ impl Engine {
         // Seed monitoring cadences from config (renderer is the source of
         // truth); embedded default is 10 Hz.
         let control = renderer.renderer_control();
+        control.set_layout_substitute(layout_substitute);
         // Propagate config_path + bridge_path so that the OSC SaveConfig
-        // command can persist the live state (CLI bootstrap does this in
-        // cli/decode/bootstrap.rs; any embedder of this engine — FFI,
-        // mpv-omniphony, future hosts — needs it too). Without these,
+        // command can persist the live state, for every host of this engine
+        // (the CLI, the FFI, mpv-omniphony). Without these,
         // `persist::save_live_config` either aborts with "no config path
         // available", or — worse — succeeds while erasing
         // `render.bridge_path` from the YAML because `control.bridge_path()`
@@ -746,7 +810,7 @@ impl Engine {
             // Surfaced in Studio's About to catch host config mismatches. A
             // restored sidecar that was the previous instance's fallback
             // keeps parse_error, whatever the file now holds.
-            let status = renderer::config::boot_load_status(path);
+            let status = load_status.unwrap_or_else(|| Config::load_status(path));
             match status {
                 renderer::config::ConfigLoadStatus::Loaded => {}
                 renderer::config::ConfigLoadStatus::NewerSchema => log::warn!(
@@ -805,6 +869,21 @@ impl Engine {
         // profile switch replays, so the embedded host cannot drift from
         // either (FFI/CLI parity by construction; see docs/config-profiles.md).
         crate::renderer_build::seed_runtime_state_from_render_config(&control, render_cfg.as_ref());
+        // The section's room is in place, the layout fitted to it.
+        control.record_stand_in_room(
+            render_cfg
+                .as_ref()
+                .is_some_and(|render| render.room_scale().is_some()),
+        );
+
+        // The live state is what the config makes it: what a Save writes is
+        // told from it.
+        runtime_control::persist::record_file_config(
+            &control,
+            render_cfg.as_ref(),
+            live_restored,
+            speaker_layout_path.is_some(),
+        );
 
         // Publish the bridge's supported DRC modes (so studio shows the DRC
         // control). The decode-side mode itself is pushed to the bridge lazily
@@ -891,7 +970,8 @@ impl Engine {
     /// Constant DSP latency of the rendered output, in samples at the engine
     /// sample rate (see [`SpatialRenderer::output_latency_samples`]). 0 for
     /// the default filters; non-zero when the linear-phase FIR crossover sits
-    /// on the rendered path. May change mid-stream (live option / output-mode
+    /// on the rendered path, and in headphones (some 4 ms, more with a BRIR
+    /// room). May change mid-stream (live option / output-mode
     /// switch); meaningful after the first processed packet. The host uses it
     /// to shift output timestamps for A/V sync.
     pub fn output_latency_samples(&self) -> u64 {
@@ -1003,6 +1083,7 @@ impl Engine {
         }
         // So is whatever the decode thread is still working on.
         self.discard_in_flight();
+        self.raw_input_open = false;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
         // Nothing is in flight now: a switch the live option asked for while
@@ -1106,6 +1187,7 @@ impl Engine {
         if matches!(self.held, Some((HeldFor::Drain, _))) {
             bail!("drain output is pending; retry drain with a larger buffer before new input");
         }
+        self.raw_input_open = transport == RInputTransport::Raw;
         // Push any DRC-mode, log-level or decode-thread change (config-seeded
         // or OSC-driven) to the decoder before it decodes this packet.
         self.sync_live_options();
@@ -1115,20 +1197,28 @@ impl Engine {
             return self.process_pipelined(data, transport, data_type, pts);
         }
 
-        let packet = {
-            let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-            let packet = decode_packet(
-                &mut bridge.bridge,
-                data,
-                transport,
-                data_type,
-                &mut self.declarations,
-            );
-            self.bridge_has_objects
-                .store(bridge.bridge.has_objects(), Ordering::Relaxed);
-            packet
-        };
+        let packet = self.decode_inline(data, transport, data_type);
         self.render_decoded(packet, pts)
+    }
+
+    /// Decode one packet on the calling thread.
+    fn decode_inline(
+        &mut self,
+        data: &[u8],
+        transport: RInputTransport,
+        data_type: u8,
+    ) -> DecodedPacket {
+        let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = decode_packet(
+            &mut bridge.bridge,
+            data,
+            transport,
+            data_type,
+            &mut self.declarations,
+        );
+        self.bridge_has_objects
+            .store(bridge.bridge.has_objects(), Ordering::Relaxed);
+        packet
     }
 
     /// The host's timestamp for the next packet it pushes, carried with that
@@ -1220,6 +1310,7 @@ impl Engine {
             // the content generation, force a full object re-emit and clear the
             // overlay so OSC clients and the overlay purge the pre-seek objects
             // instead of leaving them behind as stale duplicates.
+            self.renderer.reset_runtime_state();
             self.begin_segment();
         }
 
@@ -1309,6 +1400,9 @@ impl Engine {
     /// the host calls this at end of stream until it returns nothing, and plays
     /// what comes back.
     ///
+    /// The bridge is told nothing, so a host may also drain between two
+    /// packets; [`finish`](Self::finish) is for the end of the input.
+    ///
     /// Not a [`reset`](Self::reset): the renderer keeps its per-object and ramp
     /// state, because these frames are the continuation of the ones before them.
     /// Safe to call on an idle engine, and safe to call again once it has
@@ -1321,6 +1415,20 @@ impl Engine {
             None => {}
         }
         self.next_in_flight()
+    }
+
+    /// [`drain`](Self::drain) at the end of the input: then also what the
+    /// bridge was holding back until it knew what follows. Called like it,
+    /// until it returns nothing.
+    ///
+    /// A bridge fed raw bytes learns of the end from an empty packet, pushed
+    /// again until it gives no frame (`BRIDGE_API.md`, "End of raw input").
+    pub fn finish(&mut self) -> Result<Vec<RenderedAudio>> {
+        let out = self.drain()?;
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        self.end_raw_input()
     }
 
     /// Drain for a host with bounded output capacity. None means retry this
@@ -1501,6 +1609,31 @@ impl Engine {
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
             let done = self.decode_worker.as_mut().unwrap().wait()?;
             let out = self.render_decoded(done.packet, done.pts)?;
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Tell the bridge that its raw input is over, and render the next audio it
+    /// was holding back; nothing once it has given it all. Only while nothing
+    /// is in flight.
+    fn end_raw_input(&mut self) -> Result<Vec<RenderedAudio>> {
+        while std::mem::take(&mut self.raw_input_open) {
+            let packet = match self.decode_worker.as_mut() {
+                // Through the thread: it is the one that tracks the bridge's
+                // declarations.
+                Some(worker) => {
+                    worker.submit(&[], RInputTransport::Raw, 0, None)?;
+                    worker.wait()?.packet
+                }
+                None => self.decode_inline(&[], RInputTransport::Raw, 0),
+            };
+            let result = &packet.result;
+            // A bridge that fails here has nothing more to give.
+            self.raw_input_open = !result.frames.is_empty() && result.error_message.is_empty();
+            let out = self.render_decoded(packet, None)?;
             if !out.is_empty() {
                 return Ok(out);
             }
@@ -1856,5 +1989,43 @@ impl Drop for DecodeWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod running_profile_names {
+    use super::*;
+
+    /// A host started on a handed-over state lists the file's profiles, not
+    /// the handoff's copy of them, and runs the handed-over one: the config
+    /// it restored is built over the file as it is, so its own profiles view
+    /// is that one, with no second read of the file.
+    #[test]
+    fn a_host_lists_the_files_profiles_and_runs_the_handed_over_one() {
+        let dir = renderer::test_support::TempDir::new("orender-host-profiles-info");
+        let path = dir.join("config.yaml");
+        let mut file = Config {
+            active_profile: Some("b".into()),
+            render: Some(Default::default()),
+            ..Default::default()
+        };
+        file.profiles.insert("a".into(), Default::default());
+        file.save(&path).unwrap();
+        let mut handed = Config::load(&path).unwrap();
+        handed.seat_profile("a");
+        handed
+            .save_without_backup(&renderer::config::live_sidecar_path(&path))
+            .unwrap();
+        // A profile the user adds after the handoff was written.
+        file.profiles.insert("new".into(), Default::default());
+        file.save(&path).unwrap();
+
+        let (loaded, restored) = Config::load_or_default_with_live(&path);
+        assert!(restored);
+        let info = loaded.profiles_info();
+        renderer::config::discard_live_sidecar(&path);
+
+        assert_eq!(info.active, "a");
+        assert_eq!(info.names, ["a", "b", "new"]);
     }
 }

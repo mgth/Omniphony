@@ -76,6 +76,7 @@ fn gains_at(r: &mut SpatialRenderer, p: [f64; 3]) -> Vec<f32> {
         size: Some([0.0, 0.0, 0.0]),
         position: Some(p),
         sample_pos: Some(0),
+        object_id: None,
     }];
     let frame = r
         .render_frame(&pcm, 1, &ev, Vec::new(), true)

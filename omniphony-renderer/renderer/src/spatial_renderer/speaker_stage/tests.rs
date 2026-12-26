@@ -6,12 +6,16 @@
 //! the mix departs from it: the stride between the gain lookups of a moving
 //! object in `RampMode::Sample`, measured against that same reference.
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
 use super::*;
 use crate::crossover::SmallBands;
 use crate::ramp_strategy::{ChannelRampState, PositionRampStrategy, RampRenderParams};
 use crate::render_backend::PreparedRenderEngine;
 use crate::spatial_renderer::schedule;
-use crate::spatial_renderer::tests::{build_table_renderer, noise_block};
+use crate::spatial_renderer::tests::{
+    FLAKY_BUILDS, FLAKY_WAITING, FLAKY_WAITS, FlakyFactory, build_table_renderer, noise_block,
+};
 use crate::spatial_renderer::{SpatialChannelEvent, SpatialRenderer};
 
 /// The reference keeps a source's gains as the mix it stands for did: one
@@ -328,6 +332,7 @@ fn scene_events(block: usize, block_len: usize, dated: bool) -> Vec<SpatialChann
             size: None,
             position: None,
             sample_pos: None,
+            object_id: None,
         })
         .collect();
     // Every third block carries no object metadata: the objects settle.
@@ -350,6 +355,7 @@ fn scene_events(block: usize, block_len: usize, dated: bool) -> Vec<SpatialChann
             } else {
                 0
             }),
+            object_id: None,
         });
     }
     events
@@ -419,6 +425,7 @@ fn assert_mix_matches_reference(
                 false,
                 48_000,
                 &events,
+                0,
                 block_start,
                 &strategy,
                 &ramp_context,
@@ -445,6 +452,7 @@ fn assert_mix_matches_reference(
             layout: &topology.speaker_layout,
             object_params: &object_params,
             source_bounds: None,
+            static_mute: None,
             ramp_mode,
             // The reference looks a moving object's gains up every sample.
             sample_ramp_stride: 1,
@@ -617,7 +625,7 @@ fn mix_is_bit_identical_to_the_sample_major_mix_with_the_fir_crossover() {
     let mut r = build_table_renderer(true, true);
     r.control.live.write().options.crossover_type = CrossoverType::Fir;
     let topology = r.control.active_topology();
-    r.speaker_stage.synchronous_builds = true;
+    r.speaker_stage.set_synchronous_builds(true);
     r.speaker_stage
         .refresh_for_topology(&r.control, &topology)
         .unwrap();
@@ -889,6 +897,14 @@ impl RampProbe {
     /// Mix one block; `(gains of speaker 0 per sample, positions per sample,
     /// lookups)`.
     fn block(&mut self, len: usize) -> (Vec<f32>, Vec<f64>, usize) {
+        self.block_with(len, &PositionRampStrategy)
+    }
+
+    fn block_with(
+        &mut self,
+        len: usize,
+        strategy: &dyn RampStrategy,
+    ) -> (Vec<f32>, Vec<f64>, usize) {
         const SPEAKERS: usize = 2;
         self.pass += 1;
         let bands = vec![vec![1.0f32; len]];
@@ -918,7 +934,7 @@ impl RampProbe {
             &mut self.ramp,
             &mut EventSchedule::default(),
             0,
-            &PositionRampStrategy,
+            strategy,
             &Self::context(),
             self.stride,
             &mut self.carry,
@@ -938,6 +954,66 @@ impl RampProbe {
         );
         let mixed = output.chunks_exact(SPEAKERS).map(|f| f[0]).collect();
         (mixed, positions, lookups)
+    }
+}
+
+/// Force the original per-sample walk by leaving as_position() at None.
+/// The interpolated positions themselves still come from the same strategy.
+struct WalkEverySample;
+
+impl RampStrategy for WalkEverySample {
+    fn name(&self) -> &'static str {
+        "walk"
+    }
+
+    fn update_target(
+        &self,
+        state: &mut ChannelRampState,
+        target: crate::ramp_strategy::RampTarget,
+        at: Option<u64>,
+        context: &RampContext,
+    ) {
+        PositionRampStrategy.update_target(state, target, at, context);
+    }
+
+    fn evaluate(
+        &self,
+        state: &mut ChannelRampState,
+        progress: RampProgress,
+        context: &RampContext,
+    ) -> crate::ramp_strategy::RampStatus {
+        PositionRampStrategy.evaluate(state, progress, context)
+    }
+}
+
+#[test]
+fn segment_ends_match_the_per_sample_walk_across_retargets() {
+    for stride in [2, 3, 8, MAX_SAMPLE_RAMP_STRIDE] {
+        let mut fast = RampProbe::new(stride);
+        let mut slow = RampProbe::new(stride);
+        for (x, duration, blocks) in [
+            (0.8, 120, &[40, 39, 41][..]),
+            (-0.25, 150, &[1, 16, 37, 46]),
+            (0.25, 32, &[31, 8]),
+            (0.25 + f64::EPSILON, 64, &[32, 32]),
+            (1.0, u64::MAX, &[40, 40]),
+            (-1.0, 40, &[40, 40]),
+        ] {
+            fast.move_to(x, duration);
+            slow.move_to(x, duration);
+            for &n in blocks {
+                let (got, _, lookups) = fast.block(n);
+                let (want, _, expected) = slow.block_with(n, &WalkEverySample);
+                assert_eq!(bits(&got), bits(&want), "stride {stride}, length {n}");
+                assert_eq!(lookups, expected);
+                assert_eq!(
+                    fast.ramp.remaining_ramp_units,
+                    slow.ramp.remaining_ramp_units
+                );
+                assert_eq!(fast.ramp.current_position, slow.ramp.current_position);
+                assert_eq!(fast.carry.pass, slow.carry.pass);
+            }
+        }
     }
 }
 
@@ -1005,6 +1081,14 @@ fn a_move_scheduled_inside_a_segment_does_not_reach_back_into_it() {
             position: Some([0.5, 0.0, 0.0]),
             ..Default::default()
         });
+        // The idle stretch after the jump may be skipped, but only
+        // up to the next event in this block.
+        schedule.push(schedule::ScheduledEvent {
+            at: 12,
+            ramp_length: Some(0),
+            position: Some([0.75, 0.0, 0.0]),
+            ..Default::default()
+        });
         let bands = vec![vec![1.0f32; BLOCK]];
         let mut planar = vec![0.0f32; BLOCK];
         let mut output = vec![0.0f32; BLOCK];
@@ -1035,7 +1119,8 @@ fn a_move_scheduled_inside_a_segment_does_not_reach_back_into_it() {
     for (i, &g) in exact[..4].iter().enumerate() {
         assert!((g - i as f32 * 0.01).abs() < 1e-6, "sample {i}: {g}");
     }
-    assert_eq!(exact[4], 0.5, "the jump lands on its sample");
+    assert_eq!(&exact[4..12], &[0.5; 8], "hold until the next jump");
+    assert_eq!(&exact[12..], &[0.75; 4], "resume on the scheduled sample");
     for stride in [2, 8, crate::live_params::MAX_SAMPLE_RAMP_STRIDE] {
         let strided = run(stride);
         for i in 0..4 {
@@ -1192,6 +1277,7 @@ fn stride_deviation(cartesian: bool, band_limited: bool, moving: bool) -> (f32, 
                                 0.1 + 0.002 * block as f64 * (obj % 3) as f64,
                             ]),
                             sample_pos: Some(0),
+                            object_id: None,
                         }
                     })
                     .collect()
@@ -1264,8 +1350,10 @@ fn stride_stays_close_to_a_lookup_per_sample_on_moving_objects() {
 /// its slot, unless a refresh has taken it already: waiting on the slot itself
 /// would hang whenever the worker beat the test to it.
 fn wait_for_answer(stage: &SpeakerRenderStage, n: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while stage.worker.answered() < n {
+    // The worker is in the idle class: a busy machine can leave it without a
+    // core for seconds on end.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while stage.worker.landed() < n {
         assert!(
             std::time::Instant::now() < deadline,
             "the worker never delivered"
@@ -1310,7 +1398,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
     };
     let built = r.speaker_stage.built;
     let engines = band_engines(&r.speaker_stage);
-    let answered = r.speaker_stage.worker.answered();
+    let answered = r.speaker_stage.worker.landed();
 
     // Ask for the other engine, then go back before it is installed.
     r.control.live.write().options.crossover_type = other;
@@ -1337,7 +1425,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
             .unwrap()
     );
     assert_eq!(r.speaker_stage.built, built);
-    assert!(!r.speaker_stage.worker.has_finished());
+    assert!(!r.speaker_stage.outcome_waiting());
     assert_eq!(
         r.control.crossover_info().expect("crossover info").engine,
         first,
@@ -1371,7 +1459,7 @@ fn a_band_set_for_a_key_left_behind_is_dropped_and_asked_again() {
 }
 
 /// A set built by the worker comes with the crossover filter memory of the
-/// channels being filtered when it was asked for, made for its own bank: the
+/// object channels rendered before it was asked for, made for its own bank: the
 /// first block mixed on it allocates none (the FIR engine's is large), and
 /// the memory of the bank it replaces is not freed by the render thread.
 #[test]
@@ -1390,6 +1478,7 @@ fn a_band_set_comes_with_the_filter_memory_of_the_channels_in_use() {
             size: (channel_idx > 0).then_some([0.0, 0.0, 0.0]),
             position: (channel_idx > 0).then_some([0.3, 0.5, 0.2]),
             sample_pos: Some(0),
+            object_id: None,
         })
         .collect();
     r.render_frame(&noise_block(3, BLOCK, 0), 3, &events, Vec::new(), false)
@@ -1405,7 +1494,7 @@ fn a_band_set_comes_with_the_filter_memory_of_the_channels_in_use() {
 
     // The other engine, built by the worker.
     let topology = r.control.active_topology();
-    let answered = r.speaker_stage.worker.answered();
+    let answered = r.speaker_stage.worker.landed();
     r.control.live.write().options.crossover_type = CrossoverType::Fir;
     assert!(
         !r.speaker_stage
@@ -1460,4 +1549,444 @@ fn speaker_delay_capacity_matches_advertised_limit_without_clamping_projector_al
             "wrong delay at {ms} ms"
         );
     }
+}
+
+/// A busy control reader must leave the ready set waiting. The next
+/// block either installs it or discards it if the options have moved on.
+#[test]
+fn a_busy_crossover_reader_defers_the_swap_without_rebuilding() {
+    for cancel in [false, true] {
+        let mut r = build_table_renderer(true, true);
+        let topology = r.control.active_topology();
+        let original = r.speaker_stage.built;
+        let first = r.control.crossover_info().unwrap();
+        assert_eq!(first.engine, CrossoverType::Lr4);
+        let mut reference = build_table_renderer(true, true);
+        let event = SpatialChannelEvent {
+            channel_idx: 0,
+            is_bed: false,
+            gain_db: Some(0.0),
+            ramp_length: Some(0),
+            size: Some([0.0; 3]),
+            position: Some([0.3, 0.5, 0.2]),
+            sample_pos: Some(0),
+            object_id: None,
+        };
+        for renderer in [&mut r, &mut reference] {
+            renderer
+                .render_frame(
+                    &noise_block(1, 40, 0),
+                    1,
+                    std::slice::from_ref(&event),
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+        }
+        let stage = &mut r.speaker_stage;
+        let answered = stage.worker.landed();
+        r.control.live.write().options.crossover_type = CrossoverType::Fir;
+        assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+        wait_for_answer(stage, answered + 1);
+
+        // A bounded wait on a separate thread keeps a regression from
+        // deadlocking the test. The render loop must never wait for it.
+        let control = Arc::clone(&r.control);
+        std::thread::scope(|scope| {
+            let (ready, start) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let busy = control.try_band_publication(None).unwrap();
+                ready.send(()).unwrap();
+                done.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                drop(busy);
+            });
+            start.recv().unwrap();
+            for block in 1..=3 {
+                let input = noise_block(1, 40, block);
+                let actual = r.render_frame(&input, 1, &[], Vec::new(), false).unwrap();
+                let expected = reference
+                    .render_frame(&input, 1, &[], Vec::new(), false)
+                    .unwrap();
+                assert_eq!(bits(&actual.samples), bits(&expected.samples));
+                assert!(r.speaker_stage.outcome_waiting());
+                assert_eq!(r.speaker_stage.built, original);
+            }
+            release.send(()).unwrap();
+        });
+        let stage = &mut r.speaker_stage;
+        assert_eq!(r.control.crossover_info().unwrap(), first);
+        if cancel {
+            r.control.live.write().options.crossover_type = first.engine;
+        }
+        assert_eq!(
+            stage.refresh_for_topology(&r.control, &topology).unwrap(),
+            !cancel
+        );
+        assert!(!stage.outcome_waiting());
+        assert!(!stage.rebuild_pending());
+        assert_eq!(stage.worker.landed(), answered + 1);
+        let engine = if cancel {
+            first.engine
+        } else {
+            CrossoverType::Fir
+        };
+        assert_eq!(r.control.crossover_info().unwrap().engine, engine);
+        assert_eq!(stage.built.unwrap().crossover_type, engine);
+    }
+}
+
+/// `r`'s stage on a worker without a reclaimer, and the queue one would
+/// drain: the test alone does.
+fn unreclaimed(r: &mut SpatialRenderer) -> crate::stage_worker::Receiver<Retired> {
+    let stage = &mut r.speaker_stage;
+    let builder = band_worker::BandBuilder::new(
+        Arc::clone(&r.control),
+        stage.num_speakers,
+        stage.sample_rate,
+    );
+    let mut queue = None;
+    stage.worker = BandWorker::with_reclaimer(builder, Arc::new(|()| {}), |rx| {
+        queue = Some(rx);
+        std::thread::current()
+    });
+    queue.expect("the worker starts its reclaimer")
+}
+
+/// A model that panics when it is dropped, if it is set to.
+struct SpitefulModel {
+    speakers: usize,
+    panics: bool,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for SpitefulModel {
+    fn drop(&mut self) {
+        if self.panics {
+            self.dropped.store(true, Ordering::Relaxed);
+            panic!("a destructor that panics, on purpose");
+        }
+    }
+}
+
+impl crate::render_backend::GainModel for SpitefulModel {
+    fn backend_id(&self) -> &'static str {
+        "spiteful"
+    }
+    fn backend_label(&self) -> &'static str {
+        "spiteful"
+    }
+    fn capabilities(&self) -> crate::render_backend::BackendCapabilities {
+        crate::render_backend::BackendCapabilities {
+            supports_realtime: true,
+            supports_precomputed_polar: true,
+            supports_precomputed_cartesian: true,
+            ..Default::default()
+        }
+    }
+    fn speaker_count(&self) -> usize {
+        self.speakers
+    }
+    fn compute_gains(
+        &self,
+        _req: &crate::render_backend::RenderRequest,
+        _scratch: &mut crate::render_backend::GainScratch,
+        gains: &mut [f32],
+    ) {
+        gains.fill(1.0 / (self.speakers as f32).sqrt());
+    }
+    fn save_to_file(
+        &self,
+        _path: &std::path::Path,
+        _layout: &crate::speaker_layout::SpeakerLayout,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What the next model of [`SpitefulFactory`] is.
+enum Spite {
+    Harmless,
+    PanicsWhenDropped,
+    /// None: the calling thread seeds these bands meanwhile, and it fails.
+    FailsAfterASeed(Arc<band_worker::BandBuilder>, Arc<RenderTopology>),
+}
+
+struct SpitefulFactory {
+    next: Arc<parking_lot::Mutex<Spite>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl crate::plugin::PluginFactory for SpitefulFactory {
+    fn id(&self) -> &'static str {
+        "spiteful"
+    }
+}
+
+impl crate::backend_registry::BackendFactory for SpitefulFactory {
+    fn build_plan(
+        &self,
+        ctx: &crate::backend_registry::BackendBuildCtx<'_>,
+    ) -> Option<crate::backend_registry::BackendBuildPlan> {
+        let speakers = ctx.layout.spatializable_positions().1.len();
+        let (next, dropped) = (Arc::clone(&self.next), Arc::clone(&self.dropped));
+        Some(crate::backend_registry::BackendBuildPlan::Dynamic(
+            crate::backend_registry::DynamicBackendPlan::new("spiteful", move || {
+                let next = next.lock();
+                if let Spite::FailsAfterASeed(builder, topology) = &*next {
+                    builder.seed(Arc::clone(topology), Vec::new());
+                    anyhow::bail!("no hull");
+                }
+                Ok(Box::new(SpitefulModel {
+                    speakers,
+                    panics: matches!(*next, Spite::PanicsWhenDropped),
+                    dropped: Arc::clone(&dropped),
+                }))
+            }),
+        ))
+    }
+}
+
+/// A build that fails may hold the last of the bands it started from, others
+/// having been seeded meanwhile: a backend whose destructor panics then does
+/// not cost the stage its answer.
+#[test]
+fn a_failed_build_answers_though_the_bands_it_started_from_panic() {
+    use crate::stage_worker::StageBuilder;
+    let r = build_table_renderer(true, true);
+    let next = Arc::new(parking_lot::Mutex::new(Spite::PanicsWhenDropped));
+    let dropped = Arc::new(AtomicBool::new(false));
+    r.control.register_backend(Box::new(SpitefulFactory {
+        next: Arc::clone(&next),
+        dropped: Arc::clone(&dropped),
+    }));
+    r.control.live.write().backend_id = "spiteful".to_string();
+    let topology = || {
+        r.control.bump_geometry_generation();
+        let plan = r.control.prepare_topology_rebuild().expect("plan");
+        Arc::new(plan.build_topology_reusing(None).expect("topology"))
+    };
+    let builder = Arc::new(band_worker::BandBuilder::new(
+        Arc::clone(&r.control),
+        r.speaker_stage.num_speakers,
+        r.speaker_stage.sample_rate,
+    ));
+    builder.seed(topology(), Vec::new());
+    *next.lock() = Spite::Harmless;
+    let wanted = topology();
+    *next.lock() = Spite::FailsAfterASeed(Arc::clone(&builder), Arc::clone(&wanted));
+
+    let request = BandRequest {
+        topology: wanted,
+        key: r.speaker_stage.built.expect("bands"),
+        input: MixShape::default(),
+    };
+    let stores = crate::managed_files::StoreRoot::default();
+    let outcome = builder.build(request, &stores, &(Arc::new(|()| {}) as _));
+    assert!(outcome.expect("an answer").is_err());
+    assert!(dropped.load(Ordering::Relaxed), "the build held the last");
+    // The factory holds the builder, and the builder's control the factory.
+    *next.lock() = Spite::Harmless;
+}
+
+/// A set that waits for the control to be free gives way to a newer one of
+/// the worker's, and is retired.
+#[test]
+fn a_newer_outcome_replaces_the_one_waiting() {
+    let mut r = build_table_renderer(true, true);
+    let mut queue = unreclaimed(&mut r);
+    let topology = r.control.active_topology();
+    r.control.live.write().options.crossover_type = CrossoverType::Fir;
+    let stage = &mut r.speaker_stage;
+    assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+    wait_for_answer(stage, 1);
+
+    let busy = r.control.try_band_publication(None).unwrap();
+    assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+    let address = |stage: &SpeakerRenderStage| {
+        stage
+            .landed
+            .as_deref()
+            .map(|o| std::ptr::from_ref(o) as usize)
+    };
+    let waiting = address(stage).expect("kept");
+    let key = stage.requested.expect("not answered yet");
+    assert!(stage.worker.request(|| BandRequest {
+        topology: Arc::clone(&topology),
+        key,
+        input: MixShape::default(),
+    }));
+    wait_for_answer(stage, 2);
+    assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+    let newer = address(stage).expect("one waits still");
+    let Some(Retired::Outcome(older)) = queue.try_recv() else {
+        panic!("the older one is retired");
+    };
+    assert_eq!(std::ptr::from_ref(&*older) as usize, waiting);
+    assert_ne!(newer, waiting);
+    assert!(queue.try_recv().is_none());
+
+    drop(busy);
+    assert!(stage.refresh_for_topology(&r.control, &topology).unwrap());
+    assert!(!stage.outcome_waiting() && !stage.rebuild_pending());
+    assert_eq!(stage.built, Some(key));
+}
+
+/// A change the worker's full queue refuses is pending like one it took,
+/// also when no other request is out: the setting went back to the installed
+/// bands in between. It is asked for once there is a place.
+#[test]
+fn a_change_the_full_queue_refuses_is_pending() {
+    let mut r = build_table_renderer(true, true);
+    let mode = Arc::new(AtomicU8::new(FLAKY_BUILDS));
+    r.control
+        .register_backend(Box::new(FlakyFactory(Arc::clone(&mode))));
+    r.control.live.write().backend_id = "flaky".to_string();
+    r.control.bump_geometry_generation();
+    let plan = r.control.prepare_topology_rebuild().expect("plan");
+    r.control
+        .publish_topology(plan.build_topology_reusing(None).expect("topology"));
+    r.prepare_speaker_stage().expect("bands");
+    // A new worker, with no bands to start from: it samples, and waits.
+    let _queue = unreclaimed(&mut r);
+    mode.store(FLAKY_WAITS, Ordering::Relaxed);
+
+    let topology = r.control.active_topology();
+    let stage = &mut r.speaker_stage;
+    let turn = |stage: &mut SpeakerRenderStage, to: CrossoverType| {
+        r.control.live.write().options.crossover_type = to;
+        stage.refresh_for_topology(&r.control, &topology).unwrap()
+    };
+    let since = std::time::Instant::now();
+    turn(stage, CrossoverType::Fir);
+    while mode.load(Ordering::Relaxed) != FLAKY_WAITING {
+        assert!(since.elapsed().as_secs() < 600, "the worker never started");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    while !stage.refused {
+        turn(stage, CrossoverType::Lr4);
+        assert!(!stage.rebuild_pending(), "on the installed bands");
+        turn(stage, CrossoverType::Fir);
+        assert!(stage.rebuild_pending());
+    }
+    assert!(stage.requested.is_none());
+
+    mode.store(FLAKY_BUILDS, Ordering::Relaxed);
+    while !turn(stage, CrossoverType::Fir) {
+        assert!(since.elapsed().as_secs() < 600, "never installed");
+        assert!(stage.rebuild_pending());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!stage.rebuild_pending());
+}
+
+/// With the reclaimer behind, the stage renders on the bands it has and
+/// leaves the worker's outcome where it is until there is room. Taken on the
+/// reserve, what it retires fits.
+#[test]
+fn a_set_waits_for_room_to_retire_the_one_it_replaces() {
+    use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
+    let mut r = build_table_renderer(true, true);
+    let mut queue = unreclaimed(&mut r);
+    let topology = r.control.active_topology();
+    let stage = &mut r.speaker_stage;
+    let built = stage.built;
+    let failure = || FailedBuild {
+        key: built.unwrap(),
+        topology: Arc::clone(&topology),
+    };
+    while stage.worker.has_room() {
+        stage.worker.retire(Retired::Failure(failure()));
+    }
+    r.control.live.write().options.crossover_type = CrossoverType::Fir;
+    for _ in 0..3 {
+        assert!(!stage.refresh_for_topology(&r.control, &topology).unwrap());
+        wait_for_answer(stage, 1);
+    }
+    assert_eq!(stage.built, built);
+    assert!(stage.rebuild_pending() && stage.worker.has_landed());
+
+    drop(queue.try_recv());
+    assert!(stage.worker.has_room(), "exactly the reserve is free");
+    assert!(stage.refresh_for_topology(&r.control, &topology).unwrap());
+    assert_eq!(stage.built.unwrap().crossover_type, CrossoverType::Fir);
+    let queued = std::iter::from_fn(|| queue.try_recv()).count();
+    assert_eq!(queued, RETIRE_CAPACITY - RETIRE_RESERVE + 1);
+
+    // A synchronous build takes nothing from the worker, and waits for no
+    // room: its output cannot depend on how fast the reclaimer is.
+    // Nor does it leak what it replaces, the queue being full.
+    for _ in 0..RETIRE_CAPACITY {
+        stage.worker.retire(Retired::Failure(failure()));
+    }
+    stage.set_synchronous_builds(true);
+    r.control.live.write().options.crossover_type = CrossoverType::Lr4;
+    assert!(stage.refresh_for_topology(&r.control, &topology).unwrap());
+    assert_eq!(stage.worker.leaked(), 0);
+}
+
+#[test]
+fn a_busy_grid_leaves_both_publications_untouched() {
+    let r = build_table_renderer(true, true);
+    let grid = r.control.live_grid();
+    let before = r.control.crossover_info();
+    let locked = r.control.grid.installed.lock();
+    assert!(r.control.try_band_publication(Some(grid)).is_none());
+    // The failed attempt released the crossover lock. A set without a
+    // grid can still be published independently.
+    assert!(r.control.try_band_publication(None).is_some());
+    drop(locked);
+    assert_eq!(r.control.crossover_info(), before);
+    let mut duplicate = before.clone();
+    r.control.try_band_publication(Some(grid)).unwrap()(&mut duplicate);
+    assert_eq!(duplicate, before);
+    assert_eq!(r.control.installed_grid(), Some(grid));
+}
+
+#[test]
+fn band_publication_returns_displaced_and_duplicate_buffers() {
+    let r = build_table_renderer(true, true);
+    let mut next = r.control.crossover_info().unwrap();
+    next.cutoffs_hz = vec![400.0, 1800.0];
+    next.bands = 3;
+    r.control.set_crossover_info(next.clone());
+    let mut duplicate = Some(next.clone());
+    let ptr = duplicate.as_ref().unwrap().cutoffs_hz.as_ptr();
+    r.control.try_band_publication(None).unwrap()(&mut duplicate);
+    assert_eq!(duplicate.unwrap().cutoffs_hz.as_ptr(), ptr);
+    let mut replacement = Some(next.clone());
+    replacement.as_mut().unwrap().cutoffs_hz[1] = 1900.0;
+    r.control.try_band_publication(None).unwrap()(&mut replacement);
+    assert_eq!(replacement, Some(next));
+    assert_eq!(r.control.crossover_info().unwrap().cutoffs_hz[1], 1900.0);
+}
+
+#[test]
+fn eight_sample_ramps_preserve_sparse_sums_at_unaligned_offsets() {
+    const BLOCK: usize = 19;
+    const N: usize = 5;
+    let start = vec![vec![0.0, -0.0, 0.73, 0.0, -0.6]; 4];
+    let end = vec![vec![-0.0, 0.0, 0.0, -0.91, 0.32]; 4];
+    let bands: Vec<_> = (0..4).map(|i| noise_block(1, BLOCK, i)).collect();
+    let f = &SEGMENT_FRACTIONS[7][..8];
+    let mut got = vec![-0.0; BLOCK * N];
+    let mut expected = got.clone();
+    let mut planar = vec![0.0; BLOCK * N];
+    let mut bus = MixBus::over(&mut planar, &mut got, BLOCK, N);
+    for offset in [1, 9, 3, 11] {
+        bus.add_lerp(&bands, &flat(&start), &flat(&end), f, offset..offset + 8);
+        for (i, &fraction) in f.iter().enumerate() {
+            for (b, band) in bands.iter().enumerate() {
+                for (k, (&a, &z)) in start[b].iter().zip(&end[b]).enumerate() {
+                    if a != 0.0 || z != 0.0 {
+                        expected[(offset + i) * N + k] +=
+                            band[offset + i] * (a * (1.0 - fraction) + z * fraction);
+                    }
+                }
+            }
+        }
+    }
+    bus.finish();
+    assert_eq!(bits(&got), bits(&expected));
 }

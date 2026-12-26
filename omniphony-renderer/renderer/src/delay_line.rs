@@ -165,9 +165,9 @@ pub fn read_linear(ring: &[f32], write_pos: usize, delay: f32) -> f32 {
 }
 
 /// Fixed whole-sample delay line — keeps a path that bypasses a
-/// latency-bearing stage (the FIR crossover, the spectral phantom STFT)
-/// time-aligned with the paths that go through it. Zero steady-state
-/// allocations.
+/// latency-bearing stage (the FIR crossover, the spectral phantom STFT, the
+/// headphone LFE's low-pass) time-aligned with the paths that go through it.
+/// Zero steady-state allocations.
 pub struct IntegerDelay {
     buf: Vec<f32>,
     pos: usize,
@@ -199,6 +199,11 @@ impl IntegerDelay {
         }
         out
     }
+
+    /// Back to silence, in place.
+    pub fn clear(&mut self) {
+        self.buf.fill(0.0);
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +215,9 @@ mod tests {
         let mut d = IntegerDelay::new(3);
         let out: Vec<f32> = (1..=6).map(|v| d.push(v as f32)).collect();
         assert_eq!(out, vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        d.clear();
+        let out: Vec<f32> = (1..=4).map(|v| d.push(v as f32)).collect();
+        assert_eq!(out, vec![0.0, 0.0, 0.0, 1.0], "cleared mid-way");
     }
 
     /// `read_linear` interpolates between the two samples straddling the

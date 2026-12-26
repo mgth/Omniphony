@@ -5,8 +5,10 @@
 pub mod command;
 pub mod command_table;
 pub mod context;
+pub mod file_upload;
 pub mod host_control;
 pub mod live_control;
+pub mod locality;
 pub mod osc;
 /// The OSC address contract, shared with the Studio.
 ///
@@ -16,11 +18,20 @@ pub mod osc;
 /// get it.
 pub use omniphony_osc_contract as osc_contract;
 pub mod persist;
+pub mod remote_policy;
 pub mod snapshot;
 #[cfg(test)]
 mod test_support;
 
 pub use host_control::{HostCapabilities, HostControlHandler};
+
+/// What `orender -V` prints after the name: `<git-describe> Built: <ts>`. The
+/// same stamp as [`build_fingerprint`], in the wording the CLI has always used.
+pub const CLI_VERSION: &str = concat!(
+    env!("VERGEN_GIT_DESCRIBE"),
+    " Built: ",
+    env!("BUILD_TIMESTAMP")
+);
 
 /// Build fingerprint of this workspace build (`<git-describe> (built <ts>)`),
 /// stamped by this crate's build.rs. Both renderer hosts (the `orender` CLI

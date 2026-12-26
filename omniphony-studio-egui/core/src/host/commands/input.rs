@@ -2,25 +2,13 @@
 //! or its own PipeWire sink), the sink's name, and the Apply that makes a
 //! change take.
 //!
-//! Each command forwards a value to the renderer over OSC.
+//! Each command forwards the one value edited to the renderer over OSC, never
+//! the rest of the form: a value this model holds stale, or never received,
+//! would be written over the renderer's.
 
 use super::OscControlMsg;
 use super::{SharedState, send_control};
 use crate::osc_contract;
-
-pub fn control_input_config(state: &SharedState, payload: serde_json::Value) {
-    let text = match serde_json::to_string(&payload) {
-        Ok(text) => text,
-        Err(_) => return,
-    };
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_CONFIG_INPUT.to_string(),
-            value: text,
-        },
-    );
-}
 
 pub fn control_input_config_apply(state: &SharedState) {
     send_control(
@@ -80,31 +68,10 @@ pub fn control_input_live_description(state: &SharedState, value: String) {
     );
 }
 
-/// `sendInputConfig`: the whole input document, as the renderer takes it,
-/// built from the model. Every input control writes the model first and then
-/// asks for the document, so the document has one shape in one place.
-pub fn send_input_document(state: &SharedState, apply: bool) {
-    let payload = {
-        let live = state.inner.lock().unwrap();
-        let input = &live.app.live_input;
-        serde_json::json!({
-            "mode": live.app.input_mode,
-            "liveInput": {
-                "node": input.node,
-                "description": input.description,
-            }
-        })
-    };
-    control_input_config(state, payload);
-    if apply {
-        control_input_config_apply(state);
-    }
-}
-
 /// The input mode: shown at once and sent, to take at the next Apply.
 pub fn set_input_mode(state: &SharedState, mode: String) {
-    state.inner.lock().unwrap().app.input_mode = Some(mode);
-    send_input_document(state, false);
+    state.inner.lock().unwrap().app.input_mode = Some(mode.clone());
+    control_input_mode(state, mode);
 }
 
 /// The PipeWire node name; empty means "let the renderer choose".
@@ -112,7 +79,7 @@ pub fn set_live_input_node(state: &SharedState, node: String) {
     let trimmed = node.trim();
     state.inner.lock().unwrap().app.live_input.node =
         (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    send_input_document(state, false);
+    control_input_live_node(state, node);
 }
 
 /// The PipeWire node description.
@@ -120,7 +87,7 @@ pub fn set_live_input_description(state: &SharedState, description: String) {
     let trimmed = description.trim();
     state.inner.lock().unwrap().app.live_input.description =
         (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    send_input_document(state, false);
+    control_input_live_description(state, description);
 }
 
 /// The option that makes the renderer's sink a carrier sink
@@ -203,11 +170,11 @@ pub fn set_orender_input_pipe(state: &SharedState, path: String) {
 }
 
 /// Apply: the renderer reopens its capture in place, whatever changed (the
-/// mode, the sink's name, the pipe), so the document and its apply are all it
-/// takes — nothing restarts and nothing is saved.
+/// mode, the sink's name, the pipe). Each edit is already staged there, so the
+/// apply is all it takes — nothing restarts and nothing is saved.
 pub fn apply_input(state: &SharedState) {
     state.inner.lock().unwrap().app.input_apply_pending = Some(1);
-    send_input_document(state, true);
+    control_input_config_apply(state);
 }
 
 pub fn control_input_apply(state: &SharedState) {
@@ -224,18 +191,16 @@ mod apply_tests {
     use super::*;
     use crate::host::commands::tests::{sent_addresses, state_with_outbox};
 
-    /// The renderer reopens its capture in place: the document and its
-    /// apply, with no restart, and nothing Apply does writes the config.
+    /// The renderer reopens its capture in place: the apply alone, with no
+    /// restart and no value (one never received would unset the renderer's),
+    /// and nothing Apply does writes the config.
     #[test]
-    fn an_apply_sends_the_document_and_restarts_nothing() {
+    fn an_apply_sends_no_value_and_restarts_nothing() {
         let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
         apply_input(&state);
         assert_eq!(
             sent_addresses(&rx),
-            [
-                osc_contract::CONTROL_CONFIG_INPUT,
-                osc_contract::CONTROL_CONFIG_INPUT_APPLY
-            ]
+            [osc_contract::CONTROL_CONFIG_INPUT_APPLY]
         );
         assert_eq!(state.read().app.input_apply_pending, Some(1));
     }
@@ -253,7 +218,7 @@ mod apply_tests {
         assert!(carrier_sink_offered(&state));
         assert_eq!(carrier_channels(&state), None);
 
-        let sent = |rx: &std::sync::mpsc::Receiver<crate::osc::Control>| {
+        let sent = |rx: &crate::osc::Outbox| {
             rx.try_iter()
                 .filter_map(|control| match control {
                     crate::osc::Control::Send { address, args }
@@ -321,35 +286,40 @@ mod apply_tests {
         }
     }
 
-    /// The document carries what the renderer's input takes: the mode and
-    /// its sink's name, nothing of the shape the old capture needed.
+    /// An edit sends its own value and nothing else: the renderer's other
+    /// values, which this model may never have received, are left alone.
     #[test]
-    fn the_document_is_the_mode_and_the_sink() {
+    fn an_edit_sends_its_own_value_alone() {
         let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        let sent = || {
+            rx.try_iter()
+                .filter_map(|control| match control {
+                    crate::osc::Control::Send { address, args } => Some((address, args)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let one = |address: &str, value: &str| {
+            [(
+                address.to_owned(),
+                vec![rosc::OscType::String(value.to_owned())],
+            )]
+        };
         set_input_mode(&state, "pipewire".into());
+        assert_eq!(sent(), one(osc_contract::CONTROL_INPUT_MODE, "pipewire"));
         set_live_input_node(&state, " my-sink ".into());
-        let last = rx
-            .try_iter()
-            .filter_map(|control| match control {
-                crate::osc::Control::Send { address, args }
-                    if address == osc_contract::CONTROL_CONFIG_INPUT =>
-                {
-                    match args.first() {
-                        Some(rosc::OscType::String(text)) => Some(text.clone()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .last()
-            .expect("a document was sent");
-        let document: serde_json::Value = serde_json::from_str(&last).unwrap();
         assert_eq!(
-            document,
-            serde_json::json!({
-                "mode": "pipewire",
-                "liveInput": { "node": "my-sink", "description": null }
-            })
+            sent(),
+            one(osc_contract::CONTROL_INPUT_LIVE_NODE, "my-sink")
         );
+        set_live_input_description(&state, "The den".into());
+        assert_eq!(
+            sent(),
+            one(osc_contract::CONTROL_INPUT_LIVE_DESCRIPTION, "The den")
+        );
+        // Emptied: unset.
+        set_live_input_node(&state, " ".into());
+        assert_eq!(sent(), one(osc_contract::CONTROL_INPUT_LIVE_NODE, ""));
+        assert_eq!(state.read().app.live_input.node, None);
     }
 }

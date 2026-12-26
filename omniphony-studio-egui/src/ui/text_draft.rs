@@ -3,8 +3,34 @@
 //! A temporary clone of the model loses every keystroke on the next frame.
 //! Keep the draft and its original value until the edit finishes; renderer
 //! echoes may update the model underneath it but never replace typing.
+//!
+//! The text belongs to the renderer session and profile it was typed in,
+//! which is part of the field's identity: another one starts a fresh draft
+//! with its own undo history, and [`Typed`] refuses a commit that comes
+//! after the change.
 
 use egui::{Id, Key, TextEdit, Ui};
+
+use crate::host::commands::SharedState;
+use crate::host::commands::layout_io::SessionToken;
+
+/// Text committed in a field, held with the session and profile it was typed
+/// in. [`Typed::commit`] is the only way to it.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Typed {
+    text: String,
+    context: SessionToken,
+}
+
+impl Typed {
+    /// `send` with the text, if the renderer still has the session and
+    /// profile it was typed in; `None`, and nothing sent, otherwise.
+    pub fn commit<R>(self, host: &SharedState, send: impl FnOnce(String) -> R) -> Option<R> {
+        let Self { text, context } = self;
+        context.with_current(host, || send(text))
+    }
+}
 
 #[derive(Default)]
 pub struct TextDraft {
@@ -24,18 +50,22 @@ impl TextDraft {
         self.invalid = false;
     }
 
-    /// `key` identifies the edited entity, not its current text. Changing it
-    /// discards the previous entity's draft rather than committing it to the
-    /// newly selected one. Empty text is valid for paths that mean "auto".
+    /// `key` identifies the edited entity, not its current text, within
+    /// `context`, the renderer session and profile being edited. Changing
+    /// either discards the previous entity's draft rather than committing it
+    /// to the newly selected one. Empty text is valid for paths that mean
+    /// "auto".
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
+        context: &SessionToken,
         key: impl std::hash::Hash + std::fmt::Debug,
         source: &str,
         hint: &str,
         width: f32,
         allow_empty: bool,
-    ) -> Option<String> {
+    ) -> Option<Typed> {
         if !ui.is_enabled() {
             // Disabling a text edit surrenders focus. It is not a user commit
             // (e.g. disconnect or a frozen layout while text was being typed).
@@ -50,7 +80,7 @@ impl TextDraft {
             self.discard();
         }
         self.last_frame = Some(frame);
-        let id = ui.make_persistent_id(key);
+        let id = ui.make_persistent_id((context, key));
         if self.target != Some(id) {
             self.target = Some(id);
             self.reset(source);
@@ -86,7 +116,10 @@ impl TextDraft {
                 // An untouched field must not overwrite an external update.
                 // Nor should an echo of this same value send it a second time.
                 if value != self.original.trim() && value != source.trim() {
-                    committed = Some(value.to_owned());
+                    committed = Some(Typed {
+                        text: value.to_owned(),
+                        context: context.clone(),
+                    });
                 }
                 self.active = false;
                 self.invalid = false;
@@ -115,6 +148,16 @@ impl TextDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::profile_edits::test_host;
+
+    /// The one context of a test that is not about contexts.
+    fn context() -> SessionToken {
+        SessionToken::new(&test_host::new().0)
+    }
+
+    fn text(typed: Option<Typed>) -> Option<String> {
+        typed.map(|typed| typed.text)
+    }
 
     fn key(key: Key) -> egui::Event {
         egui::Event::Key {
@@ -145,11 +188,12 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
+                let context = context();
                 if focus {
-                    let id = ui.make_persistent_id(target);
+                    let id = ui.make_persistent_id((&context, target));
                     ui.memory_mut(|m| m.request_focus(id));
                 }
-                commit = draft.show(ui, target, source, "", 170.0, false);
+                commit = text(draft.show(ui, &context, target, source, "", 170.0, false));
             },
         );
         output.textures_delta.clear();
@@ -195,12 +239,13 @@ mod tests {
                         draft.discard();
                         return;
                     }
+                    let context = context();
                     if frame == 0 {
-                        let id = ui.make_persistent_id("speaker");
+                        let id = ui.make_persistent_id((&context, "speaker"));
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                     if draft
-                        .show(ui, "speaker", "Speaker", "", 170.0, false)
+                        .show(ui, &context, "speaker", "Speaker", "", 170.0, false)
                         .is_some()
                     {
                         emitted.push("rename");
@@ -247,7 +292,7 @@ mod tests {
         let mut commit = None;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.disable();
-            commit = draft.show(ui, 1usize, "before", "", 170.0, false);
+            commit = draft.show(ui, &context(), 1usize, "before", "", 170.0, false);
         });
         output.textures_delta.clear();
         assert!(commit.is_none());
@@ -344,5 +389,116 @@ mod tests {
         );
         frame(&ctx, &mut draft, 1, "external", false, vec![]);
         assert_eq!(draft.text, "external");
+    }
+
+    /// Typing in profile A then applying profile B neither commits A's text
+    /// to B on Enter nor lets Undo in B bring back what was typed or undone
+    /// in A.
+    #[test]
+    fn a_context_switch_neither_commits_nor_undoes_into_the_new_context() {
+        let (host, live, _rx) = test_host::new();
+        let run = |ctx: &egui::Context,
+                   draft: &mut TextDraft,
+                   profile: &str,
+                   source: &str,
+                   focus: bool,
+                   events: Vec<egui::Event>| {
+            test_host::announce(&live, profile);
+            let context = SessionToken::new(&host);
+            let mut commit = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if focus {
+                        let id = ui.make_persistent_id((&context, "port"));
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    commit = text(draft.show(ui, &context, "port", source, "4243", 64.0, false));
+                },
+            );
+            output.textures_delta.clear();
+            commit
+        };
+        let undo = || egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let ctx = egui::Context::default();
+        let mut draft = TextDraft::default();
+
+        // Undo works in this harness: in A it takes the typing back.
+        run(&ctx, &mut draft, "A", "4243", true, vec![]);
+        run(
+            &ctx,
+            &mut draft,
+            "A",
+            "4243",
+            false,
+            vec![egui::Event::Text("6".into())],
+        );
+        assert_eq!(draft.text, "42436");
+        run(&ctx, &mut draft, "A", "4243", false, vec![undo()]);
+        assert_eq!(draft.text, "4243");
+        run(
+            &ctx,
+            &mut draft,
+            "A",
+            "4243",
+            false,
+            vec![egui::Event::Text("0".into())],
+        );
+        assert_eq!(draft.text, "42430");
+
+        // Profile B is applied with the text still pending: Enter sends nothing.
+        assert_eq!(
+            run(&ctx, &mut draft, "B", "5000", false, vec![key(Key::Enter)]),
+            None
+        );
+        assert_eq!(draft.text, "5000");
+
+        // Editing in B, Undo has only B's history: never A's value.
+        run(&ctx, &mut draft, "B", "5000", true, vec![]);
+        for _ in 0..3 {
+            run(&ctx, &mut draft, "B", "5000", false, vec![undo()]);
+            assert_eq!(draft.text, "5000");
+        }
+        assert_eq!(
+            run(&ctx, &mut draft, "B", "5000", false, vec![key(Key::Enter)]),
+            None
+        );
+    }
+
+    /// Enter in a frame drawn for A, with B announced before the panel sends
+    /// what the field returned.
+    #[test]
+    fn typed_text_is_sent_only_in_the_context_it_was_typed_in() {
+        let (host, live, _rx) = test_host::new();
+        test_host::announce(&live, "A");
+        let typed = |context: SessionToken| Typed {
+            text: "/a/rotation".into(),
+            context,
+        };
+        let in_a = SessionToken::new(&host);
+        assert_eq!(
+            typed(in_a.clone()).commit(&host, |text| text),
+            Some("/a/rotation".to_owned())
+        );
+        test_host::announce(&live, "B");
+        assert_eq!(
+            typed(in_a).commit(&host, |_| panic!("typed in A, sent to B")),
+            None
+        );
+        let in_b = SessionToken::new(&host);
+        crate::host::commands::app::begin_connection(&host);
+        assert_eq!(
+            typed(in_b).commit(&host, |_| panic!("sent while the renderer changes")),
+            None
+        );
     }
 }

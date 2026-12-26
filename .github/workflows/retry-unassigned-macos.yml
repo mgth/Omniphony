@@ -1,0 +1,126 @@
+name: Retry unassigned macOS job
+
+# GitHub sometimes finds no hosted macOS arm64 runner for `build-macos`
+# (ci.yml): the job then waits about 15 minutes and is cancelled with "The
+# job was not acquired by Runner of type hosted even after multiple
+# attempts". No step ran, so nothing was tested. `build-macos` is a required
+# check on `main`, so the pull request stays blocked until someone re-runs the
+# job by hand.
+#
+# This workflow re-runs that one job, and only when all of these hold:
+# - the CI run ended `failure` or `cancelled`;
+# - its `build-macos` job was cancelled without a runner, and GitHub's
+#   annotation says it was not acquired (a job cancelled because a newer push
+#   superseded the run has no such annotation);
+# - nothing has superseded the run in CI's own concurrency group
+#   (`ci-CI-<github.ref>`): for a pull request, the run tested the pull
+#   request's current head and is its newest CI run (closing and reopening
+#   starts a newer run on the same head; a pull request from a fork, which
+#   the run does not link, is left alone); for a push or a manual dispatch, no newer push
+#   or dispatch run exists for the branch;
+# - the run has had fewer than MAX_ATTEMPTS attempts.
+# It never re-runs a job that ran and failed.
+#
+# A workflow_run workflow runs as it is on the default branch, with this
+# repository's token, whatever the triggering pull request changed. It checks
+# out no code and reads nothing from the pull request but numeric ids and the
+# branch name, which it only passes to the API as a query parameter.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    name: Re-run build-macos when no runner was assigned
+    if: >-
+      github.event.workflow_run.conclusion == 'failure'
+      || github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+      RUN_EVENT: ${{ github.event.workflow_run.event }}
+      MAX_ATTEMPTS: "3"
+    steps:
+      - name: Re-run the job if GitHub never assigned it a runner
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "$RUN_ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Run $RUN_ID is on attempt $RUN_ATTEMPT (limit $MAX_ATTEMPTS): leaving it."
+            exit 0
+          fi
+
+          job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name == "build-macos" and .conclusion == "cancelled"
+                    and ((.runner_name // "") == "") and ((.steps // []) | length) == 0)][0].id // empty')
+          if [ -z "$job" ]; then
+            echo "build-macos was not cancelled before getting a runner: nothing to do."
+            exit 0
+          fi
+
+          # A failed lookup stops the step here (set -e) rather than reading
+          # as "no annotation".
+          annotations=$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')
+          if ! grep -q 'not acquired by Runner' <<<"$annotations"; then
+            echo "build-macos (job $job) was cancelled for another reason: nothing to do."
+            exit 0
+          fi
+
+          # Superseded? CI's concurrency group is per ref: refs/pull/<n>/merge
+          # for a pull request, refs/heads/<branch> for push and dispatch.
+          case "$RUN_EVENT" in
+            pull_request)
+              if [ -z "$PR_NUMBER" ]; then
+                echo "Run $RUN_ID links no pull request (fork or closed): nothing to do."
+                exit 0
+              fi
+              pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '"\(.state) \(.head.sha)"')
+              read -r pr_state pr_head <<<"$pr"
+              if [ "$pr_state" != "open" ]; then
+                echo "Pull request #$PR_NUMBER is $pr_state: nothing to do."
+                exit 0
+              fi
+              if [ "$pr_head" != "$HEAD_SHA" ]; then
+                echo "Pull request #$PR_NUMBER moved on to $pr_head: nothing to do."
+                exit 0
+              fi
+              # Closing and reopening starts a newer run on the same head.
+              newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+                -f branch="$HEAD_BRANCH" -f event=pull_request -F per_page=50 \
+                --jq "[.workflow_runs[] | select(any(.pull_requests[]; .number == $PR_NUMBER))][0].id // empty")
+              if [ "$newest" != "$RUN_ID" ]; then
+                echo "Run $RUN_ID was superseded by run $newest for pull request #$PR_NUMBER: nothing to do."
+                exit 0
+              fi
+              ;;
+            push|workflow_dispatch)
+              newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+                -f branch="$HEAD_BRANCH" -F per_page=50 \
+                --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0].id // empty')
+              if [ "$newest" != "$RUN_ID" ]; then
+                echo "Run $RUN_ID was superseded by run $newest: nothing to do."
+                exit 0
+              fi
+              ;;
+            *)
+              echo "Run $RUN_ID came from a $RUN_EVENT event: nothing to do."
+              exit 0
+              ;;
+          esac
+
+          echo "build-macos (job $job) never got a macOS runner: re-running it."
+          gh api -X POST "repos/$REPO/actions/jobs/$job/rerun" --silent

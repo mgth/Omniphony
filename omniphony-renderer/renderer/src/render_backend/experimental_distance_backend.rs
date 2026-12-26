@@ -5,8 +5,46 @@ use super::{
     BackendCapabilities, GainModel, GainScratch, RenderRequest, foreign_scratch,
     normalize_to_unit_energy,
 };
+use crate::backend_tuning::{CountRange, FloatRange, backend_tuning};
 use crate::speaker_layout::SpeakerLayout;
 use omniphony_geometry::f32::vec3::distance as euclidean_distance;
+
+backend_tuning! {
+    /// The distance backend's parameters, baked into the model at build.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ExperimentalDistanceLiveParams {
+        pub distance_floor: f32 = 0.05,
+            "Distance floor", FloatRange::as_stored(0.0, 1.0, 0.01),
+            help: "Minimum distance used when scoring speakers, so a speaker right on the target \
+                 point cannot dominate without bound.";
+        pub min_active_speakers: usize = 2,
+            "Min active speakers", CountRange { min: 1, max: 32 },
+            help: "Fewest speakers allowed to share energy for one object.";
+        /// Not below `min_active_speakers` once resolved ([`Self::resolve`]).
+        pub max_active_speakers: usize = 8,
+            "Max active speakers", CountRange { min: 1, max: 32 },
+            help: "Most speakers allowed to share energy for one object.";
+        pub position_error_floor: f32 = 0.08,
+            "Position error floor", FloatRange::as_stored(0.0, 1.0, 0.01),
+            help: "Position error tolerated before gains start to be clamped or spread wider.";
+        pub position_error_nearest_scale: f32 = 0.75,
+            "Position error nearest scale", FloatRange::as_stored(0.0, 4.0, 0.05),
+            help: "How aggressively the nearest speakers dominate as position error grows.";
+        pub position_error_span_scale: f32 = 0.3,
+            "Position error span scale", FloatRange::as_stored(0.0, 4.0, 0.05),
+            help: "How much energy spreads to more speakers as position error grows.";
+    }
+}
+
+impl ExperimentalDistanceLiveParams {
+    /// The parameters a bag entry gives. The maximum gives way to the minimum:
+    /// they are stored one at a time, and nothing keeps them in order there.
+    pub(crate) fn resolve(bag: Option<&crate::plugin::ParamMap>) -> Self {
+        let mut params = Self::from_bag(bag, Self::default());
+        params.max_active_speakers = params.max_active_speakers.max(params.min_active_speakers);
+        params
+    }
+}
 
 pub struct ExperimentalDistanceBackend {
     speaker_positions: Vec<[f32; 3]>,
@@ -128,7 +166,7 @@ impl ExperimentalDistanceBackend {
         _speaker_layout: &SpeakerLayout,
     ) -> Result<()> {
         Err(anyhow::anyhow!(
-            "Saving a precomputed table is only supported for the VBAP backend"
+            "the experimental-distance backend holds no table: `orender generate-vbap` exports them"
         ))
     }
 }

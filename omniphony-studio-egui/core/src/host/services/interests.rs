@@ -140,11 +140,28 @@ impl GainTables {
 #[derive(Default)]
 pub struct IdleFeed {
     armed_at: Option<Instant>,
+    /// What it was armed under, to arm it again if that was refused.
+    armed_under: Option<crate::osc::issued::Mark>,
 }
 
 impl IdleFeed {
     pub fn tick(&mut self, state: &SharedState, now: Instant) -> Tick {
+        // A renderer that has not said what it is is sent nothing: armed, or
+        // released, once it has.
+        if !state.renderer_known() {
+            return Tick::idle();
+        }
         let wanted = !state.inner.lock().unwrap().interests.idle_feed.is_empty();
+        if self
+            .armed_under
+            .is_some_and(|mark| state.osc_tx.refused_since(mark))
+        {
+            self.armed_under = None;
+            if wanted {
+                self.armed_at = None;
+            }
+        }
+        let before = self.armed_at;
         match (wanted, self.armed_at) {
             (true, None) => {
                 gain::control_speaker_test_idle_feed(state, true);
@@ -159,6 +176,9 @@ impl IdleFeed {
                 self.armed_at = None;
             }
             _ => {}
+        }
+        if self.armed_at.is_some() && self.armed_at != before {
+            self.armed_under = Some(state.osc_tx.mark());
         }
         Tick {
             changed: false,
@@ -175,6 +195,10 @@ pub struct Diagnostics {
 
 impl Diagnostics {
     pub fn tick(&mut self, state: &SharedState, now: Instant) -> Tick {
+        // As the idle feed: once the renderer has said what it is.
+        if !state.renderer_known() {
+            return Tick::idle();
+        }
         let rate = state.inner.lock().unwrap().interests.diagnostics;
         let Some(rate) = rate else {
             if self.keepalive_at.take().is_some() {
@@ -255,5 +279,49 @@ mod tests {
         set_diagnostics_wanted(&state, None);
         let tick = diagnostics.tick(&state, Instant::now());
         assert!(tick.next.is_none() && diagnostics.keepalive_at.is_none());
+    }
+
+    /// Neither the arming nor the release is taken for done while the
+    /// renderer cannot be sent it, and an arming it refused is repeated.
+    #[test]
+    fn what_the_view_wants_waits_for_the_renderer_to_be_known() {
+        use crate::host::commands::tests::{
+            announce_guarding, announce_nothing, refuse_as_stale, sent_addresses, state_with_outbox,
+        };
+        use crate::osc_contract::{
+            CONTROL_DIAG_ENABLED, CONTROL_DIAG_RATE_HZ, CONTROL_SPEAKER_TEST_IDLE_FEED,
+        };
+        let (state, rx) = state_with_outbox(std::sync::Arc::new(|| {}));
+        let (mut feed, mut diagnostics) = (IdleFeed::default(), Diagnostics::default());
+        let now = Instant::now();
+        let mut sent = || {
+            feed.tick(&state, now);
+            diagnostics.tick(&state, now);
+            sent_addresses(&rx)
+        };
+        let on = [
+            CONTROL_SPEAKER_TEST_IDLE_FEED,
+            CONTROL_DIAG_ENABLED,
+            CONTROL_DIAG_RATE_HZ,
+        ];
+        let off = &on[..2];
+        let want = |wanted: bool| {
+            set_idle_feed_wanted(&state, FeedClient::SpeakerTest, wanted);
+            set_diagnostics_wanted(&state, wanted.then_some(30.0));
+        };
+        announce_nothing(&state);
+        want(true);
+        assert!(sent().is_empty());
+        announce_guarding(&state, 1, 1);
+        assert_eq!(sent(), on);
+        refuse_as_stale(&state);
+        assert!(sent().is_empty(), "it would be refused again");
+        announce_guarding(&state, 1, 2);
+        assert_eq!(sent(), on[..1], "the diagnostics are repeated anyway");
+        announce_nothing(&state);
+        want(false);
+        assert!(sent().is_empty());
+        announce_guarding(&state, 2, 1);
+        assert_eq!(sent(), off);
     }
 }

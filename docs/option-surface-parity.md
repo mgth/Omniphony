@@ -42,7 +42,8 @@ Status: ✅ OK · 🟡 **justified** gap (do not fix) · 🔴 gap **to fix**.
 | `render_evaluation_mode` (polar/cartesian) | ✅ | ✅ | ✅ | ✅ | editable in `custom` only (a concrete mode). |
 | `position_interpolation` | ✅ | ✅ | ✅ | ✅ | — |
 | `vbap_allow_negative_z` | ✅ | ✅ | ✅ | ✅ | registry option, editable in `custom` only. |
-| `vbap_table` (precomputed table) | ✅ | — | — | 🟡 | a *load-time* path, not editable live (reinitialisation). |
+| `vbap_table` (gain tables from a file) | ✅ | — | — | 🟡 | a *load-time* path, read from the config at the start, on a profile change, a reload and leaving standby, by liborender too ([from-file-evaluator-architecture.md](from-file-evaluator-architecture.md)). |
+| `vbap_table_config` (run on the config of that file) | ✅ | — | — | 🟡 | the same; the Studio shows the settings in use, not where they come from. |
 | `speaker_layout` / `current_layout` | ✅ | ✅ | ✅ | ✅ | live editing through `config/layout`. |
 
 ### Backend selection

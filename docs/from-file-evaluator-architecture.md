@@ -1,228 +1,143 @@
-# From-File Evaluator Architecture
+# Gain tables from a file
+
+How `orender generate-vbap` writes the gain tables of a configuration to a
+file, and how a renderer starts from it (`--vbap-table`, or `vbap_table` in the
+render section of the config). The code is `renderer/src/gain_tables.rs` and
+`orender_engine/src/table_file.rs`.
+
+## Why
+
+A precomputed evaluation samples one gain table per crossover band when the
+renderer starts, and again when a setting that shapes them changes. The tables
+are a pure function of the settings. On a slow device, reading them can take
+less time than computing them.
+
+A file is worth having only where that is measured to be true. On a desktop
+processor the default tables take a few milliseconds to compute, about as long
+as they take to read.
+
+## The rule
+
+**A renderer with a file plays what it would play without it, to the bit** (for
+a file made on another platform, see the end of the next section).
+
+- The config stays the authority. The file changes no setting and has no say on
+  the layout, the room or the bands, unless the renderer is told to run on the
+  config the file carries (below).
+- Each table is stored under the complete list of settings it was sampled
+  with. When a band is built, the renderer works out the settings it is about
+  to sample with, and takes the stored table only if they are the same.
+  Otherwise it samples, as without a file, and says which settings differ.
+- The file belongs to the evaluation layer. A gain backend computes gains at a
+  position: it never holds a table and does not know that there is a file.
+
+## What a table's settings are
+
+`gain_tables/settings.rs` reads them off the build plan of the band:
+
+- the evaluation mode and its grid, the object size and the size intervals;
+- the room ratios: width, front, height, rear, lower and centre blend;
+- the distance model, the distance diffuse, and the metric of each;
+- the backend and all its parameters, those of both backends of a hybrid;
+- for each speaker of the band: its name, its coordinates and whether it is
+  spatialised.
+
+What does not reach a table is left out: the crossover type and slope, the
+sample rate, speaker gains, delays and correction filters, interpolation
+between cells, and how an object's size is reduced to one number. The crossover
+frequencies matter only through the speakers each band has.
+
+The structs are taken apart without `..`, so a setting added to one of them
+does not compile until it is recorded there or said to shape no gain. The tests
+of that file change every parameter in turn and check that a table which
+changes has other settings.
+
+Numbers have to be equal to the bit, except coordinates, which may differ by
+2e-6: they can be converted from angles, and the last bit of the trigonometry
+is not the same on every platform. A file made on one machine for another gives
+the gains of the machine that made it. The optional SAF panner computes other
+gains than the built-in one, so the tables of a build with `saf_vbap` are not
+taken by a build without it, nor the reverse.
+
+## The file
+
+`OEVL`, a format version, a checksum, a JSON header, then one zlib stream per
+table with its object-size steps one after the other. It is untrusted input:
+lengths are checked before anything is allocated for them, a table is only
+inflated into the size the renderer computed for it, and a gain that is no
+number is refused.
+
+The settings say what a table was sampled with, not what the backends computed
+from it. `GAIN_MODEL_REVISION` says that: raise it with any change that alters
+the gains of a built-in backend, and older files are refused. The test
+`pinned_gains` fails when such a change is made without it.
+
+## The config the file carries
+
+Beside its tables a file has the rendering settings they are for: the layout
+with its gains and delays, the room, the crossover, the distance model, the
+backend with its parameters and the grid. With `--vbap-table-config`, or
+`vbap_table_config: true` in the config, a renderer runs on them in place of its
+own: a device then needs the file and no copy of the config it was made with.
+Flags still win over the file.
+
+`gain_tables/file_config.rs` holds the list of the keys carried. It takes the
+config apart field by field, so a new key does not compile until it is listed as
+carried or as the device's own. A file can be given to someone else: no path,
+port, output device, output latency or master level is in it, and one put there
+by hand is ignored, with a line in the log.
+Correction filters, HRTF and BRIR files are not in it either: `generate-vbap`
+says so when the config uses some, and the renderer uses its own.
+
+The settings are read with the types and bounds of a `config.yaml`, and refused
+as a whole when a value is not known, the backend is not one of the renderer's
+own, or the tables would not fit the budget of a build. `generate-vbap` makes the
+same check: where it fails, the file has the tables alone.
+
+A Save on such a renderer ties the changes made there to the config of that
+file: they are not applied to a file made again from another config. See
+[persistence-policy.md](persistence-policy.md), "The config of a gain table
+file".
+
+## When the file cannot be used
 
-This document captures the intended architecture for `from_file` evaluation in `omniphony-renderer`.
+A table that does not match is never rendered.
 
-It is based on the following product goal:
+| | `--vbap-table` | `vbap_table` in the config (`orender` and liborender) |
+|---|---|---|
+| missing or damaged file, other format version, other gain models | the run is refused | a warning, and the tables are computed |
+| tables sampled with other settings | a warning with the settings that differ, and the tables are computed | the same |
 
-- a serialized evaluation artifact must be independent from the backend implementation
-- the artifact must contain the precomputed evaluation tables, not a backend-specific model
-- the artifact must embed the room-ratio transform context and the speaker layout
-- loading the artifact must create an evaluator directly, without constructing a backend
-- when `from_file` is active, room-ratio and speaker editing must be disabled
-- later, the file may also embed a serialized backend snapshot so Studio can offer a `restore backend` action
-- long-term, this must support embedded targets where no backend implementation is compiled at all
+To run on the config of a file that cannot be used, or that carries none, is
+refused by `orender`, whether the flag or the key asks for it. liborender, and a
+renderer that is already running, warn and use the config of the device.
 
-## Core Distinction
+A config key does not stop a host, because that host may be a player: refusing
+to start would mean no sound at all.
 
-The important distinction is:
+`generate-vbap` refuses what makes no table: the `realtime` evaluation, and a
+backend that is not one of the renderer's own (a script, a contributor's),
+whose settings do not say what it computes.
 
-- `backend`: computes gains from a render request
-- `prepared evaluator`: answers render requests efficiently, potentially by table lookup
+## Live changes
 
-The `from_file` feature is explicitly about the second category.
+No control is frozen while a file is active. A change of the room, a speaker,
+the backend or a distance setting computes new tables, as without a file, and
+going back to the settings of the file takes them from it again. A change of the
+evaluation grid alone is always computed, on the gain model the band has. The
+file is read when the renderer is built, when the profile changes, on a config
+reload and on leaving standby, on the control thread; tables are looked up where
+bands are built, never on the audio thread.
 
-It is not "load a VBAP backend from disk".
-It is "load a frozen evaluator artifact from disk".
+## An engine without backends
 
-So the file format belongs to the evaluation layer, not to `VbapPanner`, not to `VbapBackend`, and not to any backend-specific module.
+The file already holds what an engine with no gain backend compiled in would
+need. That engine does not exist. It would take:
 
-## What Must Be Serialized
-
-The file must represent a fully prepared evaluation state.
-
-At minimum it should contain:
-
-- evaluator storage format/version
-- evaluation domain kind
-  - `precomputed_cartesian`
-  - `precomputed_polar`
-- table axes
-  - Cartesian: `x`, `y`, `z`
-  - Polar: `azimuth`, `elevation`, `distance`
-- interpolation mode assumptions
-- fully baked gain tables
-- frozen speaker layout
-- frozen room transform parameters
-  - `room_ratio`
-  - `room_ratio_rear`
-  - `room_ratio_lower`
-  - `room_ratio_center_blend`
-- metadata describing whether negative Z is allowed
-
-The artifact must be sufficient to answer `compute_gains()` without access to any backend implementation.
-
-## What Must Not Remain Runtime-Parametric
-
-When a file-backed evaluator is loaded, some parameters must stop being editable because they are already baked into the artifact.
-
-That includes:
-
-- speaker layout / speaker positions
-- room ratios
-- room ratio rear
-- room ratio lower
-- room ratio center blend
-
-Those parameters must be treated as frozen runtime state while `from_file` is active.
-
-The runtime and Studio should not present them as editable values in that mode.
-
-## Room Ratios and Evaluation Space
-
-The intended model is:
-
-- `PrecomputedCartesian` is sampled in native ADM Cartesian space
-- room-ratio deformation is part of the baked evaluation function
-- the file stores the room-ratio configuration used to build the table
-
-This is deliberate.
-
-It means file-backed Cartesian evaluation keeps the same conceptual advantage as current `PrecomputedCartesian`:
-
-- lookup happens in native input coordinates
-- there is no hidden "effect-space" remapping at lookup time
-
-The room-ratio state exists in the file to document and freeze the function that was sampled, not to request a second transformation layer on top of lookup.
-
-## Rendering Semantics
-
-When `from_file` is active:
-
-- rendering must use the loaded evaluator directly
-- backend construction must not happen
-- backend gain computation must not happen
-- room-ratio editing must be disabled
-- speaker editing must be disabled
-
-`compute_gains()` should behave as a lookup into the frozen evaluator domain.
-
-That means the evaluator consumes native request coordinates and returns gains according to the baked table.
-
-The evaluator may still need some request-time fields if they are not baked yet, but the intended end state is to minimize those dependencies.
-
-The priority is:
-
-1. no backend dependency
-2. frozen room/speaker configuration
-3. deterministic lookup from the serialized evaluator
-
-## Relationship With Backends
-
-Backends are still responsible for producing `PreparedEvaluator`s in normal operation.
-
-But the file artifact must not be described as "saved backend state".
-
-Instead, the flow is:
-
-1. user selects a backend
-2. runtime builds a prepared evaluator
-3. if the effective mode is `precomputed_cartesian` or `precomputed_polar`, that evaluator can be serialized as a frozen artifact
-4. later, the artifact can be loaded directly as a `from_file` evaluator
-
-So the file format is tied to prepared evaluation modes, not to `VbapBackend` or any future backend.
-
-## Save Semantics
-
-The artifact should be exportable from:
-
-- `PrecomputedCartesian`
-- `PrecomputedPolar`
-
-It should not depend on whether the source backend was:
-
-- VBAP
-- experimental distance
-- another future model
-
-If two different backends produce the same prepared evaluator structure, the saved file should still only describe the evaluator artifact.
-
-## Restore Backend
-
-Later, the file can be extended to also embed a serialized backend snapshot.
-
-That backend snapshot is optional metadata, not the primary meaning of the file.
-
-The intended Studio behavior is:
-
-- `from_file` active:
-  - room ratio controls disabled
-  - speaker editing disabled
-  - backend controls disabled or read-only
-- `restore backend`:
-  - deserialize the stored backend snapshot
-  - rebuild a normal backend-driven topology
-  - re-enable room-ratio and speaker editing
-
-This gives two separate capabilities:
-
-- deployment/runtime use without compiled backend code
-- authoring recovery when backend state is available
-
-## Why This Matters For Embedded
-
-The long-term target is to support systems where only:
-
-- the evaluator runtime
-- the artifact loader
-- the mixer
-
-are shipped.
-
-In that environment:
-
-- backend-specific code may be absent
-- backend triangulation or geometry code may be absent
-- the device only needs fast lookup and gain application
-
-That is why `from_file` must not depend on backend construction.
-
-## Consequences For Current Code
-
-The final architecture implies the following code organization:
-
-- backend code:
-  - builds `PreparedEvaluator`s
-  - does not own file loading
-- evaluation code:
-  - defines the serialized evaluator artifact
-  - loads `from_file`
-  - exposes save/load for prepared evaluation data
-- runtime control:
-  - knows when current mode is frozen
-  - disables mutable topology controls accordingly
-- Studio:
-  - reflects frozen state in UI
-  - offers `restore backend` if backend metadata exists in the file
-
-## Mismatch With The Current Partial Refactor
-
-The current partial implementation on the branch is only a step in this direction.
-
-It still diverges from the intended target in these ways:
-
-- the loader is still VBAP-file specific
-- the loaded artifact still reflects the historical VBAP table format
-- the loaded evaluator still uses runtime room-ratio inputs instead of treating them as fully frozen file state
-- the renderer constructor still receives an external speaker layout instead of always deriving the frozen layout from the artifact
-
-So that implementation should be treated as transitional, not as the target architecture.
-
-## Implementation Target
-
-The implementation we should build next is:
-
-1. define a generic serialized evaluator artifact type
-2. support export from `PrecomputedCartesian` and `PrecomputedPolar`
-3. store baked room-ratio state and speaker layout in the artifact
-4. load the artifact into a backend-free `from_file` evaluator
-5. expose frozen-state flags to runtime and Studio
-6. disable room-ratio and speaker editing when `from_file` is active
-7. later, add optional backend serialization plus `restore backend`
-
-## Short Design Rule
-
-The design rule is simple:
-
-- `from_file` is a frozen prepared evaluator
-- it is not a serialized backend
-- it must remain usable when no backend implementation is compiled
+- the backends behind a cargo feature, and an evaluator that holds a table and
+  no gain model;
+- the settings of a table read from the config rather than from a backend's
+  build plan;
+- a refusal where today there is a warning, since nothing could compute the
+  missing table;
+- the controls that change a table frozen, and a way to tell the clients.

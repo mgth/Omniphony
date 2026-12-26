@@ -7,8 +7,12 @@
 //! speaker bus with the pair measured from the nearest emitter of the set,
 //! at the head orientation nearest the tracked one. Nothing else is
 //! applied: the propagation delay, the interaural delay, the reflections
-//! and the tail are the measurement. A non-spatialized bus (the LFE) is fed
-//! to both ears at constant power, as on the HRTF path.
+//! and the tail are the measurement. A non-spatialized bus is fed as on the
+//! HRTF path ([`super::ChannelFeed`]): the LFE low-passed and leveled
+//! ([`super::lfe`]), then through the room's LFE loudspeakers where it
+//! measures them or to both ears; any other bus dry to both ears at
+//! constant power. Every bus but the LFE's waits on its way in for the LFE's
+//! low-pass.
 //!
 //! # Streaming
 //!
@@ -23,41 +27,43 @@
 //! spreading the work of one of its blocks over the head blocks of that
 //! period, and add their share of the output to every head block. The
 //! host's frames are decoupled from the block: samples are pushed one at a
-//! time and the output is read from a block-sized FIFO, so the stage adds
-//! exactly `BRIR_BLOCK − 1` samples of latency, reported through
-//! [`BrirStage::latency_samples`].
+//! time and the output is read from a block-sized FIFO, so the convolution
+//! adds exactly `BRIR_BLOCK − 1` samples of latency to the wait for the
+//! LFE's low-pass, both reported through [`BrirStage::latency_samples`].
 //!
 //! # Kernels and the worker
 //!
 //! The set stays in the time domain; only the *active orientation* is
 //! partitioned, as a `KernelBank` (one pair per emitter). Banks and sets
-//! are built on a worker thread and handed over through `ArcSwapOption`
-//! slots: the audio thread compares, sends a request, and keeps convolving
-//! the current bank until the new one lands. A bank swap is blended over
+//! are built off the audio thread ([`crate::stage_worker`]): the stage
+//! compares, sends a request, and keeps convolving the current bank until
+//! the new one lands. A bank swap is blended over
 //! one block ([`crate::partitioned_conv::ConvolutionPlan::finish_blend`])
 //! by the head, on the block it lands on. A tail segment's blocks are
 //! computed a period ahead, so each segment takes the new bank at the first
 //! of its periods to start from there on, and ramps to it over the first
 //! [`BRIR_BLOCK`] samples of that period's output ([`TailStreams::run`]): a
 //! part of the response follows the head no later than it lies into the
-//! response. Retired banks and sets go back to the worker to be freed. The set loaded for a head-tracked listener holds
-//! every orientation; without tracking only the one nearest straight ahead
+//! response. Banks and sets the stage replaces are freed on a thread of
+//! their own. The set loaded for a head-tracked listener holds every orientation; without tracking only the one nearest straight ahead
 //! is resident (see [`crate::live_params::BrirLiveParams`]).
 
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 
-use arc_swap::ArcSwapOption;
-
-use super::DIRECT_EAR_GAIN;
 use super::brir::{BrirLoadOptions, BrirSet};
 use super::head_pose::HeadPose;
-use crate::partitioned_conv::nonuniform::{NonUniformKernel, NonUniformPlan, TailStreams};
+use super::lfe::{self, LfeFilter, LfeGain};
+use super::{ChannelFeed, DIRECT_EAR_GAIN};
+use crate::delay_line::IntegerDelay;
+use crate::partitioned_conv::nonuniform::{
+    NonUniformKernel, NonUniformPlan, TailBanks, TailStreams,
+};
 use crate::partitioned_conv::{InputHistory, OutputScratch};
+use crate::stage_worker::{StageBuilder, StageWorker, StatusSink};
 
 /// Partition size of the head of the BRIR convolution, in samples. Sets the
-/// stage's own latency (`BRIR_BLOCK − 1`) and the grain the work is done
-/// in: the stage computes once per `BRIR_BLOCK` samples.
+/// convolution's own latency (`BRIR_BLOCK − 1`) and the grain the work is
+/// done in: the stage computes once per `BRIR_BLOCK` samples.
 pub const BRIR_BLOCK: usize = 128;
 
 /// Block sizes the responses are partitioned on: the head, then the tail
@@ -79,6 +85,10 @@ pub const BRIR_LADDER: [usize; 4] = [BRIR_BLOCK, 512, 2048, 8192];
 /// Angle between a virtual speaker and the emitter it is rendered from
 /// above which the mapping is logged as a mismatch, degrees.
 const MISMATCH_WARN_DEG: f32 = 10.0;
+
+/// Buses the mapping is sized for at construction, so that a set landing on
+/// up to this many does not allocate on the audio thread.
+const PREALLOC_BUSES: usize = 64;
 
 /// What the last BRIR load produced, for the control surface.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -131,20 +141,25 @@ impl BrirSummary {
 }
 
 /// Where the stage reports each load's [`BrirStatus`].
-pub type BrirStatusSink = Arc<dyn Fn(BrirStatus) + Send + Sync>;
+pub type BrirStatusSink = StatusSink<BrirStatus>;
 
-/// What a load is identified by: the file and the load options. A change
-/// reloads.
+/// What a load is identified by: the file, the load options, and the
+/// generation of the room-response file
+/// ([`RendererControl::brir_file_generation`], moved when the file was
+/// replaced under its name). A change reloads.
+///
+/// [`RendererControl::brir_file_generation`]: crate::live_params::RendererControl::brir_file_generation
 #[derive(Debug, Clone, PartialEq)]
 struct LoadKey {
-    path: String,
+    path: Arc<str>,
     opts: BrirLoadOptions,
+    file_generation: u64,
 }
 
 /// The partitioned pairs of every emitter at one head orientation.
 pub(crate) struct KernelBank {
-    /// Identity of the set the bank was built from (`Arc` pointer).
-    set_id: usize,
+    /// The set the bank was built from: see [`Self::is_of`].
+    set: Weak<BrirSet>,
     orientation: usize,
     /// `[emitter] → [left, right]`, every kernel cut into the levels the
     /// set's longest response calls for; then, for a room that measures its
@@ -152,8 +167,12 @@ pub(crate) struct KernelBank {
     kernels: Vec<[NonUniformKernel; 2]>,
 }
 
-fn set_id(set: &Arc<BrirSet>) -> usize {
-    Arc::as_ptr(set) as usize
+impl KernelBank {
+    /// Whether the bank was built from `set`. That set may be gone by now:
+    /// the bank's reference keeps its address from going to another.
+    fn is_of(&self, set: &Arc<BrirSet>) -> bool {
+        std::ptr::eq(self.set.as_ptr(), Arc::as_ptr(set))
+    }
 }
 
 fn build_bank(plan: &NonUniformPlan, set: &Arc<BrirSet>, orientation: usize) -> KernelBank {
@@ -169,20 +188,10 @@ fn build_bank(plan: &NonUniformPlan, set: &Arc<BrirSet>, orientation: usize) -> 
         .chain(set.lfe_pair(orientation).as_ref().map(partition))
         .collect();
     KernelBank {
-        set_id: set_id(set),
+        set: Arc::downgrade(set),
         orientation,
         kernels,
     }
-}
-
-/// The banks a tail segment convolves: its blocks are computed a period
-/// ahead, so it follows the stage's bank at its own period starts.
-struct TailBanks {
-    /// The bank the period in flight is computed with.
-    current: Arc<KernelBank>,
-    /// The bank that period ramps from, on the period a swap reaches the
-    /// segment.
-    outgoing: Option<Arc<KernelBank>>,
 }
 
 /// The streaming state of every bus, sized for one set's longest kernel.
@@ -191,9 +200,13 @@ struct Streams {
     taps: usize,
     /// One head history per bus.
     inputs: Vec<InputHistory>,
+    /// Per bus, holds it back until the LFE is through its low-pass (see
+    /// [`lfe::delay_samples`]). The LFE's own line runs on silence, unread,
+    /// so a bus whose feed changes finds nothing stale in it.
+    lfe_waits: Vec<IntegerDelay>,
     tails: TailStreams,
     /// One entry per tail segment.
-    tail_banks: Vec<TailBanks>,
+    tail_banks: Vec<TailBanks<KernelBank>>,
 }
 
 impl Streams {
@@ -202,14 +215,22 @@ impl Streams {
         Self {
             taps: 0,
             inputs: Vec::new(),
+            lfe_waits: Vec::new(),
             tails: TailStreams::empty(),
             tail_banks: Vec::new(),
         }
     }
 
     /// Silent state for `buses` buses convolved with `bank`, a bank of a
-    /// set whose longest kernel is `taps` samples (allocating).
-    fn new(plan: &NonUniformPlan, taps: usize, bank: &Arc<KernelBank>, buses: usize) -> Self {
+    /// set whose longest kernel is `taps` samples, each held back `lfe_wait`
+    /// samples (allocating).
+    fn new(
+        plan: &NonUniformPlan,
+        taps: usize,
+        bank: &Arc<KernelBank>,
+        buses: usize,
+        lfe_wait: usize,
+    ) -> Self {
         let levels = plan.levels_for(taps);
         let capacity = plan.partitions_for(0, levels, taps);
         Self {
@@ -217,25 +238,28 @@ impl Streams {
             inputs: (0..buses)
                 .map(|_| plan.head().make_input(capacity))
                 .collect(),
+            lfe_waits: (0..buses).map(|_| IntegerDelay::new(lfe_wait)).collect(),
             tails: plan.make_tails(levels, taps, buses, 2),
-            tail_banks: (1..levels)
-                .map(|_| TailBanks {
-                    current: Arc::clone(bank),
-                    outgoing: None,
-                })
-                .collect(),
+            tail_banks: TailBanks::for_levels(levels, bank),
         }
     }
 }
 
 /// A loaded set with everything the audio thread needs to start on it.
 struct Loaded {
-    key: LoadKey,
     set: Arc<BrirSet>,
     bank: Arc<KernelBank>,
     streams: Streams,
 }
 
+/// How the load of `key` ended.
+struct LoadOutcome {
+    key: LoadKey,
+    /// `None` when the file cannot be used: the stage then has no set.
+    loaded: Option<Loaded>,
+}
+
+/// What the stage asks its worker for.
 enum Request {
     Load {
         key: LoadKey,
@@ -245,35 +269,146 @@ enum Request {
         set: Arc<BrirSet>,
         orientation: usize,
     },
-    /// Something the audio thread retired (a set, a bank, streams):
-    /// carried here only to be dropped on the worker, not there.
-    Drop(Retired),
 }
 
-type Retired = Box<dyn std::any::Any + Send>;
+/// What has been built and not adopted yet: how the last load ended and the
+/// last orientation bank, each on its own. The set is adopted at the start of a
+/// frame and the bank on a block, so either may still wait when the other is
+/// taken.
+#[derive(Default)]
+struct Built {
+    load: Option<LoadOutcome>,
+    bank: Option<Arc<KernelBank>>,
+}
+
+impl Built {
+    /// Replace what `newer` brings, and leave in it what it replaced.
+    fn update(&mut self, newer: &mut Self) {
+        if newer.load.is_some() {
+            std::mem::swap(&mut self.load, &mut newer.load);
+        }
+        if newer.bank.is_some() {
+            std::mem::swap(&mut self.bank, &mut newer.bank);
+        }
+    }
+}
+
+/// What the audio thread hands back to be freed on the reclaimer's thread.
+/// The fields are never read: they are carried only to be dropped.
+///
+/// What the stage retires from one look at the queue's room to the next, the
+/// swaps under way included, stays within
+/// [`crate::stage_worker::RETIRE_RESERVE`]:
+///
+/// - a frame's [`BrirStage::ensure_loaded`]: seven at most, the key a change
+///   replaces, an outcome's box and key, and, for a set it adopts or a
+///   failure that leaves it none, the previous set, bank and streams and the
+///   bank of an interrupted fade;
+/// - a block: the box, a bank for a set no longer resident or the one a
+///   swap fades out, and two banks per tail level (three levels) until the
+///   last swap has reached them all. New streams start with none of these;
+/// - a relayout: the streams. It does not look at the room first, as the
+///   stage is silent until its streams fit the buses.
+#[allow(dead_code)]
+enum Retired {
+    Built(Box<Built>),
+    Key(LoadKey),
+    Set(Arc<BrirSet>),
+    Bank(Arc<KernelBank>),
+    Streams(Streams),
+}
+
+/// Loads sets and partitions orientation banks for a stage.
+struct Builder {
+    plan: NonUniformPlan,
+    sample_rate: u32,
+}
+
+impl StageBuilder for Builder {
+    const WORKER_NAME: &'static str = "binaural-brir-worker";
+    const RECLAIMER_NAME: &'static str = "binaural-brir-reclaim";
+    type Request = Request;
+    type Status = BrirStatus;
+    type Output = Built;
+    type Retired = Retired;
+
+    fn build(
+        &self,
+        request: Request,
+        stores: &crate::managed_files::StoreRoot,
+        sink: &BrirStatusSink,
+    ) -> Option<Built> {
+        match request {
+            Request::Load { key, buses } => {
+                let loaded =
+                    BrirStage::load_ready(&self.plan, &key, buses, self.sample_rate, sink, stores);
+                Some(Built {
+                    load: Some(LoadOutcome { key, loaded }),
+                    bank: None,
+                })
+            }
+            Request::Bank { set, orientation } => Some(Built {
+                load: None,
+                bank: Some(Arc::new(build_bank(&self.plan, &set, orientation))),
+            }),
+        }
+    }
+
+    /// A load supersedes everything before it, and a bank asked for after
+    /// it: that one is for the set the load replaces.
+    fn coalesce(older: Request, newer: Request) -> Request {
+        match (&older, &newer) {
+            (Request::Load { .. }, Request::Bank { .. }) => older,
+            _ => newer,
+        }
+    }
+
+    /// A bank built right after a load must not replace a set nobody has
+    /// taken yet, nor the other way round.
+    fn merge(mut waiting: Built, mut newer: Built) -> Built {
+        waiting.update(&mut newer);
+        waiting
+    }
+}
 
 /// See the module doc.
 pub struct BrirStage {
     sample_rate: u32,
     plan: NonUniformPlan,
-    /// The load last asked for.
+    /// The load last wanted.
     key: Option<LoadKey>,
+    /// Its request has not reached the worker yet: the queue was full. Sent
+    /// again on the next frame.
+    load_due: bool,
     set: Option<Arc<BrirSet>>,
     bank: Option<Arc<KernelBank>>,
     /// The bank on its way out during the block a swap lands in.
     fade_from: Option<Arc<KernelBank>>,
     /// Orientation requested from the worker and not delivered yet.
     pending_orientation: Option<usize>,
-    incoming_set: Arc<ArcSwapOption<Loaded>>,
-    incoming_bank: Arc<ArcSwapOption<KernelBank>>,
-    request_tx: mpsc::Sender<Request>,
+    worker: StageWorker<Builder>,
+    /// What was taken from the worker and not adopted yet. The box is only
+    /// ever swapped, so that taking an outcome does not free one.
+    landed: Box<Built>,
     /// Per bus: the kernel it is rendered from - an emitter's, or the
     /// room's LFE past them - `None` for a bus fed to both ears.
     bus_emitter: Vec<Option<usize>>,
+    /// Per bus: how it is fed. The LFE is low-passed and leveled on its way
+    /// in (see [`super::lfe`]), whether it then goes through the room's LFE
+    /// loudspeakers or straight to both ears; another direct bus goes to
+    /// both ears dry.
+    bus_feed: Vec<ChannelFeed>,
+    /// Per bus: the LFE's low-pass (unused on the others).
+    lfe_lp: Vec<LfeFilter>,
+    /// What that low-pass delays the LFE by, in samples, and the other buses
+    /// with it ([`lfe::delay_samples`]).
+    lfe_wait: usize,
+    /// The LFE's level over the mains (see [`super::lfe`]).
+    lfe_gain: LfeGain,
     /// Identity of the bus geometry `bus_emitter` was built for.
     geometry_id: usize,
-    /// Identity of the set `bus_emitter` was built against.
-    mapped_set_id: usize,
+    /// The [`Self::set_generation`] `bus_emitter` was built against.
+    mapped_generation: u64,
     streams: Streams,
     scratch: [OutputScratch; 2],
     ear_block: [Vec<f32>; 2],
@@ -282,11 +417,9 @@ pub struct BrirStage {
     read_pos: usize,
     /// Bumped on every set swap.
     set_generation: u64,
-    /// Where load statuses go; the synchronous path reports through it too.
-    sink: BrirStatusSink,
-    /// Load sets and build banks on the calling thread instead of the
-    /// worker — see [`BrirStage::set_synchronous_builds`].
-    synchronous_builds: bool,
+    /// See [`Self::install_set`].
+    #[cfg(test)]
+    pinned: bool,
 }
 
 impl BrirStage {
@@ -305,46 +438,49 @@ impl BrirStage {
     /// rounding (and the moment a tail segment follows a bank swap); the
     /// cost does.
     fn with_ladder(sample_rate: u32, sink: BrirStatusSink, ladder: &[usize]) -> Self {
+        Self::on_worker(sample_rate, ladder, |builder| {
+            StageWorker::with_status_sink(builder, sink)
+        })
+    }
+
+    /// The stage on the worker `start` makes of its builder.
+    fn on_worker(
+        sample_rate: u32,
+        ladder: &[usize],
+        start: impl FnOnce(Builder) -> StageWorker<Builder>,
+    ) -> Self {
         debug_assert_eq!(ladder[0], BRIR_BLOCK);
         let plan = NonUniformPlan::new(ladder);
-        let incoming_set: Arc<ArcSwapOption<Loaded>> = Arc::new(ArcSwapOption::empty());
-        let incoming_bank: Arc<ArcSwapOption<KernelBank>> = Arc::new(ArcSwapOption::empty());
-        let (request_tx, request_rx) = mpsc::channel::<Request>();
-        {
-            let plan = plan.clone();
-            let set_slot = Arc::clone(&incoming_set);
-            let bank_slot = Arc::clone(&incoming_bank);
-            let sink = Arc::clone(&sink);
-            std::thread::Builder::new()
-                .name("binaural-brir-worker".into())
-                .spawn(move || {
-                    crate::background_pool::enter_background();
-                    Self::worker(request_rx, plan, sample_rate, sink, set_slot, bank_slot)
-                })
-                .expect("spawn BRIR worker");
-        }
+        let worker = start(Builder {
+            plan: plan.clone(),
+            sample_rate,
+        });
         Self {
             sample_rate,
             scratch: [plan.head().make_scratch(), plan.head().make_scratch()],
             plan,
             key: None,
+            load_due: false,
             set: None,
             bank: None,
             fade_from: None,
             pending_orientation: None,
-            incoming_set,
-            incoming_bank,
-            request_tx,
-            bus_emitter: Vec::new(),
+            worker,
+            landed: Box::default(),
+            bus_emitter: Vec::with_capacity(PREALLOC_BUSES),
+            bus_feed: Vec::with_capacity(PREALLOC_BUSES),
+            lfe_lp: Vec::with_capacity(PREALLOC_BUSES),
+            lfe_wait: lfe::delay_samples(sample_rate),
+            lfe_gain: LfeGain::default(),
             geometry_id: usize::MAX,
-            mapped_set_id: 0,
+            mapped_generation: 0,
             streams: Streams::empty(),
             ear_block: [vec![0.0; BRIR_BLOCK], vec![0.0; BRIR_BLOCK]],
             fifo: vec![0.0; 2 * BRIR_BLOCK],
             read_pos: 0,
             set_generation: 0,
-            sink,
-            synchronous_builds: false,
+            #[cfg(test)]
+            pinned: false,
         }
     }
 
@@ -360,43 +496,7 @@ impl BrirStage {
     /// it before the first frame: a load already handed to the worker still
     /// lands late.
     pub fn set_synchronous_builds(&mut self, on: bool) {
-        self.synchronous_builds = on;
-    }
-
-    /// The worker: loads sets, partitions banks, frees what the audio
-    /// thread retires. Requests are coalesced: a load supersedes everything
-    /// queued before it, and only the latest bank request is built.
-    fn worker(
-        rx: mpsc::Receiver<Request>,
-        plan: NonUniformPlan,
-        sample_rate: u32,
-        sink: BrirStatusSink,
-        set_slot: Arc<ArcSwapOption<Loaded>>,
-        bank_slot: Arc<ArcSwapOption<KernelBank>>,
-    ) {
-        while let Ok(first) = rx.recv() {
-            let mut load: Option<(LoadKey, usize)> = None;
-            let mut bank: Option<(Arc<BrirSet>, usize)> = None;
-            let mut handle = |req: Request| match req {
-                Request::Load { key, buses } => {
-                    load = Some((key, buses));
-                    bank = None;
-                }
-                Request::Bank { set, orientation } => bank = Some((set, orientation)),
-                Request::Drop(retired) => drop(retired),
-            };
-            handle(first);
-            while let Ok(next) = rx.try_recv() {
-                handle(next);
-            }
-            if let Some((key, buses)) = load {
-                if let Some(loaded) = Self::load_ready(&plan, key, buses, sample_rate, &sink) {
-                    set_slot.store(Some(Arc::new(loaded)));
-                }
-            } else if let Some((set, orientation)) = bank {
-                bank_slot.store(Some(Arc::new(build_bank(&plan, &set, orientation))));
-            }
-        }
+        self.worker.set_synchronous_builds(on);
     }
 
     /// Load `key` with everything the audio thread needs to start on it (the
@@ -404,29 +504,26 @@ impl BrirStage {
     /// `sink`. `None` when the file cannot be used.
     fn load_ready(
         plan: &NonUniformPlan,
-        key: LoadKey,
+        key: &LoadKey,
         buses: usize,
         sample_rate: u32,
         sink: &BrirStatusSink,
+        stores: &crate::managed_files::StoreRoot,
     ) -> Option<Loaded> {
-        match Self::load(&key, sample_rate) {
+        match Self::load(key, sample_rate, stores) {
             Ok(set) => {
                 let set = Arc::new(set);
                 let (yaw, pitch) = (0.0, 0.0);
                 let front = set.nearest_orientation(yaw, pitch);
                 let bank = Arc::new(build_bank(plan, &set, front));
-                let streams = Streams::new(plan, set.max_taps(), &bank, buses);
+                let wait = lfe::delay_samples(sample_rate);
+                let streams = Streams::new(plan, set.max_taps(), &bank, buses, wait);
                 sink(BrirStatus {
-                    path: key.path.clone(),
+                    path: key.path.to_string(),
                     loaded: Some(BrirSummary::of(&set)),
                     error: None,
                 });
-                Some(Loaded {
-                    key,
-                    set,
-                    bank,
-                    streams,
-                })
+                Some(Loaded { set, bank, streams })
             }
             Err(e) => {
                 log::warn!(
@@ -434,7 +531,7 @@ impl BrirStage {
                     key.path
                 );
                 sink(BrirStatus {
-                    path: key.path.clone(),
+                    path: key.path.to_string(),
                     loaded: None,
                     error: Some(e),
                 });
@@ -444,16 +541,29 @@ impl BrirStage {
     }
 
     #[cfg(feature = "sofa")]
-    fn load(key: &LoadKey, sample_rate: u32) -> Result<BrirSet, String> {
+    fn load(
+        key: &LoadKey,
+        sample_rate: u32,
+        stores: &crate::managed_files::StoreRoot,
+    ) -> Result<BrirSet, String> {
         if key.path.trim().is_empty() {
             return Err("no BRIR file selected".to_string());
         }
-        BrirSet::from_sofa(&key.path, sample_rate, &key.opts).map_err(|e| e.to_string())
+        BrirSet::from_sofa(&key.path, stores, sample_rate, &key.opts).map_err(|e| e.to_string())
     }
 
     #[cfg(not(feature = "sofa"))]
-    fn load(_key: &LoadKey, _sample_rate: u32) -> Result<BrirSet, String> {
+    fn load(
+        _key: &LoadKey,
+        _sample_rate: u32,
+        _stores: &crate::managed_files::StoreRoot,
+    ) -> Result<BrirSet, String> {
         Err("SOFA support not built into this renderer (enable the 'sofa' feature)".to_string())
+    }
+
+    /// Look bare names up in `stores`: the engine's own HRTF store.
+    pub fn set_stores(&mut self, stores: crate::managed_files::StoreRoot) {
+        self.worker.set_stores(stores);
     }
 
     /// Engine rate the stage was built for.
@@ -461,9 +571,10 @@ impl BrirStage {
         self.sample_rate
     }
 
-    /// Samples the stage delays the buses by: `BRIR_BLOCK − 1`.
+    /// Samples the stage delays the buses by: the wait for the LFE's
+    /// low-pass (see [`super::lfe`]), then the convolution's `BRIR_BLOCK − 1`.
     pub fn latency_samples(&self) -> usize {
-        self.plan.head().latency_samples()
+        self.lfe_wait + self.plan.head().latency_samples()
     }
 
     /// Whether a set and its bank are resident: the stage can render.
@@ -486,71 +597,135 @@ impl BrirStage {
         self.bank.as_ref().map(|b| b.orientation)
     }
 
-    fn retire(&self, r: Retired) {
-        // A closed channel means the worker is gone (the stage is being torn
-        // down); dropping here is then the only option.
-        let _ = self.request_tx.send(Request::Drop(r));
+    /// Whether the stage may take an outcome up: what that retires fits in
+    /// the reclaimer's queue. An offline render does not wait for it, its
+    /// output must not depend on how fast that thread is.
+    fn may_take(&self) -> bool {
+        self.worker.has_room() || self.worker.builds_synchronously()
+    }
+
+    /// Bring what the worker has finished over to `landed`.
+    fn collect(&mut self) {
+        if let Some(mut built) = self.worker.take() {
+            self.landed.update(&mut built);
+            self.worker.retire(Retired::Built(built));
+        }
     }
 
     /// Track the requested file and options; called once per frame from the
     /// audio thread. Steady state is one compare. A change sends a load
     /// request to the worker; the stage keeps its current set until the new
     /// one lands, then swaps (and the streams of `buses` buses come pre-built
-    /// with it).
+    /// with it). A file that cannot be used leaves it without a set: the one
+    /// before it is no longer the room asked for, and the status says that
+    /// none is loaded.
+    ///
     /// With [`Self::set_synchronous_builds`] on, the load runs here instead
     /// and the new set is live on this frame.
-    pub fn ensure_loaded(&mut self, path: &str, opts: &BrirLoadOptions, buses: usize) {
+    ///
+    /// Nothing here allocates or frees otherwise: what is replaced goes to
+    /// the reclaimer, and while that thread is behind the stage keeps the
+    /// set it has rather than run out of room for what a change replaces.
+    pub fn ensure_loaded(
+        &mut self,
+        path: &Arc<str>,
+        opts: &BrirLoadOptions,
+        file_generation: u64,
+        buses: usize,
+    ) {
+        #[cfg(test)]
+        if self.pinned {
+            return;
+        }
+        if !self.may_take() {
+            return;
+        }
         let changed = match &self.key {
-            Some(k) => k.path != path || k.opts != *opts,
+            Some(k) => k.path != *path || k.opts != *opts || k.file_generation != file_generation,
             None => true,
         };
         if changed {
             let key = LoadKey {
-                path: path.to_string(),
+                path: Arc::clone(path),
                 opts: *opts,
+                file_generation,
             };
-            self.key = Some(key.clone());
-            if self.synchronous_builds {
-                // Published through the slot the worker uses, so the swap
-                // below takes it exactly as it takes the worker's.
-                if let Some(loaded) =
-                    Self::load_ready(&self.plan, key, buses, self.sample_rate, &self.sink)
-                {
-                    self.incoming_set.store(Some(Arc::new(loaded)));
-                }
-            } else {
-                let _ = self.request_tx.send(Request::Load { key, buses });
+            // Its file name may have no other holder left.
+            if let Some(old) = self.key.replace(key) {
+                self.worker.retire(Retired::Key(old));
             }
+            self.load_due = true;
         }
-        if let Some(loaded) = self.incoming_set.swap(None) {
-            let stale = self.key.as_ref() != Some(&loaded.key);
-            // `Arc<Loaded>` is uniquely ours now: take its parts.
-            match Arc::try_unwrap(loaded) {
-                Ok(loaded) if !stale => self.adopt(loaded),
-                Ok(loaded) => {
-                    self.retire(Box::new(loaded.set));
-                    self.retire(Box::new(loaded.bank));
-                    self.retire(Box::new(loaded.streams));
-                }
-                Err(_) => unreachable!("the incoming slot held the only reference"),
-            }
+        if self.load_due
+            && let Some(key) = &self.key
+        {
+            self.load_due = !self.worker.request(|| Request::Load {
+                key: key.clone(),
+                buses,
+            });
         }
+        self.collect();
+        let Some(LoadOutcome { key, loaded }) = self.landed.load.take() else {
+            return;
+        };
+        let wanted = self.key.as_ref() == Some(&key);
+        // Equal to the stage's own, but not always the same string.
+        self.worker.retire(Retired::Key(key));
+        match loaded {
+            Some(loaded) if wanted => self.adopt(loaded),
+            Some(loaded) => self.discard(loaded),
+            None if wanted => self.unload(),
+            // The failure of a load no longer wanted: the one that is may
+            // still land, and the set plays until then.
+            None => {}
+        }
+    }
+
+    /// Give up the resident set, if any: the stage is unready until the next
+    /// one lands.
+    fn unload(&mut self) {
+        let Some(set) = self.set.take() else {
+            return;
+        };
+        self.worker.retire(Retired::Set(set));
+        if let Some(old) = self.bank.take() {
+            self.worker.retire(Retired::Bank(old));
+        }
+        if let Some(old) = self.fade_from.take() {
+            self.worker.retire(Retired::Bank(old));
+        }
+        let old = std::mem::replace(&mut self.streams, Streams::empty());
+        if !old.inputs.is_empty() {
+            self.worker.retire(Retired::Streams(old));
+        }
+        self.pending_orientation = None;
+    }
+
+    /// Retire a set that is no longer wanted.
+    fn discard(&mut self, loaded: Loaded) {
+        self.worker.retire(Retired::Set(loaded.set));
+        self.worker.retire(Retired::Bank(loaded.bank));
+        self.worker.retire(Retired::Streams(loaded.streams));
     }
 
     /// Swap a freshly loaded set in, retiring the previous one.
     fn adopt(&mut self, loaded: Loaded) {
         if let Some(old) = self.set.replace(loaded.set) {
-            self.retire(Box::new(old));
+            self.worker.retire(Retired::Set(old));
         }
         if let Some(old) = self.bank.replace(loaded.bank) {
-            self.retire(Box::new(old));
+            self.worker.retire(Retired::Bank(old));
         }
         if let Some(old) = self.fade_from.take() {
-            self.retire(Box::new(old));
+            self.worker.retire(Retired::Bank(old));
         }
         let old_streams = std::mem::replace(&mut self.streams, loaded.streams);
         if !old_streams.inputs.is_empty() {
-            self.retire(Box::new(old_streams));
+            self.worker.retire(Retired::Streams(old_streams));
+        }
+        // The load's streams start from silence: so do the low-passes.
+        for lp in &mut self.lfe_lp {
+            lp.reset();
         }
         self.pending_orientation = None;
         self.fifo.fill(0.0);
@@ -558,22 +733,22 @@ impl BrirStage {
         self.set_generation += 1;
     }
 
-    /// Install a set directly (tests): the front bank is built on the
-    /// calling thread and the stage is ready on return.
+    /// Install a set (tests), which plays whatever file is asked for from
+    /// then on: [`Self::ensure_loaded`] loads nothing.
     #[cfg(test)]
     pub(crate) fn install_set(&mut self, set: Arc<BrirSet>, buses: usize) {
+        self.swap_set_in(set, buses);
+        self.pinned = true;
+    }
+
+    /// Swap a set in directly (tests): the front bank is built on the
+    /// calling thread and the stage is ready on return.
+    #[cfg(test)]
+    fn swap_set_in(&mut self, set: Arc<BrirSet>, buses: usize) {
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
-        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses);
-        self.adopt(Loaded {
-            key: LoadKey {
-                path: String::new(),
-                opts: BrirLoadOptions::default(),
-            },
-            set,
-            bank,
-            streams,
-        });
+        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses, self.lfe_wait);
+        self.adopt(Loaded { set, bank, streams });
     }
 
     /// Install a set as the load of `path` with `opts` would (tests): the
@@ -588,45 +763,61 @@ impl BrirStage {
         buses: usize,
     ) {
         let key = LoadKey {
-            path: path.to_string(),
+            path: path.into(),
             opts,
+            file_generation: 0,
         };
         let front = set.nearest_orientation(0.0, 0.0);
         let bank = Arc::new(build_bank(&self.plan, &set, front));
-        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses);
-        (self.sink)(BrirStatus {
-            path: key.path.clone(),
+        let streams = Streams::new(&self.plan, set.max_taps(), &bank, buses, self.lfe_wait);
+        self.worker.report(BrirStatus {
+            path: key.path.to_string(),
             loaded: Some(BrirSummary::of(&set)),
             error: None,
         });
-        self.key = Some(key.clone());
-        self.adopt(Loaded {
-            key,
-            set,
-            bank,
-            streams,
-        });
+        self.key = Some(key);
+        self.adopt(Loaded { set, bank, streams });
     }
 
     /// Map the virtual speakers onto the set's emitters and size the
-    /// streams. `geometry_id` identifies the bus geometry (the cascade's
-    /// topology identity); steady state is two compares. A bus is rendered
-    /// from the emitter nearest to it in direction, never from an LFE
-    /// loudspeaker; mismatches beyond `MISMATCH_WARN_DEG` (10°) and emitters
-    /// shared by several buses are logged once per mapping. A direct bus
-    /// (the LFE) is rendered from the room's LFE loudspeakers where it
-    /// measures them, and fed to both ears otherwise.
-    pub fn configure_buses(&mut self, positions: &[[f64; 3]], direct: &[bool], geometry_id: usize) {
+    /// streams. `geometry_id` identifies the bus geometry: two geometries
+    /// never share one, however long ago the first was mapped, so it is no
+    /// address. Steady state is two compares. A bus is rendered from the
+    /// emitter nearest to it in direction, never from an LFE loudspeaker;
+    /// mismatches beyond `MISMATCH_WARN_DEG` (10°) and emitters shared by
+    /// several buses are logged once per mapping. The LFE's bus is rendered
+    /// from the room's LFE loudspeakers where it measures them, and fed to
+    /// both ears otherwise; any other direct bus (a "fixed bed" speaker) is
+    /// fed to both ears, never through the LFE loudspeakers.
+    pub fn configure_buses(
+        &mut self,
+        positions: &[[f64; 3]],
+        feed: &[ChannelFeed],
+        geometry_id: usize,
+    ) {
         let Some(set) = self.set.as_ref() else {
             return;
         };
-        let sid = set_id(set);
         let total = positions.len();
         if self.geometry_id != geometry_id
-            || self.mapped_set_id != sid
+            || self.mapped_generation != self.set_generation
             || self.bus_emitter.len() != total
         {
             self.bus_emitter.clear();
+            // The low-passes carry on through a remap, like the buses'
+            // convolution histories: a topology republish must not restart
+            // a playing LFE from rest (a thump). A bus new to the map starts
+            // at rest, and one whose feed changes starts over.
+            self.lfe_lp.resize(total, LfeFilter::new(self.sample_rate));
+            for (b, lp) in self.lfe_lp.iter_mut().enumerate() {
+                let now = feed.get(b).copied().unwrap_or_default();
+                if self.bus_feed.get(b).copied() != Some(now) {
+                    lp.reset();
+                }
+            }
+            self.bus_feed.clear();
+            self.bus_feed
+                .extend((0..total).map(|b| feed.get(b).copied().unwrap_or_default()));
             let emitters = set.emitters();
             let unit = |p: [f32; 3]| {
                 let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
@@ -636,22 +827,28 @@ impl BrirStage {
                     [0.0, 1.0, 0.0]
                 }
             };
-            let emitter_dirs: Vec<[f32; 3]> = emitters.iter().map(|&e| unit(e)).collect();
             // The LFE's kernel follows the emitters' in every bank.
             let lfe_kernel = (0..emitters.len())
                 .any(|e| set.is_lfe(e))
                 .then_some(emitters.len());
-            let mut uses = vec![0usize; emitters.len()];
             for (b, p) in positions.iter().enumerate() {
-                if direct.get(b).copied().unwrap_or(false) {
-                    self.bus_emitter.push(lfe_kernel);
-                    continue;
+                match feed.get(b).copied().unwrap_or_default() {
+                    ChannelFeed::Lfe => {
+                        self.bus_emitter.push(lfe_kernel);
+                        continue;
+                    }
+                    ChannelFeed::Dry => {
+                        self.bus_emitter.push(None);
+                        continue;
+                    }
+                    ChannelFeed::Spatialized => {}
                 }
                 let d = unit([p[0] as f32, p[1] as f32, p[2] as f32]);
-                let Some((best, dot)) = emitter_dirs
+                let Some((best, dot)) = emitters
                     .iter()
                     .enumerate()
                     .filter(|&(i, _)| !set.is_lfe(i))
+                    .map(|(i, &e)| (i, unit(e)))
                     .map(|(i, e)| (i, d[0] * e[0] + d[1] * e[1] + d[2] * e[2]))
                     .fold(None, |acc: Option<(usize, f32)>, x| match acc {
                         Some(a) if a.1 >= x.1 => Some(a),
@@ -667,29 +864,36 @@ impl BrirStage {
                         "BRIR: virtual speaker {b} is {angle:.0}° from its nearest emitter {best}; the set has no loudspeaker there"
                     );
                 }
-                uses[best] += 1;
                 self.bus_emitter.push(Some(best));
             }
-            for (e, &n) in uses.iter().enumerate() {
+            let mut used = 0;
+            for e in 0..emitters.len() {
+                let n = self.bus_emitter.iter().filter(|&&b| b == Some(e)).count();
+                used += usize::from(n > 0);
                 if n > 1 {
                     log::warn!("BRIR: emitter {e} serves {n} virtual speakers");
                 }
             }
-            let direct_buses = direct.iter().take(total).filter(|&&d| d).count();
+            let direct_buses = self.bus_feed.iter().filter(|f| f.is_direct()).count();
+            let lfe_buses = self
+                .bus_feed
+                .iter()
+                .filter(|&&f| f == ChannelFeed::Lfe)
+                .count();
             log::info!(
                 "BRIR: {} virtual speakers → {} emitters used of {} ({} direct{})",
                 total,
-                uses.iter().filter(|&&n| n > 0).count(),
+                used,
                 emitters.len(),
                 direct_buses,
-                if lfe_kernel.is_some() && direct_buses > 0 {
+                if lfe_kernel.is_some() && lfe_buses > 0 {
                     ", through the room's LFE loudspeakers"
                 } else {
                     ""
                 }
             );
             self.geometry_id = geometry_id;
-            self.mapped_set_id = sid;
+            self.mapped_generation = self.set_generation;
         }
         // Streams: pre-built by the load for the bus count then; a relayout
         // since is the rare case that allocates here.
@@ -697,10 +901,14 @@ impl BrirStage {
             let Some(bank) = self.bank.as_ref() else {
                 return;
             };
-            let streams = Streams::new(&self.plan, set.max_taps(), bank, total);
+            let streams = Streams::new(&self.plan, set.max_taps(), bank, total, self.lfe_wait);
             let old = std::mem::replace(&mut self.streams, streams);
             if !old.inputs.is_empty() {
-                self.retire(Box::new(old));
+                self.worker.retire(Retired::Streams(old));
+            }
+            // Fresh streams, fresh low-passes.
+            for lp in &mut self.lfe_lp {
+                lp.reset();
             }
             self.fifo.fill(0.0);
             self.read_pos = 0;
@@ -711,31 +919,38 @@ impl BrirStage {
     /// bus history, every tail segment and the output block. The set, its
     /// bank and the bus mapping stay. What a seek needs: the room's tail of
     /// what played before must not ring on into what plays next. Nothing
-    /// allocates but the retirement of a bank swap still in flight.
+    /// allocates.
     pub fn clear_history(&mut self) {
         for input in &mut self.streams.inputs {
             input.reset();
         }
+        for wait in &mut self.streams.lfe_waits {
+            wait.clear();
+        }
         self.streams.tails.reset();
         if let Some(bank) = self.bank.as_ref() {
             for banks in &mut self.streams.tail_banks {
-                if let Some(old) = banks.outgoing.take() {
-                    let _ = self.request_tx.send(Request::Drop(Box::new(old)));
-                }
-                if !Arc::ptr_eq(&banks.current, bank) {
-                    let old = std::mem::replace(&mut banks.current, Arc::clone(bank));
-                    let _ = self.request_tx.send(Request::Drop(Box::new(old)));
-                }
+                banks.restart_on(bank, |old| self.worker.retire(Retired::Bank(old)));
             }
         }
         if let Some(old) = self.fade_from.take() {
-            self.retire(Box::new(old));
+            self.worker.retire(Retired::Bank(old));
         }
         for scratch in &mut self.scratch {
             scratch.clear();
         }
+        for lp in &mut self.lfe_lp {
+            lp.reset();
+        }
         self.fifo.fill(0.0);
         self.read_pos = 0;
+    }
+
+    /// The LFE's level over the mains, in dB: the live option
+    /// `binaural_lfe_gain_db` (see [`super::lfe`]). Cheap to call every
+    /// frame.
+    pub fn set_lfe_gain_db(&mut self, db: f32) {
+        self.lfe_gain.set_db(db);
     }
 
     /// Per bus: the kernel it is rendered from - emitter `n`, or the room's
@@ -760,10 +975,25 @@ impl BrirStage {
         if !self.is_ready() || self.streams.inputs.len() != total || total == 0 {
             return;
         }
+        let lfe_gain = self.lfe_gain.linear();
         for i in 0..sample_length {
             let frame = &bus[i * total..(i + 1) * total];
             let mut complete = false;
-            for (input, &x) in self.streams.inputs.iter_mut().zip(frame) {
+            let Streams {
+                inputs, lfe_waits, ..
+            } = &mut self.streams;
+            for (b, ((input, wait), &x)) in inputs.iter_mut().zip(lfe_waits).zip(frame).enumerate()
+            {
+                // The LFE's bus enters low-passed and at its level, the
+                // same for the room's LFE loudspeakers and both ears; the
+                // others as late as that low-pass plays it.
+                let x = match (self.bus_feed.get(b), self.lfe_lp.get_mut(b)) {
+                    (Some(ChannelFeed::Lfe), Some(lp)) => {
+                        wait.push(0.0);
+                        lp.process(x) * lfe_gain
+                    }
+                    _ => wait.push(x),
+                };
                 complete = input.push(x);
             }
             if complete {
@@ -772,6 +1002,22 @@ impl BrirStage {
             out[2 * i] += self.fifo[2 * self.read_pos];
             out[2 * i + 1] += self.fifo[2 * self.read_pos + 1];
             self.read_pos += 1;
+        }
+    }
+
+    /// Blend `bank` in over this block, if it belongs to the resident set.
+    fn take_bank(&mut self, bank: Arc<KernelBank>) {
+        if !self.set.as_ref().is_some_and(|set| bank.is_of(set)) {
+            self.worker.retire(Retired::Bank(bank));
+            return;
+        }
+        if self.pending_orientation == Some(bank.orientation) {
+            self.pending_orientation = None;
+        }
+        let old = self.bank.replace(bank);
+        if let Some(prev) = self.fade_from.replace(old.expect("ready")) {
+            // Two swaps in one block: the middle bank never played.
+            self.worker.retire(Retired::Bank(prev));
         }
     }
 
@@ -787,7 +1033,6 @@ impl BrirStage {
             .tails
             .feed(self.streams.inputs.iter().map(InputHistory::last_block));
         let set = self.set.as_ref().expect("ready");
-        let sid = set_id(set);
 
         // Follow the head: ask for the nearest measured orientation when it
         // differs from the bank's and is not already on its way.
@@ -795,33 +1040,25 @@ impl BrirStage {
             let (yaw, pitch) = head_pose.yaw_pitch_deg();
             let wanted = set.nearest_orientation(yaw, pitch);
             let current = self.bank.as_ref().map(|b| b.orientation);
-            if current != Some(wanted) && self.pending_orientation != Some(wanted) {
-                if self.synchronous_builds {
-                    // Through the worker's slot: the swap below blends it in
-                    // on this very block.
-                    self.incoming_bank
-                        .store(Some(Arc::new(build_bank(&self.plan, set, wanted))));
-                } else {
-                    let _ = self.request_tx.send(Request::Bank {
-                        set: Arc::clone(set),
-                        orientation: wanted,
-                    });
-                }
+            // Refused while the worker's queue is full: asked again on the
+            // next block. Built here with synchronous builds, and then
+            // blended in below, on this very block.
+            if current != Some(wanted)
+                && self.pending_orientation != Some(wanted)
+                && self.worker.request(|| Request::Bank {
+                    set: Arc::clone(set),
+                    orientation: wanted,
+                })
+            {
                 self.pending_orientation = Some(wanted);
             }
         }
-        if let Some(bank) = self.incoming_bank.swap(None) {
-            if bank.set_id == sid {
-                if self.pending_orientation == Some(bank.orientation) {
-                    self.pending_orientation = None;
-                }
-                let old = self.bank.replace(bank);
-                if let Some(prev) = self.fade_from.replace(old.expect("ready")) {
-                    // Two swaps in one block: the middle bank never played.
-                    self.retire(Box::new(prev));
-                }
-            } else {
-                self.retire(Box::new(bank));
+        // With the reclaimer behind, the bank being played stays until what
+        // a swap retires fits in its queue.
+        if self.may_take() {
+            self.collect();
+            if let Some(bank) = self.landed.bank.take() {
+                self.take_bank(bank);
             }
         }
 
@@ -835,6 +1072,7 @@ impl BrirStage {
         } = &mut self.streams;
         let inputs = &*inputs;
         let bus_emitter = &self.bus_emitter;
+        let bus_feed = &self.bus_feed;
         for ear in 0..2 {
             let scratch = &mut self.scratch[ear];
             let out = &mut self.ear_block[ear];
@@ -858,43 +1096,41 @@ impl BrirStage {
                 plan.finish_blend(scratch, out);
             }
             // Direct buses: the block just analysed is the one this output
-            // block corresponds to, so no extra delay is needed.
-            for (input, e) in inputs.iter().zip(bus_emitter) {
+            // block corresponds to, so no extra delay is needed. The LFE's
+            // reaches each ear as it entered (low-passed and leveled), the
+            // level being referenced to unity: the engine's scale for a
+            // loudspeaker's direct sound, which the set is normalised to.
+            // Any other (a dry bus, or one no emitter serves) at constant
+            // power.
+            for ((input, e), f) in inputs.iter().zip(bus_emitter).zip(bus_feed) {
                 if e.is_none() {
+                    let g = if *f == ChannelFeed::Lfe {
+                        1.0
+                    } else {
+                        DIRECT_EAR_GAIN
+                    };
                     for (o, &x) in out.iter_mut().zip(input.last_block()) {
-                        *o += DIRECT_EAR_GAIN * x;
+                        *o += g * x;
                     }
                 }
             }
         }
         for (segment, banks) in tail_banks.iter_mut().enumerate() {
             if tails.period_starts(segment) {
-                if let Some(old) = banks.outgoing.take() {
-                    // What `retire` does, without borrowing the whole stage.
-                    let _ = self.request_tx.send(Request::Drop(Box::new(old)));
-                }
-                if !Arc::ptr_eq(&banks.current, bank) {
-                    banks.outgoing = Some(std::mem::replace(&mut banks.current, Arc::clone(bank)));
-                }
+                banks.start_period(bank, |old| self.worker.retire(Retired::Bank(old)));
             }
-            let current = &*banks.current;
-            let outgoing = banks.outgoing.as_deref();
             tails.run(
                 segment,
-                outgoing.is_some(),
+                banks.blends(),
                 |pass, bus, ear| {
-                    let bank = match outgoing {
-                        Some(outgoing) if pass == 0 => outgoing,
-                        _ => current,
-                    };
                     let emitter = bus_emitter.get(bus).copied().flatten();
-                    emitter.map(|e| bank.kernels[e][ear].tail(segment))
+                    emitter.map(|e| banks.of_pass(pass).kernels[e][ear].tail(segment))
                 },
                 &mut self.ear_block,
             );
         }
         if let Some(old) = self.fade_from.take() {
-            self.retire(Box::new(old));
+            self.worker.retire(Retired::Bank(old));
         }
         for i in 0..BRIR_BLOCK {
             self.fifo[2 * i] = self.ear_block[0][i];
@@ -1043,14 +1279,21 @@ mod tests {
 
     /// `total` virtual speakers spread around the listener, those listed in
     /// `direct` not spatialized.
-    fn ring_buses(total: usize, direct: &[usize]) -> (Vec<[f64; 3]>, Vec<bool>) {
+    fn ring_buses(total: usize, direct: &[usize]) -> (Vec<[f64; 3]>, Vec<ChannelFeed>) {
         let positions = (0..total)
             .map(|i| {
                 let a = (i as f64 + 0.5) * std::f64::consts::TAU / total as f64;
                 [a.sin(), a.cos(), 0.0]
             })
             .collect();
-        (positions, (0..total).map(|i| direct.contains(&i)).collect())
+        let feed = |i| {
+            if direct.contains(&i) {
+                ChannelFeed::Lfe
+            } else {
+                ChannelFeed::Spatialized
+            }
+        };
+        (positions, (0..total).map(feed).collect())
     }
 
     /// A set with one emitter at each of `positions` and one orientation
@@ -1113,10 +1356,10 @@ mod tests {
         ladder: &[usize],
         set: &Arc<BrirSet>,
         positions: &[[f64; 3]],
-        direct: &[bool],
+        direct: &[ChannelFeed],
     ) -> BrirStage {
         let mut stage = BrirStage::with_ladder(48000, Arc::new(|_| {}), ladder);
-        stage.install_set(Arc::clone(set), positions.len());
+        stage.swap_set_in(Arc::clone(set), positions.len());
         stage.configure_buses(positions, direct, 1);
         assert!(stage.is_ready());
         stage
@@ -1164,7 +1407,7 @@ mod tests {
     const RESIDUAL_DB: f64 = -110.0;
 
     /// Virtual speakers: left (−30°), right (+30°), and a direct LFE.
-    fn buses() -> (Vec<[f64; 3]>, Vec<bool>) {
+    fn buses() -> (Vec<[f64; 3]>, Vec<ChannelFeed>) {
         let a = 30f64.to_radians();
         (
             vec![
@@ -1172,13 +1415,17 @@ mod tests {
                 [a.sin(), a.cos(), 0.0],
                 [0.0, 1.0, 0.0],
             ],
-            vec![false, false, true],
+            vec![
+                ChannelFeed::Spatialized,
+                ChannelFeed::Spatialized,
+                ChannelFeed::Lfe,
+            ],
         )
     }
 
     fn ready_stage(set: &Arc<BrirSet>) -> BrirStage {
         let mut stage = BrirStage::new(48000);
-        stage.install_set(Arc::clone(set), 3);
+        stage.swap_set_in(Arc::clone(set), 3);
         let (pos, direct) = buses();
         stage.configure_buses(&pos, &direct, 1);
         stage
@@ -1223,30 +1470,120 @@ mod tests {
             assert!((r[k + lat] - pair.right[k]).abs() < 1e-4, "right tap {k}");
         }
         assert!(
-            l[..lat].iter().all(|&v| v == 0.0),
-            "nothing before the latency"
+            l[..lat].iter().all(|v| v.abs() < 1e-6),
+            "nothing before the latency but the transform's rounding"
         );
     }
 
+    /// What a unit impulse on a direct bus becomes on its way in: the LFE
+    /// band's low-pass at the LFE level of `db` (see `binaural::lfe`).
+    fn lfe_feed(len: usize, db: f32) -> Vec<f32> {
+        let mut lp = LfeFilter::new(48000);
+        let mut gain = LfeGain::default();
+        gain.set_db(db);
+        (0..len)
+            .map(|i| lp.process(if i == 0 { 1.0 } else { 0.0 }) * gain.linear())
+            .collect()
+    }
+
+    /// A direct bus (the LFE) reaches both ears alike, not convolved: the
+    /// LFE band's low-pass of it, at its level over the mains — +10 dB by
+    /// default, then the level asked for. Before, it was the bus itself at
+    /// -3 dB, full band.
     #[test]
-    fn direct_bus_feeds_both_ears_at_constant_power() {
+    fn direct_bus_feeds_both_ears_low_passed_at_the_lfe_level() {
         let set = synth_set(&[30.0, -30.0], &[0.0], 300);
-        let mut stage = ready_stage(&set);
-        let len = 3 * BRIR_BLOCK;
-        let (l, r) = run(&mut stage, &impulse_on(2, len), 64, HeadPose::identity());
-        let lat = stage.latency_samples();
-        assert!((l[lat] - DIRECT_EAR_GAIN).abs() < 1e-6);
-        assert!((r[lat] - DIRECT_EAR_GAIN).abs() < 1e-6);
-        let rest: f32 = l.iter().chain(&r).map(|v| v.abs()).sum::<f32>() - 2.0 * DIRECT_EAR_GAIN;
-        assert!(
-            rest.abs() < 1e-6,
-            "a direct bus is not convolved: residual {rest}"
-        );
+        for db in [crate::binaural::lfe::DEFAULT_GAIN_DB, 0.0, -6.0] {
+            let mut stage = ready_stage(&set);
+            stage.set_lfe_gain_db(db);
+            let len = 3 * BRIR_BLOCK;
+            let (l, r) = run(&mut stage, &impulse_on(2, len), 64, HeadPose::identity());
+            // The block alone: the others wait for the LFE, not it for them.
+            let lat = BRIR_BLOCK - 1;
+            let want = lfe_feed(len - lat, db);
+            assert!(l[..lat].iter().chain(&r[..lat]).all(|&v| v == 0.0));
+            for (k, &w) in want.iter().enumerate() {
+                assert!(
+                    (l[lat + k] - w).abs() < 1e-6 && (r[lat + k] - w).abs() < 1e-6,
+                    "{db} dB, sample {k}: {} {} vs {w}",
+                    l[lat + k],
+                    r[lat + k]
+                );
+            }
+        }
+    }
+
+    /// A remap that keeps the streams (a new topology identity, the same
+    /// buses: what any live layout republish does) leaves the LFE running:
+    /// a steady tone on the direct bus comes out as it does uninterrupted.
+    /// Before, the remap restarted its low-pass from rest mid-signal, a
+    /// drop to nearly zero and a thump at the LFE's +10 dB. A main bus was
+    /// never affected; the check covers both.
+    #[test]
+    fn a_remap_keeping_the_streams_keeps_the_lfe_running() {
+        let set = synth_set(&[30.0, -30.0], &[0.0], 300);
+        let len = 40 * BRIR_BLOCK;
+        let mut bus = vec![0.0f32; 3 * len];
+        for i in 0..len {
+            let x = 0.3 * (std::f32::consts::TAU * 40.0 * i as f32 / 48_000.0).sin();
+            bus[3 * i] = x;
+            bus[3 * i + 2] = x;
+        }
+        let (pos, direct) = buses();
+        let block = 64;
+        let mut whole = ready_stage(&set);
+        let (wl, wr) = run(&mut whole, &bus, block, HeadPose::identity());
+        let mut remapped = ready_stage(&set);
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for (k, chunk) in bus.chunks(3 * block).enumerate() {
+            if k == len / block / 2 {
+                remapped.configure_buses(&pos, &direct, 2);
+            }
+            let (cl, cr) = run(&mut remapped, chunk, block, HeadPose::identity());
+            l.extend(cl);
+            r.extend(cr);
+        }
+        for (i, (a, b)) in l.iter().chain(&r).zip(wl.iter().chain(&wr)).enumerate() {
+            assert!((a - b).abs() < 1e-6, "sample {i}: {a} vs {b}");
+        }
+    }
+
+    /// A bus that is the LFE's for a while comes back to its loudspeaker with
+    /// nothing from before: neither an impulse still waiting for the LFE when
+    /// the bus became the LFE's, nor one it had as the LFE's, which has been
+    /// heard low-passed and must not come again full band.
+    #[test]
+    fn a_bus_back_from_the_lfe_replays_nothing() {
+        let set = synth_set(&[30.0, -30.0], &[0.0], 100);
+        let mut stage = BrirStage::new(48000);
+        stage.install_set(Arc::clone(&set), 3);
+        let (positions, lfe) = buses();
+        let placed = [ChannelFeed::Spatialized; 3];
+        let silence = vec![0.0f32; 3 * 4 * BRIR_BLOCK];
+        let mut impulse = silence.clone();
+        *impulse.last_mut().unwrap() = 1.0;
+        let heard = |stage: &mut BrirStage, feed: &[ChannelFeed], bus: &[f32], id: usize| {
+            stage.configure_buses(&positions, feed, id);
+            let (l, r) = run(stage, bus, 64, HeadPose::identity());
+            l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()))
+        };
+        assert_eq!(heard(&mut stage, &placed, &impulse, 1), 0.0, "not yet due");
+        heard(&mut stage, &lfe, &silence, 2);
+        let replayed = heard(&mut stage, &placed, &silence, 3);
+        assert!(replayed < 1e-6, "an impulse from before at {replayed}");
+        heard(&mut stage, &lfe, &impulse, 2);
+        let replayed = heard(&mut stage, &placed, &silence, 3);
+        assert!(replayed < 1e-3, "the LFE's own impulse at {replayed}");
+        // The same without the LFE in between: there it is due, and comes.
+        heard(&mut stage, &placed, &impulse, 3);
+        let due = heard(&mut stage, &placed, &silence, 3);
+        assert!(due > 0.1, "the impulse at {due}");
     }
 
     /// A 22.2 room's LFE bus plays through its two LFE loudspeakers, each at
     /// half so that the two sum to one loudspeaker's level, and no panned
-    /// bus is rendered from either of them.
+    /// bus is rendered from either of them. The bus enters low-passed and at
+    /// the LFE level, as it does when it goes straight to the ears.
     #[test]
     fn a_22_2_rooms_lfe_bus_plays_through_its_lfe_loudspeakers() {
         let emitters = crate::binaural::brir::iosr_22_2_emitters(2.0);
@@ -1273,8 +1610,8 @@ mod tests {
             .collect();
         positions.push([0.0, 1.0, 0.0]);
         let total = positions.len();
-        let mut direct = vec![false; total];
-        direct[total - 1] = true;
+        let mut direct = vec![ChannelFeed::Spatialized; total];
+        direct[total - 1] = ChannelFeed::Lfe;
         let mut stage = stage_on(&BRIR_LADDER, &set, &positions, &direct);
         let map = stage.bus_emitters().to_vec();
         assert_eq!(map[total - 1], Some(emitters.len()), "the LFE bus");
@@ -1286,13 +1623,12 @@ mod tests {
         let mut bus = vec![0.0f32; total * len];
         bus[total - 1] = 1.0;
         let (l, r) = render(&mut stage, &bus, total, 64, HeadPose::identity());
-        let lat = stage.latency_samples();
+        // The block alone: the others wait for the LFE, not it for them.
+        let lat = BRIR_BLOCK - 1;
+        let feed = lfe_feed(len, crate::binaural::lfe::DEFAULT_GAIN_DB);
+        let at = |i: usize, d: usize| i.checked_sub(lat + d).map_or(0.0, |k| feed[k]);
         for (i, (&x, &y)) in l.iter().zip(&r).enumerate() {
-            let want = if i == lat + 5 + 3 || i == lat + 5 + 9 {
-                0.5
-            } else {
-                0.0
-            };
+            let want = 0.5 * (at(i, 5 + 3) + at(i, 5 + 9));
             assert!(
                 (x - want).abs() < 1e-5 && (y + want).abs() < 1e-5,
                 "sample {i}: {x} {y}"
@@ -1300,8 +1636,54 @@ mod tests {
         }
     }
 
+    /// A direct bus that is not the LFE (a "fixed bed" speaker: a main kept
+    /// out of panning) plays to both ears dry, full band and at constant
+    /// power, never through a 22.2 room's LFE loudspeakers, which the LFE
+    /// beside it still goes through, and is not low-passed or leveled as
+    /// the LFE.
+    #[test]
+    fn a_dry_bus_skips_the_rooms_lfe_loudspeakers_and_the_lfe_filter() {
+        let emitters = crate::binaural::brir::iosr_22_2_emitters(2.0);
+        let pairs = (0..emitters.len())
+            .map(|e| {
+                let mut left = vec![0.0f32; 64];
+                left[5 + e] = 1.0;
+                let right = left.iter().map(|x| -x).collect();
+                BrirPair { left, right }
+            })
+            .collect();
+        let set = Arc::new(BrirSet::from_pairs(
+            emitters.clone(),
+            vec![(0.0, 0.0)],
+            pairs,
+        ));
+        // A dry bus in front, then the LFE.
+        let positions = vec![[0.0, 1.0, 0.0]; 2];
+        let feed = [ChannelFeed::Dry, ChannelFeed::Lfe];
+        let mut stage = stage_on(&BRIR_LADDER, &set, &positions, &feed);
+        assert_eq!(
+            stage.bus_emitters(),
+            &[None, Some(emitters.len())],
+            "the dry bus goes to both ears, the LFE through the room's"
+        );
+
+        let len = 3 * BRIR_BLOCK;
+        let mut bus = vec![0.0f32; 2 * len];
+        bus[0] = 1.0;
+        let (l, r) = render(&mut stage, &bus, 2, 64, HeadPose::identity());
+        let lat = stage.latency_samples();
+        for (i, (&x, &y)) in l.iter().zip(&r).enumerate() {
+            let want = if i == lat { DIRECT_EAR_GAIN } else { 0.0 };
+            assert!(
+                (x - want).abs() < 1e-6 && (y - want).abs() < 1e-6,
+                "sample {i}: {x} {y}, want {want} in both ears"
+            );
+        }
+    }
+
     /// The pair of a bus comes back whole and in place across every level of
-    /// the ladder, `BRIR_BLOCK − 1` samples late and not one more.
+    /// the ladder, the LFE's low-pass and `BRIR_BLOCK − 1` samples late and
+    /// not one more.
     #[test]
     fn a_long_pair_comes_back_whole_at_the_head_latency() {
         let (positions, direct) = ring_buses(3, &[2]);
@@ -1309,13 +1691,17 @@ mod tests {
         let set = noise_set(&positions, &[taps; 3], &[0.0], 7);
         let mut stage = stage_on(&BRIR_LADDER, &set, &positions, &direct);
         assert_eq!(stage.plan.levels_for(taps), BRIR_LADDER.len());
-        assert_eq!(stage.latency_samples(), BRIR_BLOCK - 1);
-        let len = taps + 3 * BRIR_BLOCK;
+        assert_eq!(
+            stage.latency_samples(),
+            lfe::delay_samples(48_000) + BRIR_BLOCK - 1
+        );
+        let len = taps + 5 * BRIR_BLOCK;
         let (l, r) = render(&mut stage, &impulse_on(1, len), 3, 40, HeadPose::identity());
         let pair = set.pair(1, 0);
         let lat = stage.latency_samples();
         let peak = pair.left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(l[..lat].iter().chain(&r[..lat]).all(|&v| v == 0.0));
+        let mut before = l[..lat].iter().chain(&r[..lat]);
+        assert!(before.all(|v| v.abs() < 1e-4 * peak));
         for k in 0..taps {
             assert!(
                 (l[k + lat] - pair.left[k]).abs() < 1e-4 * peak,
@@ -1637,7 +2023,7 @@ mod tests {
             let head = HeadPose::identity();
             let mut out = render(&mut stage, &noise(3 * 40_000, 47), 3, 100, head);
             let generation = stage.set_generation();
-            stage.install_set(Arc::clone(&second), 3);
+            stage.swap_set_in(Arc::clone(&second), 3);
             stage.configure_buses(&positions, &direct, 1);
             assert_eq!(stage.set_generation(), generation + 1);
             let next = render(&mut stage, &noise(3 * 20_000, 53), 3, 100, head);
@@ -1717,7 +2103,12 @@ mod tests {
             Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
         );
         stage.set_synchronous_builds(true);
-        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 3);
+        stage.ensure_loaded(
+            &"/nonexistent.sofa".into(),
+            &BrirLoadOptions::default(),
+            0,
+            3,
+        );
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].path, "/nonexistent.sofa");
@@ -1726,11 +2117,33 @@ mod tests {
         assert!(!stage.is_ready());
     }
 
+    /// A move of the file generation loads the same name again: a file
+    /// replaced under its name is read anew; steady state asks nothing.
+    #[test]
+    fn a_replaced_file_is_loaded_again() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<BrirStatus>::new()));
+        let sink_seen = Arc::clone(&seen);
+        let mut stage = BrirStage::with_status_sink(
+            48000,
+            Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
+        );
+        stage.set_synchronous_builds(true);
+        let opts = BrirLoadOptions::default();
+        stage.ensure_loaded(&"/nonexistent.sofa".into(), &opts, 0, 3);
+        stage.ensure_loaded(&"/nonexistent.sofa".into(), &opts, 0, 3);
+        assert_eq!(seen.lock().unwrap().len(), 1, "steady state");
+        stage.ensure_loaded(&"/nonexistent.sofa".into(), &opts, 1, 3);
+        assert_eq!(seen.lock().unwrap().len(), 2, "read again");
+    }
+
     #[test]
     fn unready_stage_is_silent_and_reports_its_latency() {
         let mut stage = BrirStage::new(48000);
         assert!(!stage.is_ready());
-        assert_eq!(stage.latency_samples(), BRIR_BLOCK - 1);
+        assert_eq!(
+            stage.latency_samples(),
+            lfe::delay_samples(48_000) + BRIR_BLOCK - 1
+        );
         let mut out = vec![0.0f32; 80];
         stage.render_frame(&[1.0; 120], 3, 40, HeadPose::identity(), &mut out);
         assert!(out.iter().all(|&v| v == 0.0));
@@ -1742,13 +2155,474 @@ mod tests {
         let b = synth_set(&[0.0], &[0.0], 300);
         let mut stage = ready_stage(&a);
         let g = stage.set_generation();
-        stage.install_set(Arc::clone(&b), 3);
+        stage.swap_set_in(Arc::clone(&b), 3);
         let (pos, direct) = buses();
         stage.configure_buses(&pos, &direct, 1);
         assert_eq!(stage.set_generation(), g + 1);
         // One emitter now: both spatialized buses render from it.
         assert_eq!(stage.bus_emitters(), &[Some(0), Some(0), None]);
         assert_eq!(Arc::strong_count(&b), 2, "the stage holds the new set");
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let since = std::time::Instant::now();
+        while !done() {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(600),
+                "still waiting: {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn key_of(path: &str) -> LoadKey {
+        LoadKey {
+            path: path.into(),
+            opts: BrirLoadOptions::default(),
+            file_generation: 0,
+        }
+    }
+
+    fn loaded_as(
+        plan: &NonUniformPlan,
+        path: &str,
+        set: &Arc<BrirSet>,
+        buses: usize,
+    ) -> LoadOutcome {
+        let bank = Arc::new(build_bank(plan, set, 0));
+        LoadOutcome {
+            key: key_of(path),
+            loaded: Some(Loaded {
+                streams: Streams::new(
+                    plan,
+                    set.max_taps(),
+                    &bank,
+                    buses,
+                    lfe::delay_samples(48_000),
+                ),
+                set: Arc::clone(set),
+                bank,
+            }),
+        }
+    }
+
+    /// What has been built and not taken yet: a bank does not replace a set,
+    /// nor a set a bank, and the newer of two of a kind stays. Of two
+    /// requests, a load is never given up for a bank.
+    #[test]
+    fn a_waiting_set_survives_a_bank_and_a_queued_load_too() {
+        let plan = NonUniformPlan::new(&SMALL_LADDER);
+        let set = synth_set(&[30.0, -30.0], &[0.0, 20.0], 400);
+        let a_set = |path: &str| Built {
+            load: Some(loaded_as(&plan, path, &set, 3)),
+            bank: None,
+        };
+        let a_failure = |path: &str| Built {
+            load: Some(LoadOutcome {
+                key: key_of(path),
+                loaded: None,
+            }),
+            bank: None,
+        };
+        let a_bank = |orientation| Built {
+            load: None,
+            bank: Some(Arc::new(build_bank(&plan, &set, orientation))),
+        };
+        let held = |built: &Built| {
+            (
+                built.load.as_ref().map(|l| l.key.path.to_string()),
+                built.bank.as_ref().map(|b| b.orientation),
+            )
+        };
+        let both = Builder::merge(a_set("a"), a_bank(0));
+        assert_eq!(held(&both), (Some("a".into()), Some(0)));
+        let newer_bank = Builder::merge(both, a_bank(1));
+        assert_eq!(held(&newer_bank), (Some("a".into()), Some(1)));
+        let newer_set = Builder::merge(newer_bank, a_set("b"));
+        assert_eq!(held(&newer_set), (Some("b".into()), Some(1)));
+        let failure = Builder::merge(newer_set, a_failure("c"));
+        assert_eq!(held(&failure), (Some("c".into()), Some(1)));
+        assert!(failure.load.unwrap().loaded.is_none(), "the newer outcome");
+
+        let load = |path: &str| Request::Load {
+            key: key_of(path),
+            buses: 3,
+        };
+        let bank = |orientation| Request::Bank {
+            set: Arc::clone(&set),
+            orientation,
+        };
+        let kept = |older, newer| match Builder::coalesce(older, newer) {
+            Request::Load { key, .. } => key.path.to_string(),
+            Request::Bank { orientation, .. } => format!("bank {orientation}"),
+        };
+        assert_eq!(kept(load("a"), load("b")), "b");
+        assert_eq!(kept(load("a"), bank(0)), "a");
+        assert_eq!(kept(bank(0), load("b")), "b");
+        assert_eq!(kept(bank(0), bank(1)), "bank 1");
+    }
+
+    /// A set that lands during a frame is found by the next block, which
+    /// has no use for it: it is adopted at the start of the next frame.
+    #[test]
+    fn a_set_found_by_a_block_is_adopted_on_the_next_frame() {
+        let a = synth_set(&[30.0, -30.0], &[0.0], 300);
+        let b = synth_set(&[0.0], &[0.0], 300);
+        let mut stage = ready_stage(&a);
+        let path: Arc<str> = "/nonexistent.sofa".into();
+        // As asked for already, with nothing under way.
+        stage.key = Some(key_of(&path));
+        let generation = stage.set_generation();
+        stage.landed.load = Some(loaded_as(&stage.plan, &path, &b, 3));
+        let silence = vec![0.0f32; 3 * BRIR_BLOCK];
+        let _ = run(&mut stage, &silence, BRIR_BLOCK, HeadPose::identity());
+        assert_eq!(stage.set_generation(), generation);
+        assert!(Arc::ptr_eq(stage.set().unwrap(), &a));
+        stage.ensure_loaded(&path, &BrirLoadOptions::default(), 0, 3);
+        assert_eq!(stage.set_generation(), generation + 1);
+        assert!(Arc::ptr_eq(stage.set().unwrap(), &b));
+    }
+
+    /// A set that lands for a file, options or a reading of the file no
+    /// longer wanted is not adopted: the set that plays stays, and the one
+    /// wanted is adopted when it lands.
+    #[test]
+    fn a_set_no_longer_wanted_is_not_adopted() {
+        let a = synth_set(&[30.0, -30.0], &[0.0], 400);
+        let b = synth_set(&[30.0, -30.0], &[0.0], 300);
+        let mut stage = ready_stage(&a);
+        let path: Arc<str> = "/nonexistent.sofa".into();
+        let opts = BrirLoadOptions::default();
+        let wanted = |stage: &BrirStage| loaded_as(&stage.plan, &path, &b, 3);
+        // As asked for already: nothing lands but what is put there.
+        stage.key = Some(LoadKey {
+            file_generation: 1,
+            ..key_of(&path)
+        });
+        let generation = stage.set_generation();
+
+        let mut other_file = loaded_as(&stage.plan, "/other.sofa", &b, 3);
+        other_file.key.file_generation = 1;
+        let mut other_options = wanted(&stage);
+        other_options.key.file_generation = 1;
+        other_options.key.opts.max_length_s = opts.max_length_s + 1.0;
+        let other_reading = wanted(&stage);
+        assert_eq!(other_reading.key.file_generation, 0);
+        // Nor is the failure of a load given up since the end of the set.
+        let other_failure = LoadOutcome {
+            key: key_of("/other.sofa"),
+            loaded: None,
+        };
+        for stale in [other_file, other_options, other_reading, other_failure] {
+            stage.landed.load = Some(stale);
+            stage.ensure_loaded(&path, &opts, 1, 3);
+            assert!(stage.landed.load.is_none(), "not left for later either");
+            assert_eq!(stage.set_generation(), generation);
+            assert!(Arc::ptr_eq(stage.set().unwrap(), &a));
+        }
+
+        let mut right = wanted(&stage);
+        right.key.file_generation = 1;
+        stage.landed.load = Some(right);
+        stage.ensure_loaded(&path, &opts, 1, 3);
+        assert_eq!(stage.set_generation(), generation + 1);
+        assert!(Arc::ptr_eq(stage.set().unwrap(), &b));
+    }
+
+    /// A file that cannot be used leaves the stage without a set, as the
+    /// status says, whether the load runs here or on the worker; the next
+    /// set that lands plays, and the head is followed again, also when it
+    /// had asked for an orientation behind the load that failed.
+    #[test]
+    fn a_failed_load_gives_up_the_resident_set() {
+        let set = synth_set(&[30.0, -30.0], &[-20.0, 0.0, 20.0], 400);
+        let opts = BrirLoadOptions::default();
+        let path: Arc<str> = "/nonexistent.sofa".into();
+        let silence = vec![0.0f32; 3 * BRIR_BLOCK];
+        let head = HeadPose::from_euler_deg(18.0, 0.0, 0.0);
+        for synchronous in [true, false] {
+            let mut stage = ready_stage(&set);
+            stage.set_synchronous_builds(synchronous);
+            let since = std::time::Instant::now();
+            loop {
+                stage.ensure_loaded(&path, &opts, 0, 3);
+                if !stage.is_ready() {
+                    break;
+                }
+                assert!(!synchronous, "lost on the frame that asks");
+                assert!(since.elapsed() < std::time::Duration::from_secs(600));
+                if stage.pending_orientation.is_none() {
+                    let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!stage.is_ready());
+            assert!(stage.set().is_none() && stage.bank_orientation().is_none());
+            assert_eq!(stage.pending_orientation, None);
+            // Nothing more is asked.
+            stage.ensure_loaded(&path, &opts, 0, 3);
+            assert!(!stage.load_due && !stage.is_ready());
+            let (l, r) = run(&mut stage, &impulse_on(0, 512), BRIR_BLOCK, head);
+            assert!(l.iter().chain(&r).all(|&v| v == 0.0), "it plays nothing");
+
+            stage.swap_set_in(Arc::clone(&set), 3);
+            let (pos, direct) = buses();
+            stage.configure_buses(&pos, &direct, 1);
+            while stage.bank_orientation() != Some(2) {
+                assert!(since.elapsed() < std::time::Duration::from_secs(600));
+                let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// A bank whose set is gone is never taken for one of a set made since,
+    /// which would otherwise often stand at the very same address.
+    #[test]
+    fn a_bank_outliving_its_set_belongs_to_no_other() {
+        let set = || synth_set(&[30.0, -30.0], &[0.0], 300);
+        let first = set();
+        let bank = build_bank(&NonUniformPlan::new(&BRIR_LADDER), &first, 0);
+        assert!(bank.is_of(&first));
+        drop(first);
+        for _ in 0..64 {
+            assert!(!bank.is_of(&set()));
+        }
+    }
+
+    /// Requests the full queue refuses, with the worker held up: the load
+    /// and the orientation last wanted are asked again, and end up served
+    /// (the load by failing, which ends the set).
+    #[test]
+    fn refused_requests_are_asked_again() {
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink: BrirStatusSink = {
+            let (gate, seen) = (Arc::clone(&gate), Arc::clone(&seen));
+            let reached = Arc::clone(&reached);
+            Arc::new(move |s| {
+                reached.store(true, std::sync::atomic::Ordering::Release);
+                drop(gate.lock().unwrap());
+                seen.lock().unwrap().push(s.path);
+            })
+        };
+        let mut stage = BrirStage::with_status_sink(48000, sink);
+        let set = synth_set(&[30.0, -30.0], &[-20.0, 0.0, 20.0], 400);
+        stage.swap_set_in(Arc::clone(&set), 3);
+        let (pos, direct) = buses();
+        stage.configure_buses(&pos, &direct, 1);
+        let opts = BrirLoadOptions::default();
+
+        let held = gate.lock().unwrap();
+        let mut path: Arc<str> = "/nonexistent/first.sofa".into();
+        stage.ensure_loaded(&path, &opts, 0, 3);
+        // From here on the worker empties the queue no more.
+        wait_for("the worker to be held up", || {
+            reached.load(std::sync::atomic::Ordering::Acquire)
+        });
+        for change in 0..=crate::stage_worker::REQUEST_CAPACITY {
+            assert!(!stage.load_due, "refused after {change}");
+            // Each change retires the key before it.
+            wait_for("the reclaimer", || stage.worker.has_room());
+            path = format!("/nonexistent/{change}.sofa").into();
+            stage.ensure_loaded(&path, &opts, 0, 3);
+        }
+        assert!(stage.load_due, "the queue is full");
+        let head = HeadPose::from_euler_deg(18.0, 0.0, 0.0);
+        let silence = vec![0.0f32; 3 * BRIR_BLOCK];
+        let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+        assert_eq!(stage.pending_orientation, None, "refused, not pending");
+        drop(held);
+
+        let last = |path: &str| seen.lock().unwrap().last().is_some_and(|p| p == path);
+        let since = std::time::Instant::now();
+        while stage.load_due {
+            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            // Its outcome does not land before the call is over.
+            let held = gate.lock().unwrap();
+            stage.ensure_loaded(&path, &opts, 0, 3);
+            assert!(stage.is_ready());
+            drop(held);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        wait_for("the last load", || last(&path));
+        while stage.bank_orientation() != Some(2) {
+            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            let _ = run(&mut stage, &silence, BRIR_BLOCK, head);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        while stage.is_ready() {
+            assert!(since.elapsed() < std::time::Duration::from_secs(600));
+            stage.ensure_loaded(&path, &opts, 0, 3);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The load under way, the last one queued, the last one wanted: the
+        // full queue is all one build merges.
+        let queued = crate::stage_worker::REQUEST_CAPACITY - 1;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/nonexistent/first.sofa".to_string(),
+                format!("/nonexistent/{queued}.sofa"),
+                path.to_string(),
+            ]
+        );
+    }
+
+    /// The reclaimer stalled under a turning head: the stage keeps the bank
+    /// it plays while a swap may not fit, takes the last one once there is
+    /// room, and with only the reserve free retires no more than [`Retired`]
+    /// says, for a bank as for a set. An offline render does not wait.
+    #[test]
+    fn a_stalled_reclaimer_holds_the_bank_and_the_reserve_is_enough() {
+        use crate::stage_worker::{RETIRE_CAPACITY, RETIRE_RESERVE};
+        let (positions, direct) = ring_buses(2, &[]);
+        let set = noise_set(&positions, &[30_000; 2], &[0.0, 20.0], 61);
+        // Holds up the worker as it reports a load, before its outcome lands.
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let sink: BrirStatusSink = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move |_| drop(gate.lock().unwrap()))
+        };
+        let mut queue = None;
+        let mut stage = BrirStage::on_worker(48000, &BRIR_LADDER, |builder| {
+            StageWorker::with_reclaimer(builder, sink, |rx| {
+                queue = Some(rx);
+                std::thread::current()
+            })
+        });
+        let mut queue = queue.expect("the queue");
+        stage.swap_set_in(Arc::clone(&set), 2);
+        stage.configure_buses(&positions, &direct, 1);
+        assert_eq!(stage.streams.tail_banks.len(), BRIR_LADDER.len() - 1);
+        let signal = noise(2 * BRIR_BLOCK, 67);
+        let head = |o: usize| HeadPose::from_euler_deg(o as f32 * 20.0, 0.0, 0.0);
+        let block = |stage: &mut BrirStage, o: usize| {
+            let out = render(stage, &signal, 2, BRIR_BLOCK, head(o));
+            assert!(out.0.iter().any(|&v| v != 0.0), "the stage plays on");
+        };
+        let bank = |o| Arc::new(build_bank(&NonUniformPlan::new(&BRIR_LADDER), &set, o));
+        let banks = [bank(0), bank(1), bank(0)];
+        // One slot short of the reserve: freeing one leaves exactly that.
+        let fill = |stage: &mut BrirStage| {
+            while stage.worker.has_room() {
+                stage.worker.retire(Retired::Bank(Arc::clone(&banks[0])));
+            }
+        };
+
+        // Past the latency of fresh streams, so that every block after it is
+        // heard. The head faces the bank being played: no swap is asked for.
+        let settle = |stage: &mut BrirStage| {
+            let facing = head(stage.bank_orientation().unwrap());
+            for _ in 0..stage.latency_samples().div_ceil(BRIR_BLOCK) {
+                render(stage, &signal, 2, BRIR_BLOCK, facing);
+            }
+        };
+        settle(&mut stage);
+
+        // Held back, then taken: the first block asks the worker for it.
+        fill(&mut stage);
+        block(&mut stage, 1);
+        wait_for("a bank", || stage.worker.has_landed());
+        for _ in 0..4 {
+            block(&mut stage, 1);
+            assert_eq!(stage.bank_orientation(), Some(0), "held");
+        }
+        assert_eq!(stage.worker.leaked(), 0);
+        while queue.try_recv().is_some() {}
+        block(&mut stage, 1);
+        assert_eq!(stage.bank_orientation(), Some(1));
+
+        // Every tail segment on its way from one bank to another: a swap on
+        // every block, three banks in turn, so that each segment starts each
+        // of its periods on another bank than the one before.
+        let period = BRIR_LADDER[BRIR_LADDER.len() - 1] / BRIR_BLOCK;
+        for b in 0..3 * period {
+            stage.landed.bank = Some(Arc::clone(&banks[b % 3]));
+            let o = banks[b % 3].orientation;
+            // On its way: the block does not ask the worker for it.
+            stage.pending_orientation = Some(o);
+            block(&mut stage, o);
+            while queue.try_recv().is_some() {}
+        }
+        let tails = &stage.streams.tail_banks;
+        assert!(tails.iter().all(TailBanks::blends));
+
+        // One more swap on the reserve, then every segment catches up while
+        // nothing is freed.
+        fill(&mut stage);
+        drop(queue.try_recv());
+        let other = 1 - stage.bank_orientation().unwrap();
+        let wanted = Arc::clone(&set);
+        assert!(stage.worker.request(|| Request::Bank {
+            set: wanted,
+            orientation: other
+        }));
+        wait_for("a bank", || stage.worker.has_landed());
+        stage.pending_orientation = Some(other);
+        for _ in 0..3 * period {
+            block(&mut stage, other);
+            assert_eq!(stage.bank_orientation(), Some(other), "on the reserve");
+        }
+        assert_eq!(stage.worker.leaked(), 0);
+        let filled = RETIRE_CAPACITY - RETIRE_RESERVE;
+        let retired = std::iter::from_fn(|| queue.try_recv()).count() - filled;
+        assert_eq!(
+            retired, 8,
+            "the box, the bank faded out, and two banks per tail level"
+        );
+
+        // A set, taken on the reserve too: a change of key, what it adopts.
+        // The loads these changes ask for land nothing meanwhile.
+        let held = gate.lock().unwrap();
+        fill(&mut stage);
+        drop(queue.try_recv());
+        stage.landed.load = Some(loaded_as(&stage.plan, "/nonexistent.sofa", &set, 2));
+        let generation = stage.set_generation();
+        let (opts, path) = (BrirLoadOptions::default(), "/nonexistent.sofa".into());
+        stage.key = Some(LoadKey {
+            path: "before.sofa".into(),
+            opts,
+            file_generation: 0,
+        });
+        stage.ensure_loaded(&path, &opts, 0, 2);
+        assert_eq!(stage.set_generation(), generation + 1);
+        let retired = std::iter::from_fn(|| queue.try_recv()).count() - filled;
+        assert_eq!(retired, 5, "two keys, the set, its bank, its streams");
+
+        // The same change ending in a failure, a swap under way: no more.
+        fill(&mut stage);
+        drop(queue.try_recv());
+        stage.fade_from = Some(Arc::clone(&banks[0]));
+        stage.landed.load = Some(LoadOutcome {
+            key: key_of("/nonexistent.sofa"),
+            loaded: None,
+        });
+        stage.key = Some(key_of("before.sofa"));
+        stage.ensure_loaded(&path, &opts, 0, 2);
+        assert!(!stage.is_ready());
+        assert_eq!(stage.worker.leaked(), 0);
+        let retired = std::iter::from_fn(|| queue.try_recv()).count() - filled;
+        assert_eq!(
+            retired, 6,
+            "two keys, the set, its bank and the one fading out, its streams"
+        );
+        stage.swap_set_in(Arc::clone(&set), 2);
+        stage.configure_buses(&positions, &direct, 1);
+
+        drop(held);
+        settle(&mut stage);
+
+        // Offline: no room at all, and the head turns all the same.
+        stage.set_synchronous_builds(true);
+        for _ in 0..RETIRE_CAPACITY {
+            stage.worker.retire(Retired::Bank(Arc::clone(&banks[0])));
+        }
+        let before = stage.bank_orientation().unwrap();
+        block(&mut stage, 1 - before);
+        assert_eq!(stage.bank_orientation(), Some(1 - before));
+        assert_eq!(stage.worker.leaked(), 0);
     }
 
     /// Cost per block for a realistic bus count — 12 virtual speakers, 11
@@ -1778,8 +2652,8 @@ mod tests {
                 [r.sin(), r.cos(), 0.0]
             })
             .collect();
-        let mut direct = vec![false; BUSES];
-        direct[BUSES - 1] = true;
+        let mut direct = vec![ChannelFeed::Spatialized; BUSES];
+        direct[BUSES - 1] = ChannelFeed::Lfe;
         let bus = noise(16 * BUSES * BRIR_BLOCK, 1);
 
         struct Case {
@@ -1839,7 +2713,7 @@ mod tests {
                     for block in 0..WARM_UP + BLOCKS {
                         if turning == 1 && block % SWAP_EVERY == 0 {
                             let bank = &case.banks[block / SWAP_EVERY % 2];
-                            case.stage.incoming_bank.store(Some(Arc::clone(bank)));
+                            case.stage.landed.bank = Some(Arc::clone(bank));
                         }
                         let frame = &bus[block % 16 * BUSES * BRIR_BLOCK..][..BUSES * BRIR_BLOCK];
                         let start = std::time::Instant::now();
@@ -1887,7 +2761,12 @@ mod tests {
             48000,
             Arc::new(move |s| sink_seen.lock().unwrap().push(s)),
         );
-        stage.ensure_loaded("/nonexistent.sofa", &BrirLoadOptions::default(), 3);
+        stage.ensure_loaded(
+            &"/nonexistent.sofa".into(),
+            &BrirLoadOptions::default(),
+            0,
+            3,
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while seen.lock().unwrap().is_empty() {
             assert!(std::time::Instant::now() < deadline);

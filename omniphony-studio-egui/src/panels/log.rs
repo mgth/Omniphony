@@ -70,7 +70,7 @@ impl StudioSpike {
             .collect();
 
         let expanded = self.log_expanded;
-        egui::Area::new(Id::new("log-overlay"))
+        egui::Area::new(Id::unique("log-overlay"))
             .anchor(Align2::LEFT_TOP, [left, TOP_MARGIN])
             .order(egui::Order::Middle)
             .show(ctx, |ui| {

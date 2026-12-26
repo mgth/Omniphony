@@ -153,19 +153,16 @@ pub fn start_check(state: &std::sync::Arc<SharedState>) {
 }
 
 fn fetch_latest() -> Result<Option<Release>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(TIMEOUT)
-        .timeout_connect(TIMEOUT)
-        .build();
+    let agent = crate::host::https::agent(TIMEOUT, TIMEOUT)?;
     let response = agent
         .get(RELEASES_API)
-        .set("Accept", "application/vnd.github+json")
-        .set(
+        .header("Accept", "application/vnd.github+json")
+        .header(
             "User-Agent",
             concat!("omniphony-studio/", env!("CARGO_PKG_VERSION")),
         )
         .call();
-    match response.and_then(|r| r.into_json::<serde_json::Value>().map_err(Into::into)) {
+    match response.and_then(|mut r| r.body_mut().read_json::<serde_json::Value>()) {
         Ok(body) => Ok(newest(&body)),
         Err(error) => Err(error.to_string()),
     }

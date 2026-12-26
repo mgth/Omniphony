@@ -18,9 +18,10 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
+use crate::gain_tables::file_config::FileConfig;
 pub use crate::live_cell::LiveCell;
 use crate::render_backend::{EvaluationBuildConfig, PreparedRenderEngine, RenderRequest};
 use crate::spatial_vbap::VbapTableMode;
@@ -36,7 +37,7 @@ pub enum LiveEvaluationMode {
 }
 
 impl LiveEvaluationMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Realtime => "realtime",
@@ -352,18 +353,24 @@ impl OutputChannelMapping {
 
 /// Output rendering path: a multichannel speaker array (VBAP) or an independent
 /// 2-channel headphone (binaural) stage. See [`crate::binaural`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// Classic VBAP render to the configured speaker layout.
-    #[default]
     SpeakerArray,
     /// Independent binaural render to stereo (ITD/ILD/HRTF) for headphones.
     Binaural,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for OutputMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::output_mode
+    }
+}
+
 impl OutputMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::SpeakerArray => "speaker",
             Self::Binaural => "binaural",
@@ -380,21 +387,29 @@ impl OutputMode {
 }
 
 /// How the binaural stage sources its HRTF inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinauralMode {
     /// One HRIR pair per input object — best localisation, cost grows with the
     /// object count.
-    #[default]
     Direct,
     /// Objects are first panned (VBAP) onto a fixed virtual speaker layout,
     /// then each virtual speaker is binauralised as a static source. The
     /// convolution cost is bound by the layout size, independent of the object
-    /// count — the embedded/low-power path (issue #220).
+    /// count — the embedded/low-power path (issue #220). The virtual
+    /// speakers have no bass limit: a speaker's `freq_low` does not apply
+    /// to its virtual twin (#891).
     Cascaded,
 }
 
+/// The option's default, which its registry row declares.
+impl Default for BinauralMode {
+    fn default() -> Self {
+        crate::options::nested_defaults::binaural_mode
+    }
+}
+
 impl BinauralMode {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Cascaded => "cascaded",
@@ -454,7 +469,7 @@ pub enum HrirUpdateLattice {
 }
 
 impl HrirUpdateLattice {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Exact => "exact",
             Self::Fine => "fine",
@@ -524,15 +539,19 @@ pub struct BinauralReflections {
     pub wall_cutoff_hz: f32,
 }
 
+/// The options' values from the option registry, which declares them.
 impl Default for BinauralReflections {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            // Off by default (dry headphone output); opt-in like the late
-            // reverb. Room size / level below apply once enabled.
-            enabled: false,
-            room_size_m: [4.0, 5.0, 2.7],
-            level: 0.5,
-            wall_cutoff_hz: 6_000.0,
+            enabled: nested_defaults::reflections_enabled,
+            room_size_m: [
+                nested_defaults::reflections_room_width_m,
+                nested_defaults::reflections_room_depth_m,
+                nested_defaults::reflections_room_height_m,
+            ],
+            level: nested_defaults::reflections_level,
+            wall_cutoff_hz: nested_defaults::reflections_wall_cutoff_hz,
         }
     }
 }
@@ -591,14 +610,19 @@ impl Default for BinauralReverb {
 pub struct BrirLiveParams {
     /// Keep every measured head orientation resident (head tracking) rather
     /// than only the one nearest straight ahead. `None` follows the
-    /// head-tracking input: orientations are loaded when an OSC address is
-    /// configured, otherwise a single one — the memory difference is the
-    /// whole set versus one orientation of it.
+    /// head-tracking input: orientations are loaded while head tracking is
+    /// in use (an OSC address with the `osc` source, or a helper source,
+    /// [`HeadTracking::in_use`](crate::binaural::HeadTracking::in_use)),
+    /// otherwise a single one — the memory difference is the whole set
+    /// versus one orientation of it.
     pub head_tracking: Option<bool>,
     /// Longest response kept, seconds (`0` = whole responses).
     pub max_length_s: f32,
     /// Decibels below a response's total energy at which its tail is cut.
     pub tail_floor_db: f32,
+    /// Level of the room against the direct sound, decibels, above
+    /// [`crate::binaural::brir::ROOM_SPLIT_HZ`] (`0` = as measured).
+    pub room_level_db: f32,
 }
 
 impl Default for BrirLiveParams {
@@ -608,9 +632,17 @@ impl Default for BrirLiveParams {
             head_tracking: None,
             max_length_s: d.max_length_s,
             tail_floor_db: d.tail_floor_db,
+            room_level_db: d.room_level_db,
         }
     }
 }
+
+/// Whether the binaural stage equalises its HRIR set to the diffuse field
+/// unless told otherwise (#891). Without it a measured set keeps the tilt
+/// its broadband normalisation gives it: with KEMAR, the bass about 8 dB
+/// under the average from 2 to 12 kHz, heard as a high-pass on headphones.
+/// The synthetic model is flat either way.
+pub const DEFAULT_DIFFUSE_FIELD_EQ: bool = true;
 
 /// Live-tunable parameters for the binaural (headphone) output stage.
 ///
@@ -652,7 +684,8 @@ pub struct BinauralLiveParams {
     pub air_absorption: bool,
     /// Divide the HRIR set by its own diffuse-field response at build time
     /// (see `binaural::diffuse_field`): takes the measured head's tonal
-    /// signature out while keeping every interaural difference. Opt-in.
+    /// signature out while keeping every interaural difference. On by
+    /// default ([`DEFAULT_DIFFUSE_FIELD_EQ`]).
     pub diffuse_field_eq: bool,
     /// Read room coordinates on the listener's sphere instead of in the room
     /// cube (#773): a position is mapped to the direction a layout's speaker
@@ -689,7 +722,7 @@ impl Default for BinauralLiveParams {
             reflections: BinauralReflections::default(),
             reverb: BinauralReverb::default(),
             air_absorption: true,
-            diffuse_field_eq: false,
+            diffuse_field_eq: DEFAULT_DIFFUSE_FIELD_EQ,
             sphere_coordinates: false,
             brir: BrirLiveParams::default(),
             last_sofa_path: String::new(),
@@ -699,12 +732,29 @@ impl Default for BinauralLiveParams {
 }
 
 impl BinauralLiveParams {
+    /// Set the head pose by hand (a client's orientation or quaternion, a
+    /// recenter with no tracker): the pose is then no stream's, also when
+    /// it equals the one a stream left, and a change of sensor leaves it.
+    pub fn set_manual_pose(&mut self, pose: crate::binaural::HeadPose) {
+        self.head_pose = pose;
+        self.tracking.pose_from_stream = false;
+    }
+
     /// Whether the virtual-speaker path feeds the binaural stage: the
     /// `Cascaded` mode, or a BRIR source, which only knows its loudspeakers
     /// and so has everything panned onto them whatever the mode says.
     pub fn cascade_active(&self) -> bool {
         matches!(self.mode, BinauralMode::Cascaded)
             || matches!(self.hrir_source, crate::binaural::HrirSource::Brir(_))
+    }
+
+    /// The tracker helper these options call for: a helper source with the
+    /// binaural output, `None` otherwise (the OSC source, or the speakers).
+    pub fn wanted_helper(&self) -> Option<crate::binaural::HelperSpec> {
+        if self.output_mode != OutputMode::Binaural {
+            return None;
+        }
+        crate::binaural::HelperSpec::from_tracking(&self.tracking)
     }
 
     /// Whether the output renders each source directly as a direction on the
@@ -734,6 +784,48 @@ pub struct ObjectLiveParams {
 impl Default for ObjectLiveParams {
     fn default() -> Self {
         Self { muted: false }
+    }
+}
+
+/// "Mute static objects": while enabled, every input channel that is not
+/// moving is muted — the bed, direct or virtualized, and every object at rest
+/// — so only moving objects are heard. An object moves along a move's ramp
+/// and for `hold_secs` after its end: a movement coded in steps rests between
+/// two of them (30 to 130 ms apart in most streams). Being placed is not
+/// moving. Transient, like a mute (`docs/persistence-policy.md`): never saved,
+/// off at start; the hold is the client's to remember.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticObjectMute {
+    pub enabled: bool,
+    pub hold_secs: f32,
+}
+
+impl StaticObjectMute {
+    /// The shortest hold: two blocks of the gain slew, below which a step
+    /// would fade an object out and straight back in.
+    pub const MIN_HOLD_SECS: f32 = 0.04;
+    pub const MAX_HOLD_SECS: f32 = 5.0;
+    /// Bridges most of the gaps between the steps of a movement.
+    pub const DEFAULT_HOLD_SECS: f32 = 0.25;
+
+    /// `hold_secs` clamped to its range (a non-finite one reads as the
+    /// default).
+    pub fn new(enabled: bool, hold_secs: f32) -> Self {
+        let hold_secs = if hold_secs.is_finite() {
+            hold_secs.clamp(Self::MIN_HOLD_SECS, Self::MAX_HOLD_SECS)
+        } else {
+            Self::DEFAULT_HOLD_SECS
+        };
+        Self { enabled, hold_secs }
+    }
+}
+
+impl Default for StaticObjectMute {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hold_secs: Self::DEFAULT_HOLD_SECS,
+        }
     }
 }
 
@@ -1187,22 +1279,45 @@ pub fn speaker_live_from_layout(
     let mut speakers = std::collections::HashMap::new();
     for (idx, spk) in layout.speakers.iter().enumerate() {
         if spk.delay_ms != 0.0 || spk.gain_db != 0.0 {
-            speakers.insert(
-                idx,
-                SpeakerLiveParams {
-                    delay_ms: spk.delay_ms.max(0.0),
-                    gain: speaker_gain_linear(spk.gain_db),
-                    ..Default::default()
-                },
-            );
+            speakers.insert(idx, speaker_live_seed(spk));
         }
     }
     speakers
 }
 
+/// The live params a layout's speaker seeds: its delay and output gain,
+/// unmuted. What the snapshot shows for a speaker without a live entry of
+/// its own, and what a Save writes for it; a live entry made for it starts
+/// from these, so that setting one of its params neither resets the others
+/// nor is compared with defaults the snapshot never showed.
+pub fn speaker_live_seed(speaker: &crate::speaker_layout::Speaker) -> SpeakerLiveParams {
+    SpeakerLiveParams {
+        delay_ms: speaker.delay_ms.max(0.0),
+        gain: speaker_gain_linear(speaker.gain_db),
+        ..Default::default()
+    }
+}
+
 /// Quietest output gain a layout stores, in dB: a speaker turned fully down
 /// saves as this rather than as negative infinity.
 pub const SPEAKER_GAIN_FLOOR_DB: f32 = -120.0;
+
+/// The loudest linear gain any control sets, master or speaker, whatever
+/// the address, the representation (linear, dB) or the path (dedicated,
+/// generic option, batch, layout, config): 4 (+12 dB). Above it a client
+/// could drive every output as hard as a float carries, into the speakers
+/// and the listener's ears.
+pub const MAX_LINEAR_GAIN: f32 = 4.0;
+
+/// [`MAX_LINEAR_GAIN`] in dB, as a layout's `gain_db` stores it.
+pub const MAX_GAIN_DB: f32 = 12.041_2;
+
+/// Whether `gain` (linear) is one a control may set: finite, not negative
+/// (a polarity flip is never what a gain control means), at most
+/// [`MAX_LINEAR_GAIN`]. The one rule every gain path applies.
+pub fn is_settable_gain(gain: f32) -> bool {
+    gain.is_finite() && (0.0..=MAX_LINEAR_GAIN).contains(&gain)
+}
 
 /// A live linear speaker gain as the layout's `gain_db`, to 0.1 dB (the
 /// resolution Studio edits it at).
@@ -1215,11 +1330,14 @@ pub fn speaker_gain_db(gain: f32) -> f32 {
 }
 
 /// A layout's `gain_db` as the live linear speaker gain.
+/// Never above [`MAX_LINEAR_GAIN`], whatever the file says.
 pub fn speaker_gain_linear(gain_db: f32) -> f32 {
     if gain_db <= SPEAKER_GAIN_FLOOR_DB {
         0.0
     } else {
-        10.0_f32.powf(gain_db / 20.0)
+        10.0_f32
+            .powf(gain_db.min(MAX_GAIN_DB) / 20.0)
+            .min(MAX_LINEAR_GAIN)
     }
 }
 
@@ -1237,6 +1355,22 @@ pub struct PolarEvaluationParams {
     pub elevation_values: i32,
     pub distance_res: i32,
     pub distance_max: f32,
+}
+
+impl PolarEvaluationParams {
+    /// The azimuth step of its cells, in whole degrees; `None` without cells.
+    pub(crate) fn azimuth_step_deg(&self) -> Option<i32> {
+        (self.azimuth_values > 0)
+            .then(|| ((360.0f32 / self.azimuth_values as f32).round() as i32).clamp(1, 360))
+    }
+
+    /// The elevation step of its cells over the 180° (`negative_z`) or the
+    /// 90° rendered, in whole degrees; `None` without cells.
+    pub(crate) fn elevation_step_deg(&self, negative_z: bool) -> Option<i32> {
+        let span = if negative_z { 180 } else { 90 };
+        (self.elevation_values > 0)
+            .then(|| ((span as f32 / self.elevation_values as f32).round() as i32).clamp(1, span))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1262,39 +1396,7 @@ pub struct EvaluationLiveParams {
     pub bridge_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ExperimentalDistanceLiveParams {
-    pub distance_floor: f32,
-    pub min_active_speakers: usize,
-    pub max_active_speakers: usize,
-    pub position_error_floor: f32,
-    pub position_error_nearest_scale: f32,
-    pub position_error_span_scale: f32,
-}
-
-impl Default for ExperimentalDistanceLiveParams {
-    fn default() -> Self {
-        Self {
-            distance_floor: 0.05,
-            min_active_speakers: 2,
-            max_active_speakers: 8,
-            position_error_floor: 0.08,
-            position_error_nearest_scale: 0.75,
-            position_error_span_scale: 0.3,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BarycenterLiveParams {
-    pub localize: f32,
-}
-
-impl Default for BarycenterLiveParams {
-    fn default() -> Self {
-        Self { localize: 0.0 }
-    }
-}
+pub use crate::render_backend::{BarycenterLiveParams, ExperimentalDistanceLiveParams};
 
 /// Runtime tuning parameters for the hybrid backend, which blends two concrete
 /// backends ("external"/"internal") as a function of normalised distance.
@@ -1315,21 +1417,16 @@ pub struct HybridLiveParams {
     pub metric: crate::spatial_vbap::DistanceMetric,
 }
 
-/// The hybrid backend's default outer leg (blend ratio 1).
-pub const HYBRID_DEFAULT_EXTERNAL_BACKEND_ID: &str = "vbap";
-/// The hybrid backend's default inner leg (blend ratio 0).
-pub const HYBRID_DEFAULT_INTERNAL_BACKEND_ID: &str = "barycenter";
-/// Piecewise-linear by default.
-pub const HYBRID_DEFAULT_CURVE_SMOOTHING: f32 = 0.0;
-
+/// The scalars from the option registry, which declares them.
 impl Default for HybridLiveParams {
     fn default() -> Self {
+        use crate::options::nested_defaults;
         Self {
-            external_backend_id: HYBRID_DEFAULT_EXTERNAL_BACKEND_ID.to_string(),
-            internal_backend_id: HYBRID_DEFAULT_INTERNAL_BACKEND_ID.to_string(),
+            external_backend_id: nested_defaults::hybrid_external_backend.to_string(),
+            internal_backend_id: nested_defaults::hybrid_internal_backend.to_string(),
             curve: vec![[0.0, 0.0], [1.0, 1.0]],
-            curve_smoothing: HYBRID_DEFAULT_CURVE_SMOOTHING,
-            metric: crate::spatial_vbap::DistanceMetric::Chebyshev,
+            curve_smoothing: nested_defaults::hybrid_curve_smoothing,
+            metric: nested_defaults::hybrid_metric,
         }
     }
 }
@@ -1357,6 +1454,10 @@ pub struct LiveParams {
 
     /// The box sources must sit in to be heard (transient, like the mutes).
     pub source_bounds: SourceBounds,
+
+    /// "Mute static objects": only what moves is heard (transient, like the
+    /// mutes).
+    pub static_objects: StaticObjectMute,
 
     /// Minimum spread applied when the object spread value is 0.0.
     pub spread_min: f32,
@@ -1692,7 +1793,6 @@ pub struct VbapModelRebuildParams {
     pub spread_resolution: f32,
     pub distance_max: f32,
     pub allow_negative_z: bool,
-    pub distance_model: crate::spatial_vbap::DistanceModel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1712,7 +1812,7 @@ impl BackendRebuildParams {
 /// The evaluation layer's build config: the request template carries `room`,
 /// the room the topology being planned pans in, so a sampled table reads
 /// its positions in the room its speakers were placed in.
-fn evaluation_build_config_from_live(
+pub(crate) fn evaluation_build_config_from_live(
     live: &LiveParams,
     room: RoomRatios,
     allow_negative_z: bool,
@@ -1749,6 +1849,52 @@ fn evaluation_build_config_from_live(
         distance_diffuse_metric: live.distance_diffuse_metric,
         object_size_intervals: live.evaluation.object_size_intervals,
         object_size_mode: live.size_to_spread_mode,
+    }
+}
+
+/// The distance settings a topology's gain model and tables were built with:
+/// the attenuation model and the metric it measures with, and the distance
+/// diffuse with its own metric. The metrics are baked into the gain model,
+/// while the model and the diffuse go on every request, so a request must
+/// carry those of the topology whose gains evaluate it, and a band engine
+/// is built with its topology's ([`Self::pin`]), not with the live params
+/// as they stand when the worker gets to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistanceSettings {
+    pub model: crate::spatial_vbap::DistanceModel,
+    pub model_metric: crate::spatial_vbap::DistanceMetric,
+    pub diffuse: bool,
+    pub diffuse_threshold: f32,
+    pub diffuse_curve: f32,
+    pub diffuse_mirror_axes: crate::spatial_vbap::MirrorAxes,
+    pub diffuse_metric: crate::spatial_vbap::DistanceMetric,
+}
+
+impl DistanceSettings {
+    /// The settings `config` builds with.
+    pub fn of(config: &EvaluationBuildConfig) -> Self {
+        let request = &config.request_template;
+        Self {
+            model: request.distance_model,
+            model_metric: config.distance_model_metric,
+            diffuse: request.use_distance_diffuse,
+            diffuse_threshold: request.distance_diffuse_threshold,
+            diffuse_curve: request.distance_diffuse_curve,
+            diffuse_mirror_axes: request.diffuse_mirror_axes,
+            diffuse_metric: config.distance_diffuse_metric,
+        }
+    }
+
+    /// Make `config` build with these settings.
+    pub fn pin(self, config: &mut EvaluationBuildConfig) {
+        let request = &mut config.request_template;
+        request.distance_model = self.model;
+        request.use_distance_diffuse = self.diffuse;
+        request.distance_diffuse_threshold = self.diffuse_threshold;
+        request.distance_diffuse_curve = self.diffuse_curve;
+        request.diffuse_mirror_axes = self.diffuse_mirror_axes;
+        config.distance_model_metric = self.model_metric;
+        config.distance_diffuse_metric = self.diffuse_metric;
     }
 }
 
@@ -1793,6 +1939,12 @@ pub struct RenderTopology {
     /// ([`OutputWarp::for_output`]). The live room for the editable layout,
     /// the measured room for a BRIR set's loudspeakers (`brir_layout`).
     pub room: RoomRatios,
+    /// The distance settings its plan built the gain model and sampled its
+    /// tables with. The speaker stage's band engines are built with their
+    /// topology's, and every request carries those of the topology the
+    /// installed bands were built for: a live change reaches the gains whole,
+    /// when its bands land.
+    pub distance: DistanceSettings,
     /// The measured room `room` was derived from, while `brir_layout`: the
     /// box in metres and whether it is the file's or an estimate, for the
     /// state. `None` on the editable layout.
@@ -1806,7 +1958,11 @@ pub struct RenderTopology {
 }
 
 impl RenderTopology {
-    pub fn new(backend: Arc<PreparedRenderEngine>, speaker_layout: SpeakerLayout) -> Result<Self> {
+    pub fn new(
+        backend: Arc<PreparedRenderEngine>,
+        speaker_layout: SpeakerLayout,
+        distance: DistanceSettings,
+    ) -> Result<Self> {
         let num_speakers = speaker_layout.num_speakers();
         let (_, spatializable_mapping) = speaker_layout.spatializable_positions();
         let num_spatializable = spatializable_mapping.len();
@@ -1847,6 +2003,7 @@ impl RenderTopology {
             // Every construction records the room it placed the speakers
             // in (`with_room`); the cube until then.
             room: RoomRatios::UNIT,
+            distance,
             measured_room: None,
             grid: None,
             grid_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1912,6 +2069,65 @@ pub struct BridgeStatus {
     pub error: Option<String>,
 }
 
+/// The room a stand-in layout took the stage with: whether its section
+/// stores a room scale, and the room as it then played (its ratios and the
+/// stand-in's radius). The stand-in's radius is not the section's: over a
+/// section that stores no scale, a save writes the room back as the section
+/// stored it, in ratios alone, so the configured layout plays at its own
+/// radius once it loads; unless the user changed the room in metres
+/// meanwhile, a size that is theirs, written in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StandInRoom {
+    /// The section stores a room scale, which the stand-in was fitted to:
+    /// its room is written in metres, as for any layout.
+    pub scaled: bool,
+    pub ratios: [f32; 3],
+    pub rear: f32,
+    pub lower: f32,
+    pub radius_m: f32,
+}
+
+impl StandInRoom {
+    /// Whether a room (ratios at a radius) is this one in metres: width,
+    /// front, height, rear and lower each within a relative 1e-4. The
+    /// Studio's room form re-bases the ratios on the width and sends the
+    /// radius with them, which leaves the metres as they were.
+    pub fn same_metres(&self, ratios: [f32; 3], rear: f32, lower: f32, radius_m: f32) -> bool {
+        let metres = |[w, l, h]: [f32; 3], rear: f32, lower: f32, r: f32| {
+            [2.0 * w * r, l * r, h * r, rear * r, lower * r]
+        };
+        let shown = metres(self.ratios, self.rear, self.lower, self.radius_m);
+        let now = metres(ratios, rear, lower, radius_m);
+        shown
+            .iter()
+            .zip(now)
+            .all(|(a, b)| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1e-3))
+    }
+}
+
+/// The speaker layout a section is configured with, kept while the engine
+/// runs on another one because that one did not load: a runtime that only
+/// exists to report an error (`orender_engine::degraded`) comes up on the
+/// next layout it finds, down to 7.1.4, rather than not at all.
+///
+/// It is a stand-in only where no layout of the section's own plays: the
+/// 7.1.4 shown for a layout file that did not load over a section that
+/// embeds none (a section that embeds a layout plays that one).
+///
+/// While [`RendererControl::layout_substitute`] holds one, the layout in
+/// use is not configuration: whatever writes the live state (a Save, a
+/// profile created from it, the handoff to the next instance) writes `link`
+/// and no embedded layout in its place, so the configured layout is still
+/// the one the next start loads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubstituteLayout {
+    /// The running section's `speaker_layout`, as the runtime found it: the
+    /// file that did not load, or none (the host's own file did not).
+    pub link: Option<std::path::PathBuf>,
+    /// What did not load, and why, for the log.
+    pub reason: String,
+}
+
 pub struct RendererControl {
     /// Transient measurement lease and prepared signals; never persisted.
     pub measurement: crate::measurement::MeasurementControl,
@@ -1958,6 +2174,15 @@ pub struct RendererControl {
     /// BRIR stage's worker, read by the state snapshot.
     pub binaural_brir_status: ArcSwap<crate::binaural::BrirStatus>,
 
+    /// What the head-tracker helper last reported (or the engine's own
+    /// `off`, `missing`, failed start), with the helper it is about. Written
+    /// by the engine's tracker supervisor on the helper's status lines, never
+    /// per pose, and read by the snapshot, which shows it only under the
+    /// options of that helper ([`HeadTrackerReport::shown_for`]).
+    ///
+    /// [`HeadTrackerReport::shown_for`]: crate::binaural::HeadTrackerReport::shown_for
+    pub head_tracker_status: ArcSwap<crate::binaural::HeadTrackerReport>,
+
     /// What the output correction stage last prepared: per output, the
     /// filter file, its length, or why it plays unfiltered. Written by the
     /// stage's worker, read by the state snapshot.
@@ -1971,6 +2196,17 @@ pub struct RendererControl {
     /// set a BRIR layout was derived from (never 0, which names the user's
     /// layout in [`Self::render_layout_key`]).
     brir_status_generation: std::sync::atomic::AtomicU64,
+    /// Bumped when the file the HRIR stage reads, or would read again for a
+    /// `Sofa` source, is replaced in the HRTF store (an upload over its
+    /// name, or over the file an alias in the store leads to): the stage
+    /// compares it with the name, so the next frame asks its worker for the
+    /// new content. Here rather than in the live params, which a profile
+    /// switch replaces: it only ever grows, so a stage that saw a value
+    /// never sees it again. Never saved.
+    pub hrir_file_generation: std::sync::atomic::AtomicU64,
+    /// The same for the room response the BRIR stage reads. Apart from the
+    /// HRIR one, so a replaced file reloads only the stage that reads it.
+    pub brir_file_generation: std::sync::atomic::AtomicU64,
     /// Which layout the last prepared topology rebuild was for: 0 for the
     /// editable layout, else the BRIR status generation whose emitters it
     /// was built on. Compared by [`Self::render_layout_outdated`].
@@ -2024,7 +2260,8 @@ pub struct RendererControl {
 
     /// Path of the active config file, used by the save-config handler.
     /// Set after construction via `set_config_path()`.
-    pub config_path: Mutex<Option<PathBuf>>,
+    /// Shared with this engine's [`StoreRoot`](crate::managed_files::StoreRoot)s.
+    pub config_path: Arc<Mutex<Option<PathBuf>>>,
 
     /// Diagnostic: did the active config path actually load, or did the host
     /// silently fall back to defaults? One of "loaded"/"missing"/"parse_error",
@@ -2094,6 +2331,19 @@ pub struct RendererControl {
     /// Behind a lock because registration happens after construction (the control
     /// is already shared); only read off the audio hot path (topology rebuild).
     backend_registry: RwLock<BackendRegistry>,
+    /// Where the band builds put the gain tables they sample, for a host that
+    /// writes them to a file ([`Self::set_table_recorder`]).
+    table_recorder: RwLock<Option<Arc<crate::gain_tables::TableRecorder>>>,
+    /// The file the band builds take their gain tables from
+    /// ([`Self::set_table_file`]).
+    table_file: RwLock<Option<Arc<crate::gain_tables::TableFile>>>,
+    /// See [`Self::set_file_config`].
+    file_config: RwLock<Option<Arc<FileConfig>>>,
+    /// See [`Self::set_handed_over`].
+    handed_over: Mutex<Option<Box<crate::config::RenderConfig>>>,
+    /// Backends the host was built without, as `(id, why)`
+    /// ([`RendererControl::declare_absent_backend`]).
+    absent_backends: RwLock<Vec<(&'static str, &'static str)>>,
 
     /// Every plugin's host-set parameter values — backends, object generators,
     /// the phantom-extraction stage — keyed by kind, plugin id, then param key
@@ -2134,12 +2384,27 @@ pub struct RendererControl {
     /// (see docs/config-profiles.md). Seeded from the config at boot and
     /// updated by the OSC profile operations; read by the state snapshot.
     /// Control-plane only, never touched on the audio path.
-    profiles_info: Mutex<ProfilesInfo>,
+    /// `None` until a host sets it: a control nobody seeded runs no profile
+    /// of its own ([`RendererControl::running_profile`]).
+    profiles_info: Mutex<Option<ProfilesInfo>>,
+    /// Counts what replaced the profiles view or the state behind it
+    /// ([`Self::move_profile_generation`]); wraps. Moved under
+    /// `profiles_info`'s lock where the view changes, so that the pair is
+    /// read whole ([`Self::profiles_view`]).
+    profile_generation: AtomicU32,
     /// The OSC listener's instance epoch (what its heartbeat acknowledgement
-    /// carries), published beside the profile generation so a client holds
-    /// the pair a `/control/guard` checks from one message. Control-plane
-    /// only.
+    /// carries), published beside the profile generation: a client holds the
+    /// pair a guard names (`osc_contract::CONTROL_GUARD`) from one message.
+    /// 0 until a listener starts.
     instance_epoch: AtomicI32,
+    /// Why the layout this host was given explicitly did not load, when a
+    /// runtime came up without it ([`Self::set_host_layout_unavailable`]).
+    host_layout_unavailable: Mutex<Option<String>>,
+    /// Set while the layout in use stands in for the configured one, which
+    /// did not load ([`SubstituteLayout`]).
+    layout_substitute: Mutex<Option<SubstituteLayout>>,
+    /// The room a stand-in took the stage with ([`Self::record_stand_in_room`]).
+    stand_in_room: Mutex<Option<StandInRoom>>,
 
     /// Where the evaluation grid stands: the latest grid request, the hints
     /// the active bridge offers, the grid the speaker stage installed (see
@@ -2147,13 +2412,11 @@ pub struct RendererControl {
     pub(crate) grid: crate::evaluation_grid::GridRequests,
 }
 
-/// Client-visible view of the named config profiles (active + names), and
-/// its generation: moved by every [`RendererControl::set_profiles_info`].
+/// Client-visible view of the named config profiles (active + names).
 #[derive(Debug, Clone)]
 pub struct ProfilesInfo {
     pub active: String,
     pub names: Vec<String>,
-    pub generation: u32,
 }
 
 impl Default for ProfilesInfo {
@@ -2161,7 +2424,6 @@ impl Default for ProfilesInfo {
         Self {
             active: crate::config::DEFAULT_PROFILE.to_string(),
             names: vec![crate::config::DEFAULT_PROFILE.to_string()],
-            generation: 0,
         }
     }
 }
@@ -2174,6 +2436,45 @@ fn debug_assert_bumped_after_publish() {
         !crate::live_cell::write_held_on_this_thread(),
         "live params generation bumped while their write guard is held: drop it first"
     );
+}
+
+/// The live cell's publish hook ([`LiveCell::with_publish_hook`]): when a
+/// write changes the head-tracking stream (`HeadTracking::same_stream`),
+/// forget its samples in the same publication, whichever path the option
+/// was written by; when it changes the sensor (`HeadTracking::same_sensor`),
+/// also retire the pose the sensor of before left. The new one may never
+/// send a pose (a helper may not find its device), and nothing
+/// else would bring the head back to the front. A pose set by hand, before
+/// or in this write (`BinauralLiveParams::set_manual_pose`), is not the
+/// stream's and stays; the same sensor read in another format keeps its
+/// pose, which its next packet corrects.
+///
+/// It also keeps the tracker helper's counters
+/// (`HeadTracking::helper_selection`, `helper_session`): the selection moves
+/// when a write changes the helper the options call for, also to the one of
+/// before, and the sessions ended stay ended whatever replaced the params.
+///
+/// Runs on the writer's thread, after the clone of the whole params a
+/// write costs anyway.
+pub fn note_tracking_writes(base: &LiveParams, draft: &mut LiveParams) {
+    let reselected = base.binaural.wanted_helper() != draft.binaural.wanted_helper();
+    draft.binaural.tracking.helper_selection =
+        base.binaural.tracking.helper_selection + u64::from(reselected);
+    draft.binaural.tracking.helper_session = base
+        .binaural
+        .tracking
+        .helper_session
+        .max(draft.binaural.tracking.helper_session);
+    let (old, new) = (&base.binaural.tracking, &draft.binaural.tracking);
+    if !old.same_sensor(new) {
+        if new.pose_from_stream {
+            draft.binaural.head_pose = crate::binaural::HeadPose::identity();
+        }
+        draft.binaural.tracking.pose_from_stream = false;
+    }
+    if !base.binaural.tracking.same_stream(&draft.binaural.tracking) {
+        draft.binaural.tracking.forget_samples();
+    }
 }
 
 impl RendererControl {
@@ -2191,7 +2492,7 @@ impl RendererControl {
     ) -> Arc<Self> {
         Arc::new(Self {
             measurement: crate::measurement::MeasurementControl::default(),
-            live: LiveCell::new(live),
+            live: LiveCell::with_publish_hook(live, note_tracking_writes),
             topology: ArcSwap::new(Arc::new(initial_topology)),
             editable_layout: Mutex::new(editable_layout),
             backend_rebuild_params: RwLock::new(backend_rebuild_params),
@@ -2200,11 +2501,16 @@ impl RendererControl {
             config_dirty: AtomicBool::new(false),
             binaural_hrir_status: ArcSwap::from_pointee(crate::binaural::HrirStatus::default()),
             binaural_brir_status: ArcSwap::from_pointee(crate::binaural::BrirStatus::default()),
+            head_tracker_status: ArcSwap::from_pointee(
+                crate::binaural::HeadTrackerReport::default(),
+            ),
             output_correction_status: ArcSwap::from_pointee(
                 crate::output_correction::OutputCorrectionStatus::default(),
             ),
             output_correction_settled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             brir_status_generation: std::sync::atomic::AtomicU64::new(0),
+            hrir_file_generation: std::sync::atomic::AtomicU64::new(0),
+            brir_file_generation: std::sync::atomic::AtomicU64::new(0),
             render_layout_key: std::sync::atomic::AtomicU64::new(0),
             speaker_stage_width: std::sync::atomic::AtomicUsize::new(0),
             relayout_by_host: AtomicBool::new(false),
@@ -2214,7 +2520,7 @@ impl RendererControl {
             geometry_generation: std::sync::atomic::AtomicU64::new(0),
             options_epoch: std::sync::atomic::AtomicU64::new(0),
             clip_pending: AtomicI32::new(-1),
-            config_path: Mutex::new(None),
+            config_path: Arc::new(Mutex::new(None)),
             config_status: Mutex::new(None),
             bridge_error: Mutex::new(None),
             host_abi: Mutex::new(None),
@@ -2232,6 +2538,11 @@ impl RendererControl {
             meter_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             diag_rate_default_hz_bits: std::sync::atomic::AtomicU32::new(50.0_f32.to_bits()),
             backend_registry: RwLock::new(BackendRegistry::builtin()),
+            table_recorder: RwLock::new(None),
+            table_file: RwLock::new(None),
+            file_config: RwLock::new(None),
+            handed_over: Mutex::new(None),
+            absent_backends: RwLock::new(Vec::new()),
             plugin_params: RwLock::new(Default::default()),
             plugin_params_generation: std::sync::atomic::AtomicU64::new(0),
             object_generator_listings: RwLock::new(Vec::new()),
@@ -2242,34 +2553,51 @@ impl RendererControl {
                 r#"{"stream":"idle","labels":[],"phantom":"no_stream","height":"no_stream"}"#
                     .to_string(),
             ),
-            profiles_info: Mutex::new(ProfilesInfo::default()),
+            profiles_info: Mutex::new(None),
+            profile_generation: AtomicU32::new(0),
             instance_epoch: AtomicI32::new(0),
+            host_layout_unavailable: Mutex::new(None),
+            layout_substitute: Mutex::new(None),
+            stand_in_room: Mutex::new(None),
             grid: Default::default(),
         })
     }
 
-    /// Set the client-visible profiles view (boot seed, OSC profile ops,
-    /// config reload). Each call moves its `generation` past the one before,
-    /// whatever `info` carries: what a client validated against the profiles
-    /// before it is not taken for what follows (`osc_contract::CONTROL_GUARD`).
+    /// Set the client-visible profiles view (boot seed and OSC profile ops),
+    /// whose active name is the profile this engine runs
+    /// ([`RendererControl::running_profile`]). Moves the profile generation:
+    /// every path that changes the profile or the list goes through here.
     pub fn set_profiles_info(&self, info: ProfilesInfo) {
-        let mut current = self.profiles_info.lock();
-        let generation = current.generation.wrapping_add(1);
-        *current = ProfilesInfo { generation, ..info };
+        let mut view = self.profiles_info.lock();
+        *view = Some(info);
+        self.move_profile_generation();
     }
 
-    /// Set by the OSC listener when it starts: see the field.
+    /// Say that what a client validated an edit against is gone though the
+    /// profiles view may read the same: a guarded edit made before is
+    /// refused (`osc_contract::CONTROL_GUARD`).
+    pub fn move_profile_generation(&self) {
+        self.profile_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn profile_generation(&self) -> u32 {
+        self.profile_generation.load(Ordering::Relaxed)
+    }
+
+    /// The profiles view with its generation.
+    pub fn profiles_view(&self) -> (ProfilesInfo, u32) {
+        let view = self.profiles_info.lock();
+        (view.clone().unwrap_or_default(), self.profile_generation())
+    }
+
+    /// Set by the OSC listener when it starts.
     pub fn set_instance_epoch(&self, epoch: i32) {
         self.instance_epoch.store(epoch, Ordering::Relaxed);
     }
 
+    /// See the field.
     pub fn instance_epoch(&self) -> i32 {
         self.instance_epoch.load(Ordering::Relaxed)
-    }
-
-    /// The profiles view's generation alone, without cloning the names.
-    pub fn profile_generation(&self) -> u32 {
-        self.profiles_info.lock().generation
     }
 
     /// Drop every host-set plugin parameter. The live profile switch calls
@@ -2285,7 +2613,20 @@ impl RendererControl {
 
     /// Current client-visible profiles view (active name + name list).
     pub fn profiles_info(&self) -> ProfilesInfo {
-        self.profiles_info.lock().clone()
+        self.profiles_info.lock().clone().unwrap_or_default()
+    }
+
+    /// The profile this engine runs: the one the config its live state was
+    /// last seeded from names active (a start, a restored live handoff, a
+    /// standby resume, a reload, a profile switch), which the file may no
+    /// longer have active. Every write a running engine makes lands in it
+    /// (docs/persistence-policy.md). `None` on a control no host seeded: its
+    /// writes follow the file's active profile.
+    pub fn running_profile(&self) -> Option<String> {
+        self.profiles_info
+            .lock()
+            .as_ref()
+            .map(|info| info.active.clone())
     }
 
     /// Register an additional render backend. Call at startup, before audio runs;
@@ -2294,6 +2635,23 @@ impl RendererControl {
     /// rebuild through it.
     pub fn register_backend(&self, factory: Box<dyn crate::backend_registry::BackendFactory>) {
         self.backend_registry.write().register(factory);
+    }
+
+    /// Declare a backend this build leaves out, with the reason a user reads.
+    /// A config that names it is then reported, and a save keeps the name for
+    /// a build that has the backend. Call at startup, where
+    /// [`Self::register_backend`] would have registered it.
+    pub fn declare_absent_backend(&self, id: &'static str, reason: &'static str) {
+        self.absent_backends.write().push((id, reason));
+    }
+
+    /// Why this build has no backend `id`, if it declared so.
+    pub fn absent_backend(&self, id: &str) -> Option<&'static str> {
+        self.absent_backends
+            .read()
+            .iter()
+            .find(|(absent, _)| *absent == id)
+            .map(|(_, reason)| *reason)
     }
 
     /// Set the object-generator listings (called by the engine from its
@@ -2341,6 +2699,46 @@ impl RendererControl {
     /// (`null` until the engine sets it).
     pub fn phantom_json(&self) -> String {
         serde_json::to_string(&*self.phantom_listing.read()).unwrap_or_else(|_| "null".to_string())
+    }
+
+    /// Have every band built from now on put the gain table it samples in
+    /// `recorder` too, for a file (`orender generate-vbap`). `None`: no more.
+    pub fn set_table_recorder(&self, recorder: Option<Arc<crate::gain_tables::TableRecorder>>) {
+        *self.table_recorder.write() = recorder;
+    }
+
+    /// Have every band built from now on take its gain table from `file` when
+    /// the file holds the one it would sample (`render.vbap_table`). `None`:
+    /// sample them all.
+    pub fn set_table_file(&self, file: Option<Arc<crate::gain_tables::TableFile>>) {
+        *self.table_file.write() = file;
+    }
+
+    /// The file the band builds take their gain tables from, if any.
+    pub fn table_file(&self) -> Option<Arc<crate::gain_tables::TableFile>> {
+        self.table_file.read().clone()
+    }
+
+    /// The config of a gain table file this renderer runs on, if any: what a
+    /// Save then leaves as the device has it
+    /// ([`crate::gain_tables::file_config::FileConfig::keep_own`]).
+    pub fn set_file_config(&self, config: Option<Arc<FileConfig>>) {
+        *self.file_config.write() = config;
+    }
+
+    /// The section another instance handed over to this one, until it is saved:
+    /// the config file does not have all of it, and what this renderer does not
+    /// play of it is nowhere else.
+    pub fn set_handed_over(&self, section: Option<Box<crate::config::RenderConfig>>) {
+        *self.handed_over.lock() = section;
+    }
+
+    pub fn handed_over(&self) -> Option<Box<crate::config::RenderConfig>> {
+        self.handed_over.lock().clone()
+    }
+
+    pub fn file_config(&self) -> Option<Arc<FileConfig>> {
+        self.file_config.read().clone()
     }
 
     /// The declared parameter `key` of plugin `id`, if the plugin is known
@@ -2586,6 +2984,70 @@ impl RendererControl {
             .store(hz.clamp(1.0, 1000.0).to_bits(), Ordering::Relaxed);
     }
 
+    /// Record that the layout this host was given explicitly did not load
+    /// and that the runtime came up without it (only one that exists to
+    /// report an error does: a real start fails), with the reason. For as
+    /// long as the runtime lives, a profile that has no layout of its own
+    /// plays on a stand-in for that layout, not on a layout to save.
+    pub fn set_host_layout_unavailable(&self, reason: String) {
+        *self.host_layout_unavailable.lock() = Some(reason);
+    }
+
+    /// Why the host's explicit layout is not there, if it did not load.
+    pub fn host_layout_unavailable(&self) -> Option<String> {
+        self.host_layout_unavailable.lock().clone()
+    }
+
+    /// Mark the layout in use as a stand-in for the configured one, which
+    /// did not load, or (`None`) as the configured one again: a layout that
+    /// loaded (a reload, a profile switch).
+    pub fn set_layout_substitute(&self, substitute: Option<SubstituteLayout>) {
+        *self.layout_substitute.lock() = substitute;
+        *self.stand_in_room.lock() = None;
+    }
+
+    /// Record the room the layout in use took the stage with, once the
+    /// section it plays for is in place (its live room seeded, the layout
+    /// fitted): `scaled` says whether that section stores a room scale.
+    /// Nothing when the layout in use is the section's own.
+    pub fn record_stand_in_room(&self, scaled: bool) {
+        let standing_in = self.layout_substitute.lock().is_some();
+        let room = standing_in.then(|| {
+            let radius_m = self.editable_layout.lock().radius_m;
+            let live = self.live.read();
+            StandInRoom {
+                scaled,
+                ratios: live.room_ratio,
+                rear: live.room_ratio_rear,
+                lower: live.room_ratio_lower,
+                radius_m,
+            }
+        });
+        *self.stand_in_room.lock() = room;
+    }
+
+    /// The room the layout in use took the stage with, while it stands in
+    /// for the configured one ([`Self::record_stand_in_room`]).
+    pub fn stand_in_room(&self) -> Option<StandInRoom> {
+        let room = *self.stand_in_room.lock();
+        room.filter(|_| self.layout_substitute.lock().is_some())
+    }
+
+    /// The configured layout the one in use stands in for, if it is a
+    /// stand-in ([`SubstituteLayout`]).
+    pub fn layout_substitute(&self) -> Option<SubstituteLayout> {
+        self.layout_substitute.lock().clone()
+    }
+
+    /// The user made the layout in use their own (an edit of its speakers,
+    /// their trims or filters, another layout put in its place): it is no
+    /// stand-in any more, and is saved like any layout.
+    pub fn adopt_layout_in_use(&self) {
+        if self.layout_substitute.lock().take().is_some() {
+            log::info!("the stand-in speaker layout was edited: it is saved from here on");
+        }
+    }
+
     /// Record this host's fallback cadences, once, at boot.
     ///
     /// See [`seed_cadences_from_config`](Self::seed_cadences_from_config) for
@@ -2621,7 +3083,11 @@ impl RendererControl {
     }
 
     /// Store the active config file path so the save-config OSC handler can use it.
+    /// Made absolute here, once: a relative `--config` names a file where it
+    /// was given, and this engine's stores stay next to it whatever the
+    /// process's working directory becomes.
     pub fn set_config_path(&self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
         *self.config_path.lock() = Some(path);
     }
 
@@ -2631,6 +3097,12 @@ impl RendererControl {
     /// config mismatches.
     pub fn config_path(&self) -> Option<PathBuf> {
         self.config_path.lock().clone()
+    }
+
+    /// Where this engine's stores are: next to its config, whenever that is
+    /// set, and only this engine's.
+    pub fn stores(&self) -> crate::managed_files::StoreRoot {
+        crate::managed_files::StoreRoot::following(Arc::clone(&self.config_path))
     }
 
     /// Record whether the active config path actually loaded (see field docs).
@@ -2662,9 +3134,42 @@ impl RendererControl {
     /// install can call this unconditionally without re-broadcast churn (a
     /// bank swap is rare: topology or engine flip).
     pub fn set_crossover_info(&self, info: CrossoverInfo) {
-        let mut guard = self.crossover_info.lock();
-        if guard.as_ref() != Some(&info) {
-            *guard = Some(info);
+        self.exchange_crossover_info(&mut Some(info));
+    }
+
+    /// Return displaced or duplicate facts to the caller for reclamation.
+    pub(crate) fn exchange_crossover_info(&self, info: &mut Option<CrossoverInfo>) {
+        self.publish_crossover(self.crossover_info.lock(), info);
+    }
+
+    /// Reserve both publications before installing a finished band set. A
+    /// control reader can be descheduled while it holds either lock.
+    /// On contention leave both facts and the active bank unchanged.
+    pub(crate) fn try_band_publication(
+        &self,
+        grid: Option<crate::evaluation_grid::EvaluationGrid>,
+    ) -> Option<impl FnOnce(&mut Option<CrossoverInfo>) + '_> {
+        let crossover = self.crossover_info.try_lock()?;
+        let installed = if grid.is_some() {
+            Some(self.grid.installed.try_lock()?)
+        } else {
+            None
+        };
+        Some(move |info: &mut Option<CrossoverInfo>| {
+            if let Some(mut slot) = installed {
+                *slot = grid;
+            }
+            self.publish_crossover(crossover, info);
+        })
+    }
+
+    fn publish_crossover(
+        &self,
+        mut guard: parking_lot::MutexGuard<'_, Option<CrossoverInfo>>,
+        info: &mut Option<CrossoverInfo>,
+    ) {
+        if info.is_some() && *guard != *info {
+            std::mem::swap(&mut *guard, info);
             drop(guard);
             self.bump_live_state();
         }
@@ -2760,6 +3265,78 @@ impl RendererControl {
         self.binaural_brir_status.store(Arc::new(status));
         self.brir_status_generation.fetch_add(1, Ordering::Release);
         self.bump_live_state();
+    }
+
+    /// The head-tracker helper's last status and the helper it is about
+    /// (see the field).
+    pub fn head_tracker_status(&self) -> Arc<crate::binaural::HeadTrackerReport> {
+        self.head_tracker_status.load_full()
+    }
+
+    /// Record a head-tracker status about no helper in particular (`off`,
+    /// the engine's own failures) and get it broadcast, when it differs.
+    pub fn set_head_tracker_status(&self, status: crate::binaural::HeadTrackerStatus) {
+        let selection = self.live.read().binaural.tracking.helper_selection;
+        let report = crate::binaural::HeadTrackerReport {
+            status,
+            about: None,
+            selection,
+        };
+        if **self.head_tracker_status.load() == report {
+            return;
+        }
+        self.head_tracker_status.store(Arc::new(report));
+        self.bump_live_state();
+    }
+
+    /// Record the status of the helper `about` names, as reported for the
+    /// selection `selection` (the
+    /// [`HeadTracking::helper_selection`](crate::binaural::HeadTracking::helper_selection)
+    /// its producer was started under), and get it broadcast, only when it
+    /// differs, so a helper repeating itself costs nothing.
+    ///
+    /// A report that is not about what the options call for now is refused
+    /// (`false`) and replaces nothing: another helper's, or the same
+    /// helper's from before it was left and chosen again, delivered late.
+    pub fn set_head_tracker_status_about(
+        &self,
+        status: crate::binaural::HeadTrackerStatus,
+        about: crate::binaural::HelperSpec,
+        selection: u64,
+    ) -> bool {
+        // Checked against the report it replaces, and again if another was
+        // recorded meanwhile: a change of the options followed by the
+        // engine's own status (about no helper) must not be overwritten by a
+        // report that was current when it arrived.
+        let mut replaced = self.head_tracker_status.load_full();
+        loop {
+            {
+                let live = self.live.read();
+                if live.binaural.wanted_helper() != Some(about)
+                    || selection != live.binaural.tracking.helper_selection
+                {
+                    return false;
+                }
+            }
+            if replaced.status == status
+                && replaced.about == Some(about)
+                && replaced.selection == selection
+            {
+                return true;
+            }
+            let report = Arc::new(crate::binaural::HeadTrackerReport {
+                status: status.clone(),
+                about: Some(about),
+                selection,
+            });
+            let previous = self.head_tracker_status.compare_and_swap(&replaced, report);
+            if Arc::ptr_eq(&previous, &replaced) {
+                break;
+            }
+            replaced = Arc::clone(&previous);
+        }
+        self.bump_live_state();
+        true
     }
 
     /// The last filter set the output correction stage prepared.
@@ -2874,7 +3451,7 @@ impl RendererControl {
         let in_use = live.binaural.output_mode == OutputMode::Binaural
             && matches!(
                 &live.binaural.hrir_source,
-                crate::binaural::HrirSource::Brir(path) if *path == status.path
+                crate::binaural::HrirSource::Brir(path) if **path == *status.path
             );
         in_use.then(|| f(loaded, &live))
     }
@@ -3041,14 +3618,17 @@ impl RendererControl {
             plan.geometry_generation = geometry_generation;
             plan.grid = Some(grid);
             plan.grid_generation = grid_generation;
+            plan.table_recorder = self.table_recorder.read().clone();
+            plan.table_file = self.table_file();
             plan
         })
     }
 
     /// Build a band-aware speaker gain table and serialize it for transfer.
     ///
-    /// For each crossover band (`compute_bands`), builds the band-restricted VBAP
-    /// topology and samples it over the SAME cartesian grid as the full table,
+    /// For each crossover band (`compute_bands`), builds the band-restricted
+    /// topology as `BandRenderer` does, one or two speakers included, and
+    /// samples it over the SAME cartesian grid as the full table,
     /// scattering band-local gains into full speaker-index order. Layouts with no
     /// crossover yield a single band (= the full layout). The result is cached raw
     /// and serialized per speaker for transfer (see [`crate::band_gaintable`]).
@@ -3069,12 +3649,14 @@ impl RendererControl {
             let live = self.live.read();
             // The published topology's room: the bands are built from its
             // layout, so the table reads positions in the room its speakers
-            // were placed in.
-            let config = evaluation_build_config_from_live(
+            // were placed in. Its distance settings too, which its bands
+            // render with (`DistanceSettings`).
+            let mut config = evaluation_build_config_from_live(
                 &live,
                 topology.room,
                 live.evaluation.allow_negative_z,
             );
+            topology.distance.pin(&mut config);
             // The axes below are as long as the sizes asked for: refuse a
             // grid past the table budget before allocating them.
             let c = &config.cartesian;
@@ -3116,7 +3698,10 @@ impl RendererControl {
             let indices = band.speaker_indices.clone();
             let n = indices.len();
             let mut gains = vec![0.0f32; cell_count * speaker_count];
-            if n >= 3 {
+            // Every band with a speaker has an engine, as `BandRenderer`
+            // builds it: one or two speakers have no triangle, but their
+            // engine still attenuates with distance and pans between two.
+            if n > 0 {
                 let band_layout = crate::speaker_layout::SpeakerLayout {
                     radius_m: layout.radius_m,
                     speakers: indices
@@ -3124,10 +3709,11 @@ impl RendererControl {
                         .map(|&i| layout.speakers[i].clone())
                         .collect(),
                 };
-                let band_topology = self
+                let mut plan = self
                     .prepare_topology_rebuild_for_layout(band_layout, topology.room)
-                    .ok_or_else(|| anyhow::anyhow!("failed to prepare band topology"))?
-                    .build_band_topology_reusing(None)?;
+                    .ok_or_else(|| anyhow::anyhow!("failed to prepare band topology"))?;
+                topology.distance.pin(&mut plan.evaluation_build_config);
+                let band_topology = plan.build_band_topology_reusing(None)?;
                 // The band's own gains, one row of `n` per cell, then scattered
                 // to the layout's speakers.
                 let backend = &band_topology.backend;
@@ -3153,15 +3739,6 @@ impl RendererControl {
                     let base = idx * speaker_count;
                     for (gi, &g) in cell.iter().enumerate() {
                         gains[base + indices[gi]] = g;
-                    }
-                }
-            } else if n > 0 {
-                // <3 speakers: no VBAP solution — uniform fill for the band's speakers.
-                let v = 1.0 / (n as f32).sqrt();
-                for idx in 0..cell_count {
-                    let base = idx * speaker_count;
-                    for &gi in &indices {
-                        gains[base + gi] = v;
                     }
                 }
             }
@@ -3240,5 +3817,351 @@ impl RendererControl {
 
     pub fn bridge_supported_drc_modes(&self) -> Vec<String> {
         self.bridge_supported_drc_modes.lock().clone()
+    }
+}
+
+#[cfg(test)]
+mod tracking_write_tests {
+    use crate::binaural::HeadTrackingSource;
+
+    /// Every way to change where poses come from drops the samples of the
+    /// stream before, and the other options keep them.
+    #[test]
+    fn a_change_of_stream_forgets_the_samples_of_the_one_before() {
+        use crate::binaural::{CalibrationStep, HeadPose, HeadTracking, HeadTrackingFormat};
+        let control = crate::test_support::fixture_control();
+        let write = |f: &dyn Fn(&mut HeadTracking)| f(&mut control.live.write().binaural.tracking);
+        let captured = || {
+            let live = control.live.read();
+            let t = &live.binaural.tracking;
+            (t.last_raw.is_some(), t.calibration.step())
+        };
+        let feed = || {
+            write(&|t| {
+                t.ingest(
+                    HeadPose::from_euler_deg(90.0, 0.0, 0.0),
+                    HeadPose::identity(),
+                    std::time::Instant::now(),
+                );
+                t.calibrate(CalibrationStep::Front).unwrap();
+            });
+            assert_eq!(captured(), (true, 1));
+        };
+        let changes: [&dyn Fn(&mut HeadTracking); 5] = [
+            &|t| t.address = Some("/rot".into()),
+            &|t| t.format = HeadTrackingFormat::Euler,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.sony_port = 4251,
+            &|t| t.source = HeadTrackingSource::Nx,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            feed();
+            write(change);
+            assert_eq!(captured(), (false, 0), "change {i}");
+            let reference = control.live.read().binaural.tracking.reference;
+            write(&|t| assert!(t.recenter().is_err(), "change {i}"));
+            let live = control.live.read();
+            assert_eq!(live.binaural.tracking.reference, reference, "change {i}");
+        }
+        // An unrelated write shares the address with the copy it started from.
+        let address = || {
+            control
+                .live
+                .read()
+                .binaural
+                .tracking
+                .address
+                .clone()
+                .unwrap()
+        };
+        let before = address();
+        control.live.write().master_gain = 0.25;
+        assert!(std::sync::Arc::ptr_eq(&before, &address()));
+        // Nx reads neither the port nor the OSC options.
+        feed();
+        write(&|t| {
+            t.sony_port = 4243;
+            t.address = None;
+            t.smoothing = 0.5;
+            t.invert = true;
+        });
+        assert_eq!(captured(), (true, 1));
+    }
+    /// A change of sensor retires the pose the sensor of before left: the
+    /// new one may never send any, and nothing else would bring the head
+    /// back. A pose set by hand is not the stream's, and stays, also when it
+    /// is the very value the stream left.
+    #[test]
+    fn a_change_of_stream_retires_the_pose_of_the_one_before() {
+        use crate::binaural::{HeadPose, HeadTracking, HeadTrackingFormat};
+        let turned = HeadPose::from_euler_deg(90.0, 0.0, 0.0);
+        let by_hand = HeadPose::from_euler_deg(-30.0, 0.0, 0.0);
+        type Change<'a> = &'a dyn Fn(&mut HeadTracking);
+        let changes: [Change; 4] = [
+            &|t| t.source = HeadTrackingSource::Nx,
+            &|t| t.source = HeadTrackingSource::Sony,
+            &|t| t.address = Some("/other".into()),
+            &|t| t.address = None,
+        ];
+        let tracked = || HeadTracking {
+            address: Some("/rot".into()),
+            smoothing: 0.0,
+            ..HeadTracking::default()
+        };
+        for (i, change) in changes.iter().enumerate() {
+            let control = crate::test_support::fixture_control();
+            let pose = || control.live.read().binaural.head_pose;
+            let feed = || {
+                let mut live = control.live.write();
+                let current = live.binaural.head_pose;
+                live.binaural.head_pose =
+                    live.binaural
+                        .tracking
+                        .ingest(turned, current, std::time::Instant::now());
+            };
+            // The stream's pose goes with the stream…
+            control.live.write().binaural.tracking = tracked();
+            feed();
+            assert_eq!(pose(), turned.conjugate(), "change {i}");
+            change(&mut control.live.write().binaural.tracking);
+            assert_eq!(pose(), HeadPose::identity(), "change {i}");
+            // …one set by hand after it stays, its value the stream's
+            // included, and so does one set in the same write as the change.
+            for manual in [by_hand, turned.conjugate()] {
+                control.live.write().binaural.tracking = tracked();
+                feed();
+                control.live.write().binaural.set_manual_pose(manual);
+                change(&mut control.live.write().binaural.tracking);
+                assert_eq!(pose(), manual, "by hand, change {i}");
+            }
+            control.live.write().binaural.tracking = tracked();
+            feed();
+            {
+                let mut live = control.live.write();
+                change(&mut live.binaural.tracking);
+                live.binaural.set_manual_pose(by_hand);
+            }
+            assert_eq!(pose(), by_hand, "same write, change {i}");
+        }
+        // What leaves the sensor as it is leaves the pose: the other
+        // options, and the same sensor read in another format.
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.tracking = tracked();
+        {
+            let mut live = control.live.write();
+            let current = live.binaural.head_pose;
+            live.binaural.head_pose =
+                live.binaural
+                    .tracking
+                    .ingest(turned, current, std::time::Instant::now());
+        }
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.invert = true;
+        control.live.write().master_gain = 0.5;
+        control.live.write().binaural.tracking.format = HeadTrackingFormat::Euler;
+        assert_eq!(control.live.read().binaural.head_pose, turned.conjugate());
+    }
+}
+
+#[cfg(test)]
+mod helper_selection_tests {
+    use crate::binaural::HeadTrackingSource;
+
+    /// A helper source left and chosen again is another selection: what was
+    /// recorded for the first one (a device, a battery, a state) is not
+    /// shown for the second, and a report of the first delivered late is
+    /// refused. Every way to call for another helper counts, and nothing
+    /// else does.
+    #[test]
+    fn the_helper_selection_counts_the_changes_of_helper() {
+        use crate::binaural::{HeadTrackerStatus, HelperSpec, HelperState};
+        let control = crate::test_support::fixture_control();
+        control.live.write().binaural.output_mode = super::OutputMode::Binaural;
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Sony;
+        let spec = || HelperSpec::from_tracking(&control.live.read().binaural.tracking).unwrap();
+        let selection = || control.live.read().binaural.tracking.helper_selection;
+        let receiving = |device: &str| HeadTrackerStatus {
+            state: HelperState::Receiving,
+            device: Some(device.into()),
+            battery: Some(80.0),
+            message: None,
+        };
+        let shown = || {
+            let live = control.live.read();
+            let binaural = live.binaural.output_mode == super::OutputMode::Binaural;
+            control
+                .head_tracker_status()
+                .shown_for(&live.binaural.tracking, binaural)
+                .and_then(|status| status.device.clone())
+        };
+        let first = spec();
+        let start = selection();
+        assert!(control.set_head_tracker_status_about(receiving("old"), first, start));
+        assert_eq!(shown().as_deref(), Some("old"));
+
+        // Writes the helper does not depend on keep the selection.
+        control.live.write().binaural.tracking.smoothing = 0.5;
+        control.live.write().binaural.tracking.helper_selection = 0;
+        control.live.write().master_gain = 0.5;
+        assert_eq!(selection(), start);
+        assert_eq!(shown().as_deref(), Some("old"));
+
+        // Each round trip ends on the same options, which call for the same
+        // helper, and on another selection.
+        type Write<'a> = &'a dyn Fn(&mut super::LiveParams);
+        let trips: [(Write, Write); 4] = [
+            (&|l| l.binaural.tracking.sony_port = 5000, &|l| {
+                l.binaural.tracking.sony_port = crate::binaural::DEFAULT_SONY_PORT
+            }),
+            (
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Osc,
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
+            ),
+            (
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Nx,
+                &|l| l.binaural.tracking.source = HeadTrackingSource::Sony,
+            ),
+            (
+                &|l| l.binaural.output_mode = super::OutputMode::SpeakerArray,
+                &|l| l.binaural.output_mode = super::OutputMode::Binaural,
+            ),
+        ];
+        let mut last = start;
+        for (i, (away, back)) in trips.iter().enumerate() {
+            away(&mut control.live.write());
+            assert_eq!(shown(), None, "away {i}");
+            // Its producer still reports while the options are elsewhere.
+            let state = control.live_state_generation();
+            assert!(!control.set_head_tracker_status_about(receiving("late"), first, last));
+            back(&mut control.live.write());
+            assert_eq!(spec(), first, "trip {i}");
+            assert!(selection() > last, "trip {i}");
+            // The report of before is not shown again, and one held back
+            // from that selection is refused: it replaces nothing.
+            assert_eq!(shown(), None, "back {i}");
+            assert!(!control.set_head_tracker_status_about(receiving("late"), first, last));
+            assert_eq!(shown(), None, "late {i}");
+            assert_eq!(control.live_state_generation(), state, "late {i}");
+            // The producer started for the new selection is taken.
+            last = selection();
+            assert!(control.set_head_tracker_status_about(receiving("new"), first, last));
+            assert_eq!(shown().as_deref(), Some("new"), "trip {i}");
+            assert!(control.live_state_generation() > state, "broadcast {i}");
+        }
+        // The same status under the same selection is recorded once.
+        let state = control.live_state_generation();
+        assert!(control.set_head_tracker_status_about(receiving("new"), first, last));
+        assert_eq!(control.live_state_generation(), state);
+        // Away and back within one write is no other helper.
+        {
+            let mut live = control.live.write();
+            live.binaural.tracking.source = HeadTrackingSource::Nx;
+            live.binaural.tracking.source = HeadTrackingSource::Sony;
+        }
+        assert_eq!(selection(), last);
+        assert_eq!(shown().as_deref(), Some("new"));
+
+        // Another helper's late report does not displace the current one's.
+        control.live.write().binaural.tracking.source = HeadTrackingSource::Nx;
+        let nx = spec();
+        let now = selection();
+        assert!(control.set_head_tracker_status_about(receiving("nx"), nx, now));
+        for stale in [last, now] {
+            assert!(!control.set_head_tracker_status_about(receiving("late"), first, stale));
+        }
+        assert!(!control.set_head_tracker_status_about(receiving("late"), nx, last));
+        assert_eq!(shown().as_deref(), Some("nx"));
+        // One about no helper in particular always is.
+        control.set_head_tracker_status(HeadTrackerStatus::engine(HelperState::Error, None));
+        assert_eq!(control.head_tracker_status().state, HelperState::Error);
+    }
+
+    /// The helper sessions ended stay ended when the params are replaced
+    /// whole (a profile applied to the running engine starts from the
+    /// defaults): a pose of an ended session is not accepted again.
+    #[test]
+    fn the_ended_helper_sessions_survive_a_replacement_of_the_params() {
+        let control = crate::test_support::fixture_control();
+        let session = || control.live.read().binaural.tracking.helper_session;
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(5);
+        assert_eq!(session(), 5);
+        *control.live.write() = super::LiveParams::default();
+        assert_eq!(session(), 5, "replaced by the defaults");
+        control.live.write().binaural.tracking = Default::default();
+        assert_eq!(session(), 5, "the tracking block replaced");
+        control.live.write().binaural.tracking.helper_session = 2;
+        assert_eq!(session(), 5, "never lowered");
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(4);
+        assert_eq!(session(), 5, "a late call for an older session");
+        control
+            .live
+            .write()
+            .binaural
+            .tracking
+            .end_helper_sessions(6);
+        assert_eq!(session(), 6);
+    }
+}
+
+#[cfg(test)]
+mod gain_ceiling_tests {
+    use super::*;
+
+    /// One gain ceiling, linear and in dB: a layout's `gain_db` never turns
+    /// into more than a control may set.
+    #[test]
+    fn every_gain_representation_shares_one_ceiling() {
+        assert!((20.0 * MAX_LINEAR_GAIN.log10() - MAX_GAIN_DB).abs() < 1e-3);
+        assert!(is_settable_gain(MAX_LINEAR_GAIN));
+        for refused in [MAX_LINEAR_GAIN + 0.01, -0.1, f32::NAN, f32::INFINITY] {
+            assert!(!is_settable_gain(refused), "{refused}");
+        }
+        assert!(speaker_gain_linear(60.0) <= MAX_LINEAR_GAIN);
+        assert!(speaker_gain_linear(MAX_GAIN_DB) <= MAX_LINEAR_GAIN);
+        assert!((speaker_gain_linear(6.0) - 1.995).abs() < 1e-2);
+    }
+}
+
+#[cfg(test)]
+mod stand_in_room_tests {
+    use super::StandInRoom;
+
+    /// The Studio's room form re-bases the ratios on the width and sends
+    /// the radius with them: the same room in metres. A depth, a height, a
+    /// rear or lower extent, or a radius changed alone is another.
+    #[test]
+    fn a_room_is_compared_in_metres() {
+        let room = StandInRoom {
+            scaled: false,
+            ratios: [2.0, 3.0, 1.0],
+            rear: 1.5,
+            lower: 0.5,
+            radius_m: 1.0,
+        };
+        assert!(room.same_metres([2.0, 3.0, 1.0], 1.5, 0.5, 1.0));
+        assert!(
+            room.same_metres([1.0, 1.5, 0.5], 0.75, 0.25, 2.0),
+            "re-based"
+        );
+        for (what, ratios, rear, lower, radius) in [
+            ("front", [2.0, 4.0, 1.0], 1.5, 0.5, 1.0),
+            ("height", [2.0, 3.0, 1.2], 1.5, 0.5, 1.0),
+            ("rear", [2.0, 3.0, 1.0], 2.0, 0.5, 1.0),
+            ("lower", [2.0, 3.0, 1.0], 1.5, 0.6, 1.0),
+            ("radius", [2.0, 3.0, 1.0], 1.5, 0.5, 1.5),
+            ("width", [1.0, 1.5, 0.5], 0.75, 0.25, 1.0),
+        ] {
+            assert!(!room.same_metres(ratios, rear, lower, radius), "{what}");
+        }
     }
 }

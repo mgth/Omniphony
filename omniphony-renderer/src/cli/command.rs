@@ -8,11 +8,8 @@ use clap::{
 
 use renderer::live_params::ChannelRenderMode;
 
-pub const VERSION_INFO: &str = concat!(
-    env!("VERGEN_GIT_DESCRIBE"),
-    " Built: ",
-    env!("BUILD_TIMESTAMP")
-);
+/// The build, as the engine stamps it for both hosts.
+pub use runtime_control::CLI_VERSION as VERSION_INFO;
 
 /// What `--version` prints: the build, then what it pairs with, so a
 /// mismatch can be read off before anything plays (`docs/installer.md`,
@@ -96,6 +93,7 @@ impl ParsedCli {
     }
 }
 
+#[derive(Default)]
 pub struct RenderArgSources<'a> {
     matches: Option<&'a ArgMatches>,
 }
@@ -125,25 +123,67 @@ pub enum Commands {
     /// Render the specified input stream to a realtime output backend.
     Render(Box<RenderArgs>),
 
-    /// Generate VBAP gain table from speaker layout configuration
+    /// Sample the gain tables of a speaker layout, crossover bands included, and
+    /// write them to a file
     GenerateVbap(GenerateVbapArgs),
 
     /// Load the decoder bridges the way `render` would and report each one;
     /// exits with an error, and the reason, when none loads
     CheckBridges(CheckBridgesArgs),
 
+    /// Pair a client on another machine with the running engine, or list
+    /// and revoke the paired clients (needs `render.remote_control_port`)
+    Pair(PairArgs),
+
     /// Write an IAMF file as a private IEC 61937 burst stream (test tool).
     #[command(name = "wrap-iec61937", hide = true)]
     WrapIec61937(WrapIec61937Args),
 
-    /// List the realtime output devices (Windows only): the ASIO ones, or the
-    /// WASAPI ones when no ASIO driver is installed
+    /// List the realtime output devices (Windows only): the ASIO drivers and
+    /// the WASAPI endpoints, each with the host it plays through
     #[cfg(target_os = "windows")]
     ListAsioDevices,
 
     /// List available CoreAudio output devices (macOS only)
     #[cfg(target_os = "macos")]
     ListCoreaudioDevices,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PairArgs {
+    /// Name of the new client, as it will be listed (e.g. "living room tablet")
+    #[arg(long, value_name = "NAME", required_unless_present_any = ["list", "revoke"])]
+    pub name: Option<String>,
+
+    /// What the client may do: `viewer` watches, `operator` drives the live
+    /// controls, `admin` also saves, switches profiles, uploads and restarts
+    #[arg(long, value_name = "ROLE", default_value = "operator",
+          value_parser = ["viewer", "operator", "admin"])]
+    pub role: String,
+
+    /// List the paired clients
+    #[arg(long, conflicts_with_all = ["name", "revoke"])]
+    pub list: bool,
+
+    /// Forget a paired client and end its connections
+    #[arg(long, value_name = "NAME", conflicts_with = "name")]
+    pub revoke: Option<String>,
+
+    /// Name or address the client reaches this machine at, to print the
+    /// pairing link
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Control port of the running engine, when not the configured
+    /// `render.osc_rx_port`
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+
+    /// Loopback address the running engine takes its control at, when not
+    /// the configured `render.osc_bind` (an engine started with
+    /// `--osc-bind 127.0.0.2`)
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -219,6 +259,13 @@ pub struct RenderArgs {
     #[arg(long, value_name = "PORT", default_value_t = renderer::runtime_env::default_osc_rx_port())]
     pub osc_rx_port: u16,
 
+    /// Address the OSC control port listens on: 127.0.0.1 (the default) keeps
+    /// it on this machine; 0.0.0.0 opens it to the network (a remote Studio,
+    /// head tracking from a phone). A remote client never gets the controls
+    /// that touch files or the process (bridges, paths, uploads, save, restart).
+    #[arg(long, value_name = "ADDR", default_value = renderer::config_fields::osc_bind::DEFAULT)]
+    pub osc_bind: String,
+
     /// Run as a yieldable (standby) instance: shut down cleanly when another
     /// local instance requests the OSC port via /omniphony/control/yield_port.
     /// Used by Studio-launched standby renderers so an mpv-embedded renderer
@@ -260,11 +307,19 @@ pub struct RenderArgs {
     #[arg(long, value_name = "LAYOUT")]
     pub speaker_layout: Option<PathBuf>,
 
-    /// Load pre-computed VBAP gain table from binary file (faster initialization)
-    /// If specified, --vbap-azimuth-resolution, --vbap-elevation-resolution,
-    /// and --vbap-distance-res are ignored
+    /// Start from the gain tables in FILE, made by `orender generate-vbap` with
+    /// this config, instead of computing them. A table that does not match the
+    /// config is computed, with a warning; a file that cannot be read is an
+    /// error
     #[arg(long, value_name = "FILE")]
     pub vbap_table: Option<PathBuf>,
+
+    /// Use the rendering settings stored in the gain table file (layout, room,
+    /// crossover, distance model, backend, evaluation grid) instead of those of
+    /// the config, which is not modified. Flags given here still win. The
+    /// output, the network and every path stay those of this machine
+    #[arg(long)]
+    pub vbap_table_config: bool,
 
     /// VBAP spreading coefficient (0.0 = point source, 1.0 = maximum spread)
     /// Deprecated: Use --vbap-distance-res instead for dynamic per-object spread
@@ -310,7 +365,9 @@ pub struct RenderArgs {
     #[arg(
         long,
         value_name = "DB",
-        default_value_t = renderer::config_fields::master_gain::DEFAULT,
+        default_value_t = renderer::dsp::db::linear_to_db(
+            renderer::options::nested_defaults::master_gain
+        ),
         allow_hyphen_values = true
     )]
     pub master_gain: f32,
@@ -420,26 +477,28 @@ pub struct WrapIec61937Args {
 
 #[derive(Debug, Clone, Args)]
 pub struct GenerateVbapArgs {
-    /// Speaker layout configuration file (YAML)
+    /// Speaker layout file (YAML) to sample the tables for, instead of the
+    /// config's layout
     #[arg(long, value_name = "LAYOUT")]
-    pub speaker_layout: PathBuf,
+    pub speaker_layout: Option<PathBuf>,
 
-    /// Output path for binary VBAP gain table
+    /// File to write the gain tables to
     #[arg(long, short = 'o', value_name = "FILE")]
     pub output: PathBuf,
 
-    /// VBAP azimuth resolution in degrees (1-10)
-    #[arg(long, value_name = "DEG", default_value_t = 1)]
-    pub az_res: i32,
+    /// Decoder bridge the tables will be used with, instead of the configured
+    /// or discovered ones: it says which grid they are on, unless the config
+    /// does. Of several, the first one's grid is used
+    #[arg(long = "bridge-path", value_name = "FILE")]
+    pub bridge_paths: Vec<PathBuf>,
 
-    /// VBAP elevation resolution in degrees (1-10)
-    #[arg(long, value_name = "DEG", default_value_t = 1)]
-    pub el_res: i32,
-
-    /// VBAP spread resolution (step between pre-computed spread tables)
-    /// Use 0.0 for single table with spread=0, or e.g. 0.25 for dynamic spread support
-    #[arg(long, value_name = "RESOLUTION", default_value_t = 0.25)]
-    pub spread_res: f32,
+    // Of the format before crossover bands: refused, with what replaces them.
+    #[arg(long, hide = true)]
+    pub az_res: Option<i32>,
+    #[arg(long, hide = true)]
+    pub el_res: Option<i32>,
+    #[arg(long, hide = true)]
+    pub spread_res: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]

@@ -225,7 +225,7 @@ if chosen != current {
 | Section | Groups | Status |
 |---|---|---|
 | Renderer (`renderer.rs`) | Output mode (`choice_cards`: speakers, headphones, headphones on a virtual room) kept under the header, folded or not; decode thread (always offered; a note says it takes effect in the embedded engine only) above the tabs; Backend, Evaluation, Distance model, Distance diffuse, Ramp; Crossover on both tabs. The tab bar is drawn only where the render runs both stages (a virtual or measured room on headphones): on the speakers the Renderer groups stand alone, on the direct headphone path the Binaural groups do, without the crossover (`RendererTab::on_path`) | follows this document |
-| Renderer › Binaural tab (`binaural.rs`) | HRTF, Distance, Listening room, Head tracking; not drawn while the output is the speakers | follows |
+| Renderer › Binaural tab (`binaural.rs`) | HRTF, LFE (drawn when the renderer declares `binaural_lfe_gain_db`, on every headphone path), Distance, Listening room, Head tracking; a measured room (BRIR) draws HRTF, LFE and Head tracking only; not drawn while the output is the speakers | follows |
 | Latency (`latency.rs`) | Global far actions, Local resampling controller (its switch in the bar, pause and the wizard in the inset), Stabilization phases | follows |
 | Master (`audio.rs`) | Auto-gain (switch and clip dot in the bar, ceiling in the inset) | follows |
 | DRC / Loudness (`drc.rs`) | DRC (mode; weight), Loudness (switch; readouts) | follows |

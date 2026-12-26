@@ -3,7 +3,6 @@ mod barycenter_backend;
 mod degenerate_vbap_backend;
 mod distance_attenuation;
 mod distance_diffuse;
-mod evaluation_artifact;
 mod experimental_distance_backend;
 mod gain_scratch;
 mod hybrid_backend;
@@ -13,7 +12,7 @@ pub mod size_to_spread;
 mod vbap_backend;
 mod volumetric_backend;
 
-use crate::spatial_vbap::{DistanceModel, adm_to_spherical, spherical_to_adm};
+use crate::spatial_vbap::{DistanceModel, adm_to_spherical};
 use crate::speaker_layout::SpeakerLayout;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -22,19 +21,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use band_gains::BandGains;
-pub use barycenter_backend::BarycenterBackend;
+pub use barycenter_backend::{BarycenterBackend, BarycenterLiveParams};
 pub use degenerate_vbap_backend::DegenerateVbapBackend;
 use distance_attenuation::DistanceAttenuatedModel;
 use distance_diffuse::DistanceDiffuseModel;
-pub use evaluation_artifact::{
-    BackendRestoreSnapshot, SerializedEvaluationMode, build_backend_restore_snapshot,
+pub use experimental_distance_backend::{
+    ExperimentalDistanceBackend, ExperimentalDistanceLiveParams,
 };
-pub use experimental_distance_backend::ExperimentalDistanceBackend;
 pub use gain_scratch::{GainScratch, foreign_scratch};
 pub use hybrid_backend::{BlendCurve, HybridBackend};
 pub use neighbour_hint::{HintSlot, NeighbourHint};
 pub use room_transform::room_scaled_position;
 pub use size_to_spread::{SizeToSpreadMode, reduce_size_to_spread};
+pub(crate) use vbap_backend::VbapHullParams;
 pub use vbap_backend::{VbapBackend, VbapSpreadParams};
 pub use volumetric_backend::{
     CentralDistribution, LoudspeakerSurface, VolumetricBackend, VolumetricParams,
@@ -126,6 +125,17 @@ pub struct CartesianEvaluationConfig {
     pub z_neg_size: usize,
 }
 
+impl CartesianEvaluationConfig {
+    /// The positions its table is sampled at, along each axis.
+    pub(crate) fn cells(&self) -> [usize; 3] {
+        [
+            self.x_size.max(2),
+            self.y_size.max(2),
+            self.z_size.max(2).saturating_add(self.z_neg_size),
+        ]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct PolarEvaluationConfig {
     pub azimuth_values: usize,
@@ -133,6 +143,17 @@ pub struct PolarEvaluationConfig {
     pub distance_values: usize,
     pub distance_max: f32,
     pub allow_negative_z: bool,
+}
+
+impl PolarEvaluationConfig {
+    /// The positions its table is sampled at, along each axis.
+    pub(crate) fn cells(&self) -> [usize; 3] {
+        [
+            self.azimuth_values.max(2),
+            self.elevation_values.max(2),
+            self.distance_values.max(2),
+        ]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -261,11 +282,17 @@ fn sample_rows(
     if row_len == 0 {
         return gains;
     }
+    // Give up a background time slice roughly every 128 cells,
+    // always at a row boundary so the neighbour walk stays intact.
+    let rows_per_yield = (128 / cells_per_row).max(1);
     crate::background_pool::install(|| {
         gains.par_chunks_mut(row_len).enumerate().for_each_init(
             // One scratch and one hint per worker, not per row.
             || (model.new_scratch(), NeighbourHint::new()),
             |(scratch, hint), (row, row_gains)| {
+                if row.is_multiple_of(rows_per_yield) {
+                    crate::background_pool::yield_if_background();
+                }
                 hint.begin_row();
                 let mut request = template;
                 for (cell, cell_gains) in row_gains.chunks_mut(speaker_count).enumerate() {
@@ -279,12 +306,19 @@ fn sample_rows(
     gains
 }
 
+/// Asked for the gains of an evaluation before they are sampled, with its
+/// number of tables (one per object-size step) and of gains in each: `None`
+/// has them sampled. Called once the evaluation is known to be within
+/// [`MAX_EVALUATION_TABLE_BYTES`].
+pub type StoredTables<'a> = &'a dyn Fn(usize, usize) -> Option<Vec<Vec<f32>>>;
+
 pub trait EvaluationStrategy {
     fn effective_mode(&self) -> EffectiveEvaluationMode;
     fn prepare(
         self,
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
+        stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>>;
 }
 
@@ -334,8 +368,7 @@ pub trait PreparedEvaluator: Send + Sync {
     }
     /// The decorated gain model this evaluator wraps, when it holds one. Shared
     /// (`Arc`) so a geometry-unchanged recompute can reuse it and rebuild only the
-    /// evaluation wrapper (no re-triangulation). Default `None` (e.g. a from-file
-    /// artifact evaluator that owns a table, not a model). See
+    /// evaluation wrapper (no re-triangulation). Default `None`. See
     /// `PreparedRenderEngine::decorated_model`.
     fn model_arc(&self) -> Option<Arc<dyn GainModel>> {
         None
@@ -346,7 +379,6 @@ pub trait PreparedEvaluator: Send + Sync {
     /// the flag, and they read it via interior mutability. Default: no-op
     /// (realtime evaluators recompute live and ignore it here).
     fn set_position_interpolation(&self, _interpolate: bool) {}
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()>;
     /// Borrow the sampled cartesian table + axes, when this evaluator is a
     /// precomputed cartesian one. Default `None` (realtime/polar). Crate-internal
     /// view type, used only to merge bands into a `MultiBandCartesianTable`.
@@ -361,12 +393,10 @@ pub trait PreparedEvaluator: Send + Sync {
     fn polar_parts(&self) -> Option<PolarParts<'_>> {
         None
     }
-    /// Serialize the precomputed evaluation table (gains grid + metadata) to the
-    /// portable artifact byte layout, so it can be shipped to clients (chunked) and
-    /// rebuilt verbatim. Default: unsupported (realtime evaluators hold no table).
-    fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        let _ = speaker_layout;
-        anyhow::bail!("evaluator has no precomputed table to serialize")
+    /// The gains this evaluator sampled, one slice per object-size step; none
+    /// when it samples nothing.
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        Vec::new()
     }
 }
 
@@ -396,20 +426,17 @@ impl PreparedEvaluator for RealtimeEvaluator {
     fn compute_gains(&self, req: &RenderRequest, scratch: &mut GainScratch, out: &mut [f32]) {
         self.model.compute_gains(req, scratch, out)
     }
+}
 
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        let _ = (path, speaker_layout);
-        anyhow::bail!("only precomputed evaluators can be exported to a from-file artifact")
-    }
+/// The gains given in place of sampling, when they are as many as the
+/// evaluator reads: it indexes them without a check of its own.
+fn of_size(gains: Option<Vec<f32>>, size: usize) -> Option<Vec<f32>> {
+    gains.filter(|gains| gains.len() == size)
 }
 
 pub struct SampledCartesianEvaluator {
     model: Arc<dyn GainModel>,
-    x_positions: Vec<f32>,
-    y_positions: Vec<f32>,
-    z_positions: Vec<f32>,
-    // Precomputed division-free lookups for the runtime table read. Kept in sync
-    // with the *_positions arrays above (the source of truth for serialization).
+    // Division-free lookups for the runtime table read.
     x_lut: AxisLut,
     y_lut: AxisLut,
     z_lut: AxisLut,
@@ -418,13 +445,20 @@ pub struct SampledCartesianEvaluator {
     /// Read-time only (nearest cell vs trilinear). Interior-mutable so the live
     /// toggle can update it without rebuilding the table (see `set_position_interpolation`).
     position_interpolation: AtomicBool,
-    frozen_request: RenderRequest,
-    backend_restore_snapshot: Option<BackendRestoreSnapshot>,
 }
 
 impl SampledCartesianEvaluator {
     /// Sample `model` over the cartesian grid.
     pub fn new(model: Arc<dyn GainModel>, config: &EvaluationBuildConfig) -> Self {
+        Self::with_gains(model, config, None)
+    }
+
+    /// [`Self::new`], on the table it would sample when there is one.
+    fn with_gains(
+        model: Arc<dyn GainModel>,
+        config: &EvaluationBuildConfig,
+        gains: Option<Vec<f32>>,
+    ) -> Self {
         // Intentionally sample and query the precomputed cartesian evaluator in native
         // ADM coordinates. The backend remains responsible for any room/depth transforms,
         // so the runtime can read gains directly from object positions without converting
@@ -438,35 +472,26 @@ impl SampledCartesianEvaluator {
         let template = config.request_template;
         // Rows run along x, so the flat table keeps its z→y→x cell order, which
         // the runtime table lookup relies on.
-        let gains = sample_rows(model.as_ref(), template, ny * nz, nx, |row, xi| {
-            [
-                x_positions[xi] as f64,
-                y_positions[row % ny] as f64,
-                z_positions[row / ny] as f64,
-            ]
+        let gains = of_size(gains, nx * ny * nz * speaker_count).unwrap_or_else(|| {
+            sample_rows(model.as_ref(), template, ny * nz, nx, |row, xi| {
+                [
+                    x_positions[xi] as f64,
+                    y_positions[row % ny] as f64,
+                    z_positions[row / ny] as f64,
+                ]
+            })
         });
-        let backend_restore_snapshot = build_backend_restore_snapshot(
-            model.backend_id(),
-            model.backend_label(),
-            SerializedEvaluationMode::PrecomputedCartesian,
-            config,
-        );
         let x_lut = AxisLut::from_values(&x_positions);
         let y_lut = AxisLut::from_values(&y_positions);
         let z_lut = AxisLut::from_values(&z_positions);
         Self {
             model,
-            x_positions,
-            y_positions,
-            z_positions,
             x_lut,
             y_lut,
             z_lut,
             gains,
             speaker_count,
             position_interpolation: AtomicBool::new(config.position_interpolation),
-            frozen_request: config.request_template,
-            backend_restore_snapshot,
         }
     }
 }
@@ -504,6 +529,10 @@ impl PreparedEvaluator for SampledCartesianEvaluator {
         Some(self.parts())
     }
 
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        vec![&self.gains]
+    }
+
     fn compute_gains(&self, req: &RenderRequest, _scratch: &mut GainScratch, out: &mut [f32]) {
         // Read the table directly from native ADM coordinates. This avoids a render-time
         // round-trip through spherical/effect-space conversions for the cartesian path.
@@ -513,37 +542,11 @@ impl PreparedEvaluator for SampledCartesianEvaluator {
             out,
         );
     }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        std::fs::write(path, self.artifact_bytes(speaker_layout)?)?;
-        Ok(())
-    }
-
-    fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        evaluation_artifact::LoadedEvaluationArtifact::from_sampled_cartesian(
-            self.model.backend_id(),
-            self.model.backend_label(),
-            speaker_layout,
-            self.frozen_request,
-            self.position_interpolation.load(Ordering::Relaxed),
-            self.backend_restore_snapshot.as_ref(),
-            &self.x_positions,
-            &self.y_positions,
-            &self.z_positions,
-            &self.gains,
-            self.speaker_count,
-        )?
-        .to_serialized_bytes()
-    }
 }
 
 pub struct SampledPolarEvaluator {
     model: Arc<dyn GainModel>,
-    azimuth_positions: Vec<f32>,
-    elevation_positions: Vec<f32>,
-    distance_positions: Vec<f32>,
-    // Division-free lookups rebuilt from the *_positions arrays (the source of
-    // truth for serialization). Kept in sync with them.
+    // Division-free lookups for the runtime table read.
     azimuth_lut: AzimuthLut,
     elevation_lut: AxisLut,
     distance_lut: AxisLut,
@@ -552,13 +555,53 @@ pub struct SampledPolarEvaluator {
     /// Read-time only (nearest cell vs trilinear); interior-mutable, see
     /// `set_position_interpolation`.
     position_interpolation: AtomicBool,
-    frozen_request: RenderRequest,
-    backend_restore_snapshot: Option<BackendRestoreSnapshot>,
+}
+
+fn polar_grid_positions<'a>(
+    azimuth_positions: &[f32],
+    elevation_positions: &[f32],
+    distance_positions: &'a [f32],
+) -> impl Fn(usize, usize) -> [f64; 3] + 'a {
+    let elevation_count = elevation_positions.len();
+    // A polar row has one elevation and one distance. Factor out
+    // the repeated trigonometry, keeping the multiply order of
+    // spherical_to_adm (distance * cos(el) before the azimuth).
+    let angles = |values: &[f32]| {
+        values
+            .iter()
+            .map(|angle| {
+                let rad = angle.to_radians();
+                (rad.sin(), rad.cos())
+            })
+            .collect::<Vec<_>>()
+    };
+    let azimuths = angles(azimuth_positions);
+    let elevations = angles(elevation_positions);
+    move |row, azimuth_index| {
+        let (sin_az, cos_az) = azimuths[azimuth_index];
+        let (sin_el, cos_el) = elevations[row % elevation_count];
+        let distance = distance_positions[row / elevation_count];
+        let horizontal = distance * cos_el;
+        [
+            (horizontal * sin_az) as f64,
+            (horizontal * cos_az) as f64,
+            (distance * sin_el) as f64,
+        ]
+    }
 }
 
 impl SampledPolarEvaluator {
     /// Sample `model` over the polar grid.
     pub fn new(model: Arc<dyn GainModel>, config: &EvaluationBuildConfig) -> Self {
+        Self::with_gains(model, config, None)
+    }
+
+    /// [`Self::new`], on the table it would sample when there is one.
+    fn with_gains(
+        model: Arc<dyn GainModel>,
+        config: &EvaluationBuildConfig,
+        gains: Option<Vec<f32>>,
+    ) -> Self {
         let azimuth_positions = polar_azimuth_axis(config.polar.azimuth_values.max(2));
         let elevation_positions = polar_elevation_axis(
             config.polar.elevation_values.max(2),
@@ -573,42 +616,32 @@ impl SampledPolarEvaluator {
         // Rows run along the azimuth: the flat table keeps its
         // distance→elevation→azimuth cell order.
         let elevation_count = elevation_positions.len();
-        let gains = sample_rows(
-            model.as_ref(),
-            config.request_template,
-            distance_positions.len() * elevation_count,
-            azimuth_positions.len(),
-            |row, azimuth_index| {
-                let (x, y, z) = spherical_to_adm(
-                    azimuth_positions[azimuth_index],
-                    elevation_positions[row % elevation_count],
-                    distance_positions[row / elevation_count],
-                );
-                [x as f64, y as f64, z as f64]
-            },
-        );
-        let backend_restore_snapshot = build_backend_restore_snapshot(
-            model.backend_id(),
-            model.backend_label(),
-            SerializedEvaluationMode::PrecomputedPolar,
-            config,
-        );
+        let rows = distance_positions.len() * elevation_count;
+        let gains =
+            of_size(gains, rows * azimuth_positions.len() * speaker_count).unwrap_or_else(|| {
+                sample_rows(
+                    model.as_ref(),
+                    config.request_template,
+                    rows,
+                    azimuth_positions.len(),
+                    polar_grid_positions(
+                        &azimuth_positions,
+                        &elevation_positions,
+                        &distance_positions,
+                    ),
+                )
+            });
         let azimuth_lut = AzimuthLut::from_values(&azimuth_positions);
         let elevation_lut = AxisLut::from_values(&elevation_positions);
         let distance_lut = AxisLut::from_values(&distance_positions);
         Self {
             model,
-            azimuth_positions,
-            elevation_positions,
-            distance_positions,
             azimuth_lut,
             elevation_lut,
             distance_lut,
             gains,
             speaker_count,
             position_interpolation: AtomicBool::new(config.position_interpolation),
-            frozen_request: config.request_template,
-            backend_restore_snapshot,
         }
     }
 }
@@ -646,6 +679,10 @@ impl PreparedEvaluator for SampledPolarEvaluator {
         Some(self.parts())
     }
 
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        vec![&self.gains]
+    }
+
     fn compute_gains(&self, req: &RenderRequest, _scratch: &mut GainScratch, out: &mut [f32]) {
         let (azimuth, elevation, distance) = adm_to_spherical(
             req.adm_position[0] as f32,
@@ -653,28 +690,6 @@ impl PreparedEvaluator for SampledPolarEvaluator {
             req.adm_position[2] as f32,
         );
         sample_polar_table_lut(self.parts(), [azimuth, elevation, distance], out);
-    }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        std::fs::write(path, self.artifact_bytes(speaker_layout)?)?;
-        Ok(())
-    }
-
-    fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        evaluation_artifact::LoadedEvaluationArtifact::from_sampled_polar(
-            self.model.backend_id(),
-            self.model.backend_label(),
-            speaker_layout,
-            self.frozen_request,
-            self.position_interpolation.load(Ordering::Relaxed),
-            self.backend_restore_snapshot.as_ref(),
-            &self.azimuth_positions,
-            &self.elevation_positions,
-            &self.distance_positions,
-            &self.gains,
-            self.speaker_count,
-        )?
-        .to_serialized_bytes()
     }
 }
 
@@ -686,8 +701,7 @@ impl PreparedEvaluator for SampledPolarEvaluator {
 ///
 /// `cartesian_parts`/`polar_parts` return `None`, so a crossover layout with this
 /// evaluator does not build the unified multi-band table and falls back to the
-/// per-band `compute_gains` path (see `build_unified_table`). Table export is
-/// likewise unsupported here.
+/// per-band `compute_gains` path (see `build_unified_table`).
 pub struct SizeInterpolatingEvaluator {
     model: Arc<dyn GainModel>,
     /// Sorted ascending in `[0, 1]`; `sizes[i] = i / N`. `len() == inners.len()`,
@@ -708,7 +722,10 @@ impl SizeInterpolatingEvaluator {
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
         intervals: usize,
-        build_inner: impl Fn(Arc<dyn GainModel>, &EvaluationBuildConfig) -> Box<dyn PreparedEvaluator>,
+        mut build_inner: impl FnMut(
+            Arc<dyn GainModel>,
+            &EvaluationBuildConfig,
+        ) -> Box<dyn PreparedEvaluator>,
     ) -> Self {
         let n = intervals.max(1);
         let speaker_count = model.speaker_count();
@@ -755,6 +772,13 @@ impl PreparedEvaluator for SizeInterpolatingEvaluator {
         }
     }
 
+    fn sampled_tables(&self) -> Vec<&[f32]> {
+        self.inners
+            .iter()
+            .flat_map(|inner| inner.sampled_tables())
+            .collect()
+    }
+
     fn new_scratch(&self) -> GainScratch {
         GainScratch::new(SizeInterpolatingScratch {
             upper: vec![0.0; self.speaker_count],
@@ -790,15 +814,6 @@ impl PreparedEvaluator for SizeInterpolatingEvaluator {
             *gain = *gain * (1.0 - fraction) + upper * fraction;
         }
     }
-
-    fn save_to_file(&self, path: &std::path::Path, speaker_layout: &SpeakerLayout) -> Result<()> {
-        std::fs::write(path, self.artifact_bytes(speaker_layout)?)?;
-        Ok(())
-    }
-
-    fn artifact_bytes(&self, _speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        anyhow::bail!("object-size interval tables are not serializable yet")
-    }
 }
 
 pub struct RealtimeStrategy;
@@ -812,6 +827,7 @@ impl EvaluationStrategy for RealtimeStrategy {
         self,
         model: Arc<dyn GainModel>,
         _config: &EvaluationBuildConfig,
+        _stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
         Ok(Box::new(RealtimeEvaluator::new(model)))
     }
@@ -878,29 +894,32 @@ impl EvaluationStrategy for PrecomputedCartesianStrategy {
         self,
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
+        stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
-        let c = &config.cartesian;
-        check_table_budget(
-            "cartesian",
-            &[
-                c.x_size.max(2),
-                c.y_size.max(2),
-                c.z_size.max(2).saturating_add(c.z_neg_size),
-            ],
-            model.speaker_count(),
-            table_count(model.as_ref(), config),
-        )?;
+        let cells = config.cartesian.cells();
+        let tables = table_count(model.as_ref(), config);
+        check_table_budget("cartesian", &cells, model.speaker_count(), tables)?;
+        let gains = cells.iter().product::<usize>() * model.speaker_count();
+        let mut stored = stored(tables, gains).unwrap_or_default().into_iter();
         if config.object_size_intervals > 0 && model.capabilities().supports_event_size {
             Ok(Box::new(SizeInterpolatingEvaluator::new(
                 model,
                 config,
                 config.object_size_intervals,
                 |inner_model, inner_config| {
-                    Box::new(SampledCartesianEvaluator::new(inner_model, inner_config))
+                    let gains = stored.next();
+                    Box::new(SampledCartesianEvaluator::with_gains(
+                        inner_model,
+                        inner_config,
+                        gains,
+                    ))
                 },
             )))
         } else {
-            Ok(Box::new(SampledCartesianEvaluator::new(model, config)))
+            let gains = stored.next();
+            Ok(Box::new(SampledCartesianEvaluator::with_gains(
+                model, config, gains,
+            )))
         }
     }
 }
@@ -916,29 +935,32 @@ impl EvaluationStrategy for PrecomputedPolarStrategy {
         self,
         model: Arc<dyn GainModel>,
         config: &EvaluationBuildConfig,
+        stored: StoredTables<'_>,
     ) -> Result<Box<dyn PreparedEvaluator>> {
-        let p = &config.polar;
-        check_table_budget(
-            "polar",
-            &[
-                p.azimuth_values.max(2),
-                p.elevation_values.max(2),
-                p.distance_values.max(2),
-            ],
-            model.speaker_count(),
-            table_count(model.as_ref(), config),
-        )?;
+        let cells = config.polar.cells();
+        let tables = table_count(model.as_ref(), config);
+        check_table_budget("polar", &cells, model.speaker_count(), tables)?;
+        let gains = cells.iter().product::<usize>() * model.speaker_count();
+        let mut stored = stored(tables, gains).unwrap_or_default().into_iter();
         if config.object_size_intervals > 0 && model.capabilities().supports_event_size {
             Ok(Box::new(SizeInterpolatingEvaluator::new(
                 model,
                 config,
                 config.object_size_intervals,
                 |inner_model, inner_config| {
-                    Box::new(SampledPolarEvaluator::new(inner_model, inner_config))
+                    let gains = stored.next();
+                    Box::new(SampledPolarEvaluator::with_gains(
+                        inner_model,
+                        inner_config,
+                        gains,
+                    ))
                 },
             )))
         } else {
-            Ok(Box::new(SampledPolarEvaluator::new(model, config)))
+            let gains = stored.next();
+            Ok(Box::new(SampledPolarEvaluator::with_gains(
+                model, config, gains,
+            )))
         }
     }
 }
@@ -948,7 +970,6 @@ pub struct PreparedRenderEngine {
     backend_label: &'static str,
     capabilities: BackendCapabilities,
     evaluation_mode: EffectiveEvaluationMode,
-    backend_restore_snapshot: Option<BackendRestoreSnapshot>,
     evaluator: Box<dyn PreparedEvaluator>,
     /// Whether `evaluator` reads a sampled table. `false` for a realtime
     /// engine, and for one built by [`wrap_unsampled_engine`], which reports a
@@ -962,7 +983,6 @@ impl PreparedRenderEngine {
         backend_label: &'static str,
         capabilities: BackendCapabilities,
         evaluation_mode: EffectiveEvaluationMode,
-        backend_restore_snapshot: Option<BackendRestoreSnapshot>,
         evaluator: Box<dyn PreparedEvaluator>,
     ) -> Self {
         Self {
@@ -970,7 +990,6 @@ impl PreparedRenderEngine {
             backend_label,
             capabilities,
             evaluation_mode,
-            backend_restore_snapshot,
             evaluator,
             sampled: evaluation_mode != EffectiveEvaluationMode::Realtime,
         }
@@ -998,14 +1017,6 @@ impl PreparedRenderEngine {
     /// the speaker stage's band engines sample in.
     pub fn has_sampled_table(&self) -> bool {
         self.sampled
-    }
-
-    pub fn has_backend_restore_snapshot(&self) -> bool {
-        self.backend_restore_snapshot.is_some()
-    }
-
-    pub fn backend_restore_snapshot(&self) -> Option<&BackendRestoreSnapshot> {
-        self.backend_restore_snapshot.as_ref()
     }
 
     pub fn speaker_count(&self) -> usize {
@@ -1053,18 +1064,9 @@ impl PreparedRenderEngine {
         self.evaluator.polar_parts()
     }
 
-    pub fn save_to_file(
-        &self,
-        path: &std::path::Path,
-        speaker_layout: &SpeakerLayout,
-    ) -> Result<()> {
-        self.evaluator.save_to_file(path, speaker_layout)
-    }
-
-    /// Serialize the precomputed evaluation table (gains grid) to portable artifact
-    /// bytes for shipping to clients. Errors on non-precomputed (realtime) backends.
-    pub fn artifact_bytes(&self, speaker_layout: &SpeakerLayout) -> Result<Vec<u8>> {
-        self.evaluator.artifact_bytes(speaker_layout)
+    /// See [`PreparedEvaluator::sampled_tables`].
+    pub(crate) fn sampled_tables(&self) -> Vec<&[f32]> {
+        self.evaluator.sampled_tables()
     }
 }
 
@@ -1100,16 +1102,27 @@ pub fn wrap_prepared_engine(
     evaluation_mode: EffectiveEvaluationMode,
     config: &EvaluationBuildConfig,
 ) -> Result<PreparedRenderEngine> {
+    wrap_prepared_engine_with(model, evaluation_mode, config, &|_, _| None)
+}
+
+/// [`wrap_prepared_engine`], asking `stored` for the tables before it samples
+/// them.
+pub(crate) fn wrap_prepared_engine_with(
+    model: Arc<dyn GainModel>,
+    evaluation_mode: EffectiveEvaluationMode,
+    config: &EvaluationBuildConfig,
+    stored: StoredTables<'_>,
+) -> Result<PreparedRenderEngine> {
     let backend_id = model.backend_id();
     let backend_label = model.backend_label();
     let capabilities = model.capabilities();
     let evaluator = match evaluation_mode {
-        EffectiveEvaluationMode::Realtime => RealtimeStrategy.prepare(model, config)?,
+        EffectiveEvaluationMode::Realtime => RealtimeStrategy.prepare(model, config, stored)?,
         EffectiveEvaluationMode::PrecomputedCartesian => {
-            PrecomputedCartesianStrategy.prepare(model, config)?
+            PrecomputedCartesianStrategy.prepare(model, config, stored)?
         }
         EffectiveEvaluationMode::PrecomputedPolar => {
-            PrecomputedPolarStrategy.prepare(model, config)?
+            PrecomputedPolarStrategy.prepare(model, config, stored)?
         }
     };
     Ok(PreparedRenderEngine::new(
@@ -1117,7 +1130,6 @@ pub fn wrap_prepared_engine(
         backend_label,
         capabilities,
         evaluation_mode,
-        None,
         evaluator,
     ))
 }
@@ -1143,7 +1155,6 @@ pub fn wrap_unsampled_engine(
         model.backend_label(),
         model.capabilities(),
         evaluation_mode,
-        None,
         Box::new(RealtimeEvaluator::new(model)),
     );
     engine.sampled = false;
@@ -1361,7 +1372,7 @@ impl AzimuthLut {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn sample(&self, position: f32, interpolate: bool) -> AxisSample {
         match self {
             Self::WrappedUniform { min, inv_step, len } => {
@@ -1369,7 +1380,17 @@ impl AzimuthLut {
                 // wrap_degrees maps into (-180, 180]; with min == values[0] the
                 // cell coordinate f lands in (0, len], len being the seam point
                 // that reads back into index 0 (== min + 360°).
-                let f = (wrap_degrees(position) - min) * inv_step;
+                // Preserve both roundings in wrap_degrees, even when atan2
+                // already returned an angle in range. Only the remainder is
+                // redundant in the interior of a turn.
+                let shifted = position + 180.0;
+                let wrapped = if shifted > 0.0 && shifted < 360.0 {
+                    let degrees = shifted - 180.0;
+                    if degrees == -180.0 { 180.0 } else { degrees }
+                } else {
+                    wrap_degrees(position)
+                };
+                let f = (wrapped - min) * inv_step;
                 if !interpolate {
                     let nearest = (f + 0.5).floor() as usize % len;
                     return AxisSample {
@@ -1379,8 +1400,9 @@ impl AzimuthLut {
                     };
                 }
                 let base = f.floor();
-                let lower = (base as usize) % len;
-                let upper = (lower + 1) % len;
+                let index = base as usize;
+                let lower = if index < len { index } else { index % len };
+                let upper = if lower + 1 == len { 0 } else { lower + 1 };
                 AxisSample {
                     lower,
                     upper,
@@ -1462,6 +1484,17 @@ fn blend_corner_rows(rows: [&[f32]; 8], weights: [f32; 8], out: &mut [f32]) {
     else {
         return out.fill(0.0);
     };
+    // A constant width lets the compiler vectorize the whole 7.1.4 row.
+    if n == 12 {
+        blend_rows([r0, r1, r2, r3, r4, r5, r6, r7], weights, out, 12);
+    } else {
+        blend_rows([r0, r1, r2, r3, r4, r5, r6, r7], weights, out, n);
+    }
+}
+
+#[inline(always)]
+fn blend_rows(rows: [&[f32]; 8], weights: [f32; 8], out: &mut [f32], n: usize) {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
     let [w0, w1, w2, w3, w4, w5, w6, w7] = weights;
     for i in 0..n {
         let mut acc = 0.0f32;
@@ -1647,35 +1680,22 @@ pub(crate) struct MultiBandTable {
 /// Source of [`MultiBandTable::id`]. Starts at 1: zero marks an empty cache.
 static NEXT_MULTI_BAND_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// One object's copy of the eight corner rows of the [`MultiBandTable`] cell it
-/// sits in, for [`MultiBandTable::sample_cached`].
-///
-/// A moving object is read once per sample and stays in a cell for many
-/// samples, while the table is megabytes wide and the eight rows of a cell lie
-/// in four separate regions of it. Copying them here on a cell change turns
-/// every other read into a blend over a few hundred contiguous bytes that stay
-/// in the first-level cache.
-///
-/// Owned by the render thread, one per input channel. Its storage is sized on
-/// the first read of a table and reused afterwards, so a steady-state read
-/// allocates nothing.
+/// One object's eight corner rows and one final gain row. A new
+/// position or cell is read directly first. Save the result only when
+/// it repeats, so a fast sweep never copies rows it won't reuse.
 #[derive(Default)]
 pub(crate) struct CornerCache {
-    /// [`MultiBandTable::id`] of the table the rows were copied from; zero
-    /// when the cache holds nothing.
     table_id: u64,
-    /// Flat cell indices of the lowest and highest corner. Together they name
-    /// all eight, including the degenerate brackets where an axis has
-    /// `lower == upper`.
-    low_cell: usize,
-    high_cell: usize,
-    /// The eight corner rows back to back, each `[band][speaker]`, in
-    /// [`corner_weights`] order.
+    position: [u32; 3],
+    gains_valid: bool,
+    // Lowest and highest corners identify the whole cell, including
+    // degenerate brackets where an axis has lower == upper.
+    cell: Option<(usize, usize)>,
+    corners_valid: bool,
     rows: Vec<f32>,
 }
 
 impl CornerCache {
-    /// Forget the cached cell, keeping the storage.
     pub(crate) fn invalidate(&mut self) {
         self.table_id = 0;
     }
@@ -1746,17 +1766,35 @@ impl MultiBandTable {
     ) -> Option<Self> {
         let n_cells = axes[0].len() * axes[1].len() * axes[2].len();
         let n_bands = bands.len();
-        let mut gains = vec![0.0f32; n_cells * n_bands * num_speakers];
-        for (b, (band_gains, sc, indices)) in bands.iter().enumerate() {
-            let sc = *sc;
-            if band_gains.len() != n_cells * sc || indices.len() != sc {
-                return None; // grid mismatch — fall back to the per-band path
+        for &(src, count, indices) in bands {
+            if src.len() != n_cells * count
+                || indices.len() != count
+                || indices.iter().any(|&i| i >= num_speakers)
+            {
+                return None;
             }
-            for cell in 0..n_cells {
-                let src = &band_gains[cell * sc..cell * sc + sc];
-                let dst_base = (cell * n_bands + b) * num_speakers;
-                for (i, &g) in src.iter().enumerate() {
-                    gains[dst_base + indices[i]] = g;
+        }
+        let stride = n_bands * num_speakers;
+        let mut gains = vec![0.0f32; n_cells * stride];
+        // Finish a small group of cells while its output rows are hot
+        // instead of streaming through the full table once per band.
+        const GROUP: usize = 32;
+        for first in (0..n_cells).step_by(GROUP) {
+            if first.is_multiple_of(256) {
+                crate::background_pool::yield_if_background();
+            }
+            let end = (first + GROUP).min(n_cells);
+            for (b, &(src, count, indices)) in bands.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let rows = src[first * count..end * count].chunks_exact(count);
+                for (i, row) in rows.enumerate() {
+                    let offset = (first + i) * stride + b * num_speakers;
+                    let dest = &mut gains[offset..offset + num_speakers];
+                    for (&value, &idx) in row.iter().zip(indices) {
+                        dest[idx] = value;
+                    }
                 }
             }
         }
@@ -1835,13 +1873,8 @@ impl MultiBandTable {
         }
     }
 
-    /// [`Self::sample_into`] for an object that owns a [`CornerCache`]: the
-    /// eight corner rows are copied out of the table only when the object
-    /// enters another cell, and every read blends the cached copy. Same
-    /// arithmetic in the same order, so the same gains bit for bit.
-    ///
-    /// Nearest-cell lookups read a single row and bypass the cache; it stays
-    /// valid for the cell it holds, since its key names all eight corners.
+    /// Reuse interpolated gains only when the table and all position
+    /// bits agree, including the sign of zero. Nearest reads bypass the cache.
     pub(crate) fn sample_cached(
         &self,
         cache: &mut CornerCache,
@@ -1859,12 +1892,7 @@ impl MultiBandTable {
         self.sample_cached_body(cache, position, out);
     }
 
-    /// [`Self::sample_cached_body`] compiled for AVX2: the blend over the
-    /// cached rows (`[band][speaker]`, 56 floats for four bands of fourteen
-    /// speakers) runs on eight lanes instead of the baseline's four. Same
-    /// operations in the same order per element, no FMA, so the same bits.
-    /// Measured alone, the blend goes 24 → 15 ns per read; AVX-512 would
-    /// take it to 14.7 ns, not worth a third build.
+    /// Compute eight gain entries at a time, in the portable summation order.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn sample_cached_avx2(&self, cache: &mut CornerCache, position: [f32; 3], out: &mut BandGains) {
@@ -1875,42 +1903,68 @@ impl MultiBandTable {
     #[inline(always)]
     fn sample_cached_body(&self, cache: &mut CornerCache, position: [f32; 3], out: &mut BandGains) {
         let interp = self.position_interpolation.load(Ordering::Relaxed);
-        let [x, y, z] = self.locate(position, interp);
+        out.shape(self.n_bands, self.num_speakers);
+        let stride = out.as_slice().len();
+        if stride == 0 {
+            return;
+        }
         let x_len = self.axes[0].len();
         let y_len = self.axes[1].len();
-        out.shape(self.n_bands, self.num_speakers);
-        let low_cell = ((z.lower * y_len) + y.lower) * x_len + x.lower;
         if !interp {
-            self.copy_nearest(low_cell, out);
+            let [x, y, z] = self.locate(position, false);
+            self.copy_nearest(((z.lower * y_len) + y.lower) * x_len + x.lower, out);
             return;
         }
-        let cell_stride = self.n_bands * self.num_speakers;
-        if cell_stride == 0 {
-            return;
-        }
-        let high_cell = ((z.upper * y_len) + y.upper) * x_len + x.upper;
-        if cache.table_id != self.id || cache.low_cell != low_cell || cache.high_cell != high_cell {
-            // Sized per table: a no-op from the second cell of a table on.
-            cache.rows.resize(8 * cell_stride, 0.0);
-            let cells = corner_cells(&x, &y, &z, x_len, y_len);
-            for (row, cell) in cache.rows.chunks_exact_mut(cell_stride).zip(cells) {
-                let base = cell * cell_stride;
-                match self.gains.get(base..base + cell_stride) {
-                    Some(src) => row.copy_from_slice(src),
-                    None => row.fill(0.0),
-                }
-            }
+        let bits = position.map(f32::to_bits);
+        let repeat = cache.table_id == self.id && cache.position == bits;
+        if cache.table_id != self.id {
+            cache.cell = None;
+            cache.rows.resize(9 * stride, 0.0);
             cache.table_id = self.id;
-            cache.low_cell = low_cell;
-            cache.high_cell = high_cell;
         }
-
-        // One flat pass over every band, straight into the caller's gains
-        // (`[band][speaker]`, as a cached row is): a single loop leaves one
-        // scalar tail where a loop per band would leave one per band.
-        let mut corner_rows = cache.rows.chunks_exact(cell_stride);
-        let rows: [&[f32]; 8] = std::array::from_fn(|_| corner_rows.next().unwrap_or(&[]));
-        blend_corner_rows(rows, corner_weights(&x, &y, &z), out.as_mut_slice());
+        let (gains, corners) = cache.rows.split_at_mut(stride);
+        if repeat && cache.gains_valid {
+            out.as_mut_slice().copy_from_slice(gains);
+            return;
+        }
+        let [x, y, z] = self.locate(position, true);
+        let low = ((z.lower * y_len) + y.lower) * x_len + x.lower;
+        let high = ((z.upper * y_len) + y.upper) * x_len + x.upper;
+        let key = (low, high);
+        if cache.cell != Some(key) {
+            cache.cell = Some(key);
+            cache.corners_valid = false;
+            blend_flat_sample(
+                &self.gains,
+                stride,
+                x_len,
+                y_len,
+                &x,
+                &y,
+                &z,
+                out.as_mut_slice(),
+            );
+        } else {
+            if !cache.corners_valid {
+                let cells = corner_cells(&x, &y, &z, x_len, y_len);
+                for (row, cell) in corners.chunks_exact_mut(stride).zip(cells) {
+                    let base = cell * stride;
+                    match self.gains.get(base..base + stride) {
+                        Some(src) => row.copy_from_slice(src),
+                        None => row.fill(0.0),
+                    }
+                }
+                cache.corners_valid = true;
+            }
+            let mut corner_rows = corners.chunks_exact(stride);
+            let rows = std::array::from_fn(|_| corner_rows.next().unwrap_or(&[]));
+            blend_corner_rows(rows, corner_weights(&x, &y, &z), out.as_mut_slice());
+        }
+        cache.gains_valid = repeat;
+        if repeat {
+            gains.copy_from_slice(out.as_slice());
+        }
+        cache.position = bits;
     }
 }
 
@@ -2389,6 +2443,56 @@ mod polar_lut_tests {
         }
     }
 
+    #[test]
+    fn factored_polar_grid_keeps_the_exact_adm_coordinates() {
+        let az = polar_azimuth_axis(73);
+        let el = polar_elevation_axis(37, true);
+        let distances = [0.0, 0.125, 0.81, 1.0, 1.48];
+        let position = polar_grid_positions(&az, &el, &distances);
+        for (di, &d) in distances.iter().enumerate() {
+            for (ei, &e) in el.iter().enumerate() {
+                for (ai, &a) in az.iter().enumerate() {
+                    let (x, y, z) = crate::spatial_vbap::spherical_to_adm(a, e, d);
+                    let expected = [x as f64, y as f64, z as f64];
+                    assert_eq!(
+                        position(di * el.len() + ei, ai).map(f64::to_bits),
+                        expected.map(f64::to_bits)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_azimuth_matches_wrapping_and_modulo_bit_for_bit() {
+        for len in [2, 16, 72, 360] {
+            let lut = AzimuthLut::from_values(&polar_azimuth_axis(len));
+            let AzimuthLut::WrappedUniform { min, inv_step, .. } = lut else {
+                panic!("expected a uniform axis")
+            };
+            let angles = (-4096..=4096).map(|i| i as f32 * 0.173).chain([
+                -180.0,
+                -0.0,
+                0.0,
+                180.0,
+                540.0,
+                f32::from_bits(180f32.to_bits() - 1),
+                f32::from_bits(180f32.to_bits() + 1),
+            ]);
+            for angle in angles {
+                let f = (wrap_degrees(angle) - min) * inv_step;
+                let lower = (f.floor() as usize) % len;
+                let a = lut.sample(angle, true);
+                assert_eq!(
+                    (a.lower, a.upper, a.fraction.to_bits()),
+                    (lower, (lower + 1) % len, (f - f.floor()).to_bits())
+                );
+                let b = lut.sample(angle, false);
+                assert_eq!(b.lower, ((f + 0.5).floor() as usize) % len);
+            }
+        }
+    }
+
     /// The wrapped azimuth seam must read the same physical cell as the reference.
     /// At the `±180°` boundary index `len-1` and index `0` are `360°` apart; the
     /// two paths may name the bracket differently (e.g. `{15,0,1.0}` vs
@@ -2703,6 +2807,41 @@ mod one_pass_blend_tests {
     #[test]
     fn multi_band_polar_lookup_is_bit_identical_to_per_corner_accumulation() {
         assert_lookups_match_reference(&polar_table(3), "polar");
+    }
+
+    #[test]
+    fn repeated_gains_track_the_exact_position_table_and_interpolation_mode() {
+        let mut cache = CornerCache::default();
+        let mut out = BandGains::new();
+        let mut reference = Vec::new();
+        for table in [
+            cartesian_table(1, false),
+            cartesian_table(2, false),
+            polar_table(3),
+        ] {
+            let pos = [0.31, -0.2, 0.4];
+            for p in [
+                pos,
+                [0.310001, -0.2, 0.4],
+                [0.0, -0.2, 0.4],
+                [-0.0, -0.2, 0.4],
+                pos,
+            ] {
+                for interpolate in [true, true, true, false, true] {
+                    table.set_position_interpolation(interpolate);
+                    reference_sample_into(&table, p, &mut reference);
+                    out.as_mut_slice().fill(f32::NAN);
+                    table.sample_cached(&mut cache, p, &mut out);
+                    assert_eq!(band_bits(&out), bits(&reference));
+                }
+            }
+            cache.invalidate();
+            table.sample_cached(&mut cache, pos, &mut out);
+            assert_eq!(band_bits(&out), bits(&reference));
+            for _ in 0..2 {
+                table.sample_cached(&mut cache, pos, &mut out);
+            }
+        }
     }
 
     /// One cache read against several tables in turn — same grid and other
@@ -3093,7 +3232,7 @@ mod size_interval_tests {
         let mut huge = config(0, [0.0; 3]);
         huge.cartesian.x_size = 1_000_000_000;
         let err = PrecomputedCartesianStrategy
-            .prepare(Arc::clone(&model), &huge)
+            .prepare(Arc::clone(&model), &huge, &|_, _| None)
             .err()
             .expect("refused")
             .to_string();
@@ -3102,7 +3241,7 @@ mod size_interval_tests {
         let mut huge = config(0, [0.0; 3]);
         huge.polar.distance_values = usize::MAX;
         let err = PrecomputedPolarStrategy
-            .prepare(Arc::clone(&model), &huge)
+            .prepare(Arc::clone(&model), &huge, &|_, _| None)
             .err()
             .expect("refused")
             .to_string();
@@ -3115,12 +3254,12 @@ mod size_interval_tests {
         let steps = config(1_000_000, [0.0; 3]);
         assert!(
             PrecomputedCartesianStrategy
-                .prepare(Arc::clone(&model), &steps)
+                .prepare(Arc::clone(&model), &steps, &|_, _| None)
                 .is_err()
         );
         // And the grids of this module's tests still build.
         PrecomputedCartesianStrategy
-            .prepare(Arc::clone(&model), &config(4, [0.0; 3]))
+            .prepare(Arc::clone(&model), &config(4, [0.0; 3]), &|_, _| None)
             .expect("a small grid");
     }
 }

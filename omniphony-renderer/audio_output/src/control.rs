@@ -12,14 +12,17 @@ pub struct RequestedAudioOutputConfig {
     pub output_sample_rate_hz: Option<u32>,
     pub latency_target_ms: Option<u32>,
     /// Live-requested output backend id ("pipewire" / "asio" / "file"), or
-    /// `None` to keep the active one. Parsed by the CLI's runtime sync layer
-    /// (this crate stays decoupled from the CLI's `OutputBackend` enum).
+    /// `None` for the one launched on (the default once taken back). Parsed by
+    /// the CLI's runtime sync layer (this crate stays decoupled from the CLI's
+    /// `OutputBackend` enum).
     pub output_backend: Option<String>,
     /// Live-requested destination for the `file` backend (`-` = stdout, or a
     /// file/FIFO path).
     pub output_file: Option<String>,
     /// Live-requested `file` backend encoding ("raw_f32" / "caf").
     pub output_file_format: Option<String>,
+    /// Which of the three above were asked for and then unset.
+    pub output_cleared: ClearedOutput,
     /// Sync engine: bandwidth of the latency loop (Hz); 0 is the source's
     /// own default (`audio_sync::ServoConfig`).
     pub loop_bandwidth_hz: f32,
@@ -30,9 +33,26 @@ pub struct RequestedAudioOutputConfig {
     pub source_clock: SourceClock,
 }
 
-/// The clock a source runs on, as asked for (`docs/resampling-rework-plan.md`
-/// §2.1). The input decides what is possible: a setting it cannot have falls
-/// back to its own.
+/// The live output requests a client made and then took back. `None` in
+/// [`RequestedAudioOutputConfig`] alone does not tell one from a setting
+/// nobody edited: a Save leaves that one as the config file has it, and the
+/// run on its launch value, where one taken back is the default in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClearedOutput {
+    pub backend: bool,
+    pub file: bool,
+    pub file_format: bool,
+}
+
+/// Store a live request; taking one back marks it cleared, until the next.
+fn request(held: &mut Option<String>, cleared: &mut bool, value: Option<String>) {
+    *cleared = value.is_none() && (*cleared || held.is_some());
+    *held = value;
+}
+
+/// The clock a source runs on, as asked for (`docs/latency-regulation.md`,
+/// "The source's clock"). The input decides what is possible: a setting it
+/// cannot have falls back to its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceClock {
     /// The input's own: `own` for the renderer's sink, `follow` for a pipe,
@@ -84,6 +104,7 @@ impl Default for RequestedAudioOutputConfig {
             output_backend: None,
             output_file: None,
             output_file_format: None,
+            output_cleared: ClearedOutput::default(),
             loop_bandwidth_hz: 0.0,
             realign_threshold_ms: DEFAULT_REALIGN_THRESHOLD_MS,
             source_clock: SourceClock::Auto,
@@ -152,48 +173,42 @@ impl AudioControl {
         self.update_requested(|requested| requested.output_device = output_device);
     }
 
-    pub fn requested_output_device(&self) -> Option<String> {
-        self.requested_snapshot().output_device
-    }
-
     pub fn set_requested_output_backend(&self, backend: Option<String>) {
-        self.update_requested(|requested| requested.output_backend = backend);
-    }
-
-    pub fn requested_output_backend(&self) -> Option<String> {
-        self.requested_snapshot().output_backend
+        self.update_requested(|requested| {
+            request(
+                &mut requested.output_backend,
+                &mut requested.output_cleared.backend,
+                backend,
+            )
+        });
     }
 
     pub fn set_requested_output_file(&self, output_file: Option<String>) {
-        self.update_requested(|requested| requested.output_file = output_file);
-    }
-
-    pub fn requested_output_file(&self) -> Option<String> {
-        self.requested_snapshot().output_file
+        self.update_requested(|requested| {
+            request(
+                &mut requested.output_file,
+                &mut requested.output_cleared.file,
+                output_file,
+            )
+        });
     }
 
     pub fn set_requested_output_file_format(&self, format: Option<String>) {
-        self.update_requested(|requested| requested.output_file_format = format);
-    }
-
-    pub fn requested_output_file_format(&self) -> Option<String> {
-        self.requested_snapshot().output_file_format
+        self.update_requested(|requested| {
+            request(
+                &mut requested.output_file_format,
+                &mut requested.output_cleared.file_format,
+                format,
+            )
+        });
     }
 
     pub fn set_requested_output_sample_rate(&self, rate_hz: Option<u32>) {
         self.update_requested(|requested| requested.output_sample_rate_hz = rate_hz);
     }
 
-    pub fn requested_output_sample_rate(&self) -> Option<u32> {
-        self.requested_snapshot().output_sample_rate_hz
-    }
-
     pub fn set_requested_latency_target_ms(&self, value: Option<u32>) {
         self.update_requested(|requested| requested.latency_target_ms = value);
-    }
-
-    pub fn requested_latency_target_ms(&self) -> Option<u32> {
-        self.requested_snapshot().latency_target_ms
     }
 
     pub fn set_requested_loop_bandwidth_hz(&self, value: f32) {

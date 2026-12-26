@@ -16,10 +16,11 @@
 //! [`TAPS`] taps instead, flat within 0.1 dB up to 18 kHz at 48 kHz for any
 //! fraction. The kernel is centred [`LOOKAHEAD`] samples late, so both ears
 //! carry that much extra delay: the interaural difference is what the ITD
-//! asks for, and the binaural path as a whole is [`LOOKAHEAD`] samples later
-//! than the input (about 0.1 ms at 48 kHz). An integer delay — the near ear,
-//! whose ITD is zero, and every source in the median plane — reads one
-//! sample with no arithmetic, exactly as before.
+//! asks for, and the [`LOOKAHEAD`] samples (about 0.1 ms at 48 kHz) are part
+//! of the binaural path's latency
+//! ([`super::BinauralRenderer::latency_samples`]). An integer delay — the
+//! near ear, whose ITD is zero, and every source in the median plane — reads
+//! one sample with no arithmetic, exactly as before.
 //!
 //! The kernels are tabulated once per process at [`PHASES`] fractions, and
 //! the fraction in between is read by blending the two neighbouring kernels
@@ -92,7 +93,8 @@ fn kernels() -> &'static [[f32; TAPS]] {
 /// samples back through a windowed-sinc interpolator. The delay ramps toward
 /// its target at [`RAMP_RATE`], like the speaker path's delay line.
 pub struct ItdDelay {
-    /// Power-of-two ring of past inputs.
+    /// Two copies of a power-of-two ring. The second lets a whole run
+    /// read contiguous windows across the wrap.
     ring: Vec<f32>,
     mask: usize,
     /// Slot the next input goes to.
@@ -111,7 +113,7 @@ impl ItdDelay {
     pub fn new(max_delay_samples: usize) -> Self {
         let size = (max_delay_samples + TAPS + 2).next_power_of_two();
         Self {
-            ring: vec![0.0; size],
+            ring: vec![0.0; 2 * size],
             mask: size - 1,
             write: 0,
             current: 0.0,
@@ -131,11 +133,23 @@ impl ItdDelay {
         self.target = (delay_ms * sample_rate as f32 / 1000.0).clamp(0.0, self.max);
     }
 
+    /// Integer delay, tabulated phase below the fraction and blend
+    /// towards the next phase. The last row is the next whole sample.
+    #[inline]
+    fn read_position(&self) -> (usize, usize, f32) {
+        let whole = self.current as usize;
+        let pos = (self.current - whole as f32) * PHASES as f32;
+        let phase = (pos as usize).min(PHASES - 1);
+        let t = pos - phase as f32;
+        (whole, phase, t)
+    }
+
     /// Push one input sample and return the delayed output.
     #[inline]
     pub fn process(&mut self, input: f32) -> f32 {
         let mask = self.mask;
         self.ring[self.write] = input;
+        self.ring[self.write + mask + 1] = input;
 
         let delta = self.target - self.current;
         if delta.abs() <= RAMP_RATE {
@@ -144,12 +158,7 @@ impl ItdDelay {
             self.current += RAMP_RATE * delta.signum();
         }
 
-        // Tabulated fraction just below the delay, and how far toward the
-        // next one it lies; the last row is the next whole sample.
-        let whole = self.current as usize;
-        let pos = (self.current - whole as f32) * PHASES as f32;
-        let phase = (pos as usize).min(PHASES - 1);
-        let t = pos - phase as f32;
+        let (whole, phase, t) = self.read_position();
         // Newest input the kernel reads: `whole` samples back.
         let newest = self.write.wrapping_sub(whole);
         let out = if phase == 0 && t == 0.0 {
@@ -167,11 +176,95 @@ impl ItdDelay {
         self.write = (self.write + 1) & mask;
         out
     }
+
+    /// Delay a run in place. Only the part still slewing needs the
+    /// sample-by-sample interpolator. Even a moving source usually reaches
+    /// its new target on the first sample.
+    pub(super) fn process_block(&mut self, mut buf: &mut [f32]) {
+        while !buf.is_empty() {
+            if (self.target - self.current).abs() <= RAMP_RATE {
+                break;
+            }
+            buf[0] = self.process(buf[0]);
+            buf = &mut buf[1..];
+        }
+        if buf.is_empty() {
+            return;
+        }
+        self.current = self.target;
+        let (whole, phase, t) = self.read_position();
+        let integer = phase == 0 && t == 0.0;
+        let mut weights = [0.0; TAPS];
+        if !integer {
+            let (lo, hi) = (&self.table[phase], &self.table[phase + 1]);
+            for j in 0..TAPS {
+                weights[j] = lo[j] + t * (hi[j] - lo[j]);
+            }
+        }
+
+        let size = self.mask + 1;
+        while !buf.is_empty() {
+            let run = buf.len().min(size - self.write);
+            let (samples, rest) = buf.split_at_mut(run);
+            // Write the upper copy first. A window ends on or before its
+            // own input, and can still read the previous lap below it.
+            let start = size + self.write;
+            self.ring[start..start + run].copy_from_slice(samples);
+            let newest = start - whole;
+            if integer {
+                let read = newest - LOOKAHEAD;
+                samples.copy_from_slice(&self.ring[read..read + run]);
+            } else {
+                let history = &self.ring[newest + 1 - TAPS..newest + run];
+                for (y, window) in samples.iter_mut().zip(history.windows(TAPS)) {
+                    // Newest first, in exactly the order used by process().
+                    let mut acc = 0.0;
+                    for j in 0..TAPS {
+                        acc += weights[j] * window[TAPS - 1 - j];
+                    }
+                    *y = acc;
+                }
+            }
+            self.ring.copy_within(start..start + run, self.write);
+            self.write = (self.write + run) & self.mask;
+            buf = rest;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_match_single_samples_through_ramps_wraps_and_clears() {
+        let mut reference = ItdDelay::new(64);
+        let mut blocked = ItdDelay::new(64);
+        for k in 0..100 {
+            let target = [0.0, 64.0, 0.25, 30.9999, 17.4, 17.45, 1.0, 99.0, -1.0][k % 9];
+            let n = [0, 1, 2, 40, 127, 128, 129, 301][k % 8];
+            for line in [&mut reference, &mut blocked] {
+                if k % 17 == 0 {
+                    line.clear();
+                }
+                line.set_target_ms(target / 48.0, 48_000);
+            }
+            let mut input: Vec<_> = (0..n)
+                .map(|i| ((i * 13 + k * 37) % 97) as f32 / 49.0 - 1.0)
+                .collect();
+            let expected: Vec<_> = input
+                .iter()
+                .map(|&x| reference.process(x).to_bits())
+                .collect();
+            blocked.process_block(&mut input);
+            for (i, (&x, bits)) in input.iter().zip(expected).enumerate() {
+                assert_eq!(x.to_bits(), bits, "block {k}, sample {i}");
+            }
+            assert_eq!(blocked.current, reference.current);
+            assert_eq!(blocked.write, reference.write);
+            assert_eq!(blocked.ring, reference.ring);
+        }
+    }
 
     /// Magnitude (dB) at `freq` of the impulse response `h` at `rate`.
     fn gain_db(h: &[f32], freq: f32, rate: f32) -> f32 {

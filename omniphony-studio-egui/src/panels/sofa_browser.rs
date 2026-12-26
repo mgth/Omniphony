@@ -20,7 +20,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use egui::{Color32, RichText, Sense, Ui};
 
 use crate::app::StudioSpike;
-use crate::host::commands::sofa::{self, LocalSofa, SofaEntry, SofaMeta};
+use crate::host::commands::engine_files;
+use crate::host::commands::sofa::{self, LicenseClass, LocalSofa, SofaEntry, SofaMeta};
 use crate::ui::{theme, widgets};
 
 /// Where the browser starts online: the per-subject HRTF sets live under
@@ -57,10 +58,15 @@ pub enum Job {
     Downloaded {
         name: String,
         remote: String,
+        /// Taken when the download was chosen: a choice made while it
+        /// downloads wins over it.
+        ticket: engine_files::UploadTicket,
         result: Result<(PathBuf, SofaMeta), String>,
     },
     Uploaded {
         name: String,
+        /// The upload's ticket: what its pending activation is kept under.
+        ticket: engine_files::UploadTicket,
         result: Result<u32, String>,
     },
     Imported(Result<usize, String>),
@@ -89,6 +95,13 @@ pub struct SofaBrowser {
     /// Remote path of the active file, so the entry stays marked while
     /// navigating away and back.
     pub active_remote: String,
+    /// Remote path of a downloaded file still being sent to the engine: it
+    /// becomes [`Self::active_remote`] only once the engine has stored it.
+    /// With its licence label and whether it is a warning, shown once it
+    /// is active, as for a file the engine reads in place.
+    /// Kept under the ticket of its upload, so that another upload's
+    /// outcome never takes it.
+    pub pending_remote: Option<(engine_files::UploadTicket, String, String, bool)>,
 }
 
 impl SofaBrowser {
@@ -102,53 +115,38 @@ impl SofaBrowser {
     }
 }
 
-/// Compact label and severity for a `GLOBAL:License` attribute. SOFA files
-/// embed anything from a short identifier to the full licence paragraph; the
-/// common cases are classified and the rest truncated, with the full text in
-/// the tooltip.
-pub fn license_label(raw: &str) -> (String, bool) {
-    let t = raw.trim();
-    if t.is_empty() {
-        return ("no license — ask the author".to_owned(), true);
-    }
-    let l = t.to_ascii_lowercase();
-    let has = |xs: &[&str]| xs.iter().all(|x| l.contains(x));
-    if has(&["cc0"]) || has(&["public domain"]) {
-        return ("CC0 / public domain".to_owned(), false);
-    }
-    if has(&["by-nc-sa"]) || has(&["nc-sa"]) {
-        return ("CC BY-NC-SA (non-commercial)".to_owned(), true);
-    }
-    if has(&["by-nc"]) || has(&["non-commercial"]) {
-        return ("CC BY-NC (non-commercial)".to_owned(), true);
-    }
-    if has(&["by-sa"]) {
-        return ("CC BY-SA".to_owned(), false);
-    }
-    if has(&["creativecommons", "/by/"]) {
-        return ("CC BY".to_owned(), false);
-    }
-    if l.starts_with("cc by") || l == "cc-by" {
-        return (
-            if t.chars().count() > 30 {
-                "CC BY".to_owned()
+/// Compact label and severity of a set's licence: its class
+/// ([`SofaMeta::license_class`]) in words, a short CC BY name as it is
+/// written, or, for a licence of no known class, its text cut to fit the
+/// row; the tooltip shows what is kept of the text.
+pub fn license_label(meta: &SofaMeta) -> (String, bool) {
+    let class = meta.license_class();
+    let t = meta.license.trim();
+    let label = match class {
+        LicenseClass::Missing | LicenseClass::NoLicense => "no license — ask the author",
+        LicenseClass::NonCommercialShareAlike => "CC BY-NC-SA (non-commercial)",
+        LicenseClass::NonCommercial => "CC BY-NC (non-commercial)",
+        LicenseClass::PublicDomain => "CC0 / public domain",
+        LicenseClass::ShareAlike => "CC BY-SA",
+        // A short name (`CC BY 4.0`) is shown as it is written, a link
+        // as `CC BY`.
+        LicenseClass::Attribution => {
+            let l = t.to_ascii_lowercase();
+            let link = l.contains("creativecommons") && l.contains("/by/");
+            if link || t.chars().count() > 30 {
+                "CC BY"
             } else {
-                t.to_owned()
-            },
-            false,
-        );
-    }
-    if has(&["mit license"]) || l == "mit" {
-        return ("MIT".to_owned(), false);
-    }
-    if has(&["no license"]) {
-        return ("no license — ask the author".to_owned(), true);
-    }
-    if t.chars().count() > 60 {
-        let short: String = t.chars().take(57).collect();
-        return (format!("{short}…"), false);
-    }
-    (t.to_owned(), false)
+                t
+            }
+        }
+        LicenseClass::Mit => "MIT",
+        LicenseClass::Other if t.chars().count() > 60 => {
+            let short: String = t.chars().take(57).collect();
+            return (format!("{short}…"), class.warns());
+        }
+        LicenseClass::Other => t,
+    };
+    (label.to_owned(), class.warns())
 }
 
 /// `1.6 MB`, for the progress readout (the listing's sizes come from the
@@ -180,7 +178,7 @@ impl StudioSpike {
         if self.sofa_browser.is_none() {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("sofa-browser"))
+        let modal = egui::Modal::new(egui::Id::unique("sofa-browser"))
             .frame(widgets::modal_frame())
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
@@ -379,7 +377,9 @@ impl StudioSpike {
         let mut upload: Option<LocalSofa> = None;
         let mut delete: Option<LocalSofa> = None;
         for file in &files {
-            let is_active = active.as_deref() == Some(file.path.as_path());
+            let is_active = active
+                .as_deref()
+                .is_some_and(|active| is_active_sofa(active, &file.path));
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let name = if is_active {
@@ -677,6 +677,8 @@ impl StudioSpike {
         }
         let job_name = name.clone();
         let job_remote = remote.clone();
+        // At the choice, not when the file arrives.
+        let ticket = engine_files::reserve_choice(&self.host, crate::osc::Setting::Hrir);
         self.start_sofa_job(move || {
             let progress = |bytes: u64, total: Option<u64>| {
                 download.bytes.store(bytes, Ordering::Relaxed);
@@ -684,8 +686,8 @@ impl StudioSpike {
             };
             let result = sofa::download(&dir, &job_remote, &download.cancel, progress)
                 // The licence is read here, on the same thread, because a
-                // fresh download has no sidecar yet and parsing is the slow
-                // part of the whole operation.
+                // fresh download has no sidecar yet and reading it means
+                // reading the whole file from disk.
                 .map(|path| {
                     let meta = sofa::file_meta(&path);
                     (path, meta)
@@ -693,23 +695,40 @@ impl StudioSpike {
             Job::Downloaded {
                 name: job_name,
                 remote: job_remote,
+                ticket,
                 result,
             }
         });
     }
 
     fn upload_sofa(&mut self, file: &LocalSofa) {
+        self.upload_sofa_path(file.path.clone(), file.name.clone());
+    }
+
+    fn upload_sofa_path(&mut self, path: PathBuf, name: String) -> engine_files::UploadTicket {
+        // At the choice: a later one wins over this one's upload.
+        let ticket = engine_files::upload_ticket(&self.host, crate::osc::Setting::Hrir);
+        self.upload_sofa_as(path, name, ticket)
+    }
+
+    /// Upload under a ticket taken at the user's choice.
+    fn upload_sofa_as(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        ticket: engine_files::UploadTicket,
+    ) -> engine_files::UploadTicket {
         let dir = self.sofa_dir();
-        let path = file.path.clone();
-        let name = file.name.clone();
         let host = self.host.clone();
         if let Some(browser) = &mut self.sofa_browser {
             browser.status(format!("Uploading {name} to the renderer…"), false);
         }
         self.start_sofa_job(move || Job::Uploaded {
             name,
-            result: sofa::upload_to_renderer(&host, &dir, &path),
+            ticket,
+            result: sofa::upload_to_renderer(&host, &dir, &path, ticket),
         });
+        ticket
     }
 
     fn delete_sofa(&mut self, paths: &[PathBuf], note: &str) {
@@ -751,12 +770,18 @@ impl StudioSpike {
         });
     }
 
-    /// Tell the renderer to use this file, and mark it active.
-    fn activate_sofa(&mut self, path: &Path) {
-        crate::host::commands::binaural::control_hrir_source(
-            &self.host,
-            format!("sofa:{}", path.display()),
-        );
+    /// Tell the renderer to use this file: by its path when the renderer
+    /// shares this file system (`None`: it is in use now), else sent to it
+    /// first (the ticket of its upload: in use only once it is stored).
+    fn activate_sofa(&mut self, path: &Path) -> Option<engine_files::UploadTicket> {
+        if sofa::activate_if_shared(&self.host, path) {
+            return None;
+        }
+        let name = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(self.upload_sofa_path(path.to_path_buf(), name))
     }
 
     pub(crate) fn poll_sofa_job(&mut self) {
@@ -811,6 +836,7 @@ impl StudioSpike {
             Job::Downloaded {
                 name,
                 remote,
+                ticket,
                 result,
             } => {
                 if let Some(browser) = &mut self.sofa_browser {
@@ -818,11 +844,54 @@ impl StudioSpike {
                 }
                 match result {
                     Ok((path, meta)) => {
-                        self.activate_sofa(&path);
-                        let (label, warn) = license_label(&meta.license);
+                        // Under the ticket of the download's choice: one
+                        // made while it downloaded wins.
+                        let upload = match sofa::activate_if_shared_as(&self.host, &path, ticket) {
+                            None => match ticket.renew(&self.host) {
+                                Some(ticket) => {
+                                    Some(self.upload_sofa_as(path.clone(), name.clone(), ticket))
+                                }
+                                None => {
+                                    if let Some(browser) = &mut self.sofa_browser {
+                                        browser.status(
+                                            format!(
+                                                "Downloaded {name}; not made active: another \
+                                                 HRTF was chosen meanwhile, the renderer \
+                                                 or its profile changed, or the pairing was \
+                                                 forgotten."
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    return;
+                                }
+                            },
+                            Some(true) => None,
+                            Some(false) => {
+                                if let Some(browser) = &mut self.sofa_browser {
+                                    browser.status(
+                                        format!(
+                                            "Downloaded {name}; not made active: another HRTF \
+                                             was chosen meanwhile, or the renderer or its \
+                                             profile changed."
+                                        ),
+                                        false,
+                                    );
+                                }
+                                return;
+                            }
+                        };
+                        let (label, warn) = license_label(&meta);
                         if let Some(browser) = &mut self.sofa_browser {
-                            browser.active_remote = remote;
-                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            if let Some(ticket) = upload {
+                                // Marked active once the engine stored it,
+                                // its licence shown then.
+                                browser.pending_remote = Some((ticket, remote, label, warn));
+                            } else {
+                                browser.active_remote = remote;
+                                browser.pending_remote = None;
+                                browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                            }
                         }
                     }
                     Err(error) => {
@@ -837,17 +906,30 @@ impl StudioSpike {
                     }
                 }
             }
-            Job::Uploaded { name, result } => {
+            Job::Uploaded {
+                name,
+                ticket,
+                result,
+            } => {
                 if let Some(browser) = &mut self.sofa_browser {
-                    match result {
-                        Ok(chunks) => browser.status(
+                    // Only this upload's own pending activation.
+                    let pending = browser
+                        .pending_remote
+                        .take_if(|(waiting, ..)| *waiting == ticket)
+                        .map(|(_, remote, label, warn)| (remote, label, warn));
+                    match (result, pending) {
+                        (Ok(_), Some((remote, label, warn))) => {
+                            browser.active_remote = remote;
+                            browser.status(format!("✓ Active: {name} — ⚖ {label}"), warn);
+                        }
+                        (Ok(chunks), None) => browser.status(
                             format!(
                                 "✓ Sent {name} ({chunks} chunks) — the renderer stores and \
                                  activates it (see the HRTF file line)."
                             ),
                             false,
                         ),
-                        Err(error) => browser.status(error, true),
+                        (Err(error), _) => browser.status(error, true),
                     }
                 }
             }
@@ -871,10 +953,11 @@ impl StudioSpike {
     }
 }
 
-/// `⚖ CC BY-NC (non-commercial) — Acoustics Research Institute`, with the full
-/// licence text and the author's contact in the tooltip.
+/// `⚖ CC BY-NC (non-commercial) — Acoustics Research Institute`, with the
+/// licence text (its first 2 KiB, ending in `…` when longer) and the
+/// author's contact in the tooltip.
 fn license_line(ui: &mut Ui, meta: &SofaMeta) {
-    let (label, warn) = license_label(&meta.license);
+    let (label, warn) = license_label(meta);
     let mut line = format!("⚖ {label}");
     if !meta.organization.is_empty() {
         line.push_str(" — ");
@@ -898,46 +981,102 @@ fn license_line(ui: &mut Ui, meta: &SofaMeta) {
 }
 
 #[cfg(test)]
-mod tests {
+mod license_tests {
     use super::*;
 
-    /// The classifier's job is to say "you may not ship this" at a glance: the
-    /// non-commercial variants and a missing licence are the warnings, the
-    /// permissive ones are not.
+    fn label(licence: &str) -> (String, bool) {
+        license_label(&SofaMeta {
+            license: licence.into(),
+            ..SofaMeta::default()
+        })
+    }
+
+    /// Each class has its words and its severity; a licence of no known
+    /// class is its own label, cut to fit the row.
     #[test]
-    fn non_commercial_and_missing_licences_warn() {
+    fn a_licence_is_labelled_by_its_class() {
         assert_eq!(
-            license_label("CC BY-NC-SA 4.0"),
+            label("CC BY-NC-SA 4.0"),
             ("CC BY-NC-SA (non-commercial)".to_owned(), true)
         );
         assert_eq!(
-            license_label("Creative Commons non-commercial"),
+            label("Creative Commons non-commercial"),
             ("CC BY-NC (non-commercial)".to_owned(), true)
         );
         assert_eq!(
-            license_label("  "),
+            label("  "),
             ("no license — ask the author".to_owned(), true)
         );
         assert_eq!(
-            license_label("CC0"),
-            ("CC0 / public domain".to_owned(), false)
+            label("No license"),
+            ("no license — ask the author".to_owned(), true)
         );
+        assert_eq!(label("CC0"), ("CC0 / public domain".to_owned(), false));
+        assert_eq!(label("CC BY-SA 4.0"), ("CC BY-SA".to_owned(), false));
+        assert_eq!(label("CC BY 4.0"), ("CC BY 4.0".to_owned(), false));
+        assert_eq!(label("cc-by"), ("cc-by".to_owned(), false));
         assert_eq!(
-            license_label("https://creativecommons.org/licenses/by/4.0/"),
+            label("cc by creativecommons /by/"),
             ("CC BY".to_owned(), false)
         );
-        assert_eq!(license_label("MIT"), ("MIT".to_owned(), false));
+        assert_eq!(
+            label("https://creativecommons.org/licenses/by/4.0/"),
+            ("CC BY".to_owned(), false)
+        );
+        assert_eq!(label("MIT"), ("MIT".to_owned(), false));
+        assert_eq!(label("Ask the lab"), ("Ask the lab".to_owned(), false));
+        let (long, warn) = label(&"x".repeat(120));
+        assert_eq!(long.chars().count(), 58);
+        assert!(long.ends_with('…') && !warn);
     }
 
-    /// A licence paragraph is truncated rather than allowed to push the row
-    /// out of the dialog; the full text stays in the tooltip.
+    /// A cut licence is labelled by the class of its whole text, kept with
+    /// it, not by what is left of it.
     #[test]
-    fn a_licence_paragraph_is_truncated() {
-        let long = "x".repeat(120);
-        let (label, warn) = license_label(&long);
-        assert_eq!(label.chars().count(), 58);
-        assert!(label.ends_with('…') && !warn);
-        // A short one is shown as it is.
-        assert_eq!(license_label("Ask the lab").0, "Ask the lab");
+    fn a_cut_licence_is_labelled_by_its_kept_class() {
+        let meta = SofaMeta {
+            license: format!("{}…", "x".repeat(100)),
+            cut_license_class: Some(LicenseClass::NonCommercial),
+            ..SofaMeta::default()
+        };
+        assert_eq!(
+            license_label(&meta),
+            ("CC BY-NC (non-commercial)".to_owned(), true)
+        );
+    }
+}
+
+/// Whether `file`, in the local cache, is the engine's active SOFA file,
+/// `active` as the engine reports it: a path when it shares this file
+/// system, else the bare name it has in the engine's store.
+fn is_active_sofa(active: &Path, file: &Path) -> bool {
+    let bare = active.parent().is_none_or(|dir| dir.as_os_str().is_empty());
+    if bare {
+        // The name the upload gave it, or its own (an upload from before
+        // store names were tagged).
+        file.file_name() == Some(active.as_os_str())
+            || crate::host::commands::engine_files::store_name(file)
+                .is_ok_and(|name| active.as_os_str() == name.as_str())
+    } else {
+        active == file
+    }
+}
+
+#[cfg(test)]
+mod active_sofa_tests {
+    use super::is_active_sofa;
+    use std::path::Path;
+
+    /// A file uploaded to the engine is reported by its bare store name; one
+    /// it reads in place, by its path.
+    #[test]
+    fn the_active_row_is_found_by_store_name_or_by_path() {
+        let cached = Path::new("/home/u/.cache/omniphony/sofa/KEMAR.sofa");
+        assert!(is_active_sofa(Path::new("KEMAR.sofa"), cached));
+        let stored = crate::host::commands::engine_files::store_name(cached).unwrap();
+        assert!(is_active_sofa(Path::new(&stored), cached));
+        assert!(!is_active_sofa(Path::new("Other.sofa"), cached));
+        assert!(is_active_sofa(cached, cached));
+        assert!(!is_active_sofa(Path::new("/elsewhere/KEMAR.sofa"), cached));
     }
 }

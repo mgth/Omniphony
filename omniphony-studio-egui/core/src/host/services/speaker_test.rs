@@ -37,14 +37,18 @@ pub fn start(state: &SharedState, index: usize, level_db: f32, isolation: String
     };
     {
         let mut live = state.inner.lock().unwrap();
-        live.speaker_test = SpeakerTestRun {
-            running: Some(index),
-            deadline: window.map(|window| Instant::now() + window),
-            isolation: isolation.clone(),
-        };
+        // Peak dBFS to the peak linear amplitude the renderer clamps to.
+        let level = 10f32.powf(level_db / 20.0);
+        // Before the renderer has said what it is, it is not sent (the log
+        // says so), and nothing plays.
+        if gain::give_speaker_test(state, &mut live, index as i32, level, isolation.clone()) {
+            live.speaker_test = SpeakerTestRun {
+                running: Some(index),
+                deadline: window.map(|window| Instant::now() + window),
+                isolation,
+            };
+        }
     }
-    // Peak dBFS to the peak linear amplitude the renderer clamps to.
-    gain::control_speaker_test(state, index as i32, 10f32.powf(level_db / 20.0), isolation);
     // The window was armed on the caller's thread, and the clock is asleep
     // until whatever it last had pending — with a renderer connected and quiet
     // that is the watchdog's seven seconds. Nothing else announces a deadline

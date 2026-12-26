@@ -423,7 +423,9 @@ pub trait FormatBridge: Send + Sync + 'static {
     /// Push one input unit and get back any fully decoded frames that became
     /// available.
     ///
-    /// For [`RInputTransport::Raw`], `data_type` must be zero.
+    /// For [`RInputTransport::Raw`], `data_type` must be zero, and empty `data`
+    /// says that the input ends there: the bridge gives what it was holding
+    /// back, if anything.
     /// For [`RInputTransport::Iec61937`], `data` is the extracted IEC 61937
     /// payload and `data_type` is the transport data-type byte from the packet
     /// header. The bridge is responsible for validating whether it supports

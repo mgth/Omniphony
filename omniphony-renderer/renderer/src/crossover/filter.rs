@@ -32,14 +32,43 @@ use crate::dsp::iir::{BiquadCoeffs, biquad};
 
 /// Pre-computed coefficients for one LR4 splitter at a given cutoff.
 struct Splitter {
-    /// Cascaded low-pass stages (LR4 LP = lp1 → lp2).
-    lp1: BiquadCoeffs,
-    lp2: BiquadCoeffs,
-    /// Cascaded high-pass stages (LR4 HP = hp1 → hp2).
-    hp1: BiquadCoeffs,
-    hp2: BiquadCoeffs,
-    /// Compensation allpass applied to every band emitted before this splitter.
-    ap: BiquadCoeffs,
+    // Each cascade reuses its symmetric numerator. All three filters
+    // share a denominator, while every section keeps its own state.
+    low: [f32; 2],
+    high: [f32; 2],
+    a1: f32,
+    a2: f32,
+}
+
+impl Splitter {
+    fn new(fc: f32, sample_rate: u32) -> Self {
+        let [l0, l1, ..] = BiquadCoeffs::butterworth2_lp(fc, sample_rate).0;
+        let [h0, h1, ..] = BiquadCoeffs::butterworth2_hp(fc, sample_rate).0;
+        let [_, _, _, a1, a2] = BiquadCoeffs::butterworth2_allpass(fc, sample_rate).0;
+        Self {
+            low: [l0, l1],
+            high: [h0, h1],
+            a1,
+            a2,
+        }
+    }
+
+    #[inline]
+    fn lp(&self) -> BiquadCoeffs {
+        let [b0, b1] = self.low;
+        BiquadCoeffs([b0, b1, b0, self.a1, self.a2])
+    }
+
+    #[inline]
+    fn hp(&self) -> BiquadCoeffs {
+        let [b0, b1] = self.high;
+        BiquadCoeffs([b0, b1, b0, self.a1, self.a2])
+    }
+
+    #[inline]
+    fn ap(&self) -> BiquadCoeffs {
+        BiquadCoeffs([self.a2, self.a1, 1.0, self.a1, self.a2])
+    }
 }
 
 /// A bank of crossover filters for B = `cutoffs.len() + 1` bands.
@@ -65,13 +94,7 @@ impl LR4CrossoverBank {
             .iter()
             .map(|&fc| {
                 let fc = fc.clamp(1.0, nyquist - 1.0);
-                Splitter {
-                    lp1: BiquadCoeffs::butterworth2_lp(fc, sample_rate),
-                    lp2: BiquadCoeffs::butterworth2_lp(fc, sample_rate),
-                    hp1: BiquadCoeffs::butterworth2_hp(fc, sample_rate),
-                    hp2: BiquadCoeffs::butterworth2_hp(fc, sample_rate),
-                    ap: BiquadCoeffs::butterworth2_allpass(fc, sample_rate),
-                }
+                Splitter::new(fc, sample_rate)
             })
             .collect::<Vec<_>>();
         let num_bands = splitters.len() + 1;
@@ -105,13 +128,13 @@ impl LR4CrossoverBank {
         for (si, splitter) in self.splitters.iter().enumerate() {
             let base = si * 4;
             let lp = biquad(
-                biquad(signal, splitter.lp1, &mut states[base]),
-                splitter.lp2,
+                biquad(signal, splitter.lp(), &mut states[base]),
+                splitter.lp(),
                 &mut states[base + 1],
             );
             let hp = biquad(
-                biquad(signal, splitter.hp1, &mut states[base + 2]),
-                splitter.hp2,
+                biquad(signal, splitter.hp(), &mut states[base + 2]),
+                splitter.hp(),
                 &mut states[base + 3],
             );
 
@@ -120,7 +143,7 @@ impl LR4CrossoverBank {
             // for the total to stay magnitude-flat around this cutoff.
             let ap_row = ap_base + si * si.saturating_sub(1) / 2;
             for b in 0..si {
-                let aligned = biquad(bands.get(b), splitter.ap, &mut states[ap_row + b]);
+                let aligned = biquad(bands.get(b), splitter.ap(), &mut states[ap_row + b]);
                 bands.set(b, aligned);
             }
 
@@ -255,15 +278,15 @@ impl LR4CrossoverBank {
         let (z1, z2) = (&mut states.z1, &mut states.z2);
         for (si, splitter) in self.splitters.iter().enumerate() {
             let base = si * 4;
-            let lp1 = biquad_lanes(signal, splitter.lp1, &mut z1[base], &mut z2[base]);
-            let lp = biquad_lanes(lp1, splitter.lp2, &mut z1[base + 1], &mut z2[base + 1]);
-            let hp1 = biquad_lanes(signal, splitter.hp1, &mut z1[base + 2], &mut z2[base + 2]);
-            let hp = biquad_lanes(hp1, splitter.hp2, &mut z1[base + 3], &mut z2[base + 3]);
+            let lp1 = biquad_lanes(signal, splitter.lp(), &mut z1[base], &mut z2[base]);
+            let lp = biquad_lanes(lp1, splitter.lp(), &mut z1[base + 1], &mut z2[base + 1]);
+            let hp1 = biquad_lanes(signal, splitter.hp(), &mut z1[base + 2], &mut z2[base + 2]);
+            let hp = biquad_lanes(hp1, splitter.hp(), &mut z1[base + 3], &mut z2[base + 3]);
             let ap_row = ap_base + si * si.saturating_sub(1) / 2;
             for b in 0..si {
                 bands[b] = biquad_lanes(
                     bands[b],
-                    splitter.ap,
+                    splitter.ap(),
                     &mut z1[ap_row + b],
                     &mut z2[ap_row + b],
                 );
@@ -290,15 +313,59 @@ impl LR4CrossoverBank {
                 }
             }
         }
+        // Expose the splitter and output counts to the optimizer once per
+        // block, so both the recursive filter and its stores can unroll.
+        match (self.splitters.len(), num_bands) {
+            (1, 2) => self.filter_lanes(inputs, states, active, bands_out, 2),
+            (2, 3) => self.filter_lanes(inputs, states, active, bands_out, 3),
+            (3, 4) => self.filter_lanes(inputs, states, active, bands_out, 4),
+            (4, 5) => self.filter_lanes(inputs, states, active, bands_out, 5),
+            (5, 6) => self.filter_lanes(inputs, states, active, bands_out, 6),
+            (6, 7) => self.filter_lanes(inputs, states, active, bands_out, 7),
+            (7, 8) => self.filter_lanes(inputs, states, active, bands_out, 8),
+            _ => self.filter_lanes(inputs, states, active, bands_out, num_bands),
+        }
+    }
+
+    #[inline(always)]
+    fn filter_lanes(
+        &self,
+        inputs: &[[f32; LANES]],
+        states: &mut LaneStates,
+        active: [bool; LANES],
+        bands_out: &mut [[Vec<f32>; 8]],
+        num_bands: usize,
+    ) {
+        // Advance the filter in sample order, then write four adjacent
+        // samples per destination instead of scattering individual stores.
+        const TILE: usize = 4;
+        let mut tile = [[[0.0f32; LANES]; 8]; TILE];
+        let (groups, tail) = inputs.as_chunks::<TILE>();
+        for (i, group) in groups.iter().enumerate() {
+            for (row, &input) in tile.iter_mut().zip(group) {
+                self.process_sample_lanes(input, states, row);
+            }
+            for (lane, out) in bands_out.iter_mut().enumerate().take(LANES) {
+                if active[lane] {
+                    for (band, dst) in out.iter_mut().enumerate().take(num_bands) {
+                        let dst = &mut dst[i * TILE..(i + 1) * TILE];
+                        for (v, row) in dst.iter_mut().zip(&tile) {
+                            *v = row[band][lane];
+                        }
+                    }
+                }
+            }
+        }
+        let offset = groups.len() * TILE;
         let mut bands = [[0.0f32; LANES]; 8];
-        for (sample_idx, &input) in inputs.iter().enumerate() {
+        for (sample_idx, &input) in tail.iter().enumerate() {
             self.process_sample_lanes(input, states, &mut bands);
             for (lane, out) in bands_out.iter_mut().enumerate().take(LANES) {
                 if !active[lane] {
                     continue;
                 }
                 for (band, values) in bands.iter().enumerate().take(num_bands) {
-                    out[band][sample_idx] = values[lane];
+                    out[band][offset + sample_idx] = values[lane];
                 }
             }
         }
@@ -386,6 +453,24 @@ impl SmallBands {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_coefficients_match_each_independent_design() {
+        for rate in [44_100, 48_000, 96_000] {
+            for cutoff in [0.0_f32, 30.0, 149.7, 2_500.0, 11_000.0, 50_000.0] {
+                let bank = LR4CrossoverBank::new(&[cutoff], rate);
+                let split = &bank.splitters[0];
+                let fc = cutoff.clamp(1.0, rate as f32 * 0.5 - 1.0);
+                for (shared, original) in [
+                    (split.lp(), BiquadCoeffs::butterworth2_lp(fc, rate)),
+                    (split.hp(), BiquadCoeffs::butterworth2_hp(fc, rate)),
+                    (split.ap(), BiquadCoeffs::butterworth2_allpass(fc, rate)),
+                ] {
+                    assert_eq!(shared.0.map(f32::to_bits), original.0.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
     /// A deterministic pseudo-random input in [-1, 1).
     fn noise(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -410,7 +495,7 @@ mod tests {
             .map(|_| std::array::from_fn(|_| Vec::new()))
             .collect();
         let mut seed = 0x5eed_u32;
-        for len in [40usize, 1, 333] {
+        for len in [40usize, 1, 333, 0, 2, 3, 4, 5, 7, 8, 9, 37] {
             let inputs: Vec<[f32; LANES]> = (0..len)
                 .map(|_| {
                     std::array::from_fn(|lane| {
@@ -460,7 +545,11 @@ mod tests {
         for cutoffs in [
             &[120.0f32][..],
             &[80.0, 500.0],
+            &[60.0, 250.0, 2000.0],
             &[60.0, 250.0, 2000.0, 8000.0],
+            &[60.0, 120.0, 300.0, 600.0, 1200.0],
+            &[60.0, 120.0, 300.0, 600.0, 1200.0, 5000.0],
+            &[60.0, 120.0, 300.0, 600.0, 1200.0, 5000.0, 9000.0],
         ] {
             let bank = LR4CrossoverBank::new(cutoffs, 48_000);
             for objects in 1..=LANES {
