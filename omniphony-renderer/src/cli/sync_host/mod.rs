@@ -67,7 +67,7 @@ use telemetry::HostTelemetry;
 
 use device::{OUTPUT_POLL, OutputWatch};
 use epoch::{Epoch, EpochEnv, EpochKind, FileState, PlayCtx, close_epoch, describe, open_epoch};
-use feed::{drain, feed_chunk, feed_silence, finish_stream, idle_feed_inputs, transport_in_epoch};
+use feed::{feed_chunk, feed_silence, finish_stream, idle_feed_inputs, transport_in_epoch};
 
 /// Latency held when neither the command line nor the config names one (ms).
 const DEFAULT_TARGET_LATENCY_MS: f64 = 150.0;
@@ -204,7 +204,7 @@ impl Source {
 
     /// Whether the engine may read ahead of what it plays: only of a file.
     /// Standard input may be anything, a capture among them.
-    pub(super) fn reads_ahead(&self) -> bool {
+    fn reads_ahead(&self) -> bool {
         matches!(self, Source::File { path } if path.as_os_str() != "-")
     }
 
@@ -704,16 +704,15 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 // end of a standby). It is picked up where it is.
                 // (Or the idle feed was playing: the stream takes over.)
                 if epoch.as_ref().is_none_or(|ep| ep.kind == EpochKind::Idle) {
-                    let mut stream = open_epoch(EpochKind::Stream, file_out.as_ref());
                     if let Some(mut idle) = epoch.take() {
                         close_epoch(&mut telemetry, &mut idle);
-                    } else if source.reads_ahead() {
-                        // The output was opened again in the middle of the
-                        // file: what the engine has read ahead goes on there.
-                        drain(&mut engine, &mut stream, &ctx);
+                        engine.reset();
+                    } else {
+                        // The output opened again in the middle of a file:
+                        // what the engine has read ahead goes on there.
+                        engine.pick_up();
                     }
-                    engine.reset();
-                    epoch = Some(stream);
+                    epoch = Some(open_epoch(EpochKind::Stream, file_out.as_ref()));
                     log::info!("sync host: stream already running, new epoch");
                 }
                 idle_feeder.note_real_frame(Instant::now());
@@ -725,6 +724,11 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
             }
             Some(ReaderMsg::End) => {
                 stream_ended = true;
+                // Its output was closed for another since the last chunk:
+                // what the engine has read ahead plays there.
+                if epoch.is_none() && engine.holds_back() {
+                    epoch = Some(open_epoch(EpochKind::Stream, file_out.as_ref()));
+                }
                 // (An idle epoch is not the stream's to end.)
                 if let Some(ep) = epoch
                     .as_mut()

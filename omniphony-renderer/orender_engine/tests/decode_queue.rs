@@ -857,6 +857,126 @@ fn without_a_movement_to_redraw_the_audio_is_the_same() {
     }
 }
 
+/// An object that takes a step of the grid every four packets, for `n`.
+fn brisk_walk(n: i32) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|i| object_packet(1536, (i / 4 - 15) as i8).to_vec())
+        .collect()
+}
+
+/// The option is followed while what is held comes out, too: turned off before
+/// a drain or on its way, the objects are the stream's again from there, and
+/// turned on again they are redrawn.
+#[test]
+fn a_drain_follows_the_option() {
+    let packets = &brisk_walk(120);
+    let (mut engine, _, _) = engine_with_control();
+    let expected = play(&mut engine, packets);
+    // After how many of the held blocks the option is off, then on again.
+    let run = |off: Option<usize>, on: Option<usize>| {
+        let (mut engine, _, control) = engine_with_control();
+        engine.set_look_ahead_mode(LookAheadMode::Live);
+        control.live.write().options.object_curves = true;
+        let mut out = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            engine.set_input_pts(Some(i as i64));
+            let chunks = engine.process_raw(packet).unwrap();
+            stamped(&mut engine, chunks, &mut out);
+        }
+        let held = packets.len() - out.len();
+        for drained in 0.. {
+            if off == Some(drained) {
+                control.live.write().options.object_curves = false;
+            }
+            if on == Some(drained) {
+                control.live.write().options.object_curves = true;
+            }
+            let chunks = engine.drain().unwrap();
+            if chunks.is_empty() {
+                break;
+            }
+            stamped(&mut engine, chunks, &mut out);
+        }
+        assert_eq!(out.len(), expected.len());
+        // Which of the held blocks are the stream's own. Not to the bit: the
+        // gains come to them from where they were.
+        let own = |i: &usize| {
+            let (a, b) = (&out[*i].2, &expected[*i].2);
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+        };
+        let first = expected.len() - held;
+        (first..expected.len())
+            .map(|i| own(&i))
+            .collect::<Vec<bool>>()
+    };
+    let redrawn = run(None, None);
+    assert_eq!(redrawn.len(), 16);
+    assert!(redrawn.iter().filter(|own| !**own).count() > 8);
+    for off in [0, 5] {
+        // The objects take up to a quarter of a second to go back.
+        let given_back = run(Some(off), None);
+        assert!(given_back[off + 8..].iter().all(|own| *own), "off at {off}");
+        assert!(!redrawn[off + 8..].iter().all(|own| *own));
+    }
+    let again = run(Some(0), Some(2));
+    assert!(again[8..].iter().any(|own| !*own), "on again");
+}
+
+/// A movement is told of when it is redrawn, be it while the last packets
+/// held come out.
+#[test]
+fn a_movement_redrawn_in_a_drain_is_told_of() {
+    let rest = vec![object_packet(1536, -15).to_vec(); 100];
+    let late: Vec<_> = rest.iter().chain(&brisk_walk(32)).cloned().collect();
+    for packets in [brisk_walk(16), late] {
+        let (mut engine, _, control) = engine_with_control();
+        engine.set_look_ahead_mode(LookAheadMode::Live);
+        control.live.write().options.object_curves = true;
+        for packet in &packets {
+            engine.process_raw(packet).unwrap();
+        }
+        let mut told = Vec::new();
+        loop {
+            let chunks = engine.drain().unwrap();
+            told.push(control.object_curves_state().as_str());
+            if chunks.is_empty() {
+                break;
+            }
+            engine.recycle(chunks);
+        }
+        assert!(told.contains(&"active"), "{told:?}");
+        assert_eq!(told.last(), Some(&"idle"));
+    }
+}
+
+/// Picked up on another output, a stream with packets held back goes on: no
+/// block is missing and the timeline, which says what the listener hears, does
+/// not go back. With none held it starts over.
+#[test]
+fn a_stream_picked_up_goes_on_with_what_is_held() {
+    let packets = walk();
+    let run = |on: bool, at: Option<usize>| {
+        let (mut engine, _, control) = engine_with_control();
+        engine.set_look_ahead_mode(LookAheadMode::Live);
+        control.live.write().options.object_curves = on;
+        let mut out = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            if at == Some(i) {
+                engine.pick_up();
+            }
+            engine.set_input_pts(Some(i as i64));
+            let chunks = engine.process_raw(packet).unwrap();
+            stamped(&mut engine, chunks, &mut out);
+        }
+        out.extend(play(&mut engine, &[]));
+        out
+    };
+    assert!(run(true, None) == run(true, Some(200)));
+    let over = run(false, Some(200));
+    assert_eq!(over.len(), packets.len());
+    assert_eq!(over[200].0, 0, "the timeline starts over");
+}
+
 /// Positions stated as angles are not on the grid: nothing is held back for
 /// them, whoever asks, and nothing is redrawn.
 #[test]

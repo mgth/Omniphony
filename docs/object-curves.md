@@ -30,7 +30,7 @@ streams carry. A stream of fixed channels plays as without it.
 
 It does not bring back the positions of the mix: those are lost, and the
 smooth path is a guess that fits what is left. The option **departs from the
-positions the stream states**, by up to half a step: 1.6 % of the room's
+positions the stream states**, by up to half a step: 0.8 % of the room's
 width, 3.3 % of its height. For the stream as it is, leave it off.
 
 ## What was measured
@@ -92,9 +92,9 @@ needs a file, and a player that knows that audio can come back later.
 | `active` | On, and redrawing a movement now or in the last two seconds |
 
 Changing the output device or its settings in the middle of a film opens it
-again, as without the option, and the half second read ahead is played first.
-A change made in the very last second of a file cuts its end, as without the
-option, and up to half a second more of it.
+again, as without the option, and what was read ahead plays there. Once the
+file has been read to its end, such a change cuts what was left to play, as
+without the option, and that is up to half a second more.
 
 Where it cannot work the sound is the same as with the option off, bit for
 bit.

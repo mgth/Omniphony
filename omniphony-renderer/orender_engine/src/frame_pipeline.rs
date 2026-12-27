@@ -86,6 +86,9 @@ pub struct FramePipeline {
     /// The evaluation grid last offered to the renderer's control: a
     /// stream's bridge hint is offered once, when it changes.
     offered_grid: Option<renderer::evaluation_grid::BridgeHint>,
+    /// The payload being planned, refilled for each: a payload in every frame
+    /// allocates nothing once warm.
+    payload: Configuration,
 }
 
 impl FramePipeline {
@@ -98,6 +101,7 @@ impl FramePipeline {
             meter_snapshot: MeterSnapshot::default(),
             overlay_levels: Vec::new(),
             offered_grid: None,
+            payload: Configuration::default(),
         }
     }
 
@@ -152,10 +156,11 @@ impl FramePipeline {
             // stays unnamed until the next declaration — which for most
             // content never comes.
             self.stream.note_object_metadata(meta);
-            let conf = Configuration::from(meta);
+            self.payload.refill(meta);
+            let conf = &self.payload;
             if let Some(renderer) = renderer {
                 self.stream
-                    .plan_object_frame(&frame.channel_labels, meta, &conf, renderer);
+                    .plan_object_frame(&frame.channel_labels, meta, conf, renderer);
             }
             self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             if !(want_osc || overlay_active) {
@@ -165,7 +170,7 @@ impl FramePipeline {
                 continue;
             }
             let coordinate_format = self.stream.osc_coordinate_format();
-            let objects = self.stream.object_frame_metas(renderer, &conf);
+            let objects = self.stream.object_frame_metas(renderer, conf);
             if want_osc && let Some(osc) = osc.as_deref_mut() {
                 // Object frames and timestamps carry the bridge's own sample
                 // position, unchanged.

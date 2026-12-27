@@ -1374,6 +1374,7 @@ impl Engine {
         } else {
             self.stop_curves(&mut packet);
         }
+        self.tell_object_curves(self.curves.as_ref().is_some_and(|c| c.at_work()));
         self.render_decoded(packet, pts)
     }
 
@@ -1664,12 +1665,14 @@ impl Engine {
     /// at packet boundaries, in both directions.
     pub fn set_look_ahead_mode(&mut self, mode: LookAheadMode) {
         self.look_ahead_mode = mode;
-        let want = {
-            let control = self.renderer.renderer_control();
-            let live = control.live.read();
-            live.options.object_curves
-        };
-        self.follow_object_curves(want);
+        self.follow_object_curves(self.live_object_curves());
+    }
+
+    /// The live `object_curves` option.
+    fn live_object_curves(&self) -> bool {
+        let control = self.renderer.renderer_control();
+        let live = control.live.read();
+        live.options.object_curves
     }
 
     /// Bring the look-ahead and the redraw of the objects' movements in line
@@ -1712,6 +1715,22 @@ impl Engine {
     /// is turned off, some may still be waiting to come out).
     pub fn look_ahead(&self) -> bool {
         self.look_ahead.is_on()
+    }
+
+    /// Whether decoded packets are held back, or may be: the look-ahead is on,
+    /// or it is off and what it held has not all come out.
+    pub fn holds_back(&self) -> bool {
+        !self.look_ahead.is_idle()
+    }
+
+    /// The host picks the stream up on its way, on an output it has just
+    /// opened. With packets [held back](Self::holds_back) the stream simply
+    /// goes on: they are the next to play, and the blocks keep their timeline.
+    /// With none it starts over from here, as after a [`reset`](Self::reset).
+    pub fn pick_up(&mut self) {
+        if !self.holds_back() {
+            self.reset();
+        }
     }
 
     fn start_decode_worker(&mut self) -> Result<()> {
@@ -1836,6 +1855,8 @@ impl Engine {
     /// renders to any audio, rendered; nothing once they hold none.
     fn next_in_flight(&mut self) -> Result<Vec<RenderedAudio>> {
         if !self.look_ahead.is_idle() {
+            // The option may have changed since the last packet came in.
+            self.follow_object_curves(self.live_object_curves());
             // Every packet the host has given first, so that each still sees
             // what follows it. What the bridge holds back until the input ends
             // comes after them, and is not seen.

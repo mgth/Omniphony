@@ -2,9 +2,15 @@
 //! updates it adds are made of the metadata of packets already rendered.
 
 use abi_stable::std_types::{ROption, RVec};
-use bridge_api::{RChannelLabel, RDecodedFrame, REvent, RMetadataFrame, RPushResult};
+use bridge_api::{
+    RChannelLabel, RCoordinateFormat, RDecodedFrame, REvent, RMetadataFrame, RPushResult,
+    RVbapCartesianDefaults, RVbapTableMode,
+};
 use orender_engine::decode_step::DecodedPacket;
+use orender_engine::frame_pipeline::FramePipeline;
 use orender_engine::object_curves::ObjectCurves;
+use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
+use renderer::speaker_layout::SpeakerLayout;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -139,5 +145,55 @@ fn a_running_redraw_allocates_nothing() {
         }
     }
     assert!(played > stated + 500, "{played} updates for {stated}");
+    assert_eq!(most, 0);
+}
+
+/// Nor does planning the updates it adds, in frames that brought none: what a
+/// payload states is converted in memory kept from the one before.
+#[test]
+fn planning_what_a_redraw_adds_allocates_nothing() {
+    let mut renderer = build_spatial_renderer(
+        &HostBuildOptions::default(),
+        SpeakerLayout::preset_stereo().unwrap(),
+        48_000,
+        RVbapCartesianDefaults {
+            x_size: 5,
+            y_size: 5,
+            z_size: 3,
+            z_neg_size: 0,
+            allow_negative_z: false,
+        },
+        RVbapTableMode::Cartesian,
+        None,
+    )
+    .unwrap();
+    let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+    let mut curves = ObjectCurves::default();
+    let mut held: VecDeque<(u64, DecodedPacket)> = VecDeque::new();
+    let (mut added, mut most) = (0, 0);
+    for index in 0..3000 {
+        let packet = packet(index);
+        curves.note(&packet);
+        let stated = packet.result.frames[0].metadata.len();
+        held.push_back((stated as u64, packet));
+        if held.len() <= 50 {
+            continue;
+        }
+        let (stated, mut packet) = held.pop_front().unwrap();
+        curves.release(&mut packet);
+        let frame = &packet.result.frames[0];
+        ALLOCATIONS.set(Some(0));
+        pipeline
+            .prepare(frame, (index - 50) * FRAME, Some(&mut renderer), None)
+            .unwrap();
+        let allocations = ALLOCATIONS.replace(None).unwrap();
+        pipeline.stream.frame_events.clear();
+        if index >= 1000 && stated == 0 && !frame.metadata.is_empty() {
+            added += 1;
+            most = most.max(allocations);
+        }
+        curves.recycle(&mut packet.result);
+    }
+    assert!(added > 100, "{added} frames with an update added");
     assert_eq!(most, 0);
 }

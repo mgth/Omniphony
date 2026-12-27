@@ -73,7 +73,7 @@ fn content_per_carrier_frame(
 }
 
 /// Render what the engine still holds.
-pub(super) fn drain(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>) {
+fn drain(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>) {
     loop {
         match engine.drain() {
             Ok(blocks) if blocks.is_empty() => break,

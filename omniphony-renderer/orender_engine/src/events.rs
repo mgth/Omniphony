@@ -63,6 +63,7 @@ impl Event {
     }
 }
 
+#[derive(Default)]
 pub struct Configuration {
     pub events: Vec<Event>,
 }
@@ -93,6 +94,17 @@ impl From<bridge_api::REvent> for Event {
 
 impl From<&bridge_api::RMetadataFrame> for Configuration {
     fn from(frame: &bridge_api::RMetadataFrame) -> Self {
-        Self::new(frame.events.iter().cloned().map(Event::from).collect())
+        let mut conf = Self::default();
+        conf.refill(frame);
+        conf
+    }
+}
+
+impl Configuration {
+    /// What `frame` states in place of what was here, in the same memory.
+    pub fn refill(&mut self, frame: &bridge_api::RMetadataFrame) {
+        self.events.clear();
+        self.events
+            .extend(frame.events.iter().cloned().map(Event::from));
     }
 }
