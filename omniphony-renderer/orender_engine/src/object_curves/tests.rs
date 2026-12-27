@@ -631,6 +631,26 @@ fn payloads_dated_past_their_frame_are_followed() {
     }
 }
 
+/// The renderer holds a few updates of an object for later in a frame: the
+/// ones added must leave room for the stream's own, and nothing is drawn in
+/// frames too long for that.
+#[test]
+fn a_frame_gets_no_more_updates_than_the_renderer_holds() {
+    const HELD: usize = 8;
+    let payloads = encoded(400, &[&walk]);
+    let longest = u64::from(RATE / 8);
+    for (frame, redrawn) in [(3 * BLOCK, true), (longest, true), (longest + 1, false)] {
+        let stated = packets(&payloads, 400 * BLOCK, frame);
+        let drawn = curved(packets(&payloads, 400 * BLOCK, frame));
+        assert_eq!(events(&stated) != events(&drawn), redrawn, "{frame}");
+        for packet in drawn.iter().filter(|_| redrawn) {
+            let updates = packet.result.frames[0].metadata.iter();
+            let updates = updates.filter(|meta| !meta.events.is_empty()).count();
+            assert!(updates <= HELD, "{updates} in {frame} samples");
+        }
+    }
+}
+
 /// The updates are the same made of the memory of frames already rendered or
 /// not: in short frames and in long ones, which have several, and where a
 /// payload leaves an object out and has to be told of it.
@@ -641,7 +661,7 @@ fn memory_taken_back_changes_nothing_that_is_drawn() {
     for payload in payloads.iter_mut().skip(1).step_by(2) {
         payload.events.remove(0);
     }
-    for frame in [40, BLOCK, 6 * BLOCK] {
+    for frame in [40, BLOCK, 3 * BLOCK] {
         let play = |taken_back: bool| {
             let mut curves = ObjectCurves::default();
             let mut stream = packets(&payloads, 400 * BLOCK, frame);

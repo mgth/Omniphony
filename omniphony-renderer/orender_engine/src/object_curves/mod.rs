@@ -50,6 +50,11 @@ const REACH: f64 = 0.5;
 const KNOT: f64 = 0.032;
 const LEAST_KNOT: f64 = 0.001;
 
+/// The longest frame anything is drawn in, in parts of a second. The renderer
+/// holds eight updates of an object for later in a frame: a knot and a payload
+/// every [`KNOT`] are no more in that time.
+const LONGEST_FRAME: u32 = 8;
+
 /// How fast an object whose movement turns out to be over, or none, or that is
 /// no longer to be drawn, goes back to the path stated, in steps a second.
 const RETURN: f64 = 2.0;
@@ -133,10 +138,12 @@ pub struct ObjectCurves {
     solver: Solver,
     times: Vec<u64>,
     paced: Vec<f64>,
-    /// Metadata of frames already rendered, to make the updates from, and
-    /// lists of it, empty.
-    spare: Vec<RMetadataFrame>,
-    spare_lists: Vec<RVec<RMetadataFrame>>,
+    /// The memory of frames already rendered, to make the updates from. Each
+    /// kind on its own: a payload with room for every object may have none for
+    /// the gains.
+    spare_events: Spare<REvent>,
+    spare_gains: Spare<RChannelGain>,
+    spare_lists: Spare<RMetadataFrame>,
     bounds: Vec<[f64; 2]>,
     path: Vec<f64>,
 }
@@ -217,6 +224,10 @@ impl ObjectCurves {
             self.labels.clear();
             self.labels.extend_from_slice(&frame.channel_labels);
         }
+        let too_long = frame.sample_count > self.noted_rate / LONGEST_FRAME;
+        if too_long {
+            self.break_off(start, false);
+        }
         for meta in frame.metadata.iter() {
             let declared = &meta.object_channels[..];
             let same =
@@ -237,7 +248,8 @@ impl ObjectCurves {
             let together = meta.events.iter().all(|event| {
                 due(event, meta, start, rate) == at && event.ramp_duration == first.ramp_duration
             });
-            if !together
+            if too_long
+                || !together
                 || meta.events.len() > MAX_OBJECTS
                 || self.paths.tracks.len() > MAX_OBJECTS
                 || !self.paths.state(
@@ -335,9 +347,10 @@ impl ObjectCurves {
     pub fn recycle(&mut self, frame: &mut RDecodedFrame) {
         let mut list = std::mem::take(&mut frame.metadata);
         for meta in list.drain(..) {
-            keep(&mut self.spare, meta, |meta| meta.events.capacity());
+            self.spare_events.keep(meta.events);
+            self.spare_gains.keep(meta.channel_gains);
         }
-        keep(&mut self.spare_lists, list, RVec::capacity);
+        self.spare_lists.keep(list);
     }
 
     fn release_frame(&mut self, start: u64, frame: &mut RDecodedFrame) {
@@ -718,14 +731,7 @@ impl ObjectCurves {
             if meta.events[..others].iter().all(|event| event.id != id)
                 && self.tell(index, sample_pos)
             {
-                if meta.events.len() == meta.events.capacity()
-                    && let Some(roomy) = self.spare.iter_mut().max_by_key(|m| m.events.capacity())
-                    && roomy.events.capacity() > meta.events.len()
-                {
-                    roomy.events.clear();
-                    roomy.events.extend(meta.events.drain(..));
-                    std::mem::swap(&mut roomy.events, &mut meta.events);
-                }
+                self.spare_events.make_room(&mut meta.events);
                 meta.events.push(self.stated[index].clone());
             }
         }
@@ -773,60 +779,67 @@ impl ObjectCurves {
         for index in 0..self.stated.len() {
             self.tell(index, now.wrapping_add(clock));
         }
-        let mut meta =
-            roomiest(&mut self.spare, |meta| meta.events.capacity()).unwrap_or_else(|| {
-                RMetadataFrame {
-                    events: RVec::new(),
-                    object_channels: RVec::new(),
-                    channel_gains: RVec::new(),
-                    name_updates: RVec::new(),
-                    sample_pos: 0,
-                    ramp_duration: 0,
-                }
-            });
-        meta.events.clear();
-        meta.events.extend(self.stated.iter().cloned());
-        meta.object_channels.clear();
-        meta.channel_gains.clear();
-        meta.channel_gains.extend(self.gains.iter().copied());
-        meta.name_updates.clear();
-        meta.sample_pos = start.wrapping_add(clock);
-        meta.ramp_duration = ramp;
-        // The list too: the one the bridge made has room for no more than
-        // what the stream states, none for a frame that states nothing.
-        if metadata.len() == metadata.capacity()
-            && let Some(mut list) = roomiest(&mut self.spare_lists, RVec::capacity)
-        {
-            list.extend(metadata.drain(..));
-            std::mem::swap(metadata, &mut list);
-            keep(&mut self.spare_lists, list, RVec::capacity);
-        }
+        let mut events = self.spare_events.take();
+        events.extend(self.stated.iter().cloned());
+        let mut channel_gains = self.spare_gains.take();
+        channel_gains.extend(self.gains.iter().copied());
+        let meta = RMetadataFrame {
+            events,
+            object_channels: RVec::new(),
+            channel_gains,
+            name_updates: RVec::new(),
+            sample_pos: start.wrapping_add(clock),
+            ramp_duration: ramp,
+        };
+        self.spare_lists.make_room(metadata);
         metadata.insert(index, meta);
     }
 }
 
-/// Keep `item` for later among a few with the most `room`, so that what has
-/// grown to its use is not lost to what has not.
-fn keep<T>(kept: &mut Vec<T>, item: T, room: impl Fn(&T) -> usize) {
-    /// More than a frame ever has updates added to it.
-    const MOST: usize = 8;
-    if room(&item) == 0 {
-        return;
-    }
-    if kept.len() < MOST {
-        kept.push(item);
-    } else if let Some(least) = kept.iter_mut().min_by_key(|kept| room(kept))
-        && room(least) < room(&item)
-    {
-        *least = item;
+/// A few empty lists kept for their memory, those with the most room.
+struct Spare<T>(Vec<RVec<T>>);
+
+impl<T> Default for Spare<T> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
 }
 
-/// Take the one with the most `room` out of what was [kept](keep): a small one
-/// among them would have to grow, each time anew.
-fn roomiest<T>(kept: &mut Vec<T>, room: impl Fn(&T) -> usize) -> Option<T> {
-    let index = (0..kept.len()).max_by_key(|&index| room(&kept[index]))?;
-    Some(kept.swap_remove(index))
+impl<T> Spare<T> {
+    /// More than a frame ever has updates added to it.
+    const MOST: usize = 8;
+
+    fn keep(&mut self, mut list: RVec<T>) {
+        // (One without memory would take the place of one with some.)
+        if list.capacity() == 0 {
+            return;
+        }
+        list.clear();
+        if self.0.len() < Self::MOST {
+            self.0.push(list);
+        } else if let Some(least) = self.0.iter_mut().min_by_key(|kept| kept.capacity())
+            && least.capacity() < list.capacity()
+        {
+            *least = list;
+        }
+    }
+
+    /// An empty list, the one with the most room: a small one would have to
+    /// grow, each time anew.
+    fn take(&mut self) -> RVec<T> {
+        let roomiest = (0..self.0.len()).max_by_key(|&index| self.0[index].capacity());
+        roomiest.map_or_else(RVec::new, |index| self.0.swap_remove(index))
+    }
+
+    /// Room for one more in a list the bridge made, which has some for no more
+    /// than what the stream states.
+    fn make_room(&mut self, list: &mut RVec<T>) {
+        if list.len() == list.capacity() {
+            let mut roomy = self.take();
+            roomy.extend(list.drain(..));
+            self.keep(std::mem::replace(list, roomy));
+        }
+    }
 }
 
 fn place_event(event: &mut REvent, place: &Place) {

@@ -86,6 +86,9 @@ pub(super) struct Paths {
     /// Those a payload starts at.
     pub starts: VecDeque<u64>,
     pub tracks: Vec<Track>,
+    /// The points of forgotten tracks, empty, for the memory: a stream that
+    /// breaks off again and again has its objects followed anew each time.
+    spare: Vec<VecDeque<Point>>,
     /// The start of the last payload.
     last: u64,
     /// Where the stream broke off, when nothing has been stated since.
@@ -185,8 +188,9 @@ impl Paths {
                 _ => self.tracks.iter().position(|track| track.id == event.id),
             };
             let index = index.unwrap_or_else(|| {
+                let points = self.spare.pop().unwrap_or_default();
                 self.tracks
-                    .push(Track::unknown(event.id, self.corners.len()));
+                    .push(Track::unknown(event.id, self.corners.len(), points));
                 self.tracks.len() - 1
             });
             self.tracks[index].state(&self.corners, first, last, at_once, event);
@@ -209,7 +213,18 @@ impl Paths {
 
     /// Forget the objects not stated since the stream last broke off.
     pub fn forget_unstated(&mut self) {
-        self.tracks.retain(|track| !track.fresh);
+        self.forget_tracks(|track| track.fresh);
+    }
+
+    fn forget_tracks(&mut self, gone: impl Fn(&Track) -> bool) {
+        self.tracks.retain_mut(|track| {
+            let gone = gone(track);
+            if gone {
+                track.points.clear();
+                self.spare.push(std::mem::take(&mut track.points));
+            }
+            !gone
+        });
     }
 
     /// Where `track` is at `t`: between two corners, or where it stands before
@@ -231,20 +246,22 @@ impl Paths {
     pub fn clear(&mut self) {
         self.corners.clear();
         self.starts.clear();
-        self.tracks.clear();
+        self.forget_tracks(|_| true);
         self.last = 0;
         self.broken = None;
     }
 }
 
 impl Track {
-    fn unknown(id: u32, corners: usize) -> Self {
+    /// Its points are kept in `points`, which is empty.
+    fn unknown(id: u32, corners: usize, mut points: VecDeque<Point>) -> Self {
         let nowhere = Point {
             place: [0.0; 6],
             turn: false,
             arrived: true,
             barred: true,
         };
+        points.extend(std::iter::repeat_n(nowhere, corners));
         Self {
             id,
             ramp: Ramp {
@@ -255,7 +272,7 @@ impl Track {
             },
             barred: true,
             fresh: true,
-            points: std::iter::repeat_n(nowhere, corners).collect(),
+            points,
             moved_until: 0,
             below: false,
         }
@@ -425,7 +442,9 @@ mod tests {
         assert_eq!(x(&paths, 6500), 0.25);
         assert_eq!(x(&paths, 9500), 0.0);
         // One it does not state is forgotten.
-        paths.tracks.push(Track::unknown(8, paths.corners.len()));
+        paths
+            .tracks
+            .push(Track::unknown(8, paths.corners.len(), VecDeque::new()));
         paths.forget_unstated();
         assert_eq!(paths.tracks.len(), 1);
     }

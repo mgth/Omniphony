@@ -117,11 +117,66 @@ fn frame(at: u64, samples: u64, moving: u32) -> RDecodedFrame {
     }
 }
 
+/// How a stream states the gain of its fixed channel.
+#[derive(Clone, Copy, Debug)]
+enum Gains {
+    WithTheObjects,
+    Once,
+    Apart,
+    NowAndThen,
+}
+
+impl Gains {
+    const ALL: [Self; 4] = [
+        Self::WithTheObjects,
+        Self::Once,
+        Self::Apart,
+        Self::NowAndThen,
+    ];
+
+    /// State it in `frame`, the stream's `index`th.
+    fn state(self, index: u64, frame: &mut RDecodedFrame) {
+        let gain = || {
+            vec![RChannelGain {
+                channel: 0,
+                gain_db: -3,
+            }]
+            .into()
+        };
+        let apart = match self {
+            Self::WithTheObjects => {
+                for meta in frame.metadata.iter_mut() {
+                    meta.channel_gains = gain();
+                }
+                return;
+            }
+            Self::Once => index == 0,
+            Self::Apart => true,
+            Self::NowAndThen => index.is_multiple_of(50),
+        };
+        if apart {
+            let meta = RMetadataFrame {
+                events: RVec::new(),
+                object_channels: RVec::new(),
+                channel_gains: gain(),
+                name_updates: RVec::new(),
+                sample_pos: index * u64::from(frame.sample_count),
+                ramp_duration: 0,
+            };
+            frame.metadata.insert(0, meta);
+        }
+    }
+}
+
 /// A packet of one [`frame`].
 fn packet(index: u64) -> DecodedPacket {
+    packet_of(frame(index * FRAME, FRAME, OBJECTS))
+}
+
+fn packet_of(frame: RDecodedFrame) -> DecodedPacket {
     DecodedPacket {
         result: RPushResult {
-            frames: vec![frame(index * FRAME, FRAME, OBJECTS)].into(),
+            frames: vec![frame].into(),
             error_message: Default::default(),
             did_reset: false,
         },
@@ -142,7 +197,6 @@ fn a_running_redraw_allocates_nothing() {
 fn a_redraw_that_completes_the_payloads_allocates_nothing() {
     const LONG: u64 = 4096;
     redraw(&mut (0..2000).map(|index| {
-        let mut packet = packet(0);
         let mut frame = frame(index * LONG, LONG, OBJECTS);
         for meta in frame.metadata.iter_mut().filter(|_| index > 0) {
             let left_out = index as usize % OBJECTS as usize;
@@ -151,7 +205,42 @@ fn a_redraw_that_completes_the_payloads_allocates_nothing() {
             events.shrink_to_fit();
             meta.events = events.into();
         }
-        packet.result.frames[0] = frame;
+        packet_of(frame)
+    }));
+}
+
+/// Nor however the stream states the gains of its fixed channels, which each
+/// update added states again, in short frames and in ones that end after the
+/// movement a payload states.
+#[test]
+fn a_redraw_with_channel_gains_allocates_nothing() {
+    for gains in Gains::ALL {
+        for samples in [FRAME, 1536] {
+            println!("{gains:?}, frames of {samples}");
+            redraw(&mut (0..2500).map(|index| {
+                let mut frame = frame(index * samples, samples, 2);
+                for event in frame.metadata.iter_mut().flat_map(|m| m.events.iter_mut()) {
+                    event.ramp_duration = 768;
+                }
+                gains.state(index, &mut frame);
+                packet_of(frame)
+            }));
+        }
+    }
+}
+
+/// Nor where the stream breaks off for longer than is read ahead, and its
+/// objects have to be followed anew.
+#[test]
+fn a_redraw_that_loses_its_objects_allocates_nothing() {
+    redraw(&mut (0..6000).map(|index| {
+        let mut packet = packet(index);
+        // One second in five, they do not all move together.
+        if index % 500 >= 400 {
+            for meta in packet.result.frames[0].metadata.iter_mut() {
+                meta.events[0].ramp_duration = 768;
+            }
+        }
         packet
     }));
 }
@@ -187,7 +276,7 @@ fn redraw(stream: &mut dyn Iterator<Item = DecodedPacket>) {
             played += updates;
         }
     }
-    assert!(played > stated + 500, "{played} updates for {stated}");
+    assert!(played > stated + 300, "{played} updates for {stated}");
     assert_eq!(most, 0);
 }
 
@@ -303,17 +392,24 @@ fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
     }
 }
 
-/// A bridge that finds `.0` [`frame`]s of 40 samples in each packet.
-struct ShortFrames(u64, u64);
+/// A bridge that finds some [`frame`]s in each packet.
+struct Frames {
+    a_packet: u64,
+    samples: u64,
+    gains: Gains,
+    /// Those found so far.
+    index: u64,
+}
 
-impl FormatBridge for ShortFrames {
+impl FormatBridge for Frames {
     fn push_packet(&mut self, _: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RPushResult {
-        let frames = (0..self.0).map(|_| {
+        let frames = (0..self.a_packet).map(|_| {
             // (One that moves: most of its updates are in frames that state
             // nothing.)
-            let mut frame = frame(self.1, 40, 1);
-            frame.pcm = vec![0; 40 * (OBJECTS as usize + 1)].into();
-            self.1 += 40;
+            let mut frame = frame(self.index * self.samples, self.samples, 1);
+            self.gains.state(self.index, &mut frame);
+            frame.pcm = vec![0; self.samples as usize * (OBJECTS as usize + 1)].into();
+            self.index += 1;
             frame
         });
         RPushResult {
@@ -356,7 +452,7 @@ impl FormatBridge for ShortFrames {
 }
 
 extern "C" fn new_bridge(_: bool) -> FormatBridgeBox {
-    FormatBridge_TO::from_value(ShortFrames(1, 0), TD_Opaque)
+    unreachable!()
 }
 extern "C" fn log_sink(_: usize) {}
 extern "C" fn source_families() -> RVec<RSourceFamily> {
@@ -369,9 +465,9 @@ extern "C" fn input_codecs() -> RVec<RString> {
     RVec::new()
 }
 
-/// What the engine allocates over the last packets of a stream whose packets
-/// hold `frames` short frames, the option `on` or off.
-fn allocated(frames: u64, on: bool) -> u64 {
+/// What the engine allocates over the last packets of a stream, with `a_packet`
+/// frames of so many `samples` in each, the option `on` or off.
+fn allocated(a_packet: u64, samples: u64, gains: Gains, on: bool) -> u64 {
     let lib = BridgeLib {
         new_bridge,
         set_host_log_sink: log_sink,
@@ -380,7 +476,13 @@ fn allocated(frames: u64, on: bool) -> u64 {
         input_codecs,
     }
     .leak_into_prefix();
-    let bridge = FormatBridge_TO::from_value(ShortFrames(frames, 0), TD_Opaque);
+    let frames = Frames {
+        a_packet,
+        samples,
+        gains,
+        index: 0,
+    };
+    let bridge = FormatBridge_TO::from_value(frames, TD_Opaque);
     let renderer = renderer();
     let control = renderer.renderer_control();
     let mut engine = Engine::new(
@@ -396,7 +498,7 @@ fn allocated(frames: u64, on: bool) -> u64 {
     control.live.write().options.object_curves = on;
     let mut allocated = 0;
     // Twenty seconds, the second ten once it has all it has to make room for.
-    let packets = 24_000 / frames;
+    let packets = 960_000 / (samples * a_packet);
     for index in 0..packets {
         ALLOCATIONS.set(Some(0));
         let blocks = engine.process_raw(&[0]).unwrap();
@@ -411,12 +513,18 @@ fn allocated(frames: u64, on: bool) -> u64 {
 }
 
 /// Nor does it with many frames in a packet, as the decoder finds them in a
-/// chunk of a file: the engine allocates what it does without the option.
+/// chunk of a file, nor however the gains are stated: the engine allocates what
+/// it does without the option.
 #[test]
-fn a_packet_of_many_frames_is_redrawn_without_allocating() {
+fn an_engine_that_redraws_allocates_no_more_than_one_that_does_not() {
     let _overlay = OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
-    for frames in [1, 384] {
-        let (off, on) = (allocated(frames, false), allocated(frames, true));
-        assert_eq!(on, off, "{frames} frames a packet");
+    let apart = Gains::ALL.map(|gains| (1, 480, gains));
+    let lengths = [1, 384].map(|a_packet| (a_packet, 40, Gains::WithTheObjects));
+    for (a_packet, samples, gains) in apart.into_iter().chain(lengths) {
+        let [off, on] = [false, true].map(|on| allocated(a_packet, samples, gains, on));
+        assert_eq!(
+            on, off,
+            "{a_packet} frames of {samples} a packet, {gains:?}"
+        );
     }
 }
