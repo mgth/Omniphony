@@ -1,12 +1,793 @@
-//! What it takes to see that an object's steps are one movement, and to draw
-//! that movement: the paths a stream states ([`path`]), the movements in them
-//! that the payload's grid broke up ([`movement`]), and the path of least
-//! acceleration by a stated one ([`solver`]).
+//! Takes the steps of the payload's grid out of the objects' movements, from
+//! what is known of them half a second ahead.
 //!
-//! Nothing uses them yet: what draws the objects' paths while they are played
-//! comes in the next change.
-#![allow(dead_code)]
+//! A delivery payload rounds a position to a coarse grid, one part in 62
+//! across the room and one in 15 up it, and states an update when the code
+//! changes. A slow movement is then a staircase: the object stands still,
+//! crosses a step in some 30 ms, and stands still again. This finds the
+//! movements that were rounded and redraws them, each axis on its own as it
+//! was rounded, as the path of least acceleration that stays within half a
+//! step of the path stated.
+//!
+//! The method is harlettizer's `--curves` (`hz_programme::curve`,
+//! GPL-3.0-or-later, as this is), which redraws a file it has whole. Here the
+//! path is drawn while it is played: at each knot, some 30 ms apart, the rest
+//! of what is known is redrawn from where the object is, and its first stretch
+//! is what the object plays.
+//!
+//! [`ObjectCurves::note`] sees each packet as it is decoded, and
+//! [`ObjectCurves::release`] the same packets, in the same order, once enough
+//! of what follows has been noted ([`crate::look_ahead`]); it rewrites the
+//! packet's metadata in place. What it leaves alone, update for update:
+//!
+//! - positions that are not on the grid: nobody rounded them;
+//! - an object that does not move, or trembles between two codes, or jumps, or
+//!   goes from stop to stop;
+//! - every gain, and every size but for what it changes by in a millisecond;
+//! - what is on the other side of a jump, a silence, a segment or a reset.
 
 mod movement;
 mod path;
 mod solver;
+
+use crate::decode_step::DecodedPacket;
+use abi_stable::std_types::RVec;
+use bridge_api::{
+    RChannelGain, RChannelLabel, RDecodedFrame, REvent, RMetadataFrame, RObjectChannel, RPushResult,
+};
+use movement::{Finder, LONGEST_HOLD, Seen};
+use path::{GRID, Paths, Place, Track};
+use solver::Solver;
+use std::collections::VecDeque;
+
+/// How far from the path stated the one drawn may go, in steps, at a knot.
+/// Between two knots both are straight lines, but for a corner of the stated
+/// one less than [`LEAST_KNOT`] past a knot.
+const REACH: f64 = 0.5;
+
+/// From one knot to the next, in seconds: at most, and at least but where a
+/// movement ends.
+const KNOT: f64 = 0.032;
+const LEAST_KNOT: f64 = 0.001;
+
+/// How fast an object whose movement turns out to be over, or none, or that is
+/// no longer to be drawn, goes back to the path stated, in steps a second.
+const RETURN: f64 = 2.0;
+
+/// Knots looked at ahead, at most.
+const MAX_KNOTS: usize = 64;
+
+/// Objects followed, at most: what a presentation can hold.
+const MAX_OBJECTS: usize = 128;
+
+/// What is drawn of one object.
+#[derive(Clone, Copy, Debug, Default)]
+struct Curve {
+    /// How far it is from the path stated on each axis, in steps: at the last
+    /// knot, and at the one before.
+    off: [f64; 3],
+    before: [f64; 3],
+    /// It is being taken along the path drawn.
+    drawn: bool,
+    /// What the update of this knot says, when there is one for it.
+    update: Option<(Place, u32)>,
+    /// Where the stream last sent it, and when it was to be there.
+    to: Place,
+    end: u64,
+}
+
+impl Curve {
+    /// The update that gives the object back to the stream at `now`: the rest
+    /// of the ramp the stream has it on, or `least` samples if that is more.
+    fn let_go(&self, now: u64, least: u64) -> (Place, u32) {
+        let ramp = self.end.saturating_sub(now).max(least);
+        (self.to, u32::try_from(ramp).unwrap_or(u32::MAX))
+    }
+
+    /// How far it is from the path stated, `part` of the way from the last
+    /// knot to the next.
+    fn off_at(&self, part: f64) -> [f64; 3] {
+        std::array::from_fn(|axis| self.before[axis] + (self.off[axis] - self.before[axis]) * part)
+    }
+}
+
+/// Where the stream breaks off.
+#[derive(Clone, Copy, Debug)]
+struct Break {
+    at: u64,
+    /// The renderer starts anew there, with a segment, a reset or a rate:
+    /// nothing of what it was told before holds, or may be told after.
+    anew: bool,
+}
+
+/// See the [module docs](self).
+#[derive(Default)]
+pub struct ObjectCurves {
+    paths: Paths,
+    /// One for each of [`Paths::tracks`].
+    curves: Vec<Curve>,
+    /// Those noted and not released, in order.
+    breaks: VecDeque<Break>,
+    /// Samples noted and released: the clock everything here is dated on.
+    noted: u64,
+    released: u64,
+    /// The next knot, and the last one; none until an object is stated.
+    knot: Option<u64>,
+    last_knot: u64,
+    /// The rate of the frame being released.
+    rate: u32,
+    /// What a noted frame is compared to the one before for.
+    noted_rate: u32,
+    labels: Vec<RChannelLabel>,
+    channels: Vec<RObjectChannel>,
+    /// What the renderer was last told of each object, in the stream's order,
+    /// and of the fixed channels: an update between two payloads states them
+    /// all again, as a payload does.
+    stated: Vec<REvent>,
+    gains: RVec<RChannelGain>,
+    /// The bridge's clock less this one.
+    bridge_clock: u64,
+    finder: Finder,
+    solver: Solver,
+    times: Vec<u64>,
+    paced: Vec<f64>,
+    /// Metadata of packets already rendered, to make the updates from.
+    spare: Vec<RVec<RMetadataFrame>>,
+    bounds: Vec<[f64; 2]>,
+    path: Vec<f64>,
+}
+
+/// The sample `event` takes effect on, on the clock `start`, the first sample
+/// of its frame, is on. As the engine dates it: one before its frame, or a
+/// second or more after it, is due at once.
+fn due(event: &REvent, meta: &RMetadataFrame, start: u64, rate: u32) -> u64 {
+    let offset = event.sample_pos.saturating_sub(meta.sample_pos);
+    if offset >= u64::from(rate.max(1)) {
+        start
+    } else {
+        start + offset
+    }
+}
+
+/// How many samples an object that is `off` the path stated, in steps, takes
+/// to go back to it.
+fn way_back(off: [f64; 3], rate: u32) -> u64 {
+    let furthest = off
+        .into_iter()
+        .fold(0.0, |most: f64, off| most.max(off.abs()));
+    (furthest / RETURN * f64::from(rate)).ceil() as u64
+}
+
+/// The room on each axis. An object below the listener has gone through the
+/// floor, and only such a one may.
+fn walls(track: &Track) -> [[f64; 2]; 3] {
+    let floor = if track.below { -1.0 } else { 0.0 };
+    [[-1.0, 1.0], [-1.0, 1.0], [floor, 1.0]]
+}
+
+impl ObjectCurves {
+    /// Forget everything: the next packet noted and released starts a stream.
+    pub fn clear(&mut self) {
+        self.paths.clear();
+        self.curves.clear();
+        self.breaks.clear();
+        self.noted = 0;
+        self.released = 0;
+        self.knot = None;
+        self.last_knot = 0;
+        self.labels.clear();
+        self.channels.clear();
+        self.stated.clear();
+        self.gains.clear();
+    }
+
+    /// Take in what a packet that has just been decoded states.
+    pub fn note(&mut self, packet: &DecodedPacket) {
+        // Its frames are not rendered.
+        if !packet.result.error_message.is_empty() {
+            return;
+        }
+        if packet.result.did_reset {
+            self.break_off(self.noted, true);
+        }
+        for frame in packet.result.frames.iter() {
+            self.note_frame(frame);
+        }
+    }
+
+    fn note_frame(&mut self, frame: &RDecodedFrame) {
+        let start = self.noted;
+        self.noted += u64::from(frame.sample_count);
+        let anew = frame.is_new_segment || frame.sampling_frequency != self.noted_rate;
+        if anew || frame.channel_labels[..] != self.labels[..] {
+            self.break_off(start, anew);
+            self.noted_rate = frame.sampling_frequency;
+            self.labels.clear();
+            self.labels.extend_from_slice(&frame.channel_labels);
+        }
+        for meta in frame.metadata.iter() {
+            let declared = &meta.object_channels[..];
+            let same =
+                |a: &RObjectChannel, b: &RObjectChannel| (a.id, a.channel) == (b.id, b.channel);
+            if !declared.is_empty()
+                && !(declared.len() == self.channels.len()
+                    && declared.iter().zip(&self.channels).all(|(a, b)| same(a, b)))
+            {
+                self.break_off(start, false);
+                self.channels.clear();
+                self.channels.extend(declared.iter().copied());
+            }
+            let Some(first) = meta.events.first() else {
+                continue;
+            };
+            let rate = self.noted_rate;
+            let at = due(first, meta, start, rate);
+            let together = meta.events.iter().all(|event| {
+                due(event, meta, start, rate) == at && event.ramp_duration == first.ramp_duration
+            });
+            if !together
+                || meta.events.len() > MAX_OBJECTS
+                || self.paths.tracks.len() > MAX_OBJECTS
+                || !self.paths.state(
+                    at,
+                    first.ramp_duration,
+                    f64::from(first.ramp_duration) < LEAST_KNOT * f64::from(rate),
+                    &meta.events,
+                )
+            {
+                self.break_off(at, false);
+            }
+        }
+        self.curves
+            .resize(self.paths.tracks.len(), Curve::default());
+    }
+
+    fn break_off(&mut self, at: u64, anew: bool) {
+        if self.paths.break_off(at, anew) || anew {
+            let index = self.breaks.partition_point(|b| b.at <= at);
+            self.breaks.insert(index, Break { at, anew });
+        }
+    }
+
+    /// Nothing is drawn from here until the objects are stated again.
+    fn forget_objects(&mut self) {
+        self.paths.forget_unstated();
+        self.curves.clear();
+        self.curves
+            .resize(self.paths.tracks.len(), Curve::default());
+        self.stated.clear();
+        self.knot = None;
+    }
+
+    /// Rewrite the metadata of a packet about to be rendered, the oldest one
+    /// noted and not released yet.
+    pub fn release(&mut self, packet: &mut DecodedPacket) {
+        if !packet.result.error_message.is_empty() {
+            return;
+        }
+        for frame in packet.result.frames.iter_mut() {
+            let start = self.released;
+            self.released += u64::from(frame.sample_count);
+            self.rate = frame.sampling_frequency;
+            let anew = |b: &Break| b.anew && b.at <= start;
+            if let Some(last) = self.breaks.iter().rposition(anew) {
+                self.breaks.drain(..=last);
+                self.forget_objects();
+                self.gains.clear();
+            }
+            if let Some(meta) = frame.metadata.first() {
+                self.bridge_clock = meta.sample_pos.wrapping_sub(start);
+            } else if self.knot.is_none_or(|knot| knot >= self.released)
+                && self.breaks.front().is_none_or(|b| b.at >= self.released)
+            {
+                continue;
+            }
+            self.release_frame(start, frame);
+        }
+    }
+
+    /// Stop at a packet that is rendered as it is: give every object back to
+    /// the stream on its first sample, and forget everything. False when the
+    /// packet has no sample to do it on: the next one is to be given too.
+    #[must_use]
+    pub fn stop(&mut self, packet: &mut DecodedPacket) -> bool {
+        if !packet.result.error_message.is_empty() {
+            return false;
+        }
+        let start = self.released;
+        // What starts anew has nothing to be given back.
+        let mut anew =
+            packet.result.did_reset || self.breaks.iter().any(|b| b.anew && b.at <= start);
+        let mut frames = packet.result.frames.iter_mut();
+        let first = frames.find(|frame| {
+            anew |= frame.is_new_segment;
+            frame.sample_count > 0
+        });
+        match first {
+            Some(frame) if !anew => {
+                if let Some(meta) = frame.metadata.first() {
+                    self.bridge_clock = meta.sample_pos.wrapping_sub(start);
+                }
+                // An update released already may be due only later.
+                let now = start.max(self.last_knot);
+                if self.let_go(now) {
+                    self.insert_in_order(&mut frame.metadata, now, start);
+                }
+            }
+            None if !anew => return false,
+            _ => {}
+        }
+        self.clear();
+        true
+    }
+
+    /// Take the metadata of a packet that has been rendered back, so that the
+    /// updates of the next ones need no memory of their own.
+    pub fn recycle(&mut self, packet: &mut RPushResult) {
+        /// More than one frame rarely has an update of its own.
+        const MOST: usize = 4;
+        for frame in packet.frames.iter_mut() {
+            if self.spare.len() < MOST && !frame.metadata.is_empty() {
+                self.spare.push(std::mem::take(&mut frame.metadata));
+            }
+        }
+    }
+
+    fn release_frame(&mut self, start: u64, frame: &mut RDecodedFrame) {
+        let end = self.released;
+        let anew = self.breaks.iter().find(|b| b.anew);
+        let anew = anew.map_or(u64::MAX, |b| b.at);
+        let mut index = 0;
+        loop {
+            let payload = match frame.metadata.get(index) {
+                Some(meta) => {
+                    let Some(first) = meta.events.first() else {
+                        self.note_gains(meta);
+                        index += 1;
+                        continue;
+                    };
+                    Some(due(first, meta, start, frame.sampling_frequency))
+                }
+                None => None,
+            };
+            // What comes next: the payload, or a knot before it. A knot on the
+            // payload's sample is the payload's.
+            let knot = self.knot.filter(|&knot| {
+                knot < anew
+                    && match payload {
+                        Some(at) => knot <= at,
+                        None => knot < end,
+                    }
+            });
+            let Some(now) = knot.or(payload) else {
+                return;
+            };
+            if now >= anew {
+                // The renderer has started anew by then: it is never played.
+                index += 1;
+                continue;
+            }
+            if self.breaks.front().is_some_and(|b| b.at <= now) {
+                // The objects have been given back on the sample before, but
+                // when the break was not known of yet.
+                self.breaks.pop_front();
+                if self.let_go(now) {
+                    self.insert(&mut frame.metadata, index, now, start, 0);
+                    index += 1;
+                }
+                self.forget_objects();
+                continue;
+            }
+            let on_payload = payload == Some(now);
+            if on_payload && frame.metadata[index].events.len() > MAX_OBJECTS {
+                self.note_gains(&frame.metadata[index]);
+                index += 1;
+                continue;
+            }
+            if on_payload {
+                self.follow(now, &frame.metadata[index].events);
+            }
+            let ramp = self.draw(now);
+            if on_payload {
+                let meta = &mut frame.metadata[index];
+                self.note_gains(meta);
+                self.rewrite(meta);
+            } else if let Some(ramp) = ramp {
+                self.insert(&mut frame.metadata, index, now, start, ramp);
+            } else {
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    fn note_gains(&mut self, meta: &RMetadataFrame) {
+        if !meta.channel_gains.is_empty() {
+            self.gains.clear();
+            self.gains.extend(meta.channel_gains.iter().copied());
+        }
+    }
+
+    /// Take in where a payload being released sends the objects.
+    fn follow(&mut self, now: u64, events: &[REvent]) {
+        for event in events.iter().filter(|event| event.has_pos) {
+            let Some(index) = self.track(event.id) else {
+                continue;
+            };
+            let curve = &mut self.curves[index];
+            let [x, y, z] = event.pos;
+            let [w, d, h] = event.size;
+            let to = [x, y, z, w, d, h];
+            // Sent there already, it keeps its ramp.
+            if curve.to != to || curve.end == 0 {
+                curve.to = to;
+                curve.end = now + u64::from(event.ramp_duration);
+            }
+        }
+    }
+
+    fn track(&self, id: u32) -> Option<usize> {
+        self.paths.tracks.iter().position(|track| track.id == id)
+    }
+
+    /// How much of the way from the last knot to the next is done at `now`.
+    fn part(&self, now: u64) -> f64 {
+        match self.knot {
+            Some(knot) if (self.last_knot..knot).contains(&now) => {
+                (now - self.last_knot) as f64 / (knot - self.last_knot) as f64
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Give every object being drawn back to the stream, from where it is and
+    /// no faster than one whose movement is over. Returns whether there was
+    /// one.
+    fn let_go(&mut self, now: u64) -> bool {
+        let mut any = false;
+        let part = self.part(now);
+        for curve in &mut self.curves {
+            let back = way_back(curve.off_at(part), self.rate);
+            curve.update = curve.drawn.then(|| curve.let_go(now, back));
+            curve.drawn = false;
+            any |= curve.update.is_some();
+        }
+        any
+    }
+
+    /// Draw every object's path from knot `now` to the next. Returns how long
+    /// that is when an object has an update to be told of.
+    fn draw(&mut self, now: u64) -> Option<u32> {
+        let rate = f64::from(self.rate.max(1));
+        let part = self.part(now);
+        if part < 1.0 {
+            // A payload that was not known of yet at the last knot: the
+            // objects are only part of the way to this one.
+            for curve in &mut self.curves {
+                curve.off = curve.off_at(part);
+            }
+        }
+        self.paths
+            .forget_before(now.saturating_sub((2.0 * LONGEST_HOLD * rate) as u64));
+        let next = self.next_knot(now);
+        let seen = Seen {
+            now,
+            until: self.noted.max(next),
+            rate,
+        };
+        let mut any = false;
+        for index in 0..self.curves.len() {
+            self.draw_object(index, next, seen);
+            any |= self.curves[index].update.is_some();
+        }
+        self.last_knot = now;
+        self.knot = Some(next);
+        any.then_some((next - now) as u32)
+    }
+
+    /// The knot after `now`: the next corner of the paths stated, or part of
+    /// the way there when it is far. Every payload is one, and the sample
+    /// before every break, where the objects are given back; the end of a ramp
+    /// is not when it is next to `now` or to one of these.
+    fn next_knot(&self, now: u64) -> u64 {
+        let rate = f64::from(self.rate.max(1));
+        let longest = ((KNOT * rate) as u64).max(1);
+        let least = (LEAST_KNOT * rate) as u64;
+        let Paths {
+            starts, corners, ..
+        } = &self.paths;
+        let start = starts.get(starts.partition_point(|&at| at <= now)).copied();
+        let mut breaks = self.breaks.iter().map(|b| b.at.saturating_sub(1));
+        let start = start.into_iter().chain(breaks.find(|&at| at > now)).min();
+        let corner = corners
+            .get(corners.partition_point(|&at| at <= now + least))
+            .copied();
+        let next = match (start, corner) {
+            (Some(start), Some(corner)) if corner + least < start => Some(corner),
+            (Some(start), _) => Some(start),
+            (None, corner) => corner,
+        };
+        match next.map(|at| at - now) {
+            Some(gap) if gap <= longest + least => now + gap,
+            Some(gap) if gap < 2 * longest => now + gap / 2,
+            _ => now + longest,
+        }
+    }
+
+    fn draw_object(&mut self, index: usize, next: u64, seen: Seen) {
+        let track = &self.paths.tracks[index];
+        let curve = self.curves[index];
+        let now = seen.now;
+        let mut off = [0.0; 3];
+        let mut moving = false;
+        let mut barred = false;
+        let lately = track.moved_until as f64 + LONGEST_HOLD * seen.rate >= now as f64;
+        if lately || curve.off != off {
+            // The interval the knot is in, and the first one after it that
+            // nothing may be drawn in.
+            let here = self
+                .paths
+                .corners
+                .partition_point(|&at| at <= now)
+                .saturating_sub(1);
+            self.finder.look_at(&self.paths, track, seen);
+            let bar = (here..track.points.len()).find(|&i| track.points[i].barred);
+            let bar = bar.map(|i| self.paths.corners[i]);
+            let leap = self.finder.leaps.iter().find(|leap| leap.1 > now);
+            let bar = bar.into_iter().chain(leap.map(|leap| leap.0)).min();
+            // A jump is made as stated, to the sample.
+            barred = bar.is_some_and(|bar| bar <= now);
+            if !barred {
+                for (axis, off) in off.iter_mut().enumerate() {
+                    let drawn = self
+                        .finder
+                        .movement(&self.paths, &self.paths.tracks[index], axis, seen)
+                        .and_then(|movement| {
+                            self.draw_axis(index, axis, next, seen, bar, movement)
+                        });
+                    moving |= drawn.is_some();
+                    *off = drawn.unwrap_or_else(|| {
+                        let was = curve.off[axis];
+                        let back = RETURN * (next - now) as f64 / seen.rate;
+                        was.signum() * (was.abs() - back).max(0.0)
+                    });
+                }
+            }
+        }
+        let track = &self.paths.tracks[index];
+        let there = !barred && (curve.off != [0.0; 3] || off != [0.0; 3]);
+        let update = if moving || there {
+            // An object still on its way at a payload, less than a millisecond
+            // from the end of its ramp, is taken to that end: what was left
+            // would last to the next knot.
+            let least = (LEAST_KNOT * seen.rate) as u64;
+            let corner = self.paths.corners.partition_point(|&at| at < next);
+            let end = (corner + 1..track.points.len())
+                .take_while(|&i| {
+                    !track.points[corner].turn
+                        && !track.points[i - 1].barred
+                        && self.paths.corners[i] <= next + least
+                })
+                .find(|&i| track.points[i].turn);
+            let mut place = match end {
+                Some(end) => track.points[end].place,
+                None => self.paths.place(track, next),
+            };
+            for (axis, [floor, ceiling]) in walls(track).into_iter().enumerate() {
+                let stated = place[axis];
+                place[axis] =
+                    (stated + off[axis] * GRID[axis]).clamp(stated.min(floor), stated.max(ceiling));
+            }
+            Some((place, (next - now) as u32))
+        } else if curve.drawn {
+            // Still off the path stated, it is told too late of what bars the
+            // way: a jump is made as stated, a break lets it go back.
+            let breaks = self.breaks.front().is_some_and(|b| b.at <= now + 1);
+            let back = if breaks {
+                way_back(curve.off, self.rate)
+            } else {
+                0
+            };
+            Some(curve.let_go(now, back))
+        } else {
+            None
+        };
+        self.curves[index] = Curve {
+            off,
+            before: curve.off,
+            drawn: moving || there,
+            update,
+            ..curve
+        };
+    }
+
+    /// Where the path of least acceleration through what is known of
+    /// `movement` is at `next`, as steps off the path stated.
+    fn draw_axis(
+        &mut self,
+        index: usize,
+        axis: usize,
+        next: u64,
+        seen: Seen,
+        bar: Option<u64>,
+        movement: movement::Movement,
+    ) -> Option<f64> {
+        let now = seen.now;
+        let ahead = bar.map_or(seen.until, |bar| bar.min(seen.until));
+        // Known to end, the path is back on the one stated there.
+        let stop = match (movement.end, bar) {
+            (Some(end), _) => Some(end.min(ahead)),
+            (None, Some(bar)) if bar <= seen.until => Some(bar),
+            _ => None,
+        };
+        if stop.is_some_and(|stop| stop <= next) {
+            return Some(0.0);
+        }
+        let limit = stop.unwrap_or(ahead);
+        let least = (LEAST_KNOT * seen.rate) as u64;
+        let before = if self.last_knot < now {
+            self.last_knot
+        } else {
+            now.saturating_sub(next - now)
+        };
+        self.times.clear();
+        self.times.extend([before, now, next]);
+        let mut knot = next;
+        while self.times.len() < MAX_KNOTS {
+            knot = self.next_knot(knot);
+            if knot + least >= limit {
+                break;
+            }
+            self.times.push(knot);
+        }
+        let full = self.times.len() == MAX_KNOTS;
+        if !full && limit > self.times[self.times.len() - 1] {
+            self.times.push(limit);
+        }
+
+        let track = &self.paths.tracks[index];
+        let curve = &self.curves[index];
+        let [floor, ceiling] = walls(track)[axis].map(|wall| wall / GRID[axis]);
+        self.paced.clear();
+        self.path.clear();
+        self.bounds.clear();
+        for &t in &self.times {
+            let stated = self.paths.place(track, t)[axis] / GRID[axis];
+            // In steps and in paces, so that one weight does for a slow
+            // movement and a fast one: at a steady walk everything is one.
+            self.paced.push((t as f64 - before as f64) / movement.pace);
+            self.path.push(stated);
+            // The walls bound it too, unless the stream is already past them.
+            self.bounds.push([
+                (stated - REACH).max(floor.min(stated)),
+                (stated + REACH).min(ceiling.max(stated)),
+            ]);
+        }
+        let stated = self.path[2];
+        self.path[0] += curve.before[axis];
+        self.path[1] += curve.off[axis];
+        // What it did on the other side of a jump is not how it moves.
+        let since = self.paths.corners.partition_point(|&at| at <= before);
+        let until = self.paths.corners.partition_point(|&at| at < now);
+        let barred = (since.saturating_sub(1)..until).any(|i| track.points[i].barred);
+        let leaps = &self.finder.leaps;
+        if barred || leaps.iter().any(|leap| leap.0 < now && leap.1 > before) {
+            self.path[0] = self.path[1];
+        }
+        let fixed_end = stop.is_some() && !full;
+        self.solver
+            .least_acceleration(&self.paced, &mut self.path, &self.bounds, fixed_end)
+            .then(|| self.path[2] - stated)
+    }
+
+    /// Have a payload state what is drawn of the objects, not their path as it
+    /// states it.
+    fn rewrite(&mut self, meta: &mut RMetadataFrame) {
+        for event in meta.events.iter_mut() {
+            let track = self.track(event.id);
+            if let Some((place, ramp)) = track.and_then(|index| self.curves[index].update) {
+                place_event(event, &place);
+                event.ramp_duration = ramp;
+            }
+            match self.stated.iter_mut().find(|told| told.id == event.id) {
+                Some(told) if event.has_pos => *told = event.clone(),
+                Some(told) => told.gain_db = event.gain_db,
+                // One that is not followed is never drawn: left out of an
+                // update, it stays as it is.
+                None if track.is_some() => self.stated.push(event.clone()),
+                None => {}
+            }
+        }
+        // An object this payload leaves out.
+        let Some(sample_pos) = meta.events.first().map(|event| event.sample_pos) else {
+            return;
+        };
+        let others = meta.events.len();
+        for index in 0..self.stated.len() {
+            let id = self.stated[index].id;
+            if meta.events[..others].iter().all(|event| event.id != id)
+                && self.tell(index, sample_pos)
+            {
+                meta.events.push(self.stated[index].clone());
+            }
+        }
+    }
+
+    /// Bring what the object at `index` in [`Self::stated`] was told up to the
+    /// update of this knot. False when there is none.
+    fn tell(&mut self, index: usize, sample_pos: u64) -> bool {
+        let track = self.track(self.stated[index].id);
+        let told = &mut self.stated[index];
+        told.sample_pos = sample_pos;
+        let Some((place, ramp)) = track.and_then(|index| self.curves[index].update) else {
+            return false;
+        };
+        place_event(told, &place);
+        told.ramp_duration = ramp;
+        true
+    }
+
+    /// [`insert`](Self::insert) an update that gives objects back, among the
+    /// payloads of `metadata` by its date `now`.
+    fn insert_in_order(&mut self, metadata: &mut RVec<RMetadataFrame>, now: u64, start: u64) {
+        let rate = self.rate;
+        let after = |meta: &RMetadataFrame| {
+            meta.events
+                .first()
+                .is_some_and(|event| due(event, meta, start, rate) >= now)
+        };
+        let index = metadata.iter().position(after).unwrap_or(metadata.len());
+        self.insert(metadata, index, now, start, 0);
+    }
+
+    /// Put a payload in `metadata` for a knot the stream states nothing on. It
+    /// says of every object what it was last told, which leaves it as it is,
+    /// but for those with an update.
+    fn insert(
+        &mut self,
+        metadata: &mut RVec<RMetadataFrame>,
+        index: usize,
+        now: u64,
+        start: u64,
+        ramp: u32,
+    ) {
+        let clock = self.bridge_clock;
+        for index in 0..self.stated.len() {
+            self.tell(index, now.wrapping_add(clock));
+        }
+        let mut spare = self.spare.pop().unwrap_or_default();
+        let mut meta = spare.pop().unwrap_or_else(|| RMetadataFrame {
+            events: RVec::new(),
+            object_channels: RVec::new(),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+        meta.events.clear();
+        meta.events.extend(self.stated.iter().cloned());
+        meta.object_channels.clear();
+        meta.channel_gains.clear();
+        meta.channel_gains.extend(self.gains.iter().copied());
+        meta.name_updates.clear();
+        meta.sample_pos = start.wrapping_add(clock);
+        meta.ramp_duration = ramp;
+        if metadata.is_empty() {
+            // The list too: the one of a frame that states nothing has no
+            // memory yet.
+            spare.clear();
+            std::mem::swap(metadata, &mut spare);
+        }
+        metadata.insert(index, meta);
+    }
+}
+
+fn place_event(event: &mut REvent, place: &Place) {
+    let [x, y, z, w, d, h] = *place;
+    event.has_pos = true;
+    event.pos = [x, y, z];
+    event.size = [w, d, h];
+}
+
+#[cfg(test)]
+mod tests;
