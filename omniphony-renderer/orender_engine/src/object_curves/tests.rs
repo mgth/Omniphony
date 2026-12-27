@@ -76,7 +76,11 @@ fn packets(payloads: &[Payload], length: u64, frame: u64) -> Vec<DecodedPacket> 
                         .iter()
                         .map(|e| REvent {
                             sample_pos: p.at + CLOCK,
-                            ramp_duration: p.ramp,
+                            ramp_duration: if e.ramp_duration > 0 {
+                                e.ramp_duration
+                            } else {
+                                p.ramp
+                            },
                             ..e.clone()
                         })
                         .collect(),
@@ -631,63 +635,133 @@ fn payloads_dated_past_their_frame_are_followed() {
     }
 }
 
-/// The most updates of an object the renderer has to hold for later at once,
-/// each of them stating every object.
-fn most_held(stream: &[DecodedPacket]) -> usize {
-    let (mut start, mut held, mut most) = (0, Vec::new(), 0);
-    for frame in stream.iter().flat_map(|p| p.result.frames.iter()) {
-        held.retain(|&at| at > start);
-        let stated = frame.metadata.iter().filter_map(|meta| {
-            let first = meta.events.first()?;
-            Some(due(first, meta, start, RATE)).filter(|&at| at > start)
-        });
-        held.extend(stated);
-        most = most.max(held.len());
-        start += u64::from(frame.sample_count);
+/// How many updates of an object the renderer has to hold for later in each
+/// frame, each of them stating every object.
+fn held(stream: &[DecodedPacket]) -> Vec<usize> {
+    let (mut start, mut held) = (0, Vec::new());
+    let frames = stream.iter().flat_map(|p| p.result.frames.iter());
+    frames
+        .map(|frame| {
+            held.retain(|&at| at > start);
+            held.extend(dates(frame, start, RATE).filter(|&at| at > start));
+            start += u64::from(frame.sample_count);
+            held.len()
+        })
+        .collect()
+}
+
+/// `payloads` in the frames that play so many samples before they are due.
+fn ahead(payloads: &[Payload], length: u64, frame: u64, by: u64) -> Vec<DecodedPacket> {
+    let mut stream = packets(&[], length, frame);
+    for payload in payloads {
+        let index = payload.at.saturating_sub(by) / frame;
+        let mut one = packets(std::slice::from_ref(payload), length, frame);
+        let mut meta = one[(payload.at / frame) as usize].result.frames[0]
+            .metadata
+            .remove(0);
+        meta.sample_pos -= (payload.at / frame - index) * frame;
+        stream[index as usize].result.frames[0].metadata.push(meta);
     }
-    most
+    stream
+}
+
+/// `stream` redrawn, all that is held played out each time another so many
+/// packets have come, as before a gap.
+fn curved_in_parts(mut stream: Vec<DecodedPacket>, part: usize) -> Vec<DecodedPacket> {
+    let mut curves = ObjectCurves::default();
+    for part in stream.chunks_mut(part) {
+        part.iter().for_each(|packet| curves.note(packet));
+        part.iter_mut()
+            .for_each(|packet| release(&mut curves, packet));
+    }
+    stream
+}
+
+/// In no frame does the renderer have more to hold than the stream gives it,
+/// but for the eight updates it can hold. Returns whether anything is redrawn.
+fn holdable(stream: impl Fn() -> Vec<DecodedPacket>, case: &str) -> bool {
+    let (stated, drawn) = (stream(), curved(stream()));
+    for drawn in [&drawn, &curved_in_parts(stream(), 30)] {
+        let frames = held(&stated).into_iter().zip(held(drawn));
+        for (index, (before, after)) in frames.enumerate() {
+            assert!(
+                after <= before.max(HELD),
+                "{after} for {before} in frame {index}: {case}"
+            );
+        }
+    }
+    events(&stated) != events(&drawn)
 }
 
 /// The renderer holds eight updates of an object for later, and plays the
 /// first at once when there are more. However close the payloads and the ends
-/// of their ramps, and however long the frames, a stream it can hold is one it
-/// can hold redrawn; and one there is room to redraw is redrawn.
+/// of their ramps, however long the frames and however far ahead of its time a
+/// payload comes, a stream it can hold is one it can hold redrawn; and one
+/// there is room to redraw is redrawn.
 #[test]
 fn a_frame_gets_no_more_updates_than_the_renderer_holds() {
     let (mut redrawn, mut left) = (0, 0);
     for every in [480, 960, BLOCK, 2 * BLOCK] {
         for ramp in [every / 2, every] {
-            for (frame, ahead) in [40, 480, 1024, 4096, 5760, 8192, 12_000, 16_384]
-                .into_iter()
-                .flat_map(|frame| [(frame, 0), (frame, 700)])
-            {
-                let length = 720_000 / frame * frame;
-                let stream = || {
-                    let mut stream = packets(&walked(length, every, ramp), length, frame);
-                    // Dated from the frame before the one they are for.
-                    for index in 1..stream.len() * usize::from(ahead > 0) {
-                        let mut early =
-                            std::mem::take(&mut stream[index].result.frames[0].metadata);
-                        for meta in early.iter_mut() {
-                            meta.sample_pos -= frame.min(ahead);
-                        }
-                        stream[index - 1].result.frames[0].metadata = early;
+            for frame in [480, 1024, 4096, 5760, 8192, 12_000, 16_384] {
+                for by in [0, 700, 2600] {
+                    let length = 480_000 / frame * frame;
+                    let payloads = walked(length, every, ramp);
+                    let case = format!("every {every} over {ramp}, frames of {frame}, {by} ahead");
+                    let is_redrawn = holdable(|| ahead(&payloads, length, frame, by), &case);
+                    if every >= 960 && frame + by <= 1800 || every >= BLOCK && frame + by <= 4096 {
+                        assert!(is_redrawn, "{case}");
                     }
-                    stream
-                };
-                let (stated, drawn) = (stream(), curved(stream()));
-                let (before, after) = (most_held(&stated), most_held(&drawn));
-                let case = format!("every {every} over {ramp}, frames of {frame}, {ahead} ahead");
-                assert!(after <= before.max(HELD), "{after} for {before}: {case}");
-                let is_redrawn = events(&stated) != events(&drawn);
-                if every >= 960 && (frame <= 1024 || frame <= 4096 && every >= BLOCK) {
-                    assert!(is_redrawn, "{case}");
+                    *(if is_redrawn { &mut redrawn } else { &mut left }) += 1;
                 }
-                *(if is_redrawn { &mut redrawn } else { &mut left }) += 1;
             }
         }
     }
-    assert!(redrawn > 30 && left > 5, "{redrawn} redrawn, {left} left");
+    assert!(redrawn > 50 && left > 20, "{redrawn} redrawn, {left} left");
+}
+
+/// Nor when payloads come closer or further apart from one frame to the next:
+/// what is added for a later frame leaves room for its own.
+#[test]
+fn updates_added_ahead_leave_room_for_the_next_frames() {
+    let mut redrawn = 0;
+    for frame in [3072, 3360] {
+        // One frame's worth of close payloads, in a stream of spaced ones.
+        let mut payloads = walked(100 * frame, 1680, 840);
+        let from = 50 * frame + 2600;
+        payloads.retain(|p| !(from..from + frame).contains(&p.at));
+        let mut close = walked(100 * frame, 480, 240);
+        close.retain(|p| (from..from + frame).contains(&p.at));
+        payloads.append(&mut close);
+        payloads.sort_by_key(|p| p.at);
+        let stream = || ahead(&payloads, 100 * frame, frame, 2600);
+        redrawn += usize::from(holdable(stream, &format!("frames of {frame}")));
+    }
+    let mut seed = 7;
+    for case in 0..300 {
+        let mut pick = |most: u64| (noise(&mut seed) * most as f64) as u64;
+        let frame = [480, 1024, 1536, 2048, 3072, 3360, 4608][pick(7).min(6) as usize];
+        let by = pick(4000);
+        let length = 288_000 / frame * frame;
+        let (mut at, mut spacing) = (0, BLOCK);
+        let mut payloads = Vec::new();
+        while at < length {
+            if pick(12) == 0 {
+                spacing = 200 + pick(3000);
+            }
+            let ramp = (spacing / (1 + pick(3))) as u32;
+            let there = |t: f64| rounded(walk(t / f64::from(RATE)));
+            let mut events = vec![event(0, there(at as f64)), event(1, there(at as f64 + 9e4))];
+            events[0].ramp_duration = ramp;
+            // Not together, they are not followed.
+            events[1].ramp_duration = ramp / (1 + u32::from(pick(40) == 0));
+            payloads.push(Payload { at, ramp, events });
+            at += spacing;
+        }
+        let case = format!("case {case}, frames of {frame}, {by} ahead");
+        redrawn += usize::from(holdable(|| ahead(&payloads, length, frame, by), &case));
+    }
+    assert!(redrawn > 200, "{redrawn} redrawn");
 }
 
 /// One frame with too many updates is played as stated, from its first sample:

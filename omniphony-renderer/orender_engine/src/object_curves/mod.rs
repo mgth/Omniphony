@@ -131,8 +131,13 @@ pub struct ObjectCurves {
     /// all again, as a payload does.
     stated: Vec<REvent>,
     gains: RVec<RChannelGain>,
-    /// When the updates released already and not due yet are.
+    /// The dates of the updates released already and not due yet.
     held: Vec<u64>,
+    /// The start of the frame each update noted and not released yet comes
+    /// with, and its date.
+    to_come: VecDeque<(u64, u64)>,
+    /// The dates of the updates that redrawing a frame would add.
+    added: Vec<u64>,
     /// The bridge's clock less this one.
     bridge_clock: u64,
     finder: Finder,
@@ -205,6 +210,7 @@ impl ObjectCurves {
         self.stated.clear();
         self.gains.clear();
         self.held.clear();
+        self.to_come.clear();
     }
 
     /// Whether an object is being drawn, or was in the last two seconds: a
@@ -238,6 +244,8 @@ impl ObjectCurves {
             self.labels.clear();
             self.labels.extend_from_slice(&frame.channel_labels);
         }
+        let dates = dates(frame, start, self.noted_rate);
+        self.to_come.extend(dates.map(|at| (start, at)));
         for meta in frame.metadata.iter() {
             let declared = &meta.object_channels[..];
             let same =
@@ -307,6 +315,12 @@ impl ObjectCurves {
             self.held.clear();
         }
         self.held.retain(|&at| at > start);
+        // (Taken out below, once it is known what the frame gets.)
+        let own = frame
+            .metadata
+            .iter()
+            .filter(|m| !m.events.is_empty())
+            .count();
         if let Some(meta) = frame.metadata.first() {
             self.bridge_clock = meta.sample_pos.wrapping_sub(start);
         } else if self.knot.is_none_or(|knot| knot >= self.released)
@@ -319,31 +333,56 @@ impl ObjectCurves {
         } else {
             self.release_frame(start, frame);
         }
+        self.to_come.drain(..own.min(self.to_come.len()));
+        let end = self.released;
         let dates = dates(frame, start, self.rate);
-        self.held.extend(dates.filter(|&at| at > self.released));
+        self.held.extend(dates.filter(|&at| at > end));
     }
 
     /// Whether the renderer would have more updates of an object to hold than
-    /// it can, were `frame` redrawn: those of the frames before that are not
-    /// due yet, the stream's own, and a knot everywhere [`Self::next_knot`]
-    /// would put one.
-    fn crowded(&self, start: u64, frame: &RDecodedFrame) -> bool {
+    /// it can, now or in a frame to come, were `frame` redrawn: with a knot
+    /// everywhere [`Self::next_knot`] would put one.
+    fn crowded(&mut self, start: u64, frame: &RDecodedFrame) -> bool {
+        self.added.clear();
         if self.paths.tracks.is_empty() {
             return false;
         }
         let dates = || dates(frame, start, self.rate);
         let last = dates().fold(self.released.saturating_sub(1), u64::max);
+        // What comes with the frames until then is to be known.
+        if last > self.noted {
+            return true;
+        }
         // A break not known of in time gives the objects back beside them.
-        let breaks = self.breaks.iter().filter(|b| b.at <= last).count();
-        let mut held = self.held.len() + breaks + dates().filter(|&at| at > start).count();
+        let breaks = self.breaks.iter().filter(|b| b.at <= last);
+        self.added.extend(breaks.map(|_| last));
         let mut knot = self.knot.into_iter().chain(dates()).min();
-        while let Some(now) = knot.filter(|&now| now <= last && held <= HELD) {
+        while let Some(now) = knot.filter(|&now| now <= last) {
             if now > start && dates().all(|at| at != now) {
-                held += 1;
+                self.added.push(now);
+            }
+            if self.added.len() > HELD {
+                return true;
             }
             knot = Some(self.next_knot(now));
         }
-        held > HELD
+        !self.room_for_added(start)
+    }
+
+    /// Whether the renderer can hold the updates `added` in the frame that
+    /// starts at `start`, in it and in those to come: beside the ones it holds
+    /// already, and the stream's own.
+    fn room_for_added(&self, start: u64) -> bool {
+        let last = self.added.iter().copied().max().unwrap_or(0);
+        let later = self.to_come.iter().map(|&(frame, _)| frame);
+        let mut frames = std::iter::once(start).chain(later.take_while(|&frame| frame < last));
+        frames.all(|frame| {
+            let after = |at: &&u64| **at > frame;
+            let own = self.to_come.iter().take_while(|&&(with, _)| with <= frame);
+            let own = own.filter(|&&(_, at)| at > frame).count();
+            let released = self.held.iter().filter(after).count();
+            own + released + self.added.iter().filter(after).count() <= HELD
+        })
     }
 
     /// Leave a frame as the stream has it: the objects are given back to it on
@@ -352,13 +391,7 @@ impl ObjectCurves {
         for meta in frame.metadata.iter() {
             self.note_gains(meta);
         }
-        // With an update still to come from a frame before, that is one more to
-        // hold. Without room for it, the stream's own take the objects back.
-        let after = dates(frame, start, self.rate).filter(|&at| at > start);
-        let held = self.held.len() + after.count();
-        if self.last_knot <= start || held < HELD {
-            self.give_back(start, &mut frame.metadata);
-        }
+        self.give_back(start, &mut frame.metadata);
         self.paths.break_off(start, false);
         self.forget_objects();
     }
@@ -366,9 +399,12 @@ impl ObjectCurves {
     /// Give every object being drawn back to the stream in the frame that
     /// starts at `start`, on its first sample.
     fn give_back(&mut self, start: u64, metadata: &mut RVec<RMetadataFrame>) {
-        // An update released already may be due only later.
+        // An update released already may be due only later: that is one more to
+        // hold. Without room for it, the stream's own take the objects back.
         let now = start.max(self.last_knot);
-        if self.let_go(now) {
+        self.added.clear();
+        self.added.push(now);
+        if self.let_go(now) && (now == start || self.room_for_added(start)) {
             self.insert_in_order(metadata, now, start);
         }
     }
