@@ -1679,3 +1679,47 @@ fn a_bass_managed_measurement_does_not_allocate_in_the_audio_path() {
     );
     assert_eq!(signal.rendered_frames(), signal.total_frames());
 }
+
+/// A seek, and the speakers taken up again after direct headphones, empty
+/// the crossover and the delays in place.
+#[test]
+fn emptying_the_speaker_stage_does_not_touch_the_heap() {
+    for engine in [CrossoverType::Lr4, CrossoverType::Fir] {
+        let mut r = renderer();
+        let control = r.renderer_control();
+        {
+            let mut live = control.live.write();
+            live.options.crossover_type = engine;
+            for speaker in 0..12 {
+                live.speakers.entry(speaker).or_default().delay_ms = 5.0;
+            }
+        }
+        control
+            .speaker_params_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        // Unmetered: the lists of a metered block differ from path to path.
+        let mut host = Host::new();
+        host.meters_every = usize::MAX;
+        host.block = 1;
+        let settled = |r: &SpatialRenderer| {
+            !r.speaker_stage_rebuild_pending() && !r.binaural_rebuild_pending()
+        };
+        host.render_until(&mut r, 400, "warm-up", &settled);
+        // Both start the channels over, which costs each object the buffer of
+        // its last gains. The seek empties the stage on top.
+        r.begin_segment();
+        let segment = host.render_until(&mut r, 100, "the segment", &|_| true);
+        r.reset_runtime_state();
+        let seek = host.render_until(&mut r, 100, "the seek", &|_| true);
+        assert_eq!(seek, segment, "{engine:?}: the seek");
+        for round in 0..3 {
+            control.live.write().binaural.output_mode = OutputMode::Binaural;
+            host.render_until(&mut r, 100, "the headphones", &settled);
+            assert_eq!(r.output_channel_count(), 2);
+            control.live.write().binaural.output_mode = OutputMode::SpeakerArray;
+            let heap = host.render_until(&mut r, 200, "the speakers", &settled);
+            assert_eq!(r.output_channel_count(), 12);
+            assert_eq!(heap, 0, "{engine:?}, round {round}: the speakers");
+        }
+    }
+}

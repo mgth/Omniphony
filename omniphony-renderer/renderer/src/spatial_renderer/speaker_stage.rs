@@ -2690,7 +2690,7 @@ impl SpeakerRenderStage {
     }
 
     /// Forget the sound the stage still holds, in its crossover and in its
-    /// delays: it was not called for a while.
+    /// delays: it was not called for a while, or the stream broke off.
     pub(super) fn clear_history(&mut self) {
         for states in self.crossover_filter_states.iter_mut().flatten() {
             states.reset();
