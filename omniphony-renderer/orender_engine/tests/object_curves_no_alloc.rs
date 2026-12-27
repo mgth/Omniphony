@@ -3,12 +3,13 @@
 
 use abi_stable::std_types::{ROption, RVec};
 use bridge_api::{
-    RChannelLabel, RCoordinateFormat, RDecodedFrame, REvent, RMetadataFrame, RPushResult,
-    RVbapCartesianDefaults, RVbapTableMode,
+    RChannelLabel, RCoordinateFormat, RDecodedFrame, REvent, RMetadataFrame, RObjectChannel,
+    RPushResult, RVbapCartesianDefaults, RVbapTableMode,
 };
 use orender_engine::decode_step::DecodedPacket;
 use orender_engine::frame_pipeline::FramePipeline;
 use orender_engine::object_curves::ObjectCurves;
+use orender_engine::osc::OscSender;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use renderer::speaker_layout::SpeakerLayout;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -81,7 +82,13 @@ fn packet(index: u64) -> DecodedPacket {
                     ramp_duration: 1536,
                 })
                 .collect(),
-            object_channels: RVec::new(),
+            object_channels: (0..OBJECTS)
+                .filter(|_| index == 0)
+                .map(|id| RObjectChannel {
+                    id,
+                    channel: id + 1,
+                })
+                .collect(),
             channel_gains: RVec::new(),
             name_updates: RVec::new(),
             sample_pos: at,
@@ -93,9 +100,11 @@ fn packet(index: u64) -> DecodedPacket {
             frames: vec![RDecodedFrame {
                 sampling_frequency: 48_000,
                 sample_count: FRAME as u32,
-                channel_count: 1,
+                channel_count: OBJECTS + 1,
                 pcm: RVec::new(),
-                channel_labels: vec![RChannelLabel::Object].into(),
+                channel_labels: std::iter::once(RChannelLabel::LFE)
+                    .chain((0..OBJECTS).map(|_| RChannelLabel::Object))
+                    .collect(),
                 metadata,
                 drc_gain: 1.0,
                 drc_ramp_duration: 0,
@@ -148,52 +157,103 @@ fn a_running_redraw_allocates_nothing() {
     assert_eq!(most, 0);
 }
 
-/// Nor does planning the updates it adds, in frames that brought none: what a
-/// payload states is converted in memory kept from the one before.
-#[test]
-fn planning_what_a_redraw_adds_allocates_nothing() {
-    let mut renderer = build_spatial_renderer(
-        &HostBuildOptions::default(),
-        SpeakerLayout::preset_stereo().unwrap(),
-        48_000,
-        RVbapCartesianDefaults {
-            x_size: 5,
-            y_size: 5,
-            z_size: 3,
-            z_neg_size: 0,
-            allow_negative_z: false,
-        },
-        RVbapTableMode::Cartesian,
-        None,
-    )
-    .unwrap();
-    let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
-    let mut curves = ObjectCurves::default();
-    let mut held: VecDeque<(u64, DecodedPacket)> = VecDeque::new();
-    let (mut added, mut most) = (0, 0);
-    for index in 0..3000 {
-        let packet = packet(index);
-        curves.note(&packet);
-        let stated = packet.result.frames[0].metadata.len();
-        held.push_back((stated as u64, packet));
-        if held.len() <= 50 {
-            continue;
+/// Who is shown the objects.
+#[derive(Clone, Copy, Debug)]
+enum Shown {
+    ToNobody,
+    ToAnOscClient,
+    OnTheOverlay,
+}
+
+/// Until `client` has been sent the frame the pipeline has just shown.
+fn wait_for_an_object_frame(client: &std::net::UdpSocket) {
+    const ADDRESS: &[u8] = b"/omniphony/spatial/frame";
+    let mut datagram = [0u8; 65536];
+    loop {
+        let n = client.recv(&mut datagram).expect("an object frame");
+        if datagram[..n].windows(ADDRESS.len()).any(|w| w == ADDRESS) {
+            return;
         }
-        let (stated, mut packet) = held.pop_front().unwrap();
-        curves.release(&mut packet);
-        let frame = &packet.result.frames[0];
-        ALLOCATIONS.set(Some(0));
-        pipeline
-            .prepare(frame, (index - 50) * FRAME, Some(&mut renderer), None)
-            .unwrap();
-        let allocations = ALLOCATIONS.replace(None).unwrap();
-        pipeline.stream.frame_events.clear();
-        if index >= 1000 && stated == 0 && !frame.metadata.is_empty() {
-            added += 1;
-            most = most.max(allocations);
-        }
-        curves.recycle(&mut packet.result);
     }
-    assert!(added > 100, "{added} frames with an update added");
-    assert_eq!(most, 0);
+}
+
+/// Nor does planning and showing the updates it adds, in frames that brought
+/// none, whoever is shown the objects.
+#[test]
+fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
+    for shown in [Shown::ToNobody, Shown::ToAnOscClient, Shown::OnTheOverlay] {
+        let mut renderer = build_spatial_renderer(
+            &HostBuildOptions::default(),
+            SpeakerLayout::preset_stereo().unwrap(),
+            48_000,
+            RVbapCartesianDefaults {
+                x_size: 5,
+                y_size: 5,
+                z_size: 3,
+                z_neg_size: 0,
+                allow_negative_z: false,
+            },
+            RVbapTableMode::Cartesian,
+            None,
+        )
+        .unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        let std::net::SocketAddr::V4(address) = client.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut osc = matches!(shown, Shown::ToAnOscClient)
+            .then(|| OscSender::listening_on(address, std::net::Ipv4Addr::LOCALHOST).unwrap());
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let mut curves = ObjectCurves::default();
+        let mut held: VecDeque<(bool, DecodedPacket)> = VecDeque::new();
+        let (mut added, mut allocating) = (0, 0);
+        for index in 0..2000 {
+            let packet = packet(index);
+            curves.note(&packet);
+            let states = !packet.result.frames[0].metadata.is_empty();
+            held.push_back((states, packet));
+            if held.len() <= 50 {
+                continue;
+            }
+            let (states, mut packet) = held.pop_front().unwrap();
+            curves.release(&mut packet);
+            let frame = &packet.result.frames[0];
+            if matches!(shown, Shown::OnTheOverlay) {
+                // Drawn, as a player does: it is only fed while it is.
+                orender_engine::overlay::build_ass(640, 360);
+            }
+            ALLOCATIONS.set(Some(0));
+            pipeline
+                .prepare(
+                    frame,
+                    (index - 50) * FRAME,
+                    Some(&mut renderer),
+                    osc.as_mut(),
+                )
+                .unwrap();
+            let allocations = ALLOCATIONS.replace(None).unwrap();
+            pipeline.stream.frame_events.clear();
+            if index >= 800 && !states && !frame.metadata.is_empty() {
+                added += 1;
+                allocating += u32::from(allocations != 0);
+            }
+            if osc.is_some() && !frame.metadata.is_empty() {
+                wait_for_an_object_frame(&client);
+            }
+            let objects = pipeline.stream.shown_objects().iter();
+            let objects = objects.filter(|object| !object.fixed).count();
+            if !matches!(shown, Shown::ToNobody) {
+                assert_eq!(objects, OBJECTS as usize);
+            }
+            curves.recycle(&mut packet.result);
+        }
+        assert!(added > 50, "{added} frames with an update added");
+        // The thread that sends to the client hands each list back once it has
+        // sent it: one more is made the first times it is not back yet.
+        let late = if osc.is_some() { 3 } else { 0 };
+        assert!(allocating <= late, "{shown:?}: {allocating} of {added}");
+    }
 }

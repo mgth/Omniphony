@@ -1210,6 +1210,8 @@ pub struct FixedChannelPlanner {
     /// per-metadata-frame event build ([`crate::spatial::build_spatial_channel_events`])
     /// indexes a slice instead of re-matching label aliases.
     trims: Vec<f32>,
+    /// How many times something was planned or forgotten.
+    revision: u64,
 }
 
 impl FixedChannelPlanner {
@@ -1221,6 +1223,13 @@ impl FixedChannelPlanner {
     pub fn reset(&mut self) {
         self.cache.reset();
         self.trims.clear();
+        self.revision += 1;
+    }
+
+    /// Changes when the plan does: what was drawn from it
+    /// ([`build_fixed_channel_objects`]) is still right while it is the same.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Fixed labels of the last planned prefix.
@@ -1277,6 +1286,8 @@ impl FixedChannelPlanner {
         ) else {
             return;
         };
+
+        self.revision += 1;
 
         // Trim per fixed channel, mirroring the gain the plan events carry, so
         // the hosts can fold it into the stream's recurring channel-gain events.

@@ -89,6 +89,9 @@ pub struct FramePipeline {
     /// The payload being planned, refilled for each: a payload in every frame
     /// allocates nothing once warm.
     payload: Configuration,
+    /// The overlay was being drawn when the objects last moved: they are
+    /// handed to it again on the next frame.
+    overlay_behind: bool,
 }
 
 impl FramePipeline {
@@ -102,6 +105,7 @@ impl FramePipeline {
             overlay_levels: Vec::new(),
             offered_grid: None,
             payload: Configuration::default(),
+            overlay_behind: false,
         }
     }
 
@@ -145,6 +149,10 @@ impl FramePipeline {
         }
 
         if frame.metadata.is_empty() {
+            if self.overlay_behind {
+                let shown = overlay_positions(self.stream.shown_objects());
+                self.overlay_behind = !overlay::try_update_positions(shown);
+            }
             return Ok(());
         }
         let overlay_active = overlay::is_active();
@@ -167,6 +175,7 @@ impl FramePipeline {
                 // What was shown is stale from here: a client attaching
                 // before the next payload is sent nothing of it.
                 self.stream.forget_shown();
+                self.overlay_behind = false;
                 continue;
             }
             let coordinate_format = self.stream.osc_coordinate_format();
@@ -184,7 +193,7 @@ impl FramePipeline {
                 osc.send_timestamp(meta.sample_pos, seconds);
             }
             if overlay_active {
-                overlay::update_positions(overlay_positions(objects));
+                self.overlay_behind = !overlay::try_update_positions(overlay_positions(objects));
             }
         }
         Ok(())
@@ -311,6 +320,7 @@ impl FramePipeline {
                         osc.send_object_frame(sample_pos, 0, 0, &shown);
                     }
                     if overlay_active {
+                        self.overlay_behind = false;
                         overlay::update_positions(overlay_positions(&shown));
                     }
                 }
@@ -450,19 +460,15 @@ impl FramePipeline {
 /// objects carry no front-view cartesian position, so they sit at the origin —
 /// identical to the previous Studio→Lua path, which zeroed non-cartesian
 /// positions before sending them to the overlay.
-fn overlay_positions(objects: &[ObjectMeta]) -> Vec<(u32, f64, f64, f64, String)> {
-    objects
-        .iter()
-        .enumerate()
-        .map(|(idx, o)| {
-            let (x, y, z) = if o.coord_mode.eq_ignore_ascii_case("cartesian") {
-                (o.x as f64, o.y as f64, o.z as f64)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            (idx as u32, x, y, z, o.name.clone())
-        })
-        .collect()
+fn overlay_positions(objects: &[ObjectMeta]) -> impl Iterator<Item = (u32, f64, f64, f64, &str)> {
+    objects.iter().enumerate().map(|(idx, o)| {
+        let (x, y, z) = if o.coord_mode.eq_ignore_ascii_case("cartesian") {
+            (o.x as f64, o.y as f64, o.z as f64)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        (idx as u32, x, y, z, o.name.as_str())
+    })
 }
 
 #[cfg(test)]
@@ -867,6 +873,78 @@ mod tests {
         let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
         let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Dialogue"], "20 no longer declared");
+    }
+
+    /// Objects that move while the overlay is being drawn reach it on the
+    /// next frame, one without a payload included.
+    #[test]
+    fn a_position_the_overlay_missed_is_given_again() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        overlay::set_enabled(true);
+        let both = [(20, 0), (21, 1)];
+        // Drawn, as a player does: the overlay is only fed while it is.
+        overlay::build_ass(640, 360);
+        let first = declared(&both, &[(20, 0.0), (21, -0.5)]);
+        pipeline
+            .prepare(&first, 0, Some(&mut renderer), None)
+            .expect("prepare");
+        assert_eq!(overlay::positions()[1].1, -0.5);
+        let moved = declared(&both, &[(21, 0.5)]);
+        overlay::while_drawing(|| {
+            pipeline
+                .prepare(&moved, 0, Some(&mut renderer), None)
+                .expect("prepare");
+        });
+        assert_eq!(overlay::positions()[1].1, -0.5, "missed, not waited for");
+        let mut empty = moved;
+        empty.metadata.clear();
+        pipeline
+            .prepare(&empty, 0, Some(&mut renderer), None)
+            .expect("prepare");
+        assert_eq!(overlay::positions()[1].1, 0.5);
+        overlay::clear();
+    }
+
+    /// The fixed channels shown with the objects are kept while their plan
+    /// is, and drawn again when it changes.
+    #[test]
+    fn fixed_channels_shown_follow_their_plan() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let mut object_frame = declared(&[(20, 4)], &[(20, 0.0)]);
+        let labels = [
+            RChannelLabel::L,
+            RChannelLabel::R,
+            RChannelLabel::Ls,
+            RChannelLabel::Rs,
+            RChannelLabel::Object,
+        ];
+        object_frame.channel_labels = labels.iter().copied().collect();
+        object_frame.channel_count = labels.len() as u32;
+        object_frame.pcm = vec![0; SAMPLES * labels.len()].into();
+        let conf = Configuration::from(&object_frame.metadata[0]);
+        let mut shown = |renderer: &mut SpatialRenderer| {
+            pipeline
+                .prepare(&object_frame, 0, Some(renderer), None)
+                .expect("prepare");
+            let shown = pipeline.stream.object_frame_metas(Some(renderer), &conf);
+            let names: Vec<_> = shown.iter().map(|o| o.name.clone()).collect();
+            assert_eq!(names.len(), 5, "{names:?}");
+            assert_eq!(names[4], "Obj_20");
+            [shown[2].x, shown[2].y, shown[2].z]
+        };
+        let side = shown(&mut renderer);
+        assert_eq!(shown(&mut renderer), side);
+        renderer
+            .renderer_control()
+            .live
+            .write()
+            .options
+            .surround_placement = renderer::live_params::SurroundPlacement::Back;
+        assert_ne!(shown(&mut renderer), side, "the surround moved back");
     }
 
     /// A channel a declaration drops keeps nothing of its object: one that

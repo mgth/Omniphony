@@ -266,8 +266,14 @@ pub struct StreamState {
     /// rest, in order.
     shown_fixed: usize,
     shown_ids: Vec<u32>,
-    /// The ids of the payload being shown, in its order.
+    /// The plan the fixed prefix was made from
+    /// ([`FixedChannelPlanner::revision`]); `None` before the first.
+    shown_plan: Option<u64>,
+    /// The ids of the payload being shown, in its order, and its objects
+    /// (then those of longer ones, kept for their strings): a payload in
+    /// every frame is shown without allocating.
     payload_ids: Vec<u32>,
+    payload_objects: Vec<ObjectMeta>,
     /// The sample position and ramp of the payload last shown: what a
     /// refresh of its flags is sent with, so it carries the payload's own
     /// timing if it supersedes it before it is sent.
@@ -335,7 +341,9 @@ impl StreamState {
             shown_channels: Vec::new(),
             shown_fixed: 0,
             shown_ids: Vec::new(),
+            shown_plan: None,
             payload_ids: Vec::new(),
+            payload_objects: Vec::new(),
             shown_timing: (0, 0),
             declaration_changed: false,
             released_channels: Vec::new(),
@@ -431,6 +439,7 @@ impl StreamState {
         self.shown.clear();
         self.shown_channels.clear();
         self.shown_fixed = 0;
+        self.shown_plan = None;
         self.shown_ids.clear();
         self.declaration_changed = false;
         self.released_channels.clear();
@@ -566,31 +575,35 @@ impl StreamState {
         renderer: Option<&SpatialRenderer>,
         conf: &Configuration,
     ) -> &[ObjectMeta] {
-        self.shown.drain(..self.shown_fixed);
         let payload = crate::spatial::build_object_metas(
             conf,
             self.coordinate_format,
             &self.object_names,
             &mut self.payload_ids,
+            &mut self.payload_objects,
         );
-        if self.object_channels.is_empty() {
-            // Nothing declared to keep: the payload is the list.
-            self.shown.clear();
+        // Nothing declared to keep: the payload is the list, in its order.
+        let undeclared = self.object_channels.is_empty();
+        if undeclared {
             self.shown_ids.clear();
         }
         for (&id, object) in self.payload_ids.iter().zip(payload) {
-            match self.shown_ids.iter().position(|&shown| shown == id) {
-                Some(slot) => self.shown[slot] = object,
-                None => {
-                    self.shown_ids.push(id);
-                    self.shown.push(object);
-                }
+            let kept = self.shown_ids.iter().position(|&shown| shown == id);
+            let slot = kept.unwrap_or(self.shown_ids.len());
+            if kept.is_none() {
+                self.shown_ids.push(id);
             }
+            match self.shown.get_mut(self.shown_fixed + slot) {
+                Some(shown) => shown.clone_from(object),
+                None => self.shown.push(object.clone()),
+            }
+        }
+        if undeclared {
+            self.shown.truncate(self.shown_fixed + self.shown_ids.len());
         }
         // A name update reaches the objects the payload leaves out too.
         let names_changed = std::mem::take(&mut self.names_changed);
-        for (object, id) in self
-            .shown
+        for (object, id) in self.shown[self.shown_fixed..]
             .iter_mut()
             .zip(&self.shown_ids)
             .filter(|_| names_changed)
@@ -601,7 +614,7 @@ impl StreamState {
                 object.name.clone_from(name);
             }
         }
-        if !self.object_channels.is_empty() {
+        if !undeclared {
             let mut slot = 0;
             while slot < self.shown_ids.len() {
                 let id = self.shown_ids[slot];
@@ -613,26 +626,30 @@ impl StreamState {
                     slot += 1;
                 } else {
                     self.shown_ids.remove(slot);
-                    self.shown.remove(slot);
+                    self.shown.remove(self.shown_fixed + slot);
                 }
             }
+        }
+        let plan = renderer.map(|_| self.fixed_planner.revision());
+        if plan != self.shown_plan {
+            self.shown_plan = plan;
+            let fixed = renderer
+                .and_then(|renderer| {
+                    build_fixed_channel_objects(
+                        renderer,
+                        self.fixed_planner.fixed_labels(),
+                        self.declaration.family,
+                        &self.declaration.poses,
+                    )
+                })
+                .unwrap_or_default();
+            let before = std::mem::replace(&mut self.shown_fixed, fixed.len());
+            self.shown.splice(0..before, fixed);
         }
         // An object is the channel its declaration routes it to, whatever
         // its place in the payload.
         self.shown_channels.clear();
-        let fixed = renderer
-            .and_then(|renderer| {
-                build_fixed_channel_objects(
-                    renderer,
-                    self.fixed_planner.fixed_labels(),
-                    self.declaration.family,
-                    &self.declaration.poses,
-                )
-            })
-            .unwrap_or_default();
-        self.shown_fixed = fixed.len();
-        self.shown_channels.resize(fixed.len(), None);
-        self.shown.splice(0..0, fixed);
+        self.shown_channels.resize(self.shown_fixed, None);
         self.shown_channels.extend(self.shown_ids.iter().map(|id| {
             self.object_channels
                 .iter()
@@ -665,6 +682,7 @@ impl StreamState {
         self.shown_channels.clear();
         self.shown_ids.clear();
         self.shown_fixed = 0;
+        self.shown_plan = None;
     }
 
     /// The objects an object frame last showed.
