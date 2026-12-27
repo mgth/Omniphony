@@ -21,6 +21,7 @@ pub mod engine;
 pub mod events;
 pub mod frame_pipeline;
 pub mod head_tracker;
+mod look_ahead;
 pub mod object_gen;
 pub mod osc;
 pub mod osc_settings;

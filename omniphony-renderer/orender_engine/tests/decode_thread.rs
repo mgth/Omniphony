@@ -71,6 +71,23 @@ fn the_thread_changes_when_audio_comes_out_not_what() {
     );
 }
 
+/// The same of the look-ahead, with the decode thread and without.
+#[test]
+fn the_look_ahead_changes_when_audio_comes_out_not_what() {
+    let expected = reference();
+    for thread in [false, true] {
+        let (mut engine, data) = setup(thread);
+        engine.set_look_ahead(true);
+        let packets: Vec<&[u8]> = data.chunks(PACKET).collect();
+        let mut out = Stream::new();
+        let drained = render(&mut engine, &packets, &mut out);
+        assert!(drained > 0, "thread={thread}: nothing was held back");
+        assert_eq!(out.len(), expected.len(), "thread={thread}: block count");
+        assert!(out == expected, "thread={thread}: the stream differs");
+        assert_eq!(engine.output_latency_samples(), 0);
+    }
+}
+
 /// A host that doubles its buffer and retries the same packet on "too small",
 /// and the same for the drain, gets exactly the stream of an unbounded buffer.
 #[test]

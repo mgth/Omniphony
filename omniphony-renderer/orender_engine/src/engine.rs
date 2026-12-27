@@ -13,6 +13,7 @@ use crate::decode_step::{
     Declaration, DeclarationTracker, DecodedPacket, DrcModeSync, LogLevelSync, decode_packet,
 };
 use crate::frame_pipeline::{FrameOutput, FramePipeline};
+use crate::look_ahead::LookAhead;
 use crate::object_gen;
 use crate::osc::OscSender;
 use crate::overlay;
@@ -115,6 +116,9 @@ pub struct Engine {
     /// Decodes packet N+1 on its own thread while this one renders packet N.
     /// Off unless the host asks for it: see [`Engine::set_decode_thread`].
     decode_worker: Option<DecodeWorker>,
+    /// Decoded packets held back before they are rendered. Off unless the host
+    /// asks for it: see [`Engine::set_look_ahead`].
+    look_ahead: LookAhead,
     /// The bridge's `has_objects`, stored by whoever last held the lock. Hosts
     /// poll it after every packet; with the decode thread on, reading it here
     /// keeps that poll from waiting on the thread's decode.
@@ -364,6 +368,7 @@ impl Engine {
         let engine = Self {
             bridge: Arc::new(Mutex::new(bridge)),
             decode_worker: None,
+            look_ahead: LookAhead::default(),
             bridge_has_objects,
             declarations: DeclarationTracker::new(),
             carried_declaration: None,
@@ -935,7 +940,9 @@ impl Engine {
     ///
     /// As of the latest packet decoded: with the decode thread on, that can be
     /// ahead of the audio returned so far by what is in flight: about 30 ms of
-    /// audio, or one packet if that is longer. Never waits on the bridge.
+    /// audio, or one packet if that is longer, and with the
+    /// [look-ahead](Self::set_look_ahead) by half a second more. Never waits on
+    /// the bridge.
     pub fn has_objects(&self) -> bool {
         self.bridge_has_objects.load(Ordering::Relaxed)
     }
@@ -1081,8 +1088,10 @@ impl Engine {
         if let Some((_, held)) = self.held.take() {
             self.recycle(held);
         }
-        // So is whatever the decode thread is still working on.
+        // So is whatever the decode thread is still working on, and what was
+        // decoded and waits to be rendered.
         self.discard_in_flight();
+        self.look_ahead.clear();
         self.raw_input_open = false;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
@@ -1198,7 +1207,7 @@ impl Engine {
         }
 
         let packet = self.decode_inline(data, transport, data_type);
-        self.render_decoded(packet, pts)
+        self.advance(packet, pts)
     }
 
     /// Decode one packet on the calling thread.
@@ -1279,8 +1288,41 @@ impl Engine {
         self.render_frame(&frame, 0.0, None)
     }
 
-    /// Render one packet's worth of decoded frames: the second half of
-    /// [`process`](Self::process), shared by the inline and threaded paths.
+    /// A packet has been decoded: render it, or with the
+    /// [look-ahead](Self::set_look_ahead) on, hold it and render the oldest one
+    /// held if enough audio now waits behind it. The second half of
+    /// [`process`](Self::process) when it decodes inline.
+    ///
+    /// One packet out for one in, as without it; a second one while more is
+    /// held than wanted, because the packets got longer or the look-ahead was
+    /// turned off, so the queue shrinks a packet per call. A packet that failed
+    /// waits for the next call, so its error does not cost the audio of the one
+    /// before it.
+    fn advance(&mut self, packet: DecodedPacket, pts: Option<i64>) -> Result<Vec<RenderedAudio>> {
+        if self.look_ahead.is_idle() {
+            return self.render_decoded(packet, pts);
+        }
+        self.look_ahead.push(packet, pts);
+        self.render_due()
+    }
+
+    /// The render half of [`advance`](Self::advance), once a call's packets
+    /// have all been pushed: twice a call, a packet that fails on the second
+    /// time would cost the audio of the first.
+    fn render_due(&mut self) -> Result<Vec<RenderedAudio>> {
+        let Some(due) = self.look_ahead.pop_due() else {
+            return Ok(Vec::new());
+        };
+        let mut out = self.render_decoded(due.packet, due.pts)?;
+        if !self.look_ahead.next_failed()
+            && let Some(extra) = self.look_ahead.pop_due()
+        {
+            out.extend(self.render_decoded(extra.packet, extra.pts)?);
+        }
+        Ok(out)
+    }
+
+    /// Render one packet's worth of decoded frames.
     fn render_decoded(
         &mut self,
         packet: DecodedPacket,
@@ -1394,11 +1436,16 @@ impl Engine {
     }
 
     /// Render what the engine still holds, because the stream is over: with the
-    /// decode thread on, the packets it has been handed and not returned yet.
+    /// decode thread or the look-ahead on, the packets it has been handed and
+    /// not returned yet.
     /// One packet's audio per call, oldest first, as [`process`](Self::process)
     /// returns it, so a buffer that fits one packet's audio fits a drain too:
     /// the host calls this at end of stream until it returns nothing, and plays
     /// what comes back.
+    ///
+    /// With the look-ahead on, a packet the bridge failed on is logged and
+    /// skipped, where a call would otherwise return its error: a host gives up
+    /// a drain that fails, and half a second of good audio may follow it.
     ///
     /// The bridge is told nothing, so a host may also drain between two
     /// packets; [`finish`](Self::finish) is for the end of the input.
@@ -1498,6 +1545,33 @@ impl Engine {
         self.decode_worker.is_some()
     }
 
+    /// Hold half a second of decoded packets back before rendering them, so the
+    /// render of one can take into account what the stream does next. Off by
+    /// default, and then it costs nothing.
+    ///
+    /// For a host that reads a file ahead of what it plays, not one that plays
+    /// a live input: the audio comes back that much later, from a later
+    /// [`process`](Self::process) call or from [`drain`](Self::drain). It is
+    /// the same audio with the same [`RenderedAudio::sample_pos`] and
+    /// [`RenderedAudio::input_pts_us`], so the host needs what the
+    /// [decode thread](Self::set_decode_thread) asks of it, and nothing is
+    /// added to [`output_latency_samples`](Self::output_latency_samples).
+    ///
+    /// What is applied as the bridge decodes, the DRC mode, is heard that much
+    /// later too; every other setting acts on the render, as without it.
+    ///
+    /// Switch it at any packet. Turned on, calls hand back nothing until it is
+    /// filled; turned off, up to two packets per call until it is empty.
+    pub fn set_look_ahead(&mut self, on: bool) {
+        self.look_ahead.set(on);
+    }
+
+    /// Whether the engine holds decoded packets back for a look-ahead (once it
+    /// is turned off, some may still be waiting to come out).
+    pub fn look_ahead(&self) -> bool {
+        self.look_ahead.is_on()
+    }
+
     fn start_decode_worker(&mut self) -> Result<()> {
         // The thread counts packets with a tracker of its own. When it stops,
         // the inline one has missed them all: start it over now.
@@ -1587,7 +1661,13 @@ impl Engine {
                 None => return Ok(Vec::new()),
             }
         };
-        let mut out = self.render_decoded(done.packet, done.pts)?;
+        let held = !self.look_ahead.is_idle();
+        let mut out = if held {
+            self.look_ahead.push(done.packet, done.pts);
+            Vec::new()
+        } else {
+            self.render_decoded(done.packet, done.pts)?
+        };
         // Still past the limit, because it has just come down: give back one
         // more, so the queue shrinks to it a packet per call. Waited for, not
         // polled: when decoding is the slower half the next one is never ready
@@ -1598,14 +1678,40 @@ impl Engine {
             .expect("pipelined without a worker");
         if worker.in_flight > limit {
             let extra = worker.wait()?;
-            out.extend(self.render_decoded(extra.packet, extra.pts)?);
+            if held {
+                self.look_ahead.push(extra.packet, extra.pts);
+            } else {
+                out.extend(self.render_decoded(extra.packet, extra.pts)?);
+            }
+        }
+        if held {
+            out = self.render_due()?;
         }
         Ok(out)
     }
 
-    /// The oldest packet the decode thread still holds that renders to any
-    /// audio, rendered; nothing once it holds none.
+    /// The oldest packet the look-ahead and the decode thread still hold that
+    /// renders to any audio, rendered; nothing once they hold none.
     fn next_in_flight(&mut self) -> Result<Vec<RenderedAudio>> {
+        if !self.look_ahead.is_idle() {
+            // Every packet the host has given first, so that each still sees
+            // what follows it. What the bridge holds back until the input ends
+            // comes after them, and is not seen.
+            while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
+                let done = self.decode_worker.as_mut().unwrap().wait()?;
+                self.look_ahead.push(done.packet, done.pts);
+            }
+            while let Some(held) = self.look_ahead.pop() {
+                let failed = held.failed();
+                match self.render_decoded(held.packet, held.pts) {
+                    Ok(out) if out.is_empty() => {}
+                    // See `drain`.
+                    Err(e) if failed => log::warn!("packet dropped while draining: {e:#}"),
+                    done => return done,
+                }
+            }
+            return Ok(Vec::new());
+        }
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
             let done = self.decode_worker.as_mut().unwrap().wait()?;
             let out = self.render_decoded(done.packet, done.pts)?;
