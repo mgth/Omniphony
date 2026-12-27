@@ -1359,7 +1359,7 @@ impl Engine {
         pts: Option<i64>,
     ) -> Result<Vec<RenderedAudio>> {
         self.stop_curves(&mut packet);
-        self.render_decoded(packet, pts)
+        self.render_decoded(packet, pts, false)
     }
 
     /// Render a packet out of the look-ahead.
@@ -1367,15 +1367,13 @@ impl Engine {
         let HeldPacket {
             mut packet, pts, ..
         } = held;
-        if self.curves_on
-            && let Some(curves) = self.curves.as_mut()
-        {
-            curves.release(&mut packet);
-        } else {
+        let redrawn = self.curves_on && self.curves.is_some();
+        if !redrawn {
             self.stop_curves(&mut packet);
         }
+        let out = self.render_decoded(packet, pts, redrawn);
         self.tell_object_curves(self.curves.as_ref().is_some_and(|c| c.at_work()));
-        self.render_decoded(packet, pts)
+        out
     }
 
     /// The movements are no longer redrawn from `packet` on: it gives the
@@ -1404,11 +1402,13 @@ impl Engine {
         Ok(out)
     }
 
-    /// Render one packet's worth of decoded frames.
+    /// Render one packet's worth of decoded frames, the objects' movements
+    /// `redrawn` or not.
     fn render_decoded(
         &mut self,
         packet: DecodedPacket,
         pts: Option<i64>,
+        redrawn: bool,
     ) -> Result<Vec<RenderedAudio>> {
         let per_frame_decode_time_ms = packet.decode_ms_per_frame();
         let DecodedPacket {
@@ -1439,15 +1439,33 @@ impl Engine {
         }
 
         let mut out = Vec::with_capacity(result.frames.len());
-        for (i, frame) in result.frames.iter().enumerate() {
+        let mut failed = None;
+        for (i, frame) in result.frames.iter_mut().enumerate() {
+            // One frame at a time, its metadata taken back before the next:
+            // the updates added to a packet of any length need the memory of
+            // one frame's.
+            if redrawn && let Some(curves) = self.curves.as_mut() {
+                curves.release(frame);
+            }
             let declaration = if i == declaration_frame {
                 declaration.take()
             } else {
                 None
             };
-            if let Some(chunk) = self.render_frame(frame, per_frame_decode_time_ms, declaration)? {
-                out.push(chunk);
+            // (The frames after one that failed are not rendered, but their
+            // time has passed for the movements too.)
+            if failed.is_none() {
+                match self.render_frame(frame, per_frame_decode_time_ms, declaration) {
+                    Ok(chunk) => out.extend(chunk),
+                    Err(e) => failed = Some(e),
+                }
             }
+            if let Some(curves) = self.curves.as_mut() {
+                curves.recycle(frame);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         // No frame to go with: it is the next packet's.
         if declaration.is_some() {
@@ -1455,9 +1473,6 @@ impl Engine {
         }
         if let Some(first) = out.first_mut() {
             first.input_pts_us = pts;
-        }
-        if let Some(curves) = self.curves.as_mut() {
-            curves.recycle(&mut result);
         }
         Ok(out)
     }

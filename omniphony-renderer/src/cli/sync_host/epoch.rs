@@ -18,7 +18,7 @@ use audio_sync::{Accounting, DiscontinuityEvent, DiscontinuityReason, InFlightAu
 use orender_engine::engine::{Engine, RenderedAudio};
 
 use super::cycle_wait::{self, paced_level};
-use super::device::{Device, OutputReport};
+use super::device::{Device, OpenOutput, OutputReport};
 use super::feed::{Coverage, Feed, transport};
 use super::reader;
 use super::telemetry::HostTelemetry;
@@ -56,7 +56,7 @@ pub(super) struct BlockFormat {
 /// The file the run writes. One for the run, shared by its epochs: a capture
 /// holds every stream of the run, and a regular file opened again would
 /// start over.
-type FileOut = Rc<RefCell<FileState>>;
+pub(super) type FileOut = Rc<RefCell<FileState>>;
 
 /// See [`FileOut`]. The writer is opened for the first block's format. A
 /// block in another format (a stream at another rate, another output width)
@@ -480,6 +480,7 @@ impl Epoch {
 pub(super) struct EpochEnv<'a> {
     pub(super) config: &'a HostConfig,
     pub(super) controls: &'a Controls,
+    pub(super) open_output: &'a OpenOutput,
 }
 
 /// What playing a block may need: the run's environment, and the settings

@@ -33,7 +33,7 @@ mod solver;
 use crate::decode_step::DecodedPacket;
 use abi_stable::std_types::RVec;
 use bridge_api::{
-    RChannelGain, RChannelLabel, RDecodedFrame, REvent, RMetadataFrame, RObjectChannel, RPushResult,
+    RChannelGain, RChannelLabel, RDecodedFrame, REvent, RMetadataFrame, RObjectChannel,
 };
 use movement::{Finder, LONGEST_HOLD, Seen};
 use path::{GRID, Paths, Place, Track};
@@ -133,8 +133,10 @@ pub struct ObjectCurves {
     solver: Solver,
     times: Vec<u64>,
     paced: Vec<f64>,
-    /// Metadata of packets already rendered, to make the updates from.
-    spare: Vec<RVec<RMetadataFrame>>,
+    /// Metadata of frames already rendered, to make the updates from, and
+    /// lists of it, empty.
+    spare: Vec<RMetadataFrame>,
+    spare_lists: Vec<RVec<RMetadataFrame>>,
     bounds: Vec<[f64; 2]>,
     path: Vec<f64>,
 }
@@ -269,31 +271,27 @@ impl ObjectCurves {
         self.knot = None;
     }
 
-    /// Rewrite the metadata of a packet about to be rendered, the oldest one
-    /// noted and not released yet.
-    pub fn release(&mut self, packet: &mut DecodedPacket) {
-        if !packet.result.error_message.is_empty() {
+    /// Rewrite the metadata of a frame about to be rendered, the oldest one
+    /// noted and not released yet. (Not those of a packet that failed: they
+    /// are neither noted nor rendered.)
+    pub fn release(&mut self, frame: &mut RDecodedFrame) {
+        let start = self.released;
+        self.released += u64::from(frame.sample_count);
+        self.rate = frame.sampling_frequency;
+        let anew = |b: &Break| b.anew && b.at <= start;
+        if let Some(last) = self.breaks.iter().rposition(anew) {
+            self.breaks.drain(..=last);
+            self.forget_objects();
+            self.gains.clear();
+        }
+        if let Some(meta) = frame.metadata.first() {
+            self.bridge_clock = meta.sample_pos.wrapping_sub(start);
+        } else if self.knot.is_none_or(|knot| knot >= self.released)
+            && self.breaks.front().is_none_or(|b| b.at >= self.released)
+        {
             return;
         }
-        for frame in packet.result.frames.iter_mut() {
-            let start = self.released;
-            self.released += u64::from(frame.sample_count);
-            self.rate = frame.sampling_frequency;
-            let anew = |b: &Break| b.anew && b.at <= start;
-            if let Some(last) = self.breaks.iter().rposition(anew) {
-                self.breaks.drain(..=last);
-                self.forget_objects();
-                self.gains.clear();
-            }
-            if let Some(meta) = frame.metadata.first() {
-                self.bridge_clock = meta.sample_pos.wrapping_sub(start);
-            } else if self.knot.is_none_or(|knot| knot >= self.released)
-                && self.breaks.front().is_none_or(|b| b.at >= self.released)
-            {
-                continue;
-            }
-            self.release_frame(start, frame);
-        }
+        self.release_frame(start, frame);
     }
 
     /// Stop at a packet that is rendered as it is: give every object back to
@@ -331,16 +329,15 @@ impl ObjectCurves {
         true
     }
 
-    /// Take the metadata of a packet that has been rendered back, so that the
-    /// updates of the next ones need no memory of their own.
-    pub fn recycle(&mut self, packet: &mut RPushResult) {
-        /// More than one frame rarely has an update of its own.
-        const MOST: usize = 4;
-        for frame in packet.frames.iter_mut() {
-            if self.spare.len() < MOST && !frame.metadata.is_empty() {
-                self.spare.push(std::mem::take(&mut frame.metadata));
-            }
+    /// Take the metadata of a frame that has been rendered back, so that the
+    /// updates of the next ones need no memory of their own. Frame by frame:
+    /// a packet may be seconds long.
+    pub fn recycle(&mut self, frame: &mut RDecodedFrame) {
+        let mut list = std::mem::take(&mut frame.metadata);
+        for meta in list.drain(..) {
+            keep(&mut self.spare, meta, |meta| meta.events.capacity());
         }
+        keep(&mut self.spare_lists, list, RVec::capacity);
     }
 
     fn release_frame(&mut self, start: u64, frame: &mut RDecodedFrame) {
@@ -721,6 +718,14 @@ impl ObjectCurves {
             if meta.events[..others].iter().all(|event| event.id != id)
                 && self.tell(index, sample_pos)
             {
+                if meta.events.len() == meta.events.capacity()
+                    && let Some(roomy) = self.spare.iter_mut().max_by_key(|m| m.events.capacity())
+                    && roomy.events.capacity() > meta.events.len()
+                {
+                    roomy.events.clear();
+                    roomy.events.extend(meta.events.drain(..));
+                    std::mem::swap(&mut roomy.events, &mut meta.events);
+                }
                 meta.events.push(self.stated[index].clone());
             }
         }
@@ -768,15 +773,17 @@ impl ObjectCurves {
         for index in 0..self.stated.len() {
             self.tell(index, now.wrapping_add(clock));
         }
-        let mut spare = self.spare.pop().unwrap_or_default();
-        let mut meta = spare.pop().unwrap_or_else(|| RMetadataFrame {
-            events: RVec::new(),
-            object_channels: RVec::new(),
-            channel_gains: RVec::new(),
-            name_updates: RVec::new(),
-            sample_pos: 0,
-            ramp_duration: 0,
-        });
+        let mut meta =
+            roomiest(&mut self.spare, |meta| meta.events.capacity()).unwrap_or_else(|| {
+                RMetadataFrame {
+                    events: RVec::new(),
+                    object_channels: RVec::new(),
+                    channel_gains: RVec::new(),
+                    name_updates: RVec::new(),
+                    sample_pos: 0,
+                    ramp_duration: 0,
+                }
+            });
         meta.events.clear();
         meta.events.extend(self.stated.iter().cloned());
         meta.object_channels.clear();
@@ -785,14 +792,41 @@ impl ObjectCurves {
         meta.name_updates.clear();
         meta.sample_pos = start.wrapping_add(clock);
         meta.ramp_duration = ramp;
-        if metadata.is_empty() {
-            // The list too: the one of a frame that states nothing has no
-            // memory yet.
-            spare.clear();
-            std::mem::swap(metadata, &mut spare);
+        // The list too: the one the bridge made has room for no more than
+        // what the stream states, none for a frame that states nothing.
+        if metadata.len() == metadata.capacity()
+            && let Some(mut list) = roomiest(&mut self.spare_lists, RVec::capacity)
+        {
+            list.extend(metadata.drain(..));
+            std::mem::swap(metadata, &mut list);
+            keep(&mut self.spare_lists, list, RVec::capacity);
         }
         metadata.insert(index, meta);
     }
+}
+
+/// Keep `item` for later among a few with the most `room`, so that what has
+/// grown to its use is not lost to what has not.
+fn keep<T>(kept: &mut Vec<T>, item: T, room: impl Fn(&T) -> usize) {
+    /// More than a frame ever has updates added to it.
+    const MOST: usize = 8;
+    if room(&item) == 0 {
+        return;
+    }
+    if kept.len() < MOST {
+        kept.push(item);
+    } else if let Some(least) = kept.iter_mut().min_by_key(|kept| room(kept))
+        && room(least) < room(&item)
+    {
+        *least = item;
+    }
+}
+
+/// Take the one with the most `room` out of what was [kept](keep): a small one
+/// among them would have to grow, each time anew.
+fn roomiest<T>(kept: &mut Vec<T>, room: impl Fn(&T) -> usize) -> Option<T> {
+    let index = (0..kept.len()).max_by_key(|&index| room(&kept[index]))?;
+    Some(kept.swap_remove(index))
 }
 
 fn place_event(event: &mut REvent, place: &Place) {

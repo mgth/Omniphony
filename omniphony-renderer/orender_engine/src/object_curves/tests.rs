@@ -126,6 +126,15 @@ fn length(packet: &DecodedPacket) -> u64 {
     frames.map(|f| u64::from(f.sample_count)).sum()
 }
 
+/// Release a packet as the engine does, frame by frame.
+fn release(curves: &mut ObjectCurves, packet: &mut DecodedPacket) {
+    if packet.result.error_message.is_empty() {
+        for frame in packet.result.frames.iter_mut() {
+            curves.release(frame);
+        }
+    }
+}
+
 /// Play `stream` through the curves, half a second behind.
 fn curved(stream: Vec<DecodedPacket>) -> Vec<DecodedPacket> {
     let mut curves = ObjectCurves::default();
@@ -141,12 +150,12 @@ fn curved(stream: Vec<DecodedPacket>) -> Vec<DecodedPacket> {
         {
             ahead -= length;
             let mut packet = held.pop_front().unwrap();
-            curves.release(&mut packet);
+            release(&mut curves, &mut packet);
             out.push(packet);
         }
     }
     for mut packet in held {
-        curves.release(&mut packet);
+        release(&mut curves, &mut packet);
         out.push(packet);
     }
     out
@@ -598,7 +607,7 @@ fn payloads_dated_past_their_frame_are_followed() {
             curves.note(packet);
         }
         for packet in &mut stream[..at] {
-            curves.release(packet);
+            release(&mut curves, packet);
         }
         assert!(curves.stop(&mut stream[at]));
         let last = |stream: &[DecodedPacket]| {
@@ -622,6 +631,42 @@ fn payloads_dated_past_their_frame_are_followed() {
     }
 }
 
+/// The updates are the same made of the memory of frames already rendered or
+/// not: in short frames and in long ones, which have several, and where a
+/// payload leaves an object out and has to be told of it.
+#[test]
+fn memory_taken_back_changes_nothing_that_is_drawn() {
+    let behind = |t: f64| walk(t + 7.0);
+    let mut payloads = encoded(400, &[&walk, &behind]);
+    for payload in payloads.iter_mut().skip(1).step_by(2) {
+        payload.events.remove(0);
+    }
+    for frame in [40, BLOCK, 6 * BLOCK] {
+        let play = |taken_back: bool| {
+            let mut curves = ObjectCurves::default();
+            let mut stream = packets(&payloads, 400 * BLOCK, frame);
+            let ahead = (AHEAD / frame) as usize + 1;
+            let mut told = Vec::new();
+            for index in 0..stream.len() + ahead {
+                if let Some(packet) = stream.get(index) {
+                    curves.note(packet);
+                }
+                if let Some(index) = index.checked_sub(ahead) {
+                    release(&mut curves, &mut stream[index]);
+                    told.extend(events(&stream[index..=index]));
+                    if taken_back {
+                        curves.recycle(&mut stream[index].result.frames[0]);
+                    }
+                }
+            }
+            told
+        };
+        let told = play(true);
+        assert!(told.len() > 2 * payloads.len(), "{}", told.len());
+        assert_eq!(told, play(false), "frames of {frame}");
+    }
+}
+
 /// A packet with nothing to play does not end the drawing, and one that starts
 /// anew has nothing to be given back.
 #[test]
@@ -632,7 +677,7 @@ fn a_stop_waits_for_a_sample_to_stop_on() {
         curves.note(packet);
     }
     for packet in &mut stream()[..60] {
-        curves.release(packet);
+        release(&mut curves, packet);
     }
     let mut failed = stream().swap_remove(60);
     failed.result.error_message = "failed".into();
@@ -663,7 +708,7 @@ fn objects_without_number_are_not_kept() {
         for mut packet in packets(&[payload], BLOCK, BLOCK) {
             packet.result.frames[0].is_new_segment = round % 5 == 0;
             curves.note(&packet);
-            curves.release(&mut packet);
+            release(&mut curves, &mut packet);
         }
         assert!(curves.paths.tracks.len() <= 2 * MAX_OBJECTS, "{round}");
         assert!(curves.stated.len() <= 2 * MAX_OBJECTS, "{round}");
@@ -798,7 +843,7 @@ fn a_late_break_gives_the_objects_back_smoothly() {
             } else if noted >= at {
                 curves.note(&stream[noted]);
             }
-            curves.release(&mut stream[noted]);
+            release(&mut curves, &mut stream[noted]);
         }
         let drawn = heard(&stream, 0);
         let (limit, moved) = (fastest(&stated), fastest(&drawn));
@@ -834,7 +879,7 @@ fn a_stop_gives_the_objects_back_to_the_stream() {
         }
         for (index, packet) in stream.iter_mut().enumerate().take(at + 20) {
             match index.cmp(&at) {
-                std::cmp::Ordering::Less => curves.release(packet),
+                std::cmp::Ordering::Less => release(&mut curves, packet),
                 std::cmp::Ordering::Equal => assert!(curves.stop(packet)),
                 std::cmp::Ordering::Greater => {}
             }

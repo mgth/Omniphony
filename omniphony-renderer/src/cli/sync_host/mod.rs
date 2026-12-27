@@ -39,6 +39,8 @@ mod controls;
 mod device;
 mod epoch;
 mod feed;
+#[cfg(test)]
+mod held_audio_tests;
 mod pcm;
 mod telemetry;
 
@@ -66,7 +68,9 @@ use reader::{ReaderMsg, spawn_file_reader, spawn_reader};
 use telemetry::HostTelemetry;
 
 use device::{OUTPUT_POLL, OutputWatch};
-use epoch::{Epoch, EpochEnv, EpochKind, FileState, PlayCtx, close_epoch, describe, open_epoch};
+use epoch::{
+    Epoch, EpochEnv, EpochKind, FileOut, FileState, PlayCtx, close_epoch, describe, open_epoch,
+};
 use feed::{feed_chunk, feed_silence, finish_stream, idle_feed_inputs, transport_in_epoch};
 
 /// Latency held when neither the command line nor the config names one (ms).
@@ -504,6 +508,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
     let env = EpochEnv {
         config,
         controls: &controls,
+        open_output: &device::start_device,
     };
     sys::notify_ready();
     let started = Instant::now();
@@ -519,15 +524,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         }
         if sys::shutdown::is_standby_requested() {
             sys::shutdown::take_standby_request();
-            // The audio output goes with the port: the player that asked for
-            // it plays through its own.
-            if let Some(mut ep) = epoch.take() {
-                close_epoch(&mut telemetry, &mut ep);
-            }
-            stand_by(&mut engine, capture);
-            // What was read ahead before it is as old as what was discarded
-            // meanwhile: the stream is picked up where it is.
-            engine.reset();
+            sit_out(&mut engine, &mut epoch, &mut telemetry, capture);
             continue;
         }
         if let Some(limit) = config.seconds
@@ -699,43 +696,15 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 transport,
                 skipped,
             }) => {
-                // No epoch for it: the stream was already running when this
-                // run took the capture over (a restart from the config, the
-                // end of a standby). It is picked up where it is.
-                // (Or the idle feed was playing: the stream takes over.)
-                if epoch.as_ref().is_none_or(|ep| ep.kind == EpochKind::Idle) {
-                    if let Some(mut idle) = epoch.take() {
-                        close_epoch(&mut telemetry, &mut idle);
-                        engine.reset();
-                    } else {
-                        // The output opened again in the middle of a file:
-                        // what the engine has read ahead goes on there.
-                        engine.pick_up();
-                    }
-                    epoch = Some(open_epoch(EpochKind::Stream, file_out.as_ref()));
-                    log::info!("sync host: stream already running, new epoch");
-                }
+                let ep = epoch_of_stream(&mut engine, &mut epoch, &mut telemetry, ctx.file);
                 idle_feeder.note_real_frame(Instant::now());
-                if let Some(ep) = epoch.as_mut() {
-                    ep.feed.last_transport =
-                        transport_in_epoch(&mut ep.feed.transport_origin, transport, bytes.len());
-                    feed_chunk(&mut engine, ep, &ctx, t, &bytes, skipped);
-                }
+                ep.feed.last_transport =
+                    transport_in_epoch(&mut ep.feed.transport_origin, transport, bytes.len());
+                feed_chunk(&mut engine, ep, &ctx, t, &bytes, skipped);
             }
             Some(ReaderMsg::End) => {
                 stream_ended = true;
-                // Its output was closed for another since the last chunk:
-                // what the engine has read ahead plays there.
-                if epoch.is_none() && engine.holds_back() {
-                    epoch = Some(open_epoch(EpochKind::Stream, file_out.as_ref()));
-                }
-                // (An idle epoch is not the stream's to end.)
-                if let Some(ep) = epoch
-                    .as_mut()
-                    .filter(|ep| ep.kind == EpochKind::Stream && !ep.finishing)
-                {
-                    finish_stream(&mut engine, ep, &ctx);
-                }
+                end_stream(&mut engine, &mut epoch, &ctx);
             }
             None => {}
         }
@@ -879,6 +848,67 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
         exit,
         bridge_paths: engine.bridge_paths(),
     })
+}
+
+/// The epoch a chunk of the stream plays in: the one open for it, else a new
+/// one.
+fn epoch_of_stream<'a>(
+    engine: &mut Engine,
+    epoch: &'a mut Option<Epoch>,
+    telemetry: &mut HostTelemetry,
+    file: Option<&FileOut>,
+) -> &'a mut Epoch {
+    // No epoch for it: the stream was already running when this run took the
+    // capture over (a restart from the config, the end of a standby). It is
+    // picked up where it is.
+    // (Or the idle feed was playing: the stream takes over.)
+    if epoch.as_ref().is_none_or(|ep| ep.kind == EpochKind::Idle) {
+        if let Some(mut idle) = epoch.take() {
+            close_epoch(telemetry, &mut idle);
+            engine.reset();
+        } else {
+            // The output opened again in the middle of a file: what the
+            // engine has read ahead goes on there.
+            engine.pick_up();
+        }
+        log::info!("sync host: stream already running, new epoch");
+    }
+    epoch.get_or_insert_with(|| open_epoch(EpochKind::Stream, file))
+}
+
+/// The stream is over: what is left of it plays, and its epoch ends.
+fn end_stream(engine: &mut Engine, epoch: &mut Option<Epoch>, ctx: &PlayCtx<'_>) {
+    // Its output was closed for another since the last chunk: what the
+    // engine has read ahead plays there.
+    if epoch.is_none() && engine.holds_back() {
+        *epoch = Some(open_epoch(EpochKind::Stream, ctx.file));
+    }
+    // (An idle epoch is not the stream's to end.)
+    if let Some(ep) = epoch
+        .as_mut()
+        .filter(|ep| ep.kind == EpochKind::Stream && !ep.finishing)
+    {
+        finish_stream(engine, ep, ctx);
+    }
+}
+
+/// A standby, from the output closed for it to the stream ready to be picked
+/// up ([`stand_by`]).
+fn sit_out(
+    engine: &mut Engine,
+    epoch: &mut Option<Epoch>,
+    telemetry: &mut HostTelemetry,
+    capture: &reader::Capture,
+) {
+    // The audio output goes with the port: the player that asked for it
+    // plays through its own.
+    if let Some(mut ep) = epoch.take() {
+        close_epoch(telemetry, &mut ep);
+    }
+    stand_by(engine, capture);
+    // What was read ahead before it is as old as what was discarded
+    // meanwhile: the stream is picked up where it is.
+    engine.reset();
 }
 
 /// Standby: a player on this machine asked for the OSC port (an

@@ -276,7 +276,10 @@ void orender_reset(struct OrenderRenderer *r);
 // queue shrinks, so size `out` for two packets' audio (a smaller buffer gets
 // the >0 return above and a retry) - or from `orender_drain`: take the
 // timestamps from one of those two, not from the packet just passed in, and
-// drain at end of stream.
+// drain at end of stream. The same goes, inline too, for a host that lets the
+// engine read ahead (`look_ahead` = `live`): while the user's
+// `render.object_curves` option is on, a packet's audio comes back half a
+// second of audio later.
 //
 // An empty packet (`pkt_len` 0, `pkt` still not NULL) tells the decoder that
 // the input ends, so that it gives what it was holding back: see
@@ -293,9 +296,10 @@ int orender_process(struct OrenderRenderer *r,
 
 // Render what the engine still holds, because the stream is over: with the
 // `decode_thread` option on, or `look_ahead` in use, the packets it has been
-// handed and not returned yet. One packet's audio per call, as `orender_process` returns it, so a
-// buffer that fits one packet's audio fits a drain too: after the last packet,
-// call it until it returns 0 frames, and play what each call returns.
+// handed and not returned yet. One packet's audio per call, as
+// `orender_process` returns it, so a buffer that fits one packet's audio fits
+// a drain too: after the last packet, call it until it returns 0 frames, and
+// play what each call returns.
 //
 // Not a reset: the renderer keeps its state, because this audio continues
 // what came before. Once it has returned 0 frames it keeps returning 0 until
@@ -322,10 +326,12 @@ int orender_drain(struct OrenderRenderer *r,
 // The `pts_us` the host passed to `orender_process` with the packet whose
 // audio the last `orender_process` or `orender_drain` call returned.
 //
-// Inline, that is the packet the call was given. With the `decode_thread`
-// option on, a packet's audio comes back a few calls later, and this says
-// which packet it was, so a host that stamps its output with its input
-// timestamps stamps it right. When a call returns two packets' audio, it is
+// Inline and with nothing held back, that is the packet the call was given.
+// It is an earlier one with the `decode_thread` option on, a few calls
+// earlier, and while the engine reads ahead (`look_ahead` = `live` with the
+// user's `render.object_curves` option on), half a second of audio earlier,
+// inline too. This says which packet it was, so a host that stamps its output
+// with its input timestamps stamps it right. When a call returns two packets' audio, it is
 // the first one's.
 //
 // Returns 1 and writes `*pts_us` when the last call returned audio; 0 when it
