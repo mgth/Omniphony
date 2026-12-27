@@ -46,7 +46,11 @@ the stretches where objects move that way:
 The last column is what a tool that reads the whole file can do
 (harlettizer's `--curves`): playing, the engine only knows the next half
 second. Outside those stretches, objects were moved by more than a twentieth
-of a step 2 % of the time. It costs less than 0.1 % of a desktop core.
+of a step 2 % of the time.
+
+On those mixes it costs less than 0.1 % of a desktop core. The worst case is
+far from that: with 128 objects made to move on three axes all the time, it
+took 4.8 % of a core, and up to 2.1 ms in one call.
 
 These are figures about paths, not about what is heard. Whether it can be
 heard depends on the mix, the speakers and the room, and it may well not be.
@@ -55,11 +59,13 @@ Try it on a slow movement you know, and judge for yourself.
 ## Turning it on
 
 `render.object_curves: true` in `config.yaml`, `--object-curves` on the
-command line, or `/omniphony/control/option object_curves 1` over OSC. Like every option that changes what is heard, it is kept only by a
-Save.
+command line, or `/omniphony/control/option object_curves 1` over OSC. Like
+every option that changes what is heard, it is kept only by a Save.
 
 It takes effect at the next packet, in both directions. Turned on in the
-middle of a film, the engine first fills its half second.
+middle of a film, the engine first fills its half second. Turned off, an
+object that was being redrawn goes back to the stream's position over a
+quarter of a second at most.
 
 ## Where it works
 
