@@ -576,6 +576,192 @@ fn a_packets_audio_carries_its_own_timestamp() {
     }
 }
 
+/// A block as the host gets it: its place, its timestamp, its samples.
+type Stamped = (u64, Option<i64>, Vec<f32>);
+
+fn stamped(engine: &mut Engine, chunks: Vec<RenderedAudio>, into: &mut Vec<Stamped>) {
+    into.extend(
+        chunks
+            .iter()
+            .map(|c| (c.sample_pos, c.input_pts_us, c.samples.clone())),
+    );
+    engine.recycle(chunks);
+}
+
+/// Feed `packets`, each with its index as its timestamp, then drain.
+fn play(engine: &mut Engine, packets: &[Vec<u8>]) -> Vec<Stamped> {
+    let mut out = Vec::new();
+    for (i, packet) in packets.iter().enumerate() {
+        engine.set_input_pts(Some(i as i64));
+        if let Ok(chunks) = engine.process_raw(packet) {
+            stamped(engine, chunks, &mut out);
+        }
+    }
+    loop {
+        match engine.drain() {
+            Ok(chunks) if chunks.is_empty() => return out,
+            Ok(chunks) => stamped(engine, chunks, &mut out),
+            Err(_) => {}
+        }
+    }
+}
+
+/// The look-ahead gives the host the same blocks, at the same places, with the
+/// same timestamps and samples: through empty and failing packets, segment
+/// starts, layout changes, a stream lost and found, and packets of any length.
+#[test]
+fn the_look_ahead_delays_the_audio_and_changes_none_of_it() {
+    let packets: Vec<Vec<u8>> = (0..3000usize)
+        .map(|i| match i % 97 {
+            13 => packet(0, 0).to_vec(),
+            29 => failing_packet_in(40, 1).to_vec(),
+            31 => packet_in(1536, 0, false).to_vec(),
+            47 => packet_in(40, 3, true).to_vec(),
+            71 => resync_packet_in(40, 3).to_vec(),
+            n => packet_in(40, if n < 47 { 0 } else { 3 }, false).to_vec(),
+        })
+        .collect();
+    let (mut engine, _, _) = engine_with_control();
+    let expected = play(&mut engine, &packets);
+    assert!(expected.len() > 2900);
+    for threaded in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        engine.set_look_ahead(true);
+        let out = play(&mut engine, &packets);
+        assert_eq!(out.len(), expected.len(), "threaded={threaded}");
+        assert!(out == expected, "threaded={threaded}");
+        assert_eq!(engine.output_latency_samples(), 0);
+    }
+}
+
+/// A packet's audio comes out once half a second of audio follows it, and one
+/// packet's audio per call from then on.
+#[test]
+fn the_look_ahead_holds_half_a_second() {
+    let (mut engine, _, _) = engine_with_control();
+    engine.set_look_ahead(true);
+    for i in 0..2000usize {
+        let out = feed(&mut engine, [packet(40, 0)]);
+        assert_eq!(out, if i < 600 { 0 } else { 40 }, "packet {i}");
+    }
+    assert_eq!(drain(&mut engine), [40; 600]);
+}
+
+/// A seek drops what was held for the look-ahead: the first block after it is
+/// the first of the new position.
+#[test]
+fn a_reset_drops_what_the_look_ahead_held() {
+    for threaded in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        engine.set_look_ahead(true);
+        assert_eq!(feed(&mut engine, (0..300).map(|_| packet(40, 0))), 0);
+        engine.reset();
+        assert!(engine.look_ahead(), "a seek keeps the setting");
+        assert!(drain(&mut engine).is_empty());
+        let after = play(&mut engine, &vec![packet(40, 0).to_vec(); 700]);
+        assert_eq!(after.len(), 700);
+        assert_eq!((after[0].0, after[0].1), (0, Some(0)));
+    }
+}
+
+/// Turned on and off in the middle of a stream, it loses no audio and repeats
+/// none, and once off, a packet's audio comes back from its own call again.
+#[test]
+fn the_look_ahead_switches_both_ways_mid_stream() {
+    for threaded in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        let mut out = Vec::new();
+        for i in 0..3000i64 {
+            if i == 100 || i == 1500 {
+                engine.set_look_ahead(true);
+            } else if i == 800 || i == 2000 {
+                engine.set_look_ahead(false);
+            }
+            engine.set_input_pts(Some(i));
+            let chunks = engine.process_raw(&packet(40, 0)).unwrap();
+            assert!(chunks.len() <= 2, "{} blocks", chunks.len());
+            if i == 2999 && !threaded {
+                assert_eq!(chunks[0].input_pts_us, Some(i), "back in step");
+            }
+            stamped(&mut engine, chunks, &mut out);
+        }
+        loop {
+            let chunks = engine.drain().unwrap();
+            if chunks.is_empty() {
+                break;
+            }
+            stamped(&mut engine, chunks, &mut out);
+        }
+        let places: Vec<_> = out.iter().map(|b| (b.0, b.1)).collect();
+        let expected: Vec<_> = (0..3000).map(|i| (i as u64 * 40, Some(i))).collect();
+        assert_eq!(places, expected, "threaded={threaded}");
+    }
+}
+
+/// A packet the bridge fails on costs its own audio only, wherever it falls
+/// while both queues empty: the call that meets it does not lose the audio of
+/// the packet before it.
+#[test]
+fn a_failed_packet_costs_no_other_while_the_queues_empty() {
+    for offset in 0..4 {
+        let (mut engine, _, control) = engine_with_control();
+        engine
+            .set_decode_thread_mode(DecodeThreadMode::Live)
+            .unwrap();
+        control.live.write().options.decode_thread = true;
+        engine.set_look_ahead(true);
+        let mut out = Vec::new();
+        let mut errors = 0;
+        let failing = |i: i64| i >= 400 && (i + offset) % 7 < 2;
+        for i in 0..2000 {
+            if i == 1000 {
+                assert!(engine.decode_thread());
+                control.live.write().options.decode_thread = false;
+                engine.set_look_ahead(offset % 2 == 0);
+            }
+            engine.set_input_pts(Some(i));
+            let packet = if failing(i) {
+                failing_packet_in(40, 0)
+            } else {
+                packet_in(40, 0, false)
+            };
+            match engine.process_raw(&packet) {
+                Ok(chunks) => {
+                    assert!(chunks.len() <= 2, "{} blocks", chunks.len());
+                    stamped(&mut engine, chunks, &mut out);
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(!engine.decode_thread() && errors > 200);
+        loop {
+            match engine.drain() {
+                Ok(chunks) if chunks.is_empty() => break,
+                Ok(chunks) => stamped(&mut engine, chunks, &mut out),
+                Err(_) => {}
+            }
+        }
+        let played: Vec<_> = out.iter().map(|b| b.1).collect();
+        let good: Vec<_> = (0..2000).filter(|&i| !failing(i)).map(Some).collect();
+        assert_eq!(played, good, "offset {offset}");
+    }
+}
+
+/// A packet the bridge fails on near the end costs its own audio only: a host
+/// that gives up a failed drain would lose the half second held behind it.
+#[test]
+fn a_failed_packet_does_not_end_the_drain_of_the_look_ahead() {
+    let (mut engine, _, _) = engine_with_control();
+    engine.set_look_ahead(true);
+    feed(&mut engine, (0..100).map(|_| packet_in(40, 0, false)));
+    feed(&mut engine, [failing_packet_in(40, 0)]);
+    feed(&mut engine, (0..100).map(|_| packet_in(40, 0, false)));
+    assert_eq!(drain(&mut engine), [40; 200]);
+}
+
 /// With the host leaving it to the live option, the engine starts the thread
 /// when the option turns on and, when it turns off with packets in flight,
 /// winds the thread down a packet per call and goes back inline — losing no
@@ -1225,5 +1411,25 @@ fn a_drain_after_each_empty_packet_gives_what_the_bridge_held_back() {
             }
             assert_eq!(played, 812, "thread {thread}, {decode_ms} ms");
         }
+    }
+}
+
+/// What a failed packet declared goes to the next frames there are, even past
+/// a packet that has none, whether packets are held back or not.
+#[test]
+fn a_failed_packets_declaration_outlives_an_empty_packet() {
+    for ahead in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_look_ahead(ahead);
+        let mut packets = vec![packet(1536, 0).to_vec(); 20];
+        packets.push(failing_packet_in(1536, 1).to_vec());
+        packets.push(packet(0, 0).to_vec());
+        packets.extend(vec![packet_in(1536, 1, false).to_vec(); 20]);
+        for packet in &packets {
+            // The one that fails says so, when it is rendered.
+            let _ = engine.process_raw(packet);
+        }
+        while !engine.drain().unwrap().is_empty() {}
+        assert_eq!(engine.source_label(), "3 channels", "look-ahead {ahead}");
     }
 }
