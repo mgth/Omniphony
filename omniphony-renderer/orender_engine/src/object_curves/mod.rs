@@ -50,10 +50,9 @@ const REACH: f64 = 0.5;
 const KNOT: f64 = 0.032;
 const LEAST_KNOT: f64 = 0.001;
 
-/// The longest frame anything is drawn in, in parts of a second. The renderer
-/// holds eight updates of an object for later in a frame: a knot and a payload
-/// every [`KNOT`] are no more in that time.
-const LONGEST_FRAME: u32 = 8;
+/// Updates of one object the renderer holds for later at once: with one more,
+/// it plays the first at once (`SCHEDULE_CAPACITY` in its `schedule`).
+const HELD: usize = 8;
 
 /// How fast an object whose movement turns out to be over, or none, or that is
 /// no longer to be drawn, goes back to the path stated, in steps a second.
@@ -132,6 +131,8 @@ pub struct ObjectCurves {
     /// all again, as a payload does.
     stated: Vec<REvent>,
     gains: RVec<RChannelGain>,
+    /// When the updates released already and not due yet are.
+    held: Vec<u64>,
     /// The bridge's clock less this one.
     bridge_clock: u64,
     finder: Finder,
@@ -162,6 +163,18 @@ fn due(event: &REvent, meta: &RMetadataFrame, start: u64, rate: u32) -> u64 {
 
 /// How many samples an object that is `off` the path stated, in steps, takes
 /// to go back to it.
+/// When each update in `frame`, which starts at `start`, is over with: an
+/// object it states may have the last of its dates.
+fn dates(frame: &RDecodedFrame, start: u64, rate: u32) -> impl Iterator<Item = u64> {
+    frame.metadata.iter().filter_map(move |meta| {
+        let dates = meta
+            .events
+            .iter()
+            .map(|event| due(event, meta, start, rate));
+        dates.max()
+    })
+}
+
 fn way_back(off: [f64; 3], rate: u32) -> u64 {
     let furthest = off
         .into_iter()
@@ -191,6 +204,7 @@ impl ObjectCurves {
         self.channels.clear();
         self.stated.clear();
         self.gains.clear();
+        self.held.clear();
     }
 
     /// Whether an object is being drawn, or was in the last two seconds: a
@@ -224,10 +238,6 @@ impl ObjectCurves {
             self.labels.clear();
             self.labels.extend_from_slice(&frame.channel_labels);
         }
-        let too_long = frame.sample_count > self.noted_rate / LONGEST_FRAME;
-        if too_long {
-            self.break_off(start, false);
-        }
         for meta in frame.metadata.iter() {
             let declared = &meta.object_channels[..];
             let same =
@@ -248,8 +258,7 @@ impl ObjectCurves {
             let together = meta.events.iter().all(|event| {
                 due(event, meta, start, rate) == at && event.ramp_duration == first.ramp_duration
             });
-            if too_long
-                || !together
+            if !together
                 || meta.events.len() > MAX_OBJECTS
                 || self.paths.tracks.len() > MAX_OBJECTS
                 || !self.paths.state(
@@ -295,7 +304,9 @@ impl ObjectCurves {
             self.breaks.drain(..=last);
             self.forget_objects();
             self.gains.clear();
+            self.held.clear();
         }
+        self.held.retain(|&at| at > start);
         if let Some(meta) = frame.metadata.first() {
             self.bridge_clock = meta.sample_pos.wrapping_sub(start);
         } else if self.knot.is_none_or(|knot| knot >= self.released)
@@ -303,7 +314,63 @@ impl ObjectCurves {
         {
             return;
         }
-        self.release_frame(start, frame);
+        if self.crowded(start, frame) {
+            self.leave_frame(start, frame);
+        } else {
+            self.release_frame(start, frame);
+        }
+        let dates = dates(frame, start, self.rate);
+        self.held.extend(dates.filter(|&at| at > self.released));
+    }
+
+    /// Whether the renderer would have more updates of an object to hold than
+    /// it can, were `frame` redrawn: those of the frames before that are not
+    /// due yet, the stream's own, and a knot everywhere [`Self::next_knot`]
+    /// would put one.
+    fn crowded(&self, start: u64, frame: &RDecodedFrame) -> bool {
+        if self.paths.tracks.is_empty() {
+            return false;
+        }
+        let dates = || dates(frame, start, self.rate);
+        let last = dates().fold(self.released.saturating_sub(1), u64::max);
+        // A break not known of in time gives the objects back beside them.
+        let breaks = self.breaks.iter().filter(|b| b.at <= last).count();
+        let mut held = self.held.len() + breaks + dates().filter(|&at| at > start).count();
+        let mut knot = self.knot.into_iter().chain(dates()).min();
+        while let Some(now) = knot.filter(|&now| now <= last && held <= HELD) {
+            if now > start && dates().all(|at| at != now) {
+                held += 1;
+            }
+            knot = Some(self.next_knot(now));
+        }
+        held > HELD
+    }
+
+    /// Leave a frame as the stream has it: the objects are given back to it on
+    /// the first sample, and followed again from what is decoded next.
+    fn leave_frame(&mut self, start: u64, frame: &mut RDecodedFrame) {
+        for meta in frame.metadata.iter() {
+            self.note_gains(meta);
+        }
+        // With an update still to come from a frame before, that is one more to
+        // hold. Without room for it, the stream's own take the objects back.
+        let after = dates(frame, start, self.rate).filter(|&at| at > start);
+        let held = self.held.len() + after.count();
+        if self.last_knot <= start || held < HELD {
+            self.give_back(start, &mut frame.metadata);
+        }
+        self.paths.break_off(start, false);
+        self.forget_objects();
+    }
+
+    /// Give every object being drawn back to the stream in the frame that
+    /// starts at `start`, on its first sample.
+    fn give_back(&mut self, start: u64, metadata: &mut RVec<RMetadataFrame>) {
+        // An update released already may be due only later.
+        let now = start.max(self.last_knot);
+        if self.let_go(now) {
+            self.insert_in_order(metadata, now, start);
+        }
     }
 
     /// Stop at a packet that is rendered as it is: give every object back to
@@ -328,11 +395,7 @@ impl ObjectCurves {
                 if let Some(meta) = frame.metadata.first() {
                     self.bridge_clock = meta.sample_pos.wrapping_sub(start);
                 }
-                // An update released already may be due only later.
-                let now = start.max(self.last_knot);
-                if self.let_go(now) {
-                    self.insert_in_order(&mut frame.metadata, now, start);
-                }
+                self.give_back(start, &mut frame.metadata);
             }
             None if !anew => return false,
             _ => {}

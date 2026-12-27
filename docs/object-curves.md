@@ -20,8 +20,9 @@ It leaves alone, update for update:
 - objects that stand still, tremble between two positions, jump, or go from
   stop to stop;
 - positions that are not on the grid, which nobody rounded;
-- streams decoded in frames longer than an eighth of a second, which are
-  unusual: the renderer holds eight updates of an object for a frame;
+- decoded frames that would have more than eight updates of an object once
+  redrawn, which is all the renderer holds at a time: very long ones, or ones
+  with many short ramps;
 - levels, and object sizes but for less than a millisecond of time;
 - fixed channels.
 

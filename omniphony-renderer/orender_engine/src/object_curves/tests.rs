@@ -631,24 +631,114 @@ fn payloads_dated_past_their_frame_are_followed() {
     }
 }
 
-/// The renderer holds a few updates of an object for later in a frame: the
-/// ones added must leave room for the stream's own, and nothing is drawn in
-/// frames too long for that.
+/// The most updates of an object the renderer has to hold for later at once,
+/// each of them stating every object.
+fn most_held(stream: &[DecodedPacket]) -> usize {
+    let (mut start, mut held, mut most) = (0, Vec::new(), 0);
+    for frame in stream.iter().flat_map(|p| p.result.frames.iter()) {
+        held.retain(|&at| at > start);
+        let stated = frame.metadata.iter().filter_map(|meta| {
+            let first = meta.events.first()?;
+            Some(due(first, meta, start, RATE)).filter(|&at| at > start)
+        });
+        held.extend(stated);
+        most = most.max(held.len());
+        start += u64::from(frame.sample_count);
+    }
+    most
+}
+
+/// The renderer holds eight updates of an object for later, and plays the
+/// first at once when there are more. However close the payloads and the ends
+/// of their ramps, and however long the frames, a stream it can hold is one it
+/// can hold redrawn; and one there is room to redraw is redrawn.
 #[test]
 fn a_frame_gets_no_more_updates_than_the_renderer_holds() {
-    const HELD: usize = 8;
-    let payloads = encoded(400, &[&walk]);
-    let longest = u64::from(RATE / 8);
-    for (frame, redrawn) in [(3 * BLOCK, true), (longest, true), (longest + 1, false)] {
-        let stated = packets(&payloads, 400 * BLOCK, frame);
-        let drawn = curved(packets(&payloads, 400 * BLOCK, frame));
-        assert_eq!(events(&stated) != events(&drawn), redrawn, "{frame}");
-        for packet in drawn.iter().filter(|_| redrawn) {
-            let updates = packet.result.frames[0].metadata.iter();
-            let updates = updates.filter(|meta| !meta.events.is_empty()).count();
-            assert!(updates <= HELD, "{updates} in {frame} samples");
+    let (mut redrawn, mut left) = (0, 0);
+    for every in [480, 960, BLOCK, 2 * BLOCK] {
+        for ramp in [every / 2, every] {
+            for (frame, ahead) in [40, 480, 1024, 4096, 5760, 8192, 12_000, 16_384]
+                .into_iter()
+                .flat_map(|frame| [(frame, 0), (frame, 700)])
+            {
+                let length = 720_000 / frame * frame;
+                let stream = || {
+                    let mut stream = packets(&walked(length, every, ramp), length, frame);
+                    // Dated from the frame before the one they are for.
+                    for index in 1..stream.len() * usize::from(ahead > 0) {
+                        let mut early =
+                            std::mem::take(&mut stream[index].result.frames[0].metadata);
+                        for meta in early.iter_mut() {
+                            meta.sample_pos -= frame.min(ahead);
+                        }
+                        stream[index - 1].result.frames[0].metadata = early;
+                    }
+                    stream
+                };
+                let (stated, drawn) = (stream(), curved(stream()));
+                let (before, after) = (most_held(&stated), most_held(&drawn));
+                let case = format!("every {every} over {ramp}, frames of {frame}, {ahead} ahead");
+                assert!(after <= before.max(HELD), "{after} for {before}: {case}");
+                let is_redrawn = events(&stated) != events(&drawn);
+                if every >= 960 && (frame <= 1024 || frame <= 4096 && every >= BLOCK) {
+                    assert!(is_redrawn, "{case}");
+                }
+                *(if is_redrawn { &mut redrawn } else { &mut left }) += 1;
+            }
         }
     }
+    assert!(redrawn > 30 && left > 5, "{redrawn} redrawn, {left} left");
+}
+
+/// One frame with too many updates is played as stated, from its first sample:
+/// the objects are given back there, and drawn again later.
+#[test]
+fn a_crowded_frame_is_left_alone() {
+    const FRAME: u64 = 4 * BLOCK;
+    let crowded = 60 * FRAME;
+    let mut payloads = walked(crowded, BLOCK, BLOCK);
+    payloads.extend(walked(FRAME, 480, 240).into_iter().map(|p| Payload {
+        at: p.at + crowded,
+        ..p
+    }));
+    let place = |payload: &mut Payload| {
+        payload.events[0].pos = rounded(walk(payload.at as f64 / f64::from(RATE) % 12.0))
+    };
+    payloads.extend(
+        walked(60 * FRAME, BLOCK, BLOCK)
+            .into_iter()
+            .map(|p| Payload {
+                at: p.at + crowded + FRAME,
+                ..p
+            }),
+    );
+    payloads.iter_mut().for_each(place);
+    let length = 121 * FRAME;
+    let stated = packets(&payloads, length, FRAME);
+    let drawn = curved(packets(&payloads, length, FRAME));
+    let at = |stream: &[DecodedPacket], index: usize| events(&stream[index..=index]);
+    let own = at(&stated, 60);
+    let played = at(&drawn, 60);
+    assert_eq!(played[played.len() - own.len() + 1..], own[1..]);
+    assert!(played.len() <= own.len() + 1);
+    assert_ne!(at(&stated, 59), at(&drawn, 59));
+    assert!((61..121).any(|index| at(&stated, index) != at(&drawn, index)));
+}
+
+/// Payloads that state the slow walk each time so many samples are over.
+fn walked(length: u64, every: u64, ramp: u64) -> Vec<Payload> {
+    (0..length / every)
+        .map(|index| {
+            let at = index * every;
+            let mut event = event(0, rounded(walk(at as f64 / f64::from(RATE))));
+            event.ramp_duration = ramp as u32;
+            Payload {
+                at,
+                ramp: ramp as u32,
+                events: vec![event],
+            }
+        })
+        .collect()
 }
 
 /// The updates are the same made of the memory of frames already rendered or
