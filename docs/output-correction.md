@@ -26,7 +26,8 @@ client that needs the raw speaker begins its session with
 identity, at the same latency, until the session ends.
 
 Where the sound breaks off (a seek, a stream lost or replaced), the filters
-start again from silence and play nothing they still held.
+start again from silence and play nothing they still held, and so do the
+crossover before them and the speaker delays after them.
 Where the stream goes on in another format, they play out what they hold, as
 a filter that delays the sound would otherwise leave a gap as long.
 

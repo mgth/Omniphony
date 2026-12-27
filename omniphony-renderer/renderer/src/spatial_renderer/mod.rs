@@ -163,7 +163,7 @@ pub const GAIN_SLEW_SECS: f32 = 0.02;
 
 /// Bits of [`SpatialRenderer::reset_requested`]: drop the per-stream state,
 const RESET: u8 = 1;
-/// and what the output correction still holds.
+/// and the sound the speaker path still holds.
 const FLUSH: u8 = 2;
 
 /// Per-input-channel routing decision, in the layout-independent label
@@ -764,15 +764,17 @@ impl SpatialRenderer {
 
     /// The sound breaks off here (a seek, a stream lost or replaced): from
     /// the next frame on, nothing of the previous stream is left in the
-    /// channels' ramps, the rooms or the correction filters.
+    /// channels' ramps, the rooms, the speakers' crossover and delays or the
+    /// correction filters.
     pub fn reset_runtime_state(&self) {
         self.request_reset(RESET | FLUSH);
     }
 
     /// The stream goes on in another format from here: as
-    /// [`Self::reset_runtime_state`], but the speakers still play what the
-    /// correction filters hold. A linear-phase filter delays the sound by
-    /// half its length, and dropping that would leave a gap as long.
+    /// [`Self::reset_runtime_state`], but the speakers still play what their
+    /// crossover, delays and correction filters hold. A linear-phase filter
+    /// delays the sound by half its length, and dropping that would leave a
+    /// gap as long.
     pub fn begin_segment(&self) {
         self.request_reset(RESET);
     }
@@ -1054,8 +1056,9 @@ impl SpatialRenderer {
             // previous stream would otherwise ring on into the next one.
             self.binaural.clear_history();
             self.brir.clear_history();
-            // And the correction filters, unless the sound goes on.
+            // And what the speaker path holds, unless the sound goes on.
             if reset & FLUSH != 0 {
+                self.speaker_stage.clear_history();
                 self.output_correction.clear_history();
             }
         }
@@ -1208,6 +1211,11 @@ impl SpatialRenderer {
                             taken_up = Some(silent);
                         }
                     }
+                } else if self.headphone_path.is_some_and(|left| !left.cascaded) {
+                    // Back on the speakers, whose stage did not run either.
+                    self.speaker_stage.clear_history();
+                    bus_restarts = true;
+                    taken_up = Some(0);
                 }
                 self.headphone_path = wanted_path;
             }
@@ -1235,9 +1243,11 @@ impl SpatialRenderer {
         // The path taken up fades in where its sound starts: past its stage's
         // latency, and past the crossover's if that starts afresh. Its bands
         // may still land during the wait, which then starts again on theirs.
+        // On the speaker path only the return from the direct headphones waits.
         bus_restarts |= self.speaker_stage.bank_serial() != bank_serial;
+        let on_speaker_stage = cascade_active || !binaural_active;
         if taken_up.is_none()
-            && cascade_active
+            && on_speaker_stage
             && bus_restarts
             && self
                 .mode_fade
@@ -1246,12 +1256,14 @@ impl SpatialRenderer {
         {
             taken_up = Some(if brir_in_use {
                 self.brir.latency_samples()
-            } else {
+            } else if cascade_active {
                 self.binaural.latency_samples()
+            } else {
+                0
             });
         }
         if let Some(stage_latency) = taken_up {
-            let bus_latency = if cascade_active && bus_restarts {
+            let bus_latency = if on_speaker_stage && bus_restarts {
                 self.speaker_stage
                     .crossover_filter_bank
                     .as_ref()
@@ -1290,10 +1302,14 @@ impl SpatialRenderer {
                 .is_some_and(|t| t.brir_layout);
         // The output-mode fade-in has usually run its 5 ms on that silence
         // already, so the speaker bands landing get one of their own — unless
-        // the user flipped back and the speakers are fading out again.
+        // the user flipped back and the speakers are fading out again, or the
+        // ramp still waits for the crossover's latency.
         if self.speaker_path_held
             && !headphone_bands_installed
-            && self.mode_fade.as_ref().is_none_or(|fade| !fade.fading_out)
+            && self
+                .mode_fade
+                .as_ref()
+                .is_none_or(|fade| !fade.fading_out && fade.remaining <= fade.total)
         {
             self.mode_fade = Some(OutputModeFade {
                 remaining: self.mode_fade_samples,
