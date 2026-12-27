@@ -24,6 +24,14 @@ all-features = true
 # unmaintained) come in through accesskit_unix (rfd 0.18 no longer uses
 # zbus), so "workspace" does not report them; they are tracked in #1033.
 unmaintained = "workspace"
+# RUSTSEC-2026-0724: a message with an unknown header field makes `zbus` stop
+# reading its connection. Fixed in 6.9.0 only, and accesskit_unix, the one
+# crate that brings it in (Linux), still requires 5.x. In the Studio it can cut
+# the link to a screen reader, from a program of the same session. Remove this
+# once accesskit_unix moves to a fixed zbus: #1184.
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "no fixed zbus that accesskit_unix accepts; see #1184" },
+]
 
 [bans]
 # A second version of a crate fails the check, so a new duplicate is a
