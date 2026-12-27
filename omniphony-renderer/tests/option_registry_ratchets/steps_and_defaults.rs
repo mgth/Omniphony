@@ -587,6 +587,11 @@ const DEFAULTS: &[Spelled] = &[
     ),
     at(
         RENDERER,
+        &["object_curves"],
+        r#"option_bool("object_curves").unwrap_or({})"#,
+    ),
+    at(
+        RENDERER,
         &["render_backend"],
         "b.selection.clone().unwrap_or_else(|| {}.to_owned())",
     ),

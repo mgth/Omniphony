@@ -249,8 +249,48 @@ impl StudioSpike {
                 if path.speakers_render() {
                     app.crossover_group(ui);
                 }
+                app.object_curves_group(ui);
             },
         );
+    }
+
+    /// Bar: whether slow object movements are redrawn without the steps of
+    /// the grid they were delivered on, on every path. Inset, while it is on:
+    /// what becomes of it, which depends on the player and on what plays.
+    /// Drawn only for a renderer that declares the option.
+    fn object_curves_group(&mut self, ui: &mut Ui) {
+        use crate::model::app_state::ObjectCurves;
+        let (mut on, state) = {
+            let live = self.host.read();
+            if !live.declares_option("object_curves") {
+                return;
+            }
+            (
+                live.option_bool("object_curves").unwrap_or(false),
+                live.app.object_curves,
+            )
+        };
+        let note = match state.filter(|_| on) {
+            Some(ObjectCurves::Unsupported) => Some("renderer.objectCurvesUnsupported"),
+            Some(ObjectCurves::LiveInput) => Some("renderer.objectCurvesLiveInput"),
+            Some(ObjectCurves::Idle) => Some("renderer.objectCurvesIdle"),
+            Some(ObjectCurves::Active) => Some("renderer.objectCurvesActive"),
+            Some(ObjectCurves::Off | ObjectCurves::Unknown) | None => None,
+        };
+        let mut toggled = false;
+        Group::new(t("renderer.objectCurvesLabel"))
+            .help("help.objectCurves")
+            .actions(|ui| {
+                toggled = widgets::switch(ui, &mut on, t("renderer.objectCurvesLabel")).changed();
+            })
+            .show(ui, |ui| {
+                if let Some(note) = note {
+                    widgets::note(ui, t(note));
+                }
+            });
+        if toggled {
+            self.set_option("object_curves", serde_json::json!(on));
+        }
     }
 
     /// The output mode and, on the player's embedded engine, the note that

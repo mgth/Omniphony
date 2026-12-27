@@ -667,6 +667,24 @@ pub struct LiveOptionsState {
     pub placement_families: Option<Vec<String>>,
 }
 
+/// What becomes of the `object_curves` option where it plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectCurves {
+    Off,
+    /// On, but the player has not said that it can wait.
+    Unsupported,
+    /// On, but what plays is live.
+    LiveInput,
+    /// On, with no movement to redraw in what plays now.
+    Idle,
+    /// On, and redrawing a movement.
+    Active,
+    /// A state this Studio does not know.
+    #[serde(other)]
+    Unknown,
+}
+
 /// A tag the stream's bridge puts on some of its channels (`channelTags` on
 /// `/state/input`): the dialogue a format codes apart from the rest.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -884,6 +902,10 @@ pub struct AppState {
     pub diag_rate_hz: Option<f32>,
     #[serde(rename = "supportedDrcModes")]
     pub supported_drc_modes: Vec<String>,
+    /// What becomes of the `object_curves` option; `None` from a renderer
+    /// that does not say.
+    #[serde(rename = "objectCurves")]
+    pub object_curves: Option<ObjectCurves>,
     /// What the current stream tags among its channels.
     #[serde(rename = "channelTags")]
     pub channel_tags: Vec<ChannelTag>,
@@ -1466,6 +1488,7 @@ impl Default for AppState {
             meter_rate_hz: None,
             diag_rate_hz: None,
             supported_drc_modes: Vec::new(),
+            object_curves: None,
             channel_tags: Vec::new(),
             input_backend: None,
             input_channels: None,
