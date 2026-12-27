@@ -750,6 +750,104 @@ fn a_failed_packet_costs_no_other_while_the_queues_empty() {
     }
 }
 
+/// Without the look-ahead too, a packet the bridge fails on costs its own audio
+/// only, wherever it falls while the decode thread's queue shrinks, and its
+/// error reaches the host once: turned off live or with packets getting longer,
+/// a call renders two packets, and the second one may be the one that failed.
+#[test]
+fn a_failed_packet_costs_no_other_while_the_decode_queue_shrinks() {
+    /// What the host got, once the engine is drained.
+    #[derive(Default)]
+    struct Played {
+        blocks: Vec<Stamped>,
+        errors: usize,
+        /// Calls that rendered two packets.
+        pairs: usize,
+    }
+    // The `decode_thread` option is on for the packets before `on_until`.
+    fn play(
+        engine: &mut Engine,
+        control: &RendererControl,
+        on_until: usize,
+        packets: &[[u8; 5]],
+    ) -> Played {
+        // A new thread each time: it measures the packets' length anew.
+        control.live.write().options.decode_thread = false;
+        engine.reset();
+        assert!(!engine.decode_thread());
+        let mut got = Played::default();
+        for (i, packet) in packets.iter().enumerate() {
+            control.live.write().options.decode_thread = i < on_until;
+            engine.set_input_pts(Some(i as i64));
+            match engine.process_raw(packet) {
+                Ok(chunks) => {
+                    assert!(chunks.len() <= 2, "{} blocks", chunks.len());
+                    got.pairs += usize::from(chunks.len() == 2);
+                    stamped(engine, chunks, &mut got.blocks);
+                }
+                Err(_) => got.errors += 1,
+            }
+        }
+        loop {
+            match engine.drain() {
+                Ok(chunks) if chunks.is_empty() => return got,
+                Ok(chunks) => stamped(engine, chunks, &mut got.blocks),
+                Err(_) => got.errors += 1,
+            }
+        }
+    }
+
+    const PACKETS: usize = 90;
+    /// From here on the option is off, or the packets are 10 times longer. The
+    /// queue is full then, 32 packets, for the packet that far back is slow to
+    /// decode. The option shrinks it at once, longer packets once they come
+    /// out of it.
+    const CHANGE: usize = 40;
+    let (mut engine, _, control) = engine_with_control();
+    engine
+        .set_decode_thread_mode(DecodeThreadMode::Live)
+        .unwrap();
+    for (turned_off, places) in [
+        (true, CHANGE - 32..CHANGE + 34),
+        (false, CHANGE..CHANGE + 20),
+    ] {
+        let mut pairs = 0;
+        // One packet that fails, then two in a row.
+        for (first, run) in places
+            .clone()
+            .map(|first| (first, 1))
+            .chain(places.step_by(5).map(|first| (first, 2)))
+        {
+            let mut packets: Vec<_> = (0..PACKETS)
+                .map(|i| {
+                    let long = !turned_off && i >= CHANGE;
+                    let length = if long { 400 } else { 40 };
+                    if (first..first + run).contains(&i) {
+                        failing_packet_in(length, 0)
+                    } else {
+                        packet_in(length, 0, false)
+                    }
+                })
+                .collect();
+            let case = format!("turned_off={turned_off}, {run} failing from {first}");
+
+            let inline = play(&mut engine, &control, 0, &packets);
+            assert_eq!(inline.errors, run, "{case}");
+
+            packets[CHANGE - 33][2] = 30;
+            let on_until = if turned_off { CHANGE } else { PACKETS };
+            let got = play(&mut engine, &control, on_until, &packets);
+            assert_eq!(engine.decode_thread(), !turned_off, "{case}");
+            assert_eq!(got.errors, run, "{case}");
+            let stamps = |played: &Played| played.blocks.iter().map(|b| b.1).collect::<Vec<_>>();
+            assert_eq!(stamps(&got), stamps(&inline), "{case}");
+            assert!(got.blocks == inline.blocks, "{case}: places and samples");
+            pairs += got.pairs;
+        }
+        assert!(pairs > 0, "turned_off={turned_off}: the queue never shrank");
+    }
+}
+
 /// A packet the bridge fails on near the end costs its own audio only: a host
 /// that gives up a failed drain would lose the half second held behind it.
 #[test]

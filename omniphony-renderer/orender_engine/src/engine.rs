@@ -1675,13 +1675,14 @@ impl Engine {
         // Still past the limit, because it has just come down: give back one
         // more, so the queue shrinks to it a packet per call. Waited for, not
         // polled: when decoding is the slower half the next one is never ready
-        // yet, and the queue would stay where it was.
+        // yet, and the queue would stay where it was. One the bridge failed on
+        // waits for the next call: its error would cost the audio just
+        // rendered. With the look-ahead, `render_due` sees to that.
         let worker = self
             .decode_worker
             .as_mut()
             .expect("pipelined without a worker");
-        if worker.in_flight > limit {
-            let extra = worker.wait()?;
+        if let Some(extra) = worker.wait_past(limit, !held) {
             if held {
                 self.look_ahead.push(extra.packet, extra.pts);
             } else {
@@ -1955,6 +1956,9 @@ struct DecodeWorker {
     /// a host feeding fixed-size chunks gets a quiet passage's chunks measured
     /// by their own length. Zero until one has had any audio.
     packet_secs: f64,
+    /// The oldest packet in flight, once [`wait_past`](Self::wait_past) found
+    /// that the bridge failed on it and left it there.
+    failed: Option<DecodeDone>,
     /// Buffers of returned jobs, so a packet is copied, not allocated.
     spare: Vec<Vec<u8>>,
     /// The next packet is the first since the thread started or a reset.
@@ -2016,6 +2020,7 @@ impl DecodeWorker {
             in_flight: 0,
             depth,
             packet_secs: 0.0,
+            failed: None,
             spare: Vec::new(),
             fresh: true,
             winding_down: false,
@@ -2064,6 +2069,9 @@ impl DecodeWorker {
     }
 
     fn wait(&mut self) -> Result<DecodeDone> {
+        if let Some(done) = self.take_failed() {
+            return Ok(done);
+        }
         let done = self
             .done
             .recv()
@@ -2071,7 +2079,35 @@ impl DecodeWorker {
         Ok(self.returned(done))
     }
 
+    /// The oldest packet, waited for, while more than `limit` are in flight;
+    /// for a caller that has audio to hand back, which an error would replace.
+    /// So with `leave_failed` a packet the bridge failed on stays in flight,
+    /// the first that [`wait`](Self::wait) or [`poll`](Self::poll) returns
+    /// next, and a thread that stopped is left for the next call to report.
+    fn wait_past(&mut self, limit: usize, leave_failed: bool) -> Option<DecodeDone> {
+        if self.in_flight <= limit {
+            return None;
+        }
+        let done = self.wait().ok()?;
+        if !leave_failed || done.packet.result.error_message.is_empty() {
+            return Some(done);
+        }
+        self.in_flight += 1;
+        self.failed = Some(done);
+        None
+    }
+
+    /// The packet [`wait_past`](Self::wait_past) left, counted out again.
+    fn take_failed(&mut self) -> Option<DecodeDone> {
+        let done = self.failed.take()?;
+        self.in_flight -= 1;
+        Some(done)
+    }
+
     fn poll(&mut self) -> Result<Option<DecodeDone>> {
+        if let Some(done) = self.take_failed() {
+            return Ok(Some(done));
+        }
         match self.done.try_recv() {
             Ok(done) => Ok(Some(self.returned(done))),
             Err(mpsc::TryRecvError::Empty) => Ok(None),
