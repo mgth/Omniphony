@@ -1126,6 +1126,7 @@ impl Engine {
         if let Some(curves) = self.curves.as_mut() {
             curves.clear();
         }
+        self.tell_object_curves(false);
         self.raw_input_open = false;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
@@ -1690,10 +1691,16 @@ impl Engine {
             }
             self.curves = Some(curves);
         }
+        self.tell_object_curves(self.curves.as_ref().is_some_and(|c| c.at_work()));
+    }
+
+    /// Say what becomes of the `object_curves` option, a movement being
+    /// `drawn` or not.
+    fn tell_object_curves(&self, drawn: bool) {
         let state = match self.look_ahead_mode {
             LookAheadMode::Unasked => ObjectCurvesState::Unsupported,
             LookAheadMode::Off => ObjectCurvesState::LiveInput,
-            _ if self.curves.as_ref().is_some_and(|c| c.at_work()) => ObjectCurvesState::Active,
+            _ if drawn => ObjectCurvesState::Active,
             _ => ObjectCurvesState::Idle,
         };
         self.renderer
@@ -1845,6 +1852,8 @@ impl Engine {
                     done => return done,
                 }
             }
+            // The next packet says otherwise if a movement goes on.
+            self.tell_object_curves(false);
             return Ok(Vec::new());
         }
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {

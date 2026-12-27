@@ -65,6 +65,8 @@ struct ScriptedBridge {
     declaration_reads: Arc<Mutex<Vec<String>>>,
     /// Channel labels of the last frame decoded.
     labels: Vec<RChannelLabel>,
+    /// What the positions it states are.
+    format: RCoordinateFormat,
 }
 
 impl FormatBridge for ScriptedBridge {
@@ -176,7 +178,7 @@ impl FormatBridge for ScriptedBridge {
         true
     }
     fn coordinate_format(&self) -> RCoordinateFormat {
-        RCoordinateFormat::Cartesian
+        self.format
     }
     fn vbap_cartesian_defaults(&self) -> RVbapCartesianDefaults {
         RVbapCartesianDefaults {
@@ -215,6 +217,7 @@ extern "C" fn new_bridge(_: bool) -> FormatBridgeBox {
             held: Default::default(),
             declaration_reads: Arc::default(),
             labels: Vec::new(),
+            format: RCoordinateFormat::Cartesian,
         },
         TD_Opaque,
     )
@@ -236,12 +239,18 @@ fn engine() -> (Engine, Arc<Mutex<Vec<String>>>) {
 /// An engine on a [`ScriptedBridge`], decode thread off, with its live
 /// parameters' control.
 fn engine_with_control() -> (Engine, Arc<Mutex<Vec<String>>>, Arc<RendererControl>) {
+    engine_on(RCoordinateFormat::Cartesian)
+}
+
+/// [`engine_with_control`] on a bridge whose positions are in `format`.
+fn engine_on(format: RCoordinateFormat) -> (Engine, Arc<Mutex<Vec<String>>>, Arc<RendererControl>) {
     let declaration_reads = Arc::<Mutex<Vec<String>>>::default();
     let bridge = FormatBridge_TO::from_value(
         ScriptedBridge {
             held: Default::default(),
             declaration_reads: Arc::clone(&declaration_reads),
             labels: Vec::new(),
+            format,
         },
         TD_Opaque,
     );
@@ -845,6 +854,47 @@ fn without_a_movement_to_redraw_the_audio_is_the_same() {
         assert_eq!(control.object_curves_state().as_str(), state);
         out.extend(play(&mut engine, &[]));
         assert!(out == expected, "{state}");
+    }
+}
+
+/// Positions stated as angles are not on the grid: nothing is held back for
+/// them, whoever asks, and nothing is redrawn.
+#[test]
+fn positions_in_angles_are_left_alone() {
+    let packets = walk();
+    let (mut engine, _, _) = engine_on(RCoordinateFormat::Polar);
+    let expected = play(&mut engine, &packets);
+    let (mut engine, _, control) = engine_on(RCoordinateFormat::Polar);
+    engine.set_look_ahead_mode(LookAheadMode::Live);
+    control.live.write().options.object_curves = true;
+    let mut out = Vec::new();
+    for (i, packet) in packets.iter().enumerate() {
+        engine.set_input_pts(Some(i as i64));
+        let chunks = engine.process_raw(packet).unwrap();
+        assert!(!chunks.is_empty(), "packet {i} was held back");
+        stamped(&mut engine, chunks, &mut out);
+        assert_eq!(control.object_curves_state().as_str(), "idle");
+    }
+    assert!(out == expected);
+}
+
+/// Once the stream is over, or left by a seek, no movement is being redrawn.
+#[test]
+fn no_movement_is_told_of_after_the_end_nor_a_seek() {
+    for seek in [false, true] {
+        let (mut engine, _, control) = engine_with_control();
+        engine.set_look_ahead_mode(LookAheadMode::Live);
+        control.live.write().options.object_curves = true;
+        for packet in &walk()[..120] {
+            engine.process_raw(packet).unwrap();
+        }
+        assert_eq!(control.object_curves_state().as_str(), "active");
+        if seek {
+            engine.reset();
+        } else {
+            play(&mut engine, &[]);
+        }
+        assert_eq!(control.object_curves_state().as_str(), "idle", "{seek}");
     }
 }
 

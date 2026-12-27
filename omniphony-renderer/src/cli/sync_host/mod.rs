@@ -525,6 +525,9 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 close_epoch(&mut telemetry, &mut ep);
             }
             stand_by(&mut engine, capture);
+            // What was read ahead before it is as old as what was discarded
+            // meanwhile: the stream is picked up where it is.
+            engine.reset();
             continue;
         }
         if let Some(limit) = config.seconds
@@ -1066,6 +1069,29 @@ mod tests {
             let none = clock == SourceClock::None;
             assert_eq!(pipe.device_paced(clock), none);
             assert_eq!(pipe.follows_the_writer(clock), !none);
+        }
+    }
+
+    /// The engine holds nothing back of what is live, whatever it is asked:
+    /// only a file named as one is read ahead of.
+    #[test]
+    fn only_a_file_is_read_ahead_of() {
+        let there = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = Source::of_path(there.join("Cargo.toml"), true);
+        assert_eq!(file.look_ahead(), LookAheadMode::Live);
+        let sink = Source::OwnSink {
+            node_name: "omniphony".into(),
+            description: "Omniphony".into(),
+            session_priority: None,
+            carrier_channels: None,
+        };
+        for live in [
+            Source::of_path("-".into(), true),
+            Source::of_path(there.join("no-such-pipe"), true),
+            sink,
+        ] {
+            assert!(!live.reads_ahead(), "{live:?}");
+            assert_eq!(live.look_ahead(), LookAheadMode::Off, "{live:?}");
         }
     }
 

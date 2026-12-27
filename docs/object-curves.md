@@ -93,6 +93,8 @@ needs a file, and a player that knows that audio can come back later.
 
 Changing the output device or its settings in the middle of a film opens it
 again, as without the option, and the half second read ahead is played first.
+A change made in the very last second of a file cuts its end, as without the
+option, and up to half a second more of it.
 
 Where it cannot work the sound is the same as with the option off, bit for
 bit.
