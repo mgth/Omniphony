@@ -6,6 +6,7 @@
 //! guarantees: that one hands a packet over as soon as it is decoded and only
 //! bounds how far the decode may run ahead, this one hands a packet over only
 //! once [`LOOK_AHEAD_NS`] of audio is waiting behind it, or the host drains.
+//! One with no audio of its own waits only for those before it.
 //!
 //! It delays when a packet's audio comes out of the engine, never what comes
 //! out nor its place in the stream, so it is no latency of the rendered audio
@@ -36,6 +37,12 @@ impl HeldPacket {
     /// The bridge reported an error for it: rendering it gives the error.
     pub fn failed(&self) -> bool {
         !self.packet.result.error_message.is_empty()
+    }
+
+    /// Rendering it gives audio. One that failed, or that only carries a
+    /// declaration, has none to look ahead for.
+    fn plays(&self) -> bool {
+        !self.failed() && !self.packet.result.frames.is_empty()
     }
 }
 
@@ -86,10 +93,17 @@ impl LookAhead {
         self.packets.push_back(HeldPacket { packet, pts, ns });
     }
 
-    /// The oldest packet, once enough audio waits behind it.
+    /// The oldest packet, once enough audio waits behind it; at once if it has
+    /// none itself, so that a stream whose every packet fails says so from the
+    /// first one, as without the look-ahead.
     pub fn pop_due(&mut self) -> Option<HeldPacket> {
-        let behind = self.held_ns.saturating_sub(self.packets.front()?.ns);
-        let wanted = if self.on { LOOK_AHEAD_NS } else { 0 };
+        let front = self.packets.front()?;
+        let behind = self.held_ns.saturating_sub(front.ns);
+        let wanted = if self.on && front.plays() {
+            LOOK_AHEAD_NS
+        } else {
+            0
+        };
         if behind < wanted && self.packets.len() <= MAX_PACKETS {
             return None;
         }
@@ -102,6 +116,11 @@ impl LookAhead {
         self.held_ns = self.held_ns.saturating_sub(held.ns);
         self.release_memory();
         Some(held)
+    }
+
+    /// What is held, oldest first.
+    pub fn held(&self) -> impl Iterator<Item = &DecodedPacket> {
+        self.packets.iter().map(|held| &held.packet)
     }
 
     /// Whether the oldest packet is one the bridge failed on.

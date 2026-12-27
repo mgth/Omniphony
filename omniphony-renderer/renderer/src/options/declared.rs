@@ -1256,6 +1256,23 @@ declared_options! {
         alias: LegacyAddr::None,
     }
 
+    /// Take the steps of the payload's grid out of the objects' movements: a
+    /// slow one arrives as a staircase, and is redrawn as a smooth path within
+    /// half a step of it. Off by default: it departs from the positions the
+    /// stream states. It needs half a second of the stream ahead, so a live
+    /// input plays as without it, and so does a player that has not said it
+    /// can wait (`orender_set_option("look_ahead", "live")`); `/state/input`
+    /// says what became of it (`ObjectCurvesState`). No REPLAN: it rewrites
+    /// the objects' updates and nothing synthesized depends on them.
+    object_curves: Bool = false => {
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "renderer.objectCurvesLabel",
+        help: Some("help.objectCurves"),
+        alias: LegacyAddr::None,
+    }
+
     /// Dynamic Range Control mode. Free-form: the modes are the bridge's
     /// (`supportedDrcModes` on `/state/input`), not a set the renderer knows.
     drc_mode: Str = "Off" => {

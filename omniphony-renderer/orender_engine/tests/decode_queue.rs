@@ -12,7 +12,7 @@ use bridge_api::*;
 use orender_engine::bridge_loader::LoadedBridge;
 use orender_engine::decode_step::LogLevelSync;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
-use orender_engine::{DecodeThreadMode, Engine, RenderedAudio};
+use orender_engine::{DecodeThreadMode, Engine, LookAheadMode, RenderedAudio};
 use renderer::live_params::RendererControl;
 use renderer::speaker_layout::SpeakerLayout;
 
@@ -30,6 +30,13 @@ fn packet(frames: u16, decode_ms: u8) -> [u8; 3] {
 fn packet_in(frames: u16, layout: u8, restart: bool) -> [u8; 5] {
     let [lo, hi, ms] = packet(frames, 0);
     [lo, hi, ms, layout, u8::from(restart)]
+}
+
+/// [`packet_in`] with two objects, the left one `step` steps of a delivery
+/// payload's grid to the right of the middle, reached over the packet.
+fn object_packet(frames: u16, step: i8) -> [u8; 6] {
+    let [lo, hi, ms] = packet(frames, 0);
+    [lo, hi, ms, 3, 0, step as u8]
 }
 
 /// [`packet_in`] that the bridge decodes but reports an error for.
@@ -92,6 +99,8 @@ impl FormatBridge for ScriptedBridge {
             if !has_objects {
                 return RVec::new();
             }
+            let step = data.get(5).map(|&step| f64::from(step as i8));
+            let ramp_duration = if step.is_some() { frames } else { 0 };
             let event = |id: u32, x: f64| REvent {
                 id,
                 sample_pos: 0,
@@ -99,10 +108,11 @@ impl FormatBridge for ScriptedBridge {
                 pos: [x, 1.0, 0.0],
                 gain_db: 0,
                 size: [0.0; 3],
-                ramp_duration: 0,
+                ramp_duration,
             };
+            let left = step.map_or(-1.0, |step| step * 2.0 / 62.0);
             RVec::from(vec![RMetadataFrame {
-                events: RVec::from(vec![event(0, -1.0), event(1, 1.0)]),
+                events: RVec::from(vec![event(0, left), event(1, 1.0)]),
                 object_channels: RVec::from(vec![
                     RObjectChannel { id: 0, channel: 2 },
                     RObjectChannel { id: 1, channel: 3 },
@@ -110,7 +120,7 @@ impl FormatBridge for ScriptedBridge {
                 channel_gains: RVec::new(),
                 name_updates: RVec::new(),
                 sample_pos: 0,
-                ramp_duration: 0,
+                ramp_duration,
             }])
         };
         let restart = data.get(4) == Some(&1);
@@ -760,6 +770,190 @@ fn a_failed_packet_does_not_end_the_drain_of_the_look_ahead() {
     feed(&mut engine, [failing_packet_in(40, 0)]);
     feed(&mut engine, (0..100).map(|_| packet_in(40, 0, false)));
     assert_eq!(drain(&mut engine), [40; 200]);
+}
+
+/// Where nothing plays, an error reaches the host as soon as without the
+/// look-ahead: at the start of a stream and after a seek, whatever the packets
+/// with nothing to play that come before it.
+#[test]
+fn an_error_does_not_wait_where_nothing_plays() {
+    let first_errors = |engine: &mut Engine| -> Vec<usize> {
+        // Declares a layout, and has no audio.
+        let mut packets = vec![packet_in(0, 1, false).to_vec()];
+        packets.extend(vec![failing_packet_in(40, 1).to_vec(); 200]);
+        let failed = |p: &Vec<u8>| engine.process_raw(p).is_err();
+        let failed: Vec<bool> = packets.iter().map(failed).collect();
+        (0..failed.len()).filter(|&i| failed[i]).collect()
+    };
+    for threaded in [false, true] {
+        let mut seen = Vec::new();
+        for look_ahead in [false, true] {
+            let (mut engine, _, _) = engine_with_control();
+            engine.set_decode_thread(threaded).unwrap();
+            engine.set_look_ahead(look_ahead);
+            let start = first_errors(&mut engine);
+            engine.reset();
+            feed(&mut engine, (0..300).map(|_| packet_in(40, 0, false)));
+            engine.reset();
+            seen.push((start, first_errors(&mut engine)));
+        }
+        if threaded {
+            // When the thread hands one back depends on its speed, up to the
+            // packets it may hold.
+            for (start, after_seek) in seen {
+                assert!(start[0] <= 40 && after_seek[0] <= 40);
+            }
+        } else {
+            assert_eq!(seen[0].0, (1..=200).collect::<Vec<_>>());
+            assert_eq!(seen[0], seen[1]);
+        }
+    }
+}
+
+/// A walk across the room, a step every eight packets, then a rest.
+fn walk() -> Vec<Vec<u8>> {
+    (0..400i32)
+        .map(|i| object_packet(1536, ((i / 8).min(30) - 15) as i8).to_vec())
+        .collect()
+}
+
+/// The `object_curves` option off, or refused by the host, or with nothing to
+/// redraw: the same samples as an engine without it, and no wait but in the
+/// last case.
+#[test]
+fn without_a_movement_to_redraw_the_audio_is_the_same() {
+    let still = vec![object_packet(1536, 4).to_vec(); 200];
+    let cases = [
+        (walk(), LookAheadMode::Live, false, 0, "idle"),
+        (walk(), LookAheadMode::Off, true, 0, "live_input"),
+        (walk(), LookAheadMode::Unasked, true, 0, "unsupported"),
+        (still, LookAheadMode::Live, true, 16, "idle"),
+    ];
+    for (packets, mode, on, held, state) in cases {
+        let (mut engine, _, _) = engine_with_control();
+        let expected = play(&mut engine, &packets);
+        let (mut engine, _, control) = engine_with_control();
+        engine.set_look_ahead_mode(mode);
+        control.live.write().options.object_curves = on;
+        let mut out = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            engine.set_input_pts(Some(i as i64));
+            let chunks = engine.process_raw(packet).unwrap();
+            assert_eq!(chunks.is_empty(), i < held, "{state}: packet {i}");
+            stamped(&mut engine, chunks, &mut out);
+        }
+        assert_eq!(control.object_curves_state().as_str(), state);
+        out.extend(play(&mut engine, &[]));
+        assert!(out == expected, "{state}");
+    }
+}
+
+/// On, a movement is redrawn: the audio is in the same place and is not the
+/// same, and once the object rests it is the same again. Turned off in the
+/// middle of the movement it is the stream's again too.
+#[test]
+fn object_curves_redraw_a_movement_and_let_go_of_it() {
+    let packets = walk();
+    let (mut engine, _, _) = engine_with_control();
+    let expected = play(&mut engine, &packets);
+    let places = |blocks: &[Stamped]| -> Vec<_> { blocks.iter().map(|b| (b.0, b.1)).collect() };
+    for threaded in [false, true] {
+        for off_at in [None, Some(120)] {
+            let (mut engine, _, control) = engine_with_control();
+            engine.set_decode_thread(threaded).unwrap();
+            engine.set_look_ahead_mode(LookAheadMode::Live);
+            control.live.write().options.object_curves = true;
+            let mut out = Vec::new();
+            for (i, packet) in packets.iter().enumerate() {
+                if off_at == Some(i) {
+                    assert_eq!(control.object_curves_state().as_str(), "active");
+                    control.live.write().options.object_curves = false;
+                }
+                engine.set_input_pts(Some(i as i64));
+                let chunks = engine.process_raw(packet).unwrap();
+                stamped(&mut engine, chunks, &mut out);
+            }
+            out.extend(play(&mut engine, &[]));
+            assert_eq!(places(&out), places(&expected), "threaded={threaded}");
+            let same = |blocks: std::ops::Range<usize>| {
+                blocks.filter(|&i| out[i].2 == expected[i].2).count()
+            };
+            assert!(same(20..100) < 20, "{} blocks alike", same(20..100));
+            // From where it was turned off, or from the rest on: a block
+            // later the gains have settled.
+            let rest = off_at.map_or(270, |at| at + 3)..400;
+            for i in rest {
+                for (a, b) in out[i].2.iter().zip(&expected[i].2) {
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "block {i}, off at {off_at:?}: {a} {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Turned off where the next packets have nothing to play, the objects are
+/// given back on the first that has; turned on again before that, nothing is
+/// lost. And after a seek nothing is left of what was before it.
+#[test]
+fn object_curves_let_go_past_packets_that_do_not_play_and_a_seek() {
+    let mut packets = walk();
+    for at in [150, 151] {
+        packets.insert(at, packet(0, 0).to_vec());
+        packets.insert(at + 1, failing_packet_in(1536, 3).to_vec());
+    }
+    let play_all = |engine: &mut Engine, turn: &dyn Fn(usize)| {
+        let mut out = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            turn(i);
+            engine.set_input_pts(Some(i as i64));
+            if let Ok(chunks) = engine.process_raw(packet) {
+                stamped(engine, chunks, &mut out);
+            }
+        }
+        out.extend(play(engine, &[]));
+        out
+    };
+    let (mut engine, _, _) = engine_with_control();
+    let expected = play_all(&mut engine, &|_| ());
+    // Off where what is held runs out on the packets that do not play, and
+    // for good or not.
+    for off in 130..152 {
+        for on_again in [None, Some(3), Some(20)] {
+            let (mut engine, _, control) = engine_with_control();
+            engine.set_look_ahead_mode(LookAheadMode::Live);
+            control.live.write().options.object_curves = true;
+            let turn = |i: usize| {
+                if i == off {
+                    control.live.write().options.object_curves = false;
+                } else if on_again.is_some_and(|after| i == off + after) {
+                    control.live.write().options.object_curves = true;
+                }
+            };
+            let out = play_all(&mut engine, &turn);
+            assert_eq!(out.len(), expected.len(), "off at {off}, on {on_again:?}");
+            // At rest, whatever was drawn is over.
+            for (a, b) in out.iter().zip(&expected).skip(300) {
+                assert!(a.0 == b.0 && a.2.len() == b.2.len());
+                let near = a.2.iter().zip(&b.2).all(|(a, b)| (a - b).abs() < 1e-5);
+                assert!(near, "off at {off}, on {on_again:?}");
+            }
+        }
+    }
+    // A seek.
+    let (mut engine, _, control) = engine_with_control();
+    engine.set_look_ahead_mode(LookAheadMode::Live);
+    control.live.write().options.object_curves = true;
+    let first = play_all(&mut engine, &|_| ());
+    for packet in &packets[..120] {
+        engine.process_raw(packet).unwrap();
+    }
+    engine.reset();
+    let again = play_all(&mut engine, &|_| ());
+    assert_eq!(first.len(), again.len());
+    assert!(first.iter().zip(&again).all(|(a, b)| a.2 == b.2));
 }
 
 /// With the host leaving it to the live option, the engine starts the thread

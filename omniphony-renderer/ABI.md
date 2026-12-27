@@ -66,12 +66,13 @@ not know that key" — treat it as feature-unavailable, not as an error.
 |---|---|---|---|
 | `decode_thread` | `on`, `off` (default), `live` (0.11) | 0.10 | Decode on a thread of its own, overlapping the render, so the two share the work across two cores. A packet's audio then comes back from a later `orender_process` call — one packet's per call, about 30 ms of audio behind, or one packet if that is longer; occasionally two while the queue shrinks, so size the buffer for two — or from `orender_drain`, so only a host that takes its timestamps from what the call returns (see [Output timestamps](#output-timestamps)) and drains at end of stream should turn it on. `on`/`off` force it: switch them while nothing is in flight — right after `orender_create`, after `orender_reset`, or once `orender_drain` has returned 0 frames; turning it off with packets still on the thread returns -2. `live` hands the choice to the user's `render.decode_thread` option (config.yaml, Studio, OSC); the engine follows it at packet boundaries, and when it is turned off mid-stream the thread winds down a packet per call before decoding goes back inline. |
 | `heard_us` | a decimal integer | 0.12 | Where the listener is, in the microseconds `*out_pts_us` counts (see [Output timestamps](#output-timestamps)), so from 0 after `orender_reset`. A host that buffers what it is handed plays it later than it is rendered — Kodi banks seconds of it — and only the host knows how much. Reported as the audio plays (a few dozen times a second is plenty), it reaches OSC clients as `/omniphony/playout/heard`, together with `/omniphony/playout/block` markers naming the block each stream message describes, so a client such as Studio can show each block when it is heard. The engine holds nothing back; a host that never sets it changes nothing. |
+| `look_ahead` | `off` (default), `live` | 0.13 | Whether the engine may hold half a second of decoded packets back, to render each one knowing what follows. With `live` it does while the user's `render.object_curves` option (config.yaml, Studio, OSC) is on; with that option off nothing changes. A packet's audio then comes back half a second of audio later, on the conditions of `decode_thread`: take the timestamps from what the call returns, size the buffer for two packets, drain at end of stream. It adds nothing to `orender_output_latency_samples`: the audio is the same distance from its timestamps. Set it to `off` for a live input, which cannot be read ahead of: it plays as it comes. `/omniphony/state/input` says why the option does nothing: `live_input` then, `unsupported` for a host that never sets this key, which holds nothing back either. Can be set at any time; what is held comes back over the next calls. |
 
 ## Output timestamps
 
-A call's audio can be placed two ways, both right whether `decode_thread` is on
-or off. Neither is the packet just passed in once the thread is on: its audio
-comes back later.
+A call's audio can be placed two ways, both right whether `decode_thread` or
+`look_ahead` is on or off. Neither is the packet just passed in once one of
+them is on: its audio comes back later.
 
 - `*out_pts_us` (`orender_process`, `orender_drain`): where that audio sits in
   the stream, from the samples decoded since `orender_create` or the last
@@ -88,10 +89,11 @@ comes back later.
 ## End of stream
 
 `orender_drain` renders what the engine still holds when the input ends: with
-`decode_thread` on, the packets still on the thread. One packet's audio per
-call, as `orender_process` returns it, so a buffer that fits one packet's audio
-fits a drain too: call it until it returns 0 frames. It is not a reset, and not
-a DSP/reverb-tail flush; call `orender_reset` on a seek. A short output buffer
+`decode_thread` on, the packets still on the thread; with `look_ahead` in use,
+the last half second. One packet's audio per call, as `orender_process` returns
+it, so a buffer that fits one packet's audio fits a drain too: call it until it
+returns 0 frames. It is not a reset, and not a DSP/reverb-tail flush; call
+`orender_reset` on a seek. A short output buffer
 returns 1 with zero frames and keeps the audio: call drain again with a larger
 buffer before sending more input — `orender_process` refuses input until it has
 been collected. `orender_reset` discards it.

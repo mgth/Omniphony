@@ -114,6 +114,8 @@ pub struct ObjectCurves {
     /// The next knot, and the last one; none until an object is stated.
     knot: Option<u64>,
     last_knot: u64,
+    /// The last knot an object was being drawn at.
+    drawn: Option<u64>,
     /// The rate of the frame being released.
     rate: u32,
     /// What a noted frame is compared to the one before for.
@@ -175,10 +177,18 @@ impl ObjectCurves {
         self.released = 0;
         self.knot = None;
         self.last_knot = 0;
+        self.drawn = None;
         self.labels.clear();
         self.channels.clear();
         self.stated.clear();
         self.gains.clear();
+    }
+
+    /// Whether an object is being drawn, or was in the last two seconds: a
+    /// scene's movements come and go.
+    pub fn at_work(&self) -> bool {
+        self.drawn
+            .is_some_and(|at| self.released < at + 2 * u64::from(self.rate))
     }
 
     /// Take in what a packet that has just been decoded states.
@@ -479,6 +489,9 @@ impl ObjectCurves {
         for index in 0..self.curves.len() {
             self.draw_object(index, next, seen);
             any |= self.curves[index].update.is_some();
+        }
+        if self.curves.iter().any(|curve| curve.drawn) {
+            self.drawn = Some(now);
         }
         self.last_knot = now;
         self.knot = Some(next);

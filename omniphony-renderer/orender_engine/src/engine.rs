@@ -13,7 +13,8 @@ use crate::decode_step::{
     Declaration, DeclarationTracker, DecodedPacket, DrcModeSync, LogLevelSync, decode_packet,
 };
 use crate::frame_pipeline::{FrameOutput, FramePipeline};
-use crate::look_ahead::LookAhead;
+use crate::look_ahead::{HeldPacket, LookAhead};
+use crate::object_curves::ObjectCurves;
 use crate::object_gen;
 use crate::osc::OscSender;
 use crate::overlay;
@@ -21,6 +22,7 @@ use crate::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use anyhow::{Result, anyhow, bail};
 use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
+use renderer::live_params::ObjectCurvesState;
 use renderer::metering::AudioMeter;
 use renderer::spatial_renderer::SpatialRenderer;
 use std::path::{Path, PathBuf};
@@ -107,6 +109,23 @@ pub enum DecodeThreadMode {
     Live,
 }
 
+/// Whether the engine may hold decoded packets back for a look-ahead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LookAheadMode {
+    /// The host has not said, so it may not know that audio can come back half
+    /// a second later: never (the default).
+    #[default]
+    Unasked,
+    /// The host plays something that cannot wait, a live input: never.
+    Off,
+    /// Always, whether something uses it or not.
+    On,
+    /// While an option that needs it is on: `object_curves`. A host picks this
+    /// when it stamps its output from [`RenderedAudio::input_pts_us`] and
+    /// drains at end of stream.
+    Live,
+}
+
 /// A decode→render session: bridge plugin + spatial renderer + per-stream state.
 pub struct Engine {
     /// Shared with the decode thread when there is one. Only that thread locks
@@ -119,6 +138,14 @@ pub struct Engine {
     /// Decoded packets held back before they are rendered. Off unless the host
     /// asks for it: see [`Engine::set_look_ahead`].
     look_ahead: LookAhead,
+    look_ahead_mode: LookAheadMode,
+    /// The objects' movements redrawn, while the `object_curves` option is on
+    /// and the look-ahead lets it be; then until the next packet rendered,
+    /// which gives the objects back to the stream.
+    curves: Option<Box<ObjectCurves>>,
+    curves_on: bool,
+    /// Positions are Cartesian: the grid they are redrawn from is.
+    cartesian: bool,
     /// The bridge's `has_objects`, stored by whoever last held the lock. Hosts
     /// poll it after every packet; with the decode thread on, reading it here
     /// keeps that poll from waiting on the thread's decode.
@@ -369,6 +396,10 @@ impl Engine {
             bridge: Arc::new(Mutex::new(bridge)),
             decode_worker: None,
             look_ahead: LookAhead::default(),
+            look_ahead_mode: LookAheadMode::default(),
+            curves: None,
+            curves_on: false,
+            cartesian: coordinate_format == bridge_api::RCoordinateFormat::Cartesian,
             bridge_has_objects,
             declarations: DeclarationTracker::new(),
             carried_declaration: None,
@@ -1092,6 +1123,9 @@ impl Engine {
         // decoded and waits to be rendered.
         self.discard_in_flight();
         self.look_ahead.clear();
+        if let Some(curves) = self.curves.as_mut() {
+            curves.clear();
+        }
         self.raw_input_open = false;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
@@ -1161,16 +1195,18 @@ impl Engine {
     /// next packet: the DRC mode (which DRC words the decoder extracts; mirrors
     /// the CLI's [`DrcModeSync`]), the log level and, in
     /// [`DecodeThreadMode::Live`], the decode thread. One read of the live
-    /// params per packet; the bridge is locked only when the DRC mode or the
-    /// log level changed. The bridge preserves both across `reset`, so a seek
-    /// keeps them.
+    /// params per packet, which also tells whether to redraw the objects'
+    /// movements ([`LookAheadMode::Live`]); the bridge is locked only when the
+    /// DRC mode or the log level changed. The bridge preserves both across
+    /// `reset`, so a seek keeps them.
     fn sync_live_options(&mut self) {
-        let (drc_changed, want_thread) = {
+        let (drc_changed, want_thread, want_curves) = {
             let control = self.renderer.renderer_control();
             let live = control.live.read();
             (
                 self.drc_mode.update(&live.options.drc_mode),
                 live.options.decode_thread,
+                live.options.object_curves,
             )
         };
         if drc_changed {
@@ -1181,6 +1217,7 @@ impl Engine {
             self.log_level.push(&mut bridge.bridge);
         }
         self.follow_live_decode_thread(want_thread);
+        self.follow_object_curves(want_curves);
     }
 
     /// Push one raw compressed packet and render any frames it produces.
@@ -1300,10 +1337,53 @@ impl Engine {
     /// before it.
     fn advance(&mut self, packet: DecodedPacket, pts: Option<i64>) -> Result<Vec<RenderedAudio>> {
         if self.look_ahead.is_idle() {
-            return self.render_decoded(packet, pts);
+            return self.render_now(packet, pts);
+        }
+        self.hold(packet, pts);
+        self.render_due()
+    }
+
+    /// Put a decoded packet in the look-ahead.
+    fn hold(&mut self, packet: DecodedPacket, pts: Option<i64>) {
+        if let Some(curves) = self.curves.as_mut() {
+            curves.note(&packet);
         }
         self.look_ahead.push(packet, pts);
-        self.render_due()
+    }
+
+    /// Render a packet that never was in the look-ahead.
+    fn render_now(
+        &mut self,
+        mut packet: DecodedPacket,
+        pts: Option<i64>,
+    ) -> Result<Vec<RenderedAudio>> {
+        self.stop_curves(&mut packet);
+        self.render_decoded(packet, pts)
+    }
+
+    /// Render a packet out of the look-ahead.
+    fn render_held(&mut self, held: HeldPacket) -> Result<Vec<RenderedAudio>> {
+        let HeldPacket {
+            mut packet, pts, ..
+        } = held;
+        if self.curves_on
+            && let Some(curves) = self.curves.as_mut()
+        {
+            curves.release(&mut packet);
+        } else {
+            self.stop_curves(&mut packet);
+        }
+        self.render_decoded(packet, pts)
+    }
+
+    /// The movements are no longer redrawn from `packet` on: it gives the
+    /// objects back to the stream, or the next one with a sample does.
+    fn stop_curves(&mut self, packet: &mut DecodedPacket) {
+        if let Some(curves) = self.curves.as_mut()
+            && curves.stop(packet)
+        {
+            self.curves = None;
+        }
     }
 
     /// The render half of [`advance`](Self::advance), once a call's packets
@@ -1313,11 +1393,11 @@ impl Engine {
         let Some(due) = self.look_ahead.pop_due() else {
             return Ok(Vec::new());
         };
-        let mut out = self.render_decoded(due.packet, due.pts)?;
+        let mut out = self.render_held(due)?;
         if !self.look_ahead.next_failed()
             && let Some(extra) = self.look_ahead.pop_due()
         {
-            out.extend(self.render_decoded(extra.packet, extra.pts)?);
+            out.extend(self.render_held(extra)?);
         }
         Ok(out)
     }
@@ -1330,7 +1410,7 @@ impl Engine {
     ) -> Result<Vec<RenderedAudio>> {
         let per_frame_decode_time_ms = packet.decode_ms_per_frame();
         let DecodedPacket {
-            result,
+            mut result,
             declaration,
             declaration_frame,
             ..
@@ -1373,6 +1453,9 @@ impl Engine {
         }
         if let Some(first) = out.first_mut() {
             first.input_pts_us = pts;
+        }
+        if let Some(curves) = self.curves.as_mut() {
+            curves.recycle(&mut result);
         }
         Ok(out)
     }
@@ -1567,7 +1650,55 @@ impl Engine {
     /// Switch it at any packet. Turned on, calls hand back nothing until it is
     /// filled; turned off, up to two packets per call until it is empty.
     pub fn set_look_ahead(&mut self, on: bool) {
-        self.look_ahead.set(on);
+        self.set_look_ahead_mode(if on {
+            LookAheadMode::On
+        } else {
+            LookAheadMode::Off
+        });
+    }
+
+    /// Choose who decides on the look-ahead: the host, as
+    /// [`set_look_ahead`](Self::set_look_ahead) does, or the live options that
+    /// need it ([`Live`](LookAheadMode::Live)), which the engine then follows
+    /// at packet boundaries, in both directions.
+    pub fn set_look_ahead_mode(&mut self, mode: LookAheadMode) {
+        self.look_ahead_mode = mode;
+        let want = {
+            let control = self.renderer.renderer_control();
+            let live = control.live.read();
+            live.options.object_curves
+        };
+        self.follow_object_curves(want);
+    }
+
+    /// Bring the look-ahead and the redraw of the objects' movements in line
+    /// with the live `object_curves` option, and say what becomes of it.
+    fn follow_object_curves(&mut self, want: bool) {
+        let look_ahead = match self.look_ahead_mode {
+            LookAheadMode::Unasked | LookAheadMode::Off => false,
+            LookAheadMode::On => true,
+            LookAheadMode::Live => want && self.cartesian,
+        };
+        if look_ahead != self.look_ahead.is_on() {
+            self.look_ahead.set(look_ahead);
+        }
+        self.curves_on = want && look_ahead && self.cartesian;
+        if self.curves_on && self.curves.is_none() {
+            let mut curves = Box::<ObjectCurves>::default();
+            for packet in self.look_ahead.held() {
+                curves.note(packet);
+            }
+            self.curves = Some(curves);
+        }
+        let state = match self.look_ahead_mode {
+            LookAheadMode::Unasked => ObjectCurvesState::Unsupported,
+            LookAheadMode::Off => ObjectCurvesState::LiveInput,
+            _ if self.curves.as_ref().is_some_and(|c| c.at_work()) => ObjectCurvesState::Active,
+            _ => ObjectCurvesState::Idle,
+        };
+        self.renderer
+            .renderer_control()
+            .set_object_curves_state(state);
     }
 
     /// Whether the engine holds decoded packets back for a look-ahead (once it
@@ -1667,10 +1798,10 @@ impl Engine {
         };
         let held = !self.look_ahead.is_idle();
         let mut out = if held {
-            self.look_ahead.push(done.packet, done.pts);
+            self.hold(done.packet, done.pts);
             Vec::new()
         } else {
-            self.render_decoded(done.packet, done.pts)?
+            self.render_now(done.packet, done.pts)?
         };
         // Still past the limit, because it has just come down: give back one
         // more, so the queue shrinks to it a packet per call. Waited for, not
@@ -1683,9 +1814,9 @@ impl Engine {
         if worker.in_flight > limit {
             let extra = worker.wait()?;
             if held {
-                self.look_ahead.push(extra.packet, extra.pts);
+                self.hold(extra.packet, extra.pts);
             } else {
-                out.extend(self.render_decoded(extra.packet, extra.pts)?);
+                out.extend(self.render_now(extra.packet, extra.pts)?);
             }
         }
         if held {
@@ -1703,11 +1834,11 @@ impl Engine {
             // comes after them, and is not seen.
             while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
                 let done = self.decode_worker.as_mut().unwrap().wait()?;
-                self.look_ahead.push(done.packet, done.pts);
+                self.hold(done.packet, done.pts);
             }
             while let Some(held) = self.look_ahead.pop() {
                 let failed = held.failed();
-                match self.render_decoded(held.packet, held.pts) {
+                match self.render_held(held) {
                     Ok(out) if out.is_empty() => {}
                     // See `drain`.
                     Err(e) if failed => log::warn!("packet dropped while draining: {e:#}"),
@@ -1718,7 +1849,7 @@ impl Engine {
         }
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
             let done = self.decode_worker.as_mut().unwrap().wait()?;
-            let out = self.render_decoded(done.packet, done.pts)?;
+            let out = self.render_now(done.packet, done.pts)?;
             if !out.is_empty() {
                 return Ok(out);
             }
@@ -1743,7 +1874,16 @@ impl Engine {
             let result = &packet.result;
             // A bridge that fails here has nothing more to give.
             self.raw_input_open = !result.frames.is_empty() && result.error_message.is_empty();
-            let out = self.render_decoded(packet, None)?;
+            // Nothing is held here, and nothing comes after it.
+            let out = if self.look_ahead.is_idle() {
+                self.render_now(packet, None)?
+            } else {
+                self.hold(packet, None);
+                match self.look_ahead.pop() {
+                    Some(held) => self.render_held(held)?,
+                    None => Vec::new(),
+                }
+            };
             if !out.is_empty() {
                 return Ok(out);
             }

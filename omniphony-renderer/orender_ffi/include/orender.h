@@ -24,7 +24,7 @@
 // C-ABI minor version: backwards-compatible additions only. Consumers should
 // gate optional features on symbol presence (dlsym), not on this value; it
 // exists for logging and diagnostics.
-#define ORENDER_ABI_MINOR 12
+#define ORENDER_ABI_MINOR 13
 
 // Speaker-position labels written by `orender_channel_layout` and
 // `orender_bed_layout` (one byte per channel). Mirrors the engine's
@@ -292,8 +292,8 @@ int orender_process(struct OrenderRenderer *r,
                     int64_t *out_pts_us);
 
 // Render what the engine still holds, because the stream is over: with the
-// `decode_thread` option on, the packets it has been handed and not returned
-// yet. One packet's audio per call, as `orender_process` returns it, so a
+// `decode_thread` option on, or `look_ahead` in use, the packets it has been
+// handed and not returned yet. One packet's audio per call, as `orender_process` returns it, so a
 // buffer that fits one packet's audio fits a drain too: after the last packet,
 // call it until it returns 0 frames, and play what each call returns.
 //
@@ -465,6 +465,17 @@ const char *orender_build_id(void);
 //   `/omniphony/playout/heard`, so a client such as Studio can show each block
 //   when it is heard rather than when it was rendered. The engine holds
 //   nothing back. A host that never sets it changes nothing.
+// - `look_ahead` = `off` | `live` (ABI 0.13; default `off`): with `live`, the
+//   engine may hold half a second of decoded packets back while the user's
+//   `render.object_curves` option (config.yaml, Studio, OSC) is on. A
+//   packet's audio then comes back that much later, as with `decode_thread`
+//   and on the same conditions: from a later `orender_process` call (one
+//   packet's per call, two at most while what is held goes down) or from
+//   `orender_drain`. `off` says that what plays cannot be read ahead of, a
+//   live input: it plays as it comes. `/omniphony/state/input` says why the
+//   option does nothing: `live_input` then, `unsupported` for a host that
+//   never sets this key, which holds nothing back either. It can be set at
+//   any time; what is held then comes back over the next calls.
 int orender_set_option(struct OrenderRenderer *r, const char *key, const char *value);
 
 #ifdef __cplusplus

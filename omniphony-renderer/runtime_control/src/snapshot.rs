@@ -1097,6 +1097,12 @@ pub fn build_live_state_bundle_with_host(
                 "drcMode": live.options.drc_mode,
                 "drcWeight": live.options.drc_weight,
                 "supportedDrcModes": control.bridge_supported_drc_modes(),
+                // What becomes of the `object_curves` option.
+                "objectCurves": if live.options.object_curves {
+                    control.object_curves_state().as_str()
+                } else {
+                    "off"
+                },
                 // What the stream tags among its channels (the dialogue a
                 // format codes apart): `[{kind, language, label, channels}]`.
                 "channelTags": serde_json::from_str::<serde_json::Value>(&control.channel_tags())

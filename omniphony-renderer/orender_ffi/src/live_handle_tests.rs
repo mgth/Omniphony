@@ -347,6 +347,9 @@ fn set_option_reports_unknown_keys_and_invalid_values() {
         "values are exact"
     );
     assert_eq!(set_option(&s, "heard_us", "soon"), -2);
+    assert_eq!(set_option(&s, "look_ahead", "on"), -2);
+    assert_eq!(set_option(&s, "look_ahead", "live"), 0);
+    assert_eq!(set_option(&s, "look_ahead", "off"), 0);
     assert_eq!(set_option(&s, "heard_us", "99999999999999999999"), -2);
     assert_eq!(set_option(&s, "heard_us", " 1500 "), 0);
     assert_eq!(set_option(&s, "decode_thread", "on"), 0);

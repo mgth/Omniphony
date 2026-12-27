@@ -43,7 +43,7 @@ pub mod virtual_bed;
 pub use channel_layout::label_for_speaker_name;
 pub use degraded::{NoBridgeRuntime, NoBridgeSetup};
 pub use diag_cadence::DiagPublishCadence;
-pub use engine::{DecodeThreadMode, Engine, OscOptions, RenderedAudio};
+pub use engine::{DecodeThreadMode, Engine, LookAheadMode, OscOptions, RenderedAudio};
 pub use osc::{ObjectMeta, OscSender};
 pub use osc_settings::{OscOverrides, OscSettings};
 /// The shared omniphony config (`~/.config/omniphony/config.yaml`) + its path,

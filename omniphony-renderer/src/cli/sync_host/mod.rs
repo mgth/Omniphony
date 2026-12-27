@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use orender_engine::OscSettings;
-use orender_engine::engine::{Engine, HostSetup};
+use orender_engine::engine::{Engine, HostSetup, LookAheadMode};
 
 use crate::cli::decode::idle_feed::IdleFeeder;
 use audio_input::InputMode;
@@ -67,7 +67,7 @@ use telemetry::HostTelemetry;
 
 use device::{OUTPUT_POLL, OutputWatch};
 use epoch::{Epoch, EpochEnv, EpochKind, FileState, PlayCtx, close_epoch, describe, open_epoch};
-use feed::{feed_chunk, feed_silence, finish_stream, idle_feed_inputs, transport_in_epoch};
+use feed::{drain, feed_chunk, feed_silence, finish_stream, idle_feed_inputs, transport_in_epoch};
 
 /// Latency held when neither the command line nor the config names one (ms).
 const DEFAULT_TARGET_LATENCY_MS: f64 = 150.0;
@@ -199,6 +199,20 @@ impl Source {
             Source::File { .. } => true,
             Source::Pipe { .. } => clock == SourceClock::None,
             Source::OwnSink { .. } => false,
+        }
+    }
+
+    /// Whether the engine may read ahead of what it plays: only of a file.
+    /// Standard input may be anything, a capture among them.
+    pub(super) fn reads_ahead(&self) -> bool {
+        matches!(self, Source::File { path } if path.as_os_str() != "-")
+    }
+
+    fn look_ahead(&self) -> LookAheadMode {
+        if self.reads_ahead() {
+            LookAheadMode::Live
+        } else {
+            LookAheadMode::Off
         }
     }
 
@@ -482,6 +496,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
     }
     let mut source = config.source.clone();
     session.open(&source, config)?;
+    engine.set_look_ahead_mode(source.look_ahead());
     let mut capture = session.current()?;
     // The file the run writes, while its output is one: kept across the
     // epochs (a capture holds every stream), replaced when the output is.
@@ -548,6 +563,7 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                     match opened {
                         Ok(()) => {
                             source = wanted;
+                            engine.set_look_ahead_mode(source.look_ahead());
                             controls.input_applied(&source);
                             capture_gone = false;
                             stream_ended = false;
@@ -685,11 +701,16 @@ pub fn run(config: &HostConfig, session: &mut HostSession) -> Result<HostRun> {
                 // end of a standby). It is picked up where it is.
                 // (Or the idle feed was playing: the stream takes over.)
                 if epoch.as_ref().is_none_or(|ep| ep.kind == EpochKind::Idle) {
+                    let mut stream = open_epoch(EpochKind::Stream, file_out.as_ref());
                     if let Some(mut idle) = epoch.take() {
                         close_epoch(&mut telemetry, &mut idle);
+                    } else if source.reads_ahead() {
+                        // The output was opened again in the middle of the
+                        // file: what the engine has read ahead goes on there.
+                        drain(&mut engine, &mut stream, &ctx);
                     }
                     engine.reset();
-                    epoch = Some(open_epoch(EpochKind::Stream, file_out.as_ref()));
+                    epoch = Some(stream);
                     log::info!("sync host: stream already running, new epoch");
                 }
                 idle_feeder.note_real_frame(Instant::now());

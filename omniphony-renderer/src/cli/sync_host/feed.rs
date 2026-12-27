@@ -72,6 +72,20 @@ fn content_per_carrier_frame(
     }
 }
 
+/// Render what the engine still holds.
+pub(super) fn drain(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>) {
+    loop {
+        match engine.drain() {
+            Ok(blocks) if blocks.is_empty() => break,
+            Ok(blocks) => push_blocks(engine, ep, ctx, blocks),
+            Err(e) => {
+                log::debug!("sync host: drain error: {e:#}");
+                break;
+            }
+        }
+    }
+}
+
 /// The stream is over: tell the decoder and render what it still holds, then,
 /// for a device, a cycle of silence, so that the last frames are not left in
 /// the ring for want of a whole cycle to play them with. The epoch closes once
@@ -490,6 +504,11 @@ fn fill_gap(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, at: u64) {
     let gap = ep.feed.coverage.gap_before(at);
     if gap == 0 {
         return;
+    }
+    // What the look-ahead holds comes before the gap. (A file is written
+    // without one.)
+    if ctx.source.reads_ahead() && ep.file.is_none() {
+        drain(engine, ep, ctx);
     }
     let frames = transport(ep)
         .and_then(|tr| transport_frames(gap, tr, ep.feed.data_type, ep.stream_rate))

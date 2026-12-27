@@ -14,7 +14,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use orender_engine::{
-    DecodeThreadMode, Engine, NoBridgeRuntime, NoBridgeSetup, OscOptions, OscOverrides, OscSettings,
+    DecodeThreadMode, Engine, LookAheadMode, NoBridgeRuntime, NoBridgeSetup, OscOptions,
+    OscOverrides, OscSettings,
 };
 
 use anyhow::Result;
@@ -230,7 +231,9 @@ pub const ORENDER_ABI_MAJOR: u32 = 0;
 //     the last call returned); orender_process now reads its pts_us argument.
 // 12: added the `heard_us` key of orender_set_option (where the listener is,
 //     relayed to OSC clients as /omniphony/playout/heard).
-pub const ORENDER_ABI_MINOR: u32 = 12;
+// 13: added the `look_ahead` key of orender_set_option (let the engine hold
+//     half a second of decoded packets back while an option needs it).
+pub const ORENDER_ABI_MINOR: u32 = 13;
 
 /// Speaker-position labels written by `orender_channel_layout` and
 /// `orender_bed_layout` (one byte per channel). Mirrors the engine's
@@ -862,8 +865,8 @@ pub unsafe extern "C" fn orender_process(
 }
 
 /// Render what the engine still holds, because the stream is over: with the
-/// `decode_thread` option on, the packets it has been handed and not returned
-/// yet. One packet's audio per call, as `orender_process` returns it, so a
+/// `decode_thread` option on, or `look_ahead` in use, the packets it has been
+/// handed and not returned yet. One packet's audio per call, as `orender_process` returns it, so a
 /// buffer that fits one packet's audio fits a drain too: after the last packet,
 /// call it until it returns 0 frames, and play what each call returns.
 ///
@@ -1526,6 +1529,17 @@ pub extern "C" fn orender_build_id() -> *const c_char {
 ///   `/omniphony/playout/heard`, so a client such as Studio can show each block
 ///   when it is heard rather than when it was rendered. The engine holds
 ///   nothing back. A host that never sets it changes nothing.
+/// - `look_ahead` = `off` | `live` (ABI 0.13; default `off`): with `live`, the
+///   engine may hold half a second of decoded packets back while the user's
+///   `render.object_curves` option (config.yaml, Studio, OSC) is on. A
+///   packet's audio then comes back that much later, as with `decode_thread`
+///   and on the same conditions: from a later `orender_process` call (one
+///   packet's per call, two at most while what is held goes down) or from
+///   `orender_drain`. `off` says that what plays cannot be read ahead of, a
+///   live input: it plays as it comes. `/omniphony/state/input` says why the
+///   option does nothing: `live_input` then, `unsupported` for a host that
+///   never sets this key, which holds nothing back either. It can be set at
+///   any time; what is held then comes back over the next calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn orender_set_option(
     r: *mut OrenderRenderer,
@@ -1557,6 +1571,14 @@ pub unsafe extern "C" fn orender_set_option(
                         -2
                     }
                 }
+            }
+            "look_ahead" => {
+                engine.set_look_ahead_mode(match value {
+                    "off" => LookAheadMode::Off,
+                    "live" => LookAheadMode::Live,
+                    _ => return -2,
+                });
+                0
             }
             "heard_us" => match value.trim().parse::<i64>() {
                 Ok(us) => {

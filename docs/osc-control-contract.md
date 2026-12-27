@@ -397,6 +397,7 @@ same wire format; `null` unsets a nullable field.
 | `/control/input/refresh` | — | Re-enumerate input sources. |
 | `/control/input/drc_mode` | s | Dynamic-range-control mode (one of the bridge's `supportedDrcModes`). Registry option alias. |
 | `/control/input/drc_weight` | f `[0,1]` | DRC weight. Registry option alias. |
+| `/control/option object_curves <0\|1>` | int bool | Redraw slow object movements without the steps of the delivery grid (`docs/object-curves.md`). `objectCurves` on `/state/input` says what becomes of it: `off`, `unsupported` (the player has not said that it can wait), `live_input`, `idle` (no movement to redraw), `active`. Registry option, no alias. |
 | `/control/option dialogue_gain_db <f>` | f `[-12,12]` | Level of the channels the bridge tags as dialogue (`channelTags` on `/state/input`: `[{kind, language, label, channels}]`, empty when the stream tags nothing). Registry option, no alias. |
 | `/control/option binaural_lfe_gain_db <f>` | f `[-20,15]` | The LFE's level in headphones, in dB over a main channel's bass in each ear (default `10`: the in-band gain a subwoofer's calibration adds on loudspeakers). The binaural render only, HRTF and BRIR; the speaker output's LFE stays at unity. See `omniphony-renderer/BINAURAL.md`. Registry option, no alias. |
 | `/control/input/live/{node,description}` | s | Name and description of the renderer's PipeWire sink, staged. Host options `live_input_node` and `live_input_description`. |
@@ -552,6 +553,7 @@ dedicated address, under `/omniphony`):
 | `use_loudness` | bool | `false` | — | — | `/control/loudness` |
 | `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"sample"` | — | — | `/control/ramp_mode` |
 | `sample_ramp_stride` | int [1, 32] | `8` | — | — | — |
+| `object_curves` | bool | `false` | — | — | — |
 | `drc_mode` | string | `"Off"` | — | — | `/control/input/drc_mode` |
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
 | `output_correction` | bool | `true` | — | — | — |
