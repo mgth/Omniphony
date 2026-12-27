@@ -1,0 +1,796 @@
+//! Drawn scenes, played through the curves as the engine plays them, half a
+//! second behind the decode, and heard as the renderer moves an object.
+
+use super::*;
+use abi_stable::std_types::ROption;
+use bridge_api::RPushResult;
+
+const RATE: u32 = 48_000;
+/// What a delivery stream's ramps are, and its frames here.
+const BLOCK: u64 = 1536;
+const AHEAD: u64 = 24_000;
+
+#[derive(Clone, Debug)]
+struct Payload {
+    at: u64,
+    ramp: u32,
+    events: Vec<REvent>,
+}
+
+fn event(id: u32, pos: [f64; 3]) -> REvent {
+    REvent {
+        id,
+        sample_pos: 0,
+        has_pos: true,
+        pos,
+        gain_db: 0,
+        size: [0.0; 3],
+        ramp_duration: 0,
+    }
+}
+
+/// `pos` as a payload states it.
+fn rounded(pos: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| (pos[i] / GRID[i]).round() * GRID[i])
+}
+
+/// The payloads of objects whose movements are `paths`: every block, all of
+/// them, when the code of one has changed, as an encoder sends them.
+fn encoded(blocks: u64, paths: &[&dyn Fn(f64) -> [f64; 3]]) -> Vec<Payload> {
+    let mut payloads: Vec<Payload> = Vec::new();
+    for block in 0..blocks {
+        let at = block * BLOCK;
+        let seconds = (at + BLOCK) as f64 / f64::from(RATE);
+        let events: Vec<REvent> = paths
+            .iter()
+            .enumerate()
+            .map(|(id, path)| event(id as u32, rounded(path(seconds))))
+            .collect();
+        let same = payloads
+            .last()
+            .is_some_and(|last| last.events.iter().zip(&events).all(|(a, b)| a.pos == b.pos));
+        if !same {
+            payloads.push(Payload {
+                at,
+                ramp: BLOCK as u32,
+                events,
+            });
+        }
+    }
+    payloads
+}
+
+/// A stream of `length` samples in frames of `frame`, one a packet.
+fn packets(payloads: &[Payload], length: u64, frame: u64) -> Vec<DecodedPacket> {
+    // The bridge's clock does not start with the stream's.
+    const CLOCK: u64 = 5_000;
+    (0..length / frame)
+        .map(|index| {
+            let start = index * frame;
+            let metadata: Vec<RMetadataFrame> = payloads
+                .iter()
+                .filter(|p| (start..start + frame).contains(&p.at))
+                .map(|p| RMetadataFrame {
+                    events: p
+                        .events
+                        .iter()
+                        .map(|e| REvent {
+                            sample_pos: p.at + CLOCK,
+                            ramp_duration: p.ramp,
+                            ..e.clone()
+                        })
+                        .collect(),
+                    object_channels: RVec::new(),
+                    channel_gains: vec![RChannelGain {
+                        channel: 0,
+                        gain_db: -3,
+                    }]
+                    .into(),
+                    name_updates: RVec::new(),
+                    sample_pos: start + CLOCK,
+                    ramp_duration: p.ramp,
+                })
+                .collect();
+            packet(metadata, frame as u32)
+        })
+        .collect()
+}
+
+fn packet(metadata: Vec<RMetadataFrame>, sample_count: u32) -> DecodedPacket {
+    DecodedPacket {
+        result: RPushResult {
+            frames: vec![RDecodedFrame {
+                sampling_frequency: RATE,
+                sample_count,
+                channel_count: 1,
+                pcm: RVec::new(),
+                channel_labels: vec![RChannelLabel::Object].into(),
+                metadata: metadata.into(),
+                drc_gain: 1.0,
+                drc_ramp_duration: 0,
+                dialogue_level: ROption::RNone,
+                is_new_segment: false,
+            }]
+            .into(),
+            error_message: Default::default(),
+            did_reset: false,
+        },
+        decode_ms: 0.0,
+        declaration: None,
+        declaration_frame: 0,
+    }
+}
+
+fn length(packet: &DecodedPacket) -> u64 {
+    let frames = packet.result.frames.iter();
+    frames.map(|f| u64::from(f.sample_count)).sum()
+}
+
+/// Play `stream` through the curves, half a second behind.
+fn curved(stream: Vec<DecodedPacket>) -> Vec<DecodedPacket> {
+    let mut curves = ObjectCurves::default();
+    let mut held = VecDeque::new();
+    let mut ahead = 0;
+    let mut out = Vec::new();
+    for packet in stream {
+        curves.note(&packet);
+        ahead += length(&packet);
+        held.push_back(packet);
+        while let Some(length) = held.front().map(length)
+            && ahead - length >= AHEAD
+        {
+            ahead -= length;
+            let mut packet = held.pop_front().unwrap();
+            curves.release(&mut packet);
+            out.push(packet);
+        }
+    }
+    for mut packet in held {
+        curves.release(&mut packet);
+        out.push(packet);
+    }
+    out
+}
+
+/// An object as the renderer moves it (`schedule::apply_move`).
+#[derive(Clone, Debug)]
+struct Heard {
+    from: Place,
+    to: Place,
+    start: u64,
+    ramp: u64,
+    gain: i8,
+}
+
+impl Heard {
+    fn at(&self, t: u64) -> Place {
+        if t >= self.start + self.ramp {
+            return self.to;
+        }
+        let part = (t - self.start) as f64 / self.ramp as f64;
+        std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * part)
+    }
+}
+
+/// How often what is heard is looked at.
+const LOOK: u64 = 32;
+
+/// Where object `id` is, every [`LOOK`] samples, and its gain.
+fn heard(stream: &[DecodedPacket], id: u32) -> Vec<(Place, i8)> {
+    let mut start = 0;
+    let mut state: Option<Heard> = None;
+    let mut out = Vec::new();
+    for packet in stream {
+        for frame in packet.result.frames.iter() {
+            let end = start + u64::from(frame.sample_count);
+            let mut due: Vec<(u64, &REvent)> = Vec::new();
+            for meta in frame.metadata.iter() {
+                for event in meta.events.iter().filter(|e| e.id == id) {
+                    let at = start + (event.sample_pos - meta.sample_pos);
+                    assert!(due.last().is_none_or(|last| last.0 <= at), "out of order");
+                    assert!(at < end || frame.sample_count == 40, "dated past its frame");
+                    due.push((at, event));
+                }
+            }
+            for t in start..end {
+                for (_, event) in due.iter().filter(|d| d.0 == t) {
+                    let [x, y, z] = event.pos;
+                    let [w, d, h] = event.size;
+                    let to = [x, y, z, w, d, h];
+                    match &mut state {
+                        Some(state) => {
+                            if state.to != to {
+                                state.from = state.at(t);
+                                state.to = to;
+                                state.start = t;
+                                state.ramp = u64::from(event.ramp_duration);
+                            }
+                            state.gain = event.gain_db;
+                        }
+                        None => {
+                            state = Some(Heard {
+                                from: to,
+                                to,
+                                start: t,
+                                ramp: 0,
+                                gain: event.gain_db,
+                            });
+                        }
+                    }
+                }
+                if t % LOOK == 0
+                    && let Some(state) = &state
+                {
+                    out.push((state.at(t), state.gain));
+                }
+            }
+            start = end;
+        }
+    }
+    out
+}
+
+/// The most object `id` is off its path stated, in steps; its sizes and its
+/// gains are the stream's all along.
+fn furthest(stated: &[DecodedPacket], drawn: &[DecodedPacket], id: u32) -> f64 {
+    let (stated, drawn) = (heard(stated, id), heard(drawn, id));
+    assert_eq!(stated.len(), drawn.len());
+    let mut most = 0.0f64;
+    for (index, (a, b)) in stated.iter().zip(&drawn).enumerate() {
+        assert_eq!(a.1, b.1, "gain at {index}");
+        // But for what a place or a size changes by in the millisecond a
+        // corner may be passed over by, in the ramps since the last knot but
+        // one.
+        let since = &stated[index.saturating_sub(100)..(index + 3).min(stated.len())];
+        let slack = |i: usize| {
+            let changes = since.windows(2).map(|w| (w[1].0[i] - w[0].0[i]).abs());
+            1.5 * changes.fold(0.0, f64::max) + 1e-9
+        };
+        for (i, step) in GRID.iter().enumerate() {
+            most = most.max(((a.0[i] - b.0[i]).abs() - slack(i)) / step);
+            let off = slack(i + 3);
+            let (low, high) = (a.0[i + 3] - off, a.0[i + 3] + off);
+            assert!(
+                (low..=high).contains(&b.0[i + 3]),
+                "size at {index}: {:?} for {:?}",
+                b.0,
+                a.0
+            );
+        }
+        assert!(
+            b.0[0].abs() <= 1.0 && b.0[1].abs() <= 1.0 && (0.0..=1.0).contains(&b.0[2]),
+            "out of the room at {index}: {:?}",
+            b.0
+        );
+    }
+    most
+}
+
+/// The share of the time from `from` to `to`, in seconds, that object `id`
+/// stands still on `axis`, and how uneven its speed is there: its standard
+/// deviation over its mean.
+fn gait(stream: &[DecodedPacket], id: u32, axis: usize, from: f64, to: f64) -> (f64, f64) {
+    let heard = heard(stream, id);
+    let index = |s: f64| (s * f64::from(RATE)) as usize / LOOK as usize;
+    let speeds: Vec<f64> = heard[index(from)..index(to)]
+        .windows(2)
+        .map(|w| ((w[1].0[axis] - w[0].0[axis]) / GRID[axis]).abs())
+        .collect();
+    let n = speeds.len() as f64;
+    let mean = speeds.iter().sum::<f64>() / n;
+    let still = speeds.iter().filter(|&&s| s < 0.1 * mean).count() as f64 / n;
+    let spread = (speeds.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n).sqrt();
+    (still, spread / mean)
+}
+
+fn events(stream: &[DecodedPacket]) -> Vec<String> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for frame in stream.iter().flat_map(|p| p.result.frames.iter()) {
+        for meta in frame.metadata.iter() {
+            for event in meta.events.iter() {
+                out.push(format!("{start} {} {event:?}", meta.sample_pos));
+            }
+        }
+        start += u64::from(frame.sample_count);
+    }
+    out
+}
+
+/// Everything about `payloads` comes out as it went in.
+fn untouched(payloads: &[Payload], blocks: u64) {
+    let length = blocks * BLOCK;
+    let stated = events(&packets(payloads, length, BLOCK));
+    let drawn = events(&curved(packets(payloads, length, BLOCK)));
+    assert!(!stated.is_empty());
+    assert_eq!(stated, drawn);
+}
+
+/// From left to right in about twelve seconds.
+fn walk(t: f64) -> [f64; 3] {
+    [-0.8 + t * 0.13, 0.0, 0.0]
+}
+
+#[test]
+fn a_slow_walk_loses_its_steps() {
+    for frame in [BLOCK, 40] {
+        let length = 375 * BLOCK;
+        let payloads = encoded(375, &[&walk]);
+        let stated = packets(&payloads, length, frame);
+        let drawn = curved(packets(&payloads, length, frame));
+        let (still, uneven) = gait(&stated, 0, 0, 2.0, 11.0);
+        assert!(still > 0.5 && uneven > 1.0, "{still} {uneven}");
+        let (still, uneven) = gait(&drawn, 0, 0, 2.0, 11.0);
+        assert!(still < 0.02 && uneven < 0.25, "{still} {uneven}");
+        assert!(furthest(&stated, &drawn, 0) <= REACH);
+    }
+}
+
+#[test]
+fn a_curved_movement_stays_within_reach() {
+    let turn = |t: f64| {
+        [
+            0.7 * (t * 0.4).sin(),
+            0.7 * (t * 0.4).cos(),
+            0.4 + 0.3 * (t * 0.5).sin(),
+        ]
+    };
+    let payloads = encoded(600, &[&turn]);
+    let stated = packets(&payloads, 600 * BLOCK, BLOCK);
+    let drawn = curved(packets(&payloads, 600 * BLOCK, BLOCK));
+    assert!(furthest(&stated, &drawn, 0) <= REACH);
+    let before = gait(&stated, 0, 0, 2.0, 17.0);
+    let after = gait(&drawn, 0, 0, 2.0, 17.0);
+    assert!(
+        after.0 < before.0 / 2.0 && after.1 < before.1 * 0.75,
+        "{before:?} {after:?}"
+    );
+}
+
+#[test]
+fn an_object_that_does_not_move_is_left_alone() {
+    let still = |_: f64| [0.5, 0.5, 0.0];
+    // Restated all the time, as when its gain changes.
+    let mut payloads = encoded(1, &[&still]);
+    for block in 1..200 {
+        let mut next = payloads[0].clone();
+        next.at = block * BLOCK;
+        next.events[0].gain_db = -((block % 7) as i8);
+        payloads.push(next);
+    }
+    untouched(&payloads, 200);
+}
+
+#[test]
+fn a_tremble_between_two_codes_is_left_alone() {
+    let tremble = |t: f64| [0.5 * GRID[0] + 0.02 * (t * 9.0).sin(), 0.0, 0.0];
+    let payloads = encoded(300, &[&tremble]);
+    assert!(payloads.len() > 10);
+    untouched(&payloads, 300);
+}
+
+#[test]
+fn jumps_are_left_alone() {
+    let jump = |t: f64| {
+        let corner = (t / 0.7) as u32 % 4;
+        [
+            if corner < 2 { -0.6 } else { 0.6 },
+            if corner.is_multiple_of(2) { -0.6 } else { 0.6 },
+            0.0,
+        ]
+    };
+    untouched(&encoded(400, &[&jump]), 400);
+}
+
+/// The one defect the bench found: moves of a few steps with holds between
+/// them, which is how such an object moves and not what the grid made of it.
+#[test]
+fn an_object_that_goes_from_stop_to_stop_is_left_alone() {
+    for (steps, every) in [(2.0, 0.4), (3.0, 0.5), (4.0, 0.7), (3.0, 1.0)] {
+        let stairs = |t: f64| [-0.9 + (t / every).floor() * steps * GRID[0], 0.0, 0.0];
+        let blocks = (every * 14.0 / steps * 2.0 * f64::from(RATE)) as u64 / BLOCK;
+        untouched(&encoded(blocks, &[&stairs]), blocks);
+    }
+}
+
+#[test]
+fn positions_nobody_rounded_are_left_alone() {
+    let mut payloads = encoded(300, &[&walk]);
+    for payload in &mut payloads {
+        payload.events[0].pos[0] += 0.4 * GRID[0];
+    }
+    untouched(&payloads, 300);
+}
+
+#[test]
+fn moves_at_once_are_left_alone() {
+    let mut payloads = encoded(300, &[&walk]);
+    for payload in &mut payloads {
+        payload.ramp = 0;
+    }
+    untouched(&payloads, 300);
+}
+
+#[test]
+fn an_object_beside_a_moving_one_is_heard_as_stated() {
+    let still = |_: f64| [0.5, 0.5, 0.0];
+    let jump = |t: f64| {
+        [
+            if ((t / 0.9) as u32).is_multiple_of(2) {
+                -0.6
+            } else {
+                0.6
+            },
+            0.0,
+            0.0,
+        ]
+    };
+    let payloads = encoded(375, &[&still, &walk, &jump]);
+    let stated = packets(&payloads, 375 * BLOCK, BLOCK);
+    let drawn = curved(packets(&payloads, 375 * BLOCK, BLOCK));
+    assert_eq!(heard(&stated, 0), heard(&drawn, 0));
+    assert_eq!(heard(&stated, 2), heard(&drawn, 2));
+    assert!(gait(&drawn, 1, 0, 2.0, 11.0).0 < 0.05);
+}
+
+#[test]
+fn sizes_and_gains_are_the_streams_own() {
+    let mut payloads = encoded(375, &[&walk]);
+    for (index, payload) in payloads.iter_mut().enumerate() {
+        let event = &mut payload.events[0];
+        event.size = [(index % 5) as f64 / 10.0, (index % 3) as f64 / 7.0, 0.0];
+        event.gain_db = -((index % 4) as i8);
+    }
+    let stated = packets(&payloads, 375 * BLOCK, BLOCK);
+    let drawn = curved(packets(&payloads, 375 * BLOCK, BLOCK));
+    // Which it checks.
+    assert!(furthest(&stated, &drawn, 0) > 0.1);
+}
+
+#[test]
+fn an_update_between_two_payloads_states_the_fixed_channels_too() {
+    let drawn = curved(packets(&encoded(300, &[&walk]), 300 * BLOCK, BLOCK));
+    let mut payloads = 0;
+    for frame in drawn.iter().flat_map(|p| p.result.frames.iter()) {
+        for meta in frame.metadata.iter() {
+            payloads += 1;
+            assert_eq!(meta.channel_gains.len(), 1);
+            assert_eq!(meta.channel_gains[0].gain_db, -3);
+        }
+    }
+    assert!(payloads > 200, "{payloads}");
+}
+
+/// What was before a cut changes nothing after it.
+#[test]
+fn nothing_crosses_a_new_segment_or_a_reset() {
+    let blocks = 150;
+    let length = blocks * BLOCK;
+    let back = |t: f64| [0.8 - t * 0.2, 0.3, 0.0];
+    let second = || packets(&encoded(blocks, &[&back]), length, BLOCK);
+    let alone = curved(second());
+    type Cut = fn(&mut DecodedPacket);
+    let cuts: [Cut; 2] = [
+        |p| p.result.frames[0].is_new_segment = true,
+        |p| p.result.did_reset = true,
+    ];
+    for cut in cuts {
+        let mut stream = packets(&encoded(blocks, &[&walk]), length, BLOCK);
+        let mut second = second();
+        cut(&mut second[0]);
+        stream.extend(second);
+        let stated: Vec<_> = heard(&stream, 0);
+        let drawn = curved(stream);
+        let after = heard(&drawn[blocks as usize..], 0);
+        for (index, (a, b)) in after.iter().zip(&heard(&alone, 0)).enumerate() {
+            for (a, b) in a.0.iter().zip(b.0) {
+                assert!((a - b).abs() < 1e-9, "{a} for {b} at {index}");
+            }
+        }
+        // And the first part ends where the stream has it.
+        let last = (length / LOOK) as usize - 1;
+        let off = (heard(&drawn, 0)[last].0[0] - stated[last].0[0]).abs() / GRID[0];
+        assert!(off < 0.05, "{off}");
+    }
+}
+
+/// Wherever a cut falls in a movement, nothing is told of the objects after it
+/// that the stream does not say, and they are not taken across it before.
+#[test]
+fn a_cut_anywhere_is_never_crossed() {
+    type Cut = fn(&mut DecodedPacket);
+    let cuts: [Cut; 3] = [
+        |p| p.result.frames[0].is_new_segment = true,
+        |p| p.result.did_reset = true,
+        |p| p.result.frames[0].sampling_frequency = 44_100,
+    ];
+    const FRAME: u64 = 40;
+    let first = encoded(75, &[&walk]);
+    // One that states nothing, and one that starts elsewhere at once.
+    let elsewhere = |_: f64| [0.5, 0.3, 0.0];
+    let seconds = [Vec::new(), encoded(20, &[&elsewhere])];
+    for cut in cuts {
+        for second in &seconds {
+            for at in (40 * BLOCK / FRAME..45 * BLOCK / FRAME).step_by(7) {
+                let whole = || {
+                    let mut stream = packets(&first, at * FRAME, FRAME);
+                    stream.extend(packets(second, 20 * BLOCK, FRAME));
+                    cut(&mut stream[at as usize]);
+                    stream
+                };
+                let stated = whole();
+                let drawn = curved(whole());
+                let after = at as usize;
+                assert_eq!(events(&stated[after..]), events(&drawn[after..]), "{at}");
+                let off = furthest(&stated[..after], &drawn[..after], 0);
+                assert!(off <= REACH, "{off} steps off before a cut at {at}");
+                let last = |stream| heard(stream, 0).last().unwrap().0[0];
+                let off = (last(&drawn[..after]) - last(&stated[..after])).abs() / GRID[0];
+                assert!(off < 0.1, "{off} steps off at a cut at {at}");
+            }
+        }
+    }
+}
+
+/// The gains of the fixed channels are a segment's own.
+#[test]
+fn a_segment_does_not_take_the_gains_of_the_last_one() {
+    let blocks = 60;
+    let part = || packets(&encoded(blocks, &[&walk]), blocks * BLOCK, BLOCK);
+    let (mut stream, mut second) = (part(), part());
+    second[0].result.frames[0].is_new_segment = true;
+    for packet in &mut second {
+        for meta in packet.result.frames[0].metadata.iter_mut() {
+            meta.channel_gains.clear();
+        }
+    }
+    let stated = events(&second).len();
+    stream.extend(second);
+    let drawn = curved(stream);
+    let second = &drawn[blocks as usize..];
+    assert!(events(second).len() > stated, "nothing is drawn");
+    let metadata = second
+        .iter()
+        .flat_map(|p| p.result.frames[0].metadata.iter());
+    assert!(
+        metadata
+            .into_iter()
+            .all(|meta| meta.channel_gains.is_empty())
+    );
+}
+
+/// A payload may be carried by a frame before the one it is dated in, and by
+/// mistake after one dated later.
+#[test]
+fn payloads_dated_past_their_frame_are_followed() {
+    let payloads = encoded(200, &[&walk]);
+    let length = 200 * BLOCK;
+    let early = |swap: bool| {
+        let mut stream = packets(&payloads, length, BLOCK);
+        let shifted = |stream: &mut Vec<DecodedPacket>, index: usize, by: u64| {
+            let mut metadata = std::mem::take(&mut stream[index].result.frames[0].metadata);
+            for meta in metadata.iter_mut() {
+                meta.sample_pos -= BLOCK;
+                meta.events[0].sample_pos += by;
+            }
+            metadata
+        };
+        let mut again = packets(&payloads, length, BLOCK);
+        for index in 1..stream.len() {
+            let mut metadata = shifted(&mut stream, index, 700);
+            if swap && index % 5 == 0 {
+                metadata.extend(shifted(&mut again, index, 100));
+                metadata.extend(shifted(&mut again, index - 1, 0));
+            }
+            stream[index - 1].result.frames[0].metadata = metadata;
+        }
+        stream
+    };
+    // Out of order, they only have to be survived.
+    curved(early(true));
+    // Stopped anywhere, what is on its way from the frame before is not where
+    // the object stays.
+    assert!(events(&curved(early(false))).len() > events(&early(false)).len());
+    for at in 60..80usize {
+        let mut curves = ObjectCurves::default();
+        let mut stream = early(false);
+        for packet in &stream[..at + 20] {
+            curves.note(packet);
+        }
+        for packet in &mut stream[..at] {
+            curves.release(packet);
+        }
+        assert!(curves.stop(&mut stream[at]));
+        let last = |stream: &[DecodedPacket]| {
+            let due = stream.iter().enumerate().flat_map(|(index, packet)| {
+                let metas = packet.result.frames[0].metadata.iter();
+                metas.flat_map(move |meta| {
+                    let start = index as u64 * BLOCK;
+                    let dated = move |e: &REvent| (start + (e.sample_pos - meta.sample_pos), e.pos);
+                    meta.events.iter().map(dated)
+                })
+            });
+            due.max_by_key(|due| due.0).unwrap()
+        };
+        let (when, place) = last(&stream[..=at]);
+        let stated = early(false);
+        assert_eq!(
+            place,
+            last(&stated[..=at]).1,
+            "stopped at {at}, last at {when}"
+        );
+    }
+}
+
+/// A packet with nothing to play does not end the drawing, and one that starts
+/// anew has nothing to be given back.
+#[test]
+fn a_stop_waits_for_a_sample_to_stop_on() {
+    let stream = || packets(&encoded(100, &[&walk]), 100 * BLOCK, BLOCK);
+    let mut curves = ObjectCurves::default();
+    for packet in &stream()[..90] {
+        curves.note(packet);
+    }
+    for packet in &mut stream()[..60] {
+        curves.release(packet);
+    }
+    let mut failed = stream().swap_remove(60);
+    failed.result.error_message = "failed".into();
+    let mut empty = packet(Vec::new(), 0);
+    empty.result.frames.clear();
+    for packet in [&mut failed, &mut empty] {
+        assert!(!curves.stop(packet));
+    }
+    let mut next = stream().swap_remove(60);
+    assert!(curves.stop(&mut next));
+    assert_eq!(events(&[next]).len(), events(&stream()[60..61]).len() + 1);
+}
+
+/// No stream makes the objects followed, or the time they take, grow.
+#[test]
+fn objects_without_number_are_not_kept() {
+    let mut curves = ObjectCurves::default();
+    for round in 0..200u32 {
+        let crowd = if round % 3 == 0 { 4000 } else { 100 };
+        let events: Vec<REvent> = (0..crowd)
+            .map(|i| event(round * 4000 + i, [0.0; 3]))
+            .collect();
+        let payload = Payload {
+            at: 0,
+            ramp: BLOCK as u32,
+            events,
+        };
+        for mut packet in packets(&[payload], BLOCK, BLOCK) {
+            packet.result.frames[0].is_new_segment = round % 5 == 0;
+            curves.note(&packet);
+            curves.release(&mut packet);
+        }
+        assert!(curves.paths.tracks.len() <= 2 * MAX_OBJECTS, "{round}");
+        assert!(curves.stated.len() <= 2 * MAX_OBJECTS, "{round}");
+        assert!(curves.breaks.len() <= 2, "{round}");
+    }
+}
+
+/// After a jump an object sets off from where it landed, not at the speed of
+/// the jump.
+#[test]
+fn a_walk_after_a_jump_does_not_start_with_it() {
+    let path = |t: f64| {
+        if t < 1.0 {
+            [-0.8, 0.0, 0.0]
+        } else {
+            [(t - 1.0) * 0.33, 0.0, 0.0]
+        }
+    };
+    let drawn = curved(packets(&encoded(100, &[&path]), 100 * BLOCK, BLOCK));
+    let drawn = heard(&drawn, 0);
+    let from = (1.1 * f64::from(RATE)) as usize / LOOK as usize;
+    let block = (BLOCK / LOOK) as usize;
+    let steps: Vec<f64> = drawn[from..from + 20 * block]
+        .windows(block)
+        .map(|w| (w[block - 1].0[0] - w[0].0[0]) / GRID[0])
+        .collect();
+    let fastest = steps.iter().fold(0.0f64, |a, b| a.max(b.abs()));
+    assert!(fastest < 0.8, "{fastest} steps in a block");
+}
+
+/// Half a second of a frame at another rate changes nothing before it.
+#[test]
+fn a_rate_to_come_is_not_the_rate_yet() {
+    let stream = || packets(&encoded(150, &[&walk]), 150 * BLOCK, BLOCK);
+    let alone = curved(stream());
+    for rate in [0, 192_000] {
+        let mut stream = stream();
+        for packet in &mut stream[100..] {
+            packet.result.frames[0].sampling_frequency = rate;
+        }
+        let drawn = curved(stream);
+        // Up to where the break is known of.
+        let same = 100 - (AHEAD / BLOCK) as usize - 1;
+        assert_eq!(events(&alone[..same]), events(&drawn[..same]));
+        let (still, _) = gait(&drawn[..100], 0, 0, 2.0, 3.0);
+        assert!(still < 0.05, "{still} at {rate}");
+    }
+}
+
+/// Noise for paths no scene thinks of.
+fn noise(seed: &mut u64) -> f64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Whatever the stream does, the object stays by its path, in the room, with
+/// its own size and gain.
+#[test]
+fn a_random_stream_keeps_to_its_path() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..if cfg!(debug_assertions) { 8 } else { 400 } {
+        let mut payloads = Vec::new();
+        let mut at = 0;
+        let mut now = [[0.0f64, 0.0, 0.5]; 3];
+        let mut drift = [[0.0f64; 3]; 3];
+        while at < 300 * BLOCK {
+            let ramp = [0, 40, 256, 1536, 1536, 1536, 4000][(noise(&mut seed) * 7.0) as usize];
+            let mut events = Vec::new();
+            for (id, now) in now.iter_mut().enumerate() {
+                for (axis, step) in GRID.iter().enumerate() {
+                    if noise(&mut seed) < 0.05 {
+                        drift[id][axis] = (noise(&mut seed) - 0.5) * 3.0;
+                    }
+                    let low = if axis == 2 { 0.0 } else { -1.0 };
+                    now[axis] = (now[axis] + drift[id][axis] * step).clamp(low, 1.0);
+                }
+                if noise(&mut seed) < 0.01 {
+                    *now = [noise(&mut seed), noise(&mut seed), noise(&mut seed)];
+                }
+                let mut event = event(id as u32, rounded(*now));
+                event.size = [(noise(&mut seed) * 4.0).floor() / 4.0; 3];
+                event.gain_db = if noise(&mut seed) < 0.02 { i8::MIN } else { -1 };
+                events.push(event);
+            }
+            payloads.push(Payload { at, ramp, events });
+            at += 1 + (noise(&mut seed) * 3000.0) as u64;
+        }
+        for frame in [BLOCK, 1024, 40] {
+            let length = 299 * BLOCK / frame * frame;
+            let stated = packets(&payloads, length, frame);
+            let drawn = curved(packets(&payloads, length, frame));
+            for id in 0..3 {
+                let most = furthest(&stated, &drawn, id);
+                assert!(most <= REACH, "{most} steps off in frames of {frame}");
+            }
+        }
+    }
+}
+
+/// Stopped anywhere, the objects are where the stream has them as soon as the
+/// ramp it has them on is over, and nothing is drawn any more.
+#[test]
+fn a_stop_gives_the_objects_back_to_the_stream() {
+    let still = |_: f64| [0.5, 0.5, 0.0];
+    let payloads = encoded(200, &[&walk, &still]);
+    let stated = heard(&packets(&payloads, 200 * BLOCK, BLOCK), 0);
+    for at in 60..80usize {
+        let mut curves = ObjectCurves::default();
+        let mut stream = packets(&payloads, 200 * BLOCK, BLOCK);
+        for (index, packet) in stream.iter().enumerate() {
+            if index < at + 20 {
+                curves.note(packet);
+            }
+        }
+        for (index, packet) in stream.iter_mut().enumerate().take(at + 20) {
+            match index.cmp(&at) {
+                std::cmp::Ordering::Less => curves.release(packet),
+                std::cmp::Ordering::Equal => assert!(curves.stop(packet)),
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        let drawn = heard(&stream, 0);
+        let end = (at as u64 + 1) * BLOCK / LOOK + 1;
+        for (a, b) in stated.iter().zip(&drawn).skip(end as usize) {
+            assert!((a.0[0] - b.0[0]).abs() < 1e-9, "stopped at {at}");
+        }
+    }
+}
