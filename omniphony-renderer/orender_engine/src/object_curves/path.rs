@@ -93,28 +93,40 @@ pub(super) struct Paths {
 }
 
 impl Paths {
-    /// The index of the corner at `t`, made if there is none.
+    /// The index of the corner at `t`, made if there is none. Making one moves
+    /// no path, wherever it falls: a break may come before the last ramps.
     fn corner(&mut self, t: u64) -> usize {
         let index = self.corners.partition_point(|&at| at < t);
         if self.corners.get(index) == Some(&t) {
             return index;
         }
-        self.corners.insert(index, t);
         for track in &mut self.tracks {
-            let barred = match index.checked_sub(1) {
-                Some(before) => track.points[before].barred,
-                None => true,
+            let before = index.checked_sub(1).map(|at| (at, track.points[at]));
+            let (place, arrived) = if t >= track.ramp.start {
+                (track.ramp.at(t), t >= track.ramp.end)
+            } else {
+                match (before, track.points.get(index)) {
+                    (Some((at, from)), Some(to)) => {
+                        let from_corner = (self.corners[at], &from.place);
+                        let to_corner = (self.corners[index], &to.place);
+                        // The ramp it is on, if any, ends at a later corner.
+                        (between(from_corner, to_corner, t), from.arrived)
+                    }
+                    (None, Some(first)) => (first.place, true),
+                    (_, None) => (track.ramp.from, true),
+                }
             };
             track.points.insert(
                 index,
                 Point {
-                    place: track.ramp.at(t),
+                    place,
                     turn: false,
-                    arrived: t >= track.ramp.end,
-                    barred,
+                    arrived,
+                    barred: before.is_none_or(|(_, point)| point.barred),
                 },
             );
         }
+        self.corners.insert(index, t);
         index
     }
 
@@ -127,6 +139,9 @@ impl Paths {
             self.last = t;
             self.starts
                 .truncate(self.starts.partition_point(|&at| at < t));
+            for track in &mut self.tracks {
+                track.moved_until = track.moved_until.min(t);
+            }
         }
         if self.tracks.is_empty() || self.broken.is_some_and(|at| at <= t) {
             return false;
@@ -369,6 +384,29 @@ mod tests {
         assert!(paths.break_off(300, false));
         let barred = |at: u64| paths.tracks[0].points[paths.corners.binary_search(&at).unwrap()];
         assert!(barred(299).barred && barred(1000).barred);
+    }
+
+    /// A break before the last ramp, or inside an older one, leaves the path
+    /// up to it as it was.
+    #[test]
+    fn a_break_in_the_past_moves_no_path() {
+        for (at, anew) in [(1301, false), (1301, true), (1650, false), (500, true)] {
+            let mut paths = Paths::default();
+            state(&mut paths, 0, 100, 0.0);
+            state(&mut paths, 1000, 1000, 1.0);
+            state(&mut paths, 1600, 100, 0.0);
+            let path = |paths: &Paths| -> Vec<f64> { (0..2000).map(|t| x(paths, t)).collect() };
+            let before = path(&paths);
+            assert!(paths.break_off(at, anew));
+            for (t, (now, then)) in path(&paths).iter().zip(&before).enumerate() {
+                assert!((now - then).abs() < 1e-12, "{now} for {then} at {t}");
+            }
+            let index = paths.corners.binary_search(&(at - 1)).unwrap();
+            let track = &paths.tracks[0];
+            assert_eq!(track.points[index].arrived, at == 500, "break at {at}");
+            assert!(track.points.range(index..).all(|point| point.barred));
+            assert_eq!(track.moved_until, if anew { at } else { 1700 });
+        }
     }
 
     /// A payload that was to come after a new stream starts never does, and

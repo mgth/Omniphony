@@ -38,10 +38,10 @@ impl Solver {
         fixed_end: bool,
     ) -> bool {
         let n = times.len();
-        let last = if fixed_end { n - 1 } else { n };
         if n < 4 || x.len() != n || bounds.len() != n {
             return false;
         }
+        let last = if fixed_end { n - 1 } else { n };
         // The acceleration at node i + 1: what multiplies each of the three
         // values around it, scaled by the root of the time it stands for.
         self.bend.clear();
@@ -227,8 +227,13 @@ mod tests {
 
     #[test]
     fn too_few_points_are_refused() {
-        let mut x = vec![0.0; 3];
-        let bounds = [[-1.0, 1.0]; 3];
-        assert!(!Solver::default().least_acceleration(&[0.0, 1.0, 2.0], &mut x, &bounds, false));
+        for n in 0..=3 {
+            for fixed_end in [false, true] {
+                let times = &[0.0, 1.0, 2.0][..n];
+                let bounds = &[[-1.0, 1.0]; 3][..n];
+                let mut x = vec![0.0; n];
+                assert!(!Solver::default().least_acceleration(times, &mut x, bounds, fixed_end));
+            }
+        }
     }
 }
