@@ -1413,3 +1413,23 @@ fn a_drain_after_each_empty_packet_gives_what_the_bridge_held_back() {
         }
     }
 }
+
+/// What a failed packet declared goes to the next frames there are, even past
+/// a packet that has none, whether packets are held back or not.
+#[test]
+fn a_failed_packets_declaration_outlives_an_empty_packet() {
+    for ahead in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_look_ahead(ahead);
+        let mut packets = vec![packet(1536, 0).to_vec(); 20];
+        packets.push(failing_packet_in(1536, 1).to_vec());
+        packets.push(packet(0, 0).to_vec());
+        packets.extend(vec![packet_in(1536, 1, false).to_vec(); 20]);
+        for packet in &packets {
+            // The one that fails says so, when it is rendered.
+            let _ = engine.process_raw(packet);
+        }
+        while !engine.drain().unwrap().is_empty() {}
+        assert_eq!(engine.source_label(), "3 channels", "look-ahead {ahead}");
+    }
+}

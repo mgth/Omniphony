@@ -1367,6 +1367,10 @@ impl Engine {
                 out.push(chunk);
             }
         }
+        // No frame to go with: it is the next packet's.
+        if declaration.is_some() {
+            self.carried_declaration = declaration;
+        }
         if let Some(first) = out.first_mut() {
             first.input_pts_us = pts;
         }
