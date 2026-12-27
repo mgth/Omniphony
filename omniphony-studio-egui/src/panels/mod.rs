@@ -24,6 +24,7 @@ pub mod latency;
 pub mod lists;
 pub mod log;
 pub mod mpv_overlay;
+pub mod object_curves;
 pub mod object_test;
 pub mod object_test_sheet;
 pub mod pairing;

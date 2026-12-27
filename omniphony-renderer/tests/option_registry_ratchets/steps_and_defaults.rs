@@ -586,7 +586,7 @@ const DEFAULTS: &[Spelled] = &[
         r#"option_bool("decode_thread").unwrap_or({})"#,
     ),
     at(
-        RENDERER,
+        "src/panels/object_curves.rs",
         &["object_curves"],
         r#"option_bool("object_curves").unwrap_or({})"#,
     ),
