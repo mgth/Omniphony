@@ -50,8 +50,8 @@ const REACH: f64 = 0.5;
 const KNOT: f64 = 0.032;
 const LEAST_KNOT: f64 = 0.001;
 
-/// How fast an object whose movement turns out to be over, or none, goes back
-/// to the path stated, in steps a second.
+/// How fast an object whose movement turns out to be over, or none, or that is
+/// no longer to be drawn, goes back to the path stated, in steps a second.
 const RETURN: f64 = 2.0;
 
 /// Knots looked at ahead, at most.
@@ -78,10 +78,16 @@ struct Curve {
 
 impl Curve {
     /// The update that gives the object back to the stream at `now`: the rest
-    /// of the ramp the stream has it on.
-    fn let_go(&self, now: u64) -> (Place, u32) {
-        let ramp = self.end.saturating_sub(now);
+    /// of the ramp the stream has it on, or `least` samples if that is more.
+    fn let_go(&self, now: u64, least: u64) -> (Place, u32) {
+        let ramp = self.end.saturating_sub(now).max(least);
         (self.to, u32::try_from(ramp).unwrap_or(u32::MAX))
+    }
+
+    /// How far it is from the path stated, `part` of the way from the last
+    /// knot to the next.
+    fn off_at(&self, part: f64) -> [f64; 3] {
+        std::array::from_fn(|axis| self.before[axis] + (self.off[axis] - self.before[axis]) * part)
     }
 }
 
@@ -141,6 +147,15 @@ fn due(event: &REvent, meta: &RMetadataFrame, start: u64, rate: u32) -> u64 {
     } else {
         start + offset
     }
+}
+
+/// How many samples an object that is `off` the path stated, in steps, takes
+/// to go back to it.
+fn way_back(off: [f64; 3], rate: u32) -> u64 {
+    let furthest = off
+        .into_iter()
+        .fold(0.0, |most: f64, off| most.max(off.abs()));
+    (furthest / RETURN * f64::from(rate)).ceil() as u64
 }
 
 /// The room on each axis. An object below the listener has gone through the
@@ -415,12 +430,25 @@ impl ObjectCurves {
         self.paths.tracks.iter().position(|track| track.id == id)
     }
 
-    /// Give every object being drawn back to the stream. Returns whether there
-    /// was one.
+    /// How much of the way from the last knot to the next is done at `now`.
+    fn part(&self, now: u64) -> f64 {
+        match self.knot {
+            Some(knot) if (self.last_knot..knot).contains(&now) => {
+                (now - self.last_knot) as f64 / (knot - self.last_knot) as f64
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Give every object being drawn back to the stream, from where it is and
+    /// no faster than one whose movement is over. Returns whether there was
+    /// one.
     fn let_go(&mut self, now: u64) -> bool {
         let mut any = false;
+        let part = self.part(now);
         for curve in &mut self.curves {
-            curve.update = curve.drawn.then(|| curve.let_go(now));
+            let back = way_back(curve.off_at(part), self.rate);
+            curve.update = curve.drawn.then(|| curve.let_go(now, back));
             curve.drawn = false;
             any |= curve.update.is_some();
         }
@@ -431,16 +459,12 @@ impl ObjectCurves {
     /// that is when an object has an update to be told of.
     fn draw(&mut self, now: u64) -> Option<u32> {
         let rate = f64::from(self.rate.max(1));
-        if let Some(knot) = self.knot
-            && (self.last_knot..knot).contains(&now)
-        {
+        let part = self.part(now);
+        if part < 1.0 {
             // A payload that was not known of yet at the last knot: the
             // objects are only part of the way to this one.
-            let part = (now - self.last_knot) as f64 / (knot - self.last_knot) as f64;
             for curve in &mut self.curves {
-                curve.off = std::array::from_fn(|axis| {
-                    curve.before[axis] + (curve.off[axis] - curve.before[axis]) * part
-                });
+                curve.off = curve.off_at(part);
             }
         }
         self.paths
@@ -556,7 +580,15 @@ impl ObjectCurves {
             }
             Some((place, (next - now) as u32))
         } else if curve.drawn {
-            Some(curve.let_go(now))
+            // Still off the path stated, it is told too late of what bars the
+            // way: a jump is made as stated, a break lets it go back.
+            let breaks = self.breaks.front().is_some_and(|b| b.at <= now + 1);
+            let back = if breaks {
+                way_back(curve.off, self.rate)
+            } else {
+                0
+            };
+            Some(curve.let_go(now, back))
         } else {
             None
         };

@@ -765,14 +765,66 @@ fn a_random_stream_keeps_to_its_path() {
     }
 }
 
-/// Stopped anywhere, the objects are where the stream has them as soon as the
-/// ramp it has them on is over, and nothing is drawn any more.
+/// The most an object moves from one look to the next.
+fn fastest(heard: &[(Place, i8)]) -> f64 {
+    let moves = heard
+        .windows(2)
+        .map(|two| (two[1].0[0] - two[0].0[0]).abs());
+    moves.fold(0.0, f64::max)
+}
+
+/// A break known of too late to be back on the stream's path by then does not
+/// make the objects jump to it.
+#[test]
+fn a_late_break_gives_the_objects_back_smoothly() {
+    let payloads = encoded(200, &[&walk]);
+    let mut furthest: f64 = 0.0;
+    for at in 60..100usize {
+        let mut stream = packets(&payloads, 200 * BLOCK, BLOCK);
+        for packet in stream.iter_mut().skip(at) {
+            for frame in packet.result.frames.iter_mut() {
+                frame.channel_labels.push(RChannelLabel::L);
+            }
+        }
+        let stated = heard(&stream, 0);
+        let mut curves = ObjectCurves::default();
+        for noted in 0..stream.len() {
+            // Half a second ahead, but for what comes from the break on.
+            let ahead = |index: usize| index < at;
+            if noted == 0 {
+                (0..16).for_each(|index| curves.note(&stream[index]));
+            } else if ahead(noted + 15) {
+                curves.note(&stream[noted + 15]);
+            } else if noted >= at {
+                curves.note(&stream[noted]);
+            }
+            curves.release(&mut stream[noted]);
+        }
+        let drawn = heard(&stream, 0);
+        let (limit, moved) = (fastest(&stated), fastest(&drawn));
+        assert!(
+            moved <= 1.5 * limit,
+            "broken off at {at}: {moved} for {limit}"
+        );
+        let cut = (at as u64 * BLOCK / LOOK) as usize;
+        furthest = furthest.max((stated[cut].0[0] - drawn[cut].0[0]).abs() / GRID[0]);
+    }
+    assert!(
+        furthest > 0.2,
+        "{furthest}: never far off the stream's path"
+    );
+}
+
+/// Stopped anywhere, the objects go back to where the stream has them, a
+/// quarter of a second away at most, no faster than the stream moves them; and
+/// nothing is drawn any more.
 #[test]
 fn a_stop_gives_the_objects_back_to_the_stream() {
     let still = |_: f64| [0.5, 0.5, 0.0];
     let payloads = encoded(200, &[&walk, &still]);
     let stated = heard(&packets(&payloads, 200 * BLOCK, BLOCK), 0);
-    for at in 60..80usize {
+    let mut furthest: f64 = 0.0;
+    for at in 60..100usize {
         let mut curves = ObjectCurves::default();
         let mut stream = packets(&payloads, 200 * BLOCK, BLOCK);
         for (index, packet) in stream.iter().enumerate() {
@@ -788,9 +840,14 @@ fn a_stop_gives_the_objects_back_to_the_stream() {
             }
         }
         let drawn = heard(&stream, 0);
-        let end = (at as u64 + 1) * BLOCK / LOOK + 1;
-        for (a, b) in stated.iter().zip(&drawn).skip(end as usize) {
+        let stop = (at as u64 * BLOCK / LOOK) as usize;
+        let back = ((at as u64 + 1) * BLOCK + 12_000) / LOOK + 1;
+        for (a, b) in stated.iter().zip(&drawn).skip(back as usize) {
             assert!((a.0[0] - b.0[0]).abs() < 1e-9, "stopped at {at}");
         }
+        let (limit, moved) = (fastest(&stated), fastest(&drawn[stop - 1..]));
+        assert!(moved <= 1.5 * limit, "stopped at {at}: {moved} for {limit}");
+        furthest = furthest.max((stated[stop].0[0] - drawn[stop].0[0]).abs() / GRID[0]);
     }
+    assert!(furthest > 0.3, "it was never far off the stream's path");
 }
