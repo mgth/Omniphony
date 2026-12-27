@@ -88,7 +88,7 @@ needs a file, and a player that knows that audio can come back later.
 | `off` | The option is off |
 | `unsupported` | On, but the player has not said that it can wait |
 | `live_input` | On, but what plays is live |
-| `idle` | On, with no movement to redraw in what plays now; always so for a stream whose positions are angles |
+| `idle` | On, with no movement to redraw in what plays now, or nothing playing for want of a bridge; always so for a stream whose positions are angles |
 | `active` | On, and redrawing a movement now or in the last two seconds |
 
 Changing the output device or its settings in the middle of a film opens it

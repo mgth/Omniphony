@@ -207,6 +207,9 @@ impl NoBridgeRuntime {
             control.set_host_abi(major, minor);
         }
         control.set_bridge_error(Some(summarize_bridge_error(&setup.bridge_error)));
+        // Nothing is decoded, so there is no movement to redraw; what the
+        // player can wait for is not what stops the option.
+        control.set_object_curves_state(renderer::live_params::ObjectCurvesState::Idle);
         // What a real start refuses is noted: the layout shown in its place
         // is a stand-in, never saved nor handed over as the section's.
         if let Some(reason) = resolved.host_unavailable {
@@ -528,6 +531,7 @@ mod tests {
             control.meter_rate_hz(),
             crate::engine::EMBEDDED_METER_RATE_HZ
         );
+        assert_eq!(control.object_curves_state().as_str(), "idle");
         assert!(!control.object_generator_listings().is_empty());
         assert!(runtime.into_parts().1.is_none(), "no OSC before start_osc");
     }
