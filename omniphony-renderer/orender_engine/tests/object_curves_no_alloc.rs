@@ -245,20 +245,95 @@ fn a_redraw_that_loses_its_objects_allocates_nothing() {
     }));
 }
 
-/// Play `stream`, 50 packets behind, and count.
-fn redraw(stream: &mut dyn Iterator<Item = DecodedPacket>) {
+/// Nor with as many updates in a frame as the renderer can take: one at once
+/// and eight for later. Either all but one are payloads that leave an object
+/// out, or a payload comes every so many frames and they are all added.
+#[test]
+fn a_redraw_as_full_as_can_be_allocates_nothing() {
+    const NINE: u64 = 9 * 1536;
+    for (samples, every, whole, pace) in [(4096, 512, false, 5e4), (NINE, NINE, true, 1.5e5)] {
+        println!("frames of {samples}, payloads every {every}");
+        let most = redraw(&mut (0..2500).map(|index| {
+            let mut frame = frame(index * samples, samples, 2);
+            let meta = |at: u64| {
+                let stated = (0..OBJECTS).filter(|id| whole || *id == (at / every % 2) as u32);
+                let ramp = if whole || !at.is_multiple_of(samples) {
+                    every
+                } else {
+                    every / 2
+                };
+                let events = stated
+                    .map(|id| REvent {
+                        id,
+                        sample_pos: at,
+                        has_pos: true,
+                        pos: position(0, at as f64 / pace),
+                        gain_db: 0,
+                        size: [0.0; 3],
+                        ramp_duration: ramp as u32,
+                    })
+                    .collect::<Vec<_>>();
+                RMetadataFrame {
+                    events: events.into_boxed_slice().into_vec().into(),
+                    object_channels: RVec::new(),
+                    channel_gains: vec![RChannelGain {
+                        channel: 0,
+                        gain_db: -3,
+                    }]
+                    .into(),
+                    name_updates: RVec::new(),
+                    sample_pos: index * samples,
+                    ramp_duration: ramp as u32,
+                }
+            };
+            let start = index * samples;
+            let dates = (start..start + samples).step_by(every as usize);
+            // (Spaced payloads: one frame in four.)
+            let dates = dates.filter(|_| !whole || index % 4 == 0);
+            frame.metadata = dates.map(meta).collect();
+            packet_of(frame)
+        }));
+        assert_eq!(most, 9);
+    }
+}
+
+/// Nor with a payload for each object, all of them due at once.
+#[test]
+fn a_redraw_of_a_payload_an_object_allocates_nothing() {
+    redraw(&mut (0..6000).map(|index| {
+        let mut frame = frame(index * FRAME, FRAME, OBJECTS);
+        if let Some(whole) = frame.metadata.pop() {
+            let of = |event: &REvent| RMetadataFrame {
+                events: vec![event.clone()].into(),
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: whole.sample_pos,
+                ramp_duration: whole.ramp_duration,
+            };
+            frame.metadata = whole.events.iter().map(of).collect();
+        }
+        packet_of(frame)
+    }));
+}
+
+/// Play `stream`, half a second behind, and count. Returns the most updates there
+/// are in a frame.
+fn redraw(stream: &mut dyn Iterator<Item = DecodedPacket>) -> usize {
     let mut curves = ObjectCurves::default();
     let mut held: VecDeque<DecodedPacket> = VecDeque::with_capacity(64);
     let (mut stated, mut played) = (0, 0);
-    let mut most = 0;
+    let (mut most, mut fullest) = (0, 0);
     for (index, packet) in stream.enumerate() {
         // Ten seconds to have seen all it has to make room for.
         let warm = index >= 1000;
         let states = packet.result.frames[0].metadata.len();
+        let packet_samples = packet.result.frames[0].sample_count;
         ALLOCATIONS.set(Some(0));
         curves.note(&packet);
         held.push_back(packet);
-        let due = (held.len() > 50).then(|| held.pop_front().unwrap());
+        let ahead = 24_000 / packet_samples as usize + 1;
+        let due = (held.len() >= ahead.max(2)).then(|| held.pop_front().unwrap());
         let mut done = due.map(|mut packet| {
             curves.release(&mut packet.result.frames[0]);
             packet
@@ -274,10 +349,12 @@ fn redraw(stream: &mut dyn Iterator<Item = DecodedPacket>) {
             most = most.max(allocations);
             stated += states;
             played += updates;
+            fullest = fullest.max(updates);
         }
     }
     assert!(played > stated + 300, "{played} updates for {stated}");
     assert_eq!(most, 0);
+    fullest
 }
 
 const DEFAULTS: RVbapCartesianDefaults = RVbapCartesianDefaults {

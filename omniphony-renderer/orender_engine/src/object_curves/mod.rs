@@ -54,6 +54,10 @@ const LEAST_KNOT: f64 = 0.001;
 /// it plays the first at once (`SCHEDULE_CAPACITY` in its `schedule`).
 const HELD: usize = 8;
 
+/// Updates made or completed in a frame, at most, and so lists kept to make
+/// them from: those for later, and as many that are due at once.
+const MADE: usize = 2 * HELD;
+
 /// How fast an object whose movement turns out to be over, or none, or that is
 /// no longer to be drawn, goes back to the path stated, in steps a second.
 const RETURN: f64 = 2.0;
@@ -168,16 +172,43 @@ fn due(event: &REvent, meta: &RMetadataFrame, start: u64, rate: u32) -> u64 {
 
 /// How many samples an object that is `off` the path stated, in steps, takes
 /// to go back to it.
-/// When each update in `frame`, which starts at `start`, is over with: an
-/// object it states may have the last of its dates.
+/// The date of each update in `frame`, which starts at `start`: of one that
+/// states an object several times, the last date, that many times.
 fn dates(frame: &RDecodedFrame, start: u64, rate: u32) -> impl Iterator<Item = u64> {
-    frame.metadata.iter().filter_map(move |meta| {
+    frame.metadata.iter().flat_map(move |meta| {
         let dates = meta
             .events
             .iter()
             .map(|event| due(event, meta, start, rate));
-        dates.max()
+        std::iter::repeat_n(
+            dates.max().unwrap_or(start),
+            most_stated(&meta.events).min(HELD + 1),
+        )
     })
+}
+
+/// How many updates in `frame` state objects.
+fn stating(frame: &RDecodedFrame) -> usize {
+    let updates = frame.metadata.iter();
+    updates.filter(|meta| !meta.events.is_empty()).count()
+}
+
+/// How many times the object stated the most is.
+fn most_stated(events: &[REvent]) -> usize {
+    // Each one once, in order, as decoders give them.
+    if events.is_sorted_by(|a, b| a.id < b.id) {
+        return events.len().min(1);
+    }
+    // (Too many to follow, they are too many to compare.)
+    if events.len() > MAX_OBJECTS {
+        return events.len();
+    }
+    let times = |id| events.iter().filter(|event| event.id == id).count();
+    events
+        .iter()
+        .map(|event| times(event.id))
+        .max()
+        .unwrap_or(0)
 }
 
 fn way_back(off: [f64; 3], rate: u32) -> u64 {
@@ -316,11 +347,7 @@ impl ObjectCurves {
         }
         self.held.retain(|&at| at > start);
         // (Taken out below, once it is known what the frame gets.)
-        let own = frame
-            .metadata
-            .iter()
-            .filter(|m| !m.events.is_empty())
-            .count();
+        let own = dates(frame, start, self.rate).count();
         if let Some(meta) = frame.metadata.first() {
             self.bridge_clock = meta.sample_pos.wrapping_sub(start);
         } else if self.knot.is_none_or(|knot| knot >= self.released)
@@ -366,7 +393,9 @@ impl ObjectCurves {
             }
             knot = Some(self.next_knot(now));
         }
-        !self.room_for_added(start)
+        // One more may be added on the first sample, where nothing is held.
+        let own = stating(frame);
+        own + self.added.len() >= MADE || !self.room_for_added(start)
     }
 
     /// Whether the renderer can hold the updates `added` in the frame that
@@ -905,16 +934,13 @@ impl<T> Default for Spare<T> {
 }
 
 impl<T> Spare<T> {
-    /// More than a frame ever has updates added to it.
-    const MOST: usize = 8;
-
     fn keep(&mut self, mut list: RVec<T>) {
         // (One without memory would take the place of one with some.)
         if list.capacity() == 0 {
             return;
         }
         list.clear();
-        if self.0.len() < Self::MOST {
+        if self.0.len() < MADE {
             self.0.push(list);
         } else if let Some(least) = self.0.iter_mut().min_by_key(|kept| kept.capacity())
             && least.capacity() < list.capacity()

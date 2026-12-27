@@ -75,7 +75,7 @@ fn packets(payloads: &[Payload], length: u64, frame: u64) -> Vec<DecodedPacket> 
                         .events
                         .iter()
                         .map(|e| REvent {
-                            sample_pos: p.at + CLOCK,
+                            sample_pos: p.at + e.sample_pos + CLOCK,
                             ramp_duration: if e.ramp_duration > 0 {
                                 e.ramp_duration
                             } else {
@@ -636,16 +636,20 @@ fn payloads_dated_past_their_frame_are_followed() {
 }
 
 /// How many updates of an object the renderer has to hold for later in each
-/// frame, each of them stating every object.
+/// frame, at most: event by event, as it takes them in.
 fn held(stream: &[DecodedPacket]) -> Vec<usize> {
     let (mut start, mut held) = (0, Vec::new());
     let frames = stream.iter().flat_map(|p| p.result.frames.iter());
     frames
         .map(|frame| {
-            held.retain(|&at| at > start);
-            held.extend(dates(frame, start, RATE).filter(|&at| at > start));
+            for meta in frame.metadata.iter() {
+                let date = |e: &REvent| (e.id, start + (e.sample_pos - meta.sample_pos));
+                held.extend(meta.events.iter().map(date));
+            }
+            held.retain(|&(_, at)| at > start);
             start += u64::from(frame.sample_count);
-            held.len()
+            let of = |id| held.iter().filter(|held| held.0 == id).count();
+            (0..3).map(of).max().unwrap()
         })
         .collect()
 }
@@ -720,6 +724,53 @@ fn a_frame_gets_no_more_updates_than_the_renderer_holds() {
     assert!(redrawn > 50 && left > 20, "{redrawn} redrawn, {left} left");
 }
 
+/// Nor when a payload states one object several times.
+#[test]
+fn an_object_stated_again_and_again_is_counted_as_often() {
+    const FRAME: u64 = 4096;
+    let mut payloads = encoded(400, &[&walk]);
+    let crowded = 60 * FRAME;
+    payloads.retain(|p| p.at + BLOCK <= crowded || p.at >= crowded + FRAME);
+    let of = |part: u64| REvent {
+        sample_pos: part * 256,
+        ramp_duration: 256,
+        ..event(
+            0,
+            rounded(walk((crowded + part * 256) as f64 / f64::from(RATE))),
+        )
+    };
+    payloads.push(Payload {
+        at: crowded + 2048,
+        ramp: 256,
+        events: (0..8).map(of).collect(),
+    });
+    payloads.sort_by_key(|p| p.at);
+    for by in [0, 700, 3000] {
+        assert!(holdable(
+            || ahead(&payloads, 150 * FRAME, FRAME, by),
+            &format!("{by} ahead")
+        ));
+    }
+}
+
+/// Payloads that state one object each are followed, but for more of them in a
+/// frame than there is memory kept for.
+#[test]
+fn a_payload_an_object_is_followed_up_to_a_point() {
+    for (objects, is_redrawn) in [(1, true), (12, true), (20, false)] {
+        let mut apart = Vec::new();
+        for payload in encoded(200, &vec![&walk as &dyn Fn(f64) -> [f64; 3]; objects]) {
+            apart.extend(payload.events.iter().map(|event| Payload {
+                events: vec![event.clone()],
+                ..payload
+            }));
+        }
+        let stream = || packets(&apart, 200 * BLOCK, BLOCK);
+        let redrawn = events(&stream()) != events(&curved(stream()));
+        assert_eq!(redrawn, is_redrawn, "{objects} objects");
+    }
+}
+
 /// Nor when payloads come closer or further apart from one frame to the next:
 /// what is added for a later frame leaves room for its own.
 #[test]
@@ -753,6 +804,14 @@ fn updates_added_ahead_leave_room_for_the_next_frames() {
             let there = |t: f64| rounded(walk(t / f64::from(RATE)));
             let mut events = vec![event(0, there(at as f64)), event(1, there(at as f64 + 9e4))];
             events[0].ramp_duration = ramp;
+            // In some, now and then, several for one object.
+            for part in 1..pick(120).saturating_sub(105 + 15 * u64::from(case % 3 > 0)) {
+                let sample_pos = part * (spacing / 16).max(1);
+                events.push(REvent {
+                    sample_pos,
+                    ..events[0].clone()
+                });
+            }
             // Not together, they are not followed.
             events[1].ramp_duration = ramp / (1 + u32::from(pick(40) == 0));
             payloads.push(Payload { at, ramp, events });
