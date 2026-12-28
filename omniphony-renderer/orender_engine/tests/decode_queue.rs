@@ -559,19 +559,14 @@ fn a_failed_packets_declaration_is_not_lost() {
         feed(&mut engine, (0..4).map(|_| packet_in(40, 0, false)));
         drain(&mut engine);
         assert_eq!(engine.source_label(), "2 channels");
-        let failed = engine.process_raw(&failing_packet_in(40, 1));
-        let failed = match failed {
-            Ok(chunks) if threaded => {
-                // The thread hands the error back with the packet's result.
-                frames(&mut engine, chunks);
-                engine.drain().map(|c| frames(&mut engine, c))
+        match engine.process_raw(&failing_packet_in(40, 1)) {
+            // Still on the thread: the drain passes over it.
+            Ok(chunks) => {
+                assert!(threaded && chunks.is_empty(), "the error reaches the host");
+                assert!(drain(&mut engine).is_empty());
             }
-            other => other.map(|c| frames(&mut engine, c)),
-        };
-        assert!(
-            failed.is_err(),
-            "threaded={threaded}: the error reaches the host"
-        );
+            Err(e) => assert!(e.to_string().contains("scripted error"), "{e:#}"),
+        }
         feed(&mut engine, (0..4).map(|_| packet_in(40, 1, false)));
         drain(&mut engine);
         assert_eq!(
@@ -786,6 +781,154 @@ fn a_failed_packet_costs_no_other_while_the_queues_empty() {
         let played: Vec<_> = out.iter().map(|b| b.1).collect();
         let good: Vec<_> = (0..2000).filter(|&i| !failing(i)).map(Some).collect();
         assert_eq!(played, good, "offset {offset}");
+    }
+}
+
+/// What a host got of a stream, its drain included.
+#[derive(Default)]
+struct Played {
+    blocks: Vec<Stamped>,
+    /// Calls that returned an error.
+    errors: usize,
+    /// Calls that rendered two packets.
+    pairs: usize,
+}
+
+impl Played {
+    fn stamps(&self) -> Vec<Option<i64>> {
+        self.blocks.iter().map(|b| b.1).collect()
+    }
+}
+
+/// Feed `packets` from the start of a stream, the `decode_thread` option on for
+/// those before `on_until`, then drain as a host does: it stops at an error,
+/// and nothing here lets it go on past one.
+fn play_live(
+    engine: &mut Engine,
+    control: &RendererControl,
+    on_until: usize,
+    packets: &[[u8; 5]],
+) -> Played {
+    // A new thread each time: it measures the packets' length anew.
+    control.live.write().options.decode_thread = false;
+    engine.reset();
+    assert!(!engine.decode_thread());
+    let mut got = Played::default();
+    for (i, packet) in packets.iter().enumerate() {
+        control.live.write().options.decode_thread = i < on_until;
+        engine.set_input_pts(Some(i as i64));
+        match engine.process_raw(packet) {
+            Ok(chunks) => {
+                assert!(chunks.len() <= 2, "{} blocks", chunks.len());
+                got.pairs += usize::from(chunks.len() == 2);
+                stamped(engine, chunks, &mut got.blocks);
+            }
+            Err(_) => got.errors += 1,
+        }
+    }
+    loop {
+        let chunks = engine.drain().expect("a drain that goes on");
+        if chunks.is_empty() {
+            return got;
+        }
+        stamped(engine, chunks, &mut got.blocks);
+    }
+}
+
+/// From this packet on the decode queue shrinks: the option is `turned_off`,
+/// which shrinks it at once, or the packets are 10 times longer, which does
+/// once they come out of it.
+const CHANGE: usize = 40;
+
+/// `n` packets that fill the queue up to its 32 at [`CHANGE`], for the one that
+/// far back is slow to decode. Those `failing` picks fail.
+fn shrinking(n: usize, turned_off: bool, failing: impl Fn(usize) -> bool) -> Vec<[u8; 5]> {
+    let mut packets: Vec<_> = (0..n)
+        .map(|i| {
+            let long = !turned_off && i >= CHANGE;
+            let length = if long { 400 } else { 40 };
+            if failing(i) {
+                failing_packet_in(length, 0)
+            } else {
+                packet_in(length, 0, false)
+            }
+        })
+        .collect();
+    packets[CHANGE - 33][2] = 30;
+    packets
+}
+
+/// Without the look-ahead too, a packet the bridge fails on costs its own audio
+/// only, wherever it falls while the decode thread's queue shrinks, and its
+/// error reaches the host once: turned off live or with packets getting longer,
+/// a call renders two packets, and the second one may be the one that failed.
+#[test]
+fn a_failed_packet_costs_no_other_while_the_decode_queue_shrinks() {
+    const PACKETS: usize = 90;
+    let (mut engine, _, control) = engine_with_control();
+    engine
+        .set_decode_thread_mode(DecodeThreadMode::Live)
+        .unwrap();
+    for (turned_off, places) in [
+        (true, CHANGE - 32..CHANGE + 34),
+        (false, CHANGE..CHANGE + 20),
+    ] {
+        let mut pairs = 0;
+        // One packet that fails, then two in a row.
+        for (first, run) in places
+            .clone()
+            .map(|first| (first, 1))
+            .chain(places.step_by(5).map(|first| (first, 2)))
+        {
+            let case = format!("turned_off={turned_off}, {run} failing from {first}");
+            let packets = shrinking(PACKETS, turned_off, |i| (first..first + run).contains(&i));
+
+            let inline = play_live(&mut engine, &control, 0, &packets);
+            assert_eq!(inline.errors, run, "{case}");
+
+            let on_until = if turned_off { CHANGE } else { PACKETS };
+            let got = play_live(&mut engine, &control, on_until, &packets);
+            assert_eq!(engine.decode_thread(), !turned_off, "{case}");
+            assert_eq!(got.errors, run, "{case}");
+            assert_eq!(got.stamps(), inline.stamps(), "{case}");
+            assert!(got.blocks == inline.blocks, "{case}: places and samples");
+            pairs += got.pairs;
+        }
+        assert!(pairs > 0, "turned_off={turned_off}: the queue never shrank");
+    }
+}
+
+/// The stream may end while the queue shrinks, on a call that left a failed
+/// packet in it or not: the drain goes past it to the good packets behind, for
+/// a host that gives up a drain at its first error.
+#[test]
+fn a_failed_packet_does_not_end_the_drain_of_a_shrinking_queue() {
+    let (mut engine, _, control) = engine_with_control();
+    engine
+        .set_decode_thread_mode(DecodeThreadMode::Live)
+        .unwrap();
+    // Longer packets reach the end of a full queue 32 packets later.
+    for (turned_off, shrinks_at) in [(true, CHANGE), (false, CHANGE + 32)] {
+        let mut skipped = 0;
+        for end in shrinks_at + 1..=shrinks_at + 6 {
+            for place in 0..4 {
+                let failing = |i: usize| i % 4 == place;
+                let packets = shrinking(end, turned_off, failing);
+                let on_until = if turned_off { CHANGE } else { end };
+                let got = play_live(&mut engine, &control, on_until, &packets);
+                let good: Vec<_> = (0..end)
+                    .filter(|&i| !failing(i))
+                    .map(|i| Some(i as i64))
+                    .collect();
+                assert_eq!(
+                    got.stamps(),
+                    good,
+                    "turned_off={turned_off}, {end} packets, failing at {place} of 4"
+                );
+                skipped += end - good.len() - got.errors;
+            }
+        }
+        assert!(skipped > 0, "turned_off={turned_off}: no drain met one");
     }
 }
 
