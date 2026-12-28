@@ -3,18 +3,19 @@
 
 use super::*;
 use abi_stable::std_types::ROption;
-use bridge_api::RPushResult;
+use bridge_api::{RChannelGain, RPushResult};
 
 const RATE: u32 = 48_000;
 /// What a delivery stream's ramps are, and its frames here.
 const BLOCK: u64 = 1536;
 const AHEAD: u64 = 24_000;
-/// The objects declared, unless a test says otherwise: all there can be.
+/// The objects declared, unless a test says otherwise: all there can be, after
+/// two fixed channels.
 const DECLARED: [(u32, usize); MAX_OBJECTS] = {
     let mut declared = [(0, 0); MAX_OBJECTS];
     let mut id = 0;
     while id < MAX_OBJECTS {
-        declared[id] = (id as u32, id);
+        declared[id] = (id as u32, id + 2);
         id += 1;
     }
     declared
@@ -487,18 +488,26 @@ fn sizes_and_gains_are_the_streams_own() {
     assert!(furthest(&stated, &drawn, 0) > 0.1);
 }
 
+/// What nothing is drawn of has nothing said of it: whatever the renderer has
+/// it as, an update added leaves it so.
 #[test]
-fn an_update_between_two_payloads_states_the_fixed_channels_too() {
-    let drawn = curved(packets(&encoded(300, &[&walk]), 300 * BLOCK, BLOCK));
-    let mut payloads = 0;
-    for frame in drawn.iter().flat_map(|p| p.result.frames.iter()) {
-        for meta in frame.metadata.iter() {
-            payloads += 1;
-            assert_eq!(meta.channel_gains.len(), 1);
-            assert_eq!(meta.channel_gains[0].gain_db, -3);
-        }
-    }
-    assert!(payloads > 200, "{payloads}");
+fn an_update_added_is_for_what_is_drawn_alone() {
+    let still = |_: f64| [0.5, 0.5, 0.0];
+    let stream = || packets(&encoded(300, &[&still, &walk]), 300 * BLOCK, BLOCK);
+    let payloads = |stream: &[DecodedPacket]| -> Vec<(usize, Vec<u32>)> {
+        let frames = stream.iter().flat_map(|p| p.result.frames.iter());
+        let payloads = frames.flat_map(|frame| frame.metadata.iter());
+        payloads
+            .map(|meta| {
+                let ids = meta.events.iter().map(|event| event.id);
+                (meta.channel_gains.len(), ids.collect())
+            })
+            .collect()
+    };
+    let (stated, drawn) = (payloads(&stream()), payloads(&curved(stream())));
+    let added = drawn.iter().filter(|what| **what == (0, vec![1])).count();
+    assert!(added > 100, "{added}");
+    assert_eq!(drawn.len(), stated.len() + added);
 }
 
 fn without_samples() -> RDecodedFrame {
@@ -992,7 +1001,6 @@ fn what_is_kept_of_a_stream_without_samples_is_bounded() {
                 curves.breaks.len(),
                 curves.to_come.len(),
                 curves.added.len(),
-                curves.stated.len(),
                 paths.tracks.len(),
             ];
             assert!(kept.iter().all(|&kept| kept <= 32), "{case}: {kept:?}");
@@ -1710,7 +1718,7 @@ fn objects_without_number_are_not_kept() {
             release(&mut curves, &mut packet);
         }
         assert!(curves.paths.tracks.len() <= 2 * MAX_OBJECTS, "{round}");
-        assert!(curves.stated.len() <= 2 * MAX_OBJECTS, "{round}");
+        assert!(curves.holders.len() <= 2 * MAX_OBJECTS, "{round}");
         assert!(curves.breaks.len() <= 2, "{round}");
     }
 }

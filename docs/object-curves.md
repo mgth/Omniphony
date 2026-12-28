@@ -20,6 +20,9 @@ It leaves alone, update for update:
 - objects that stand still, tremble between two positions, jump, or go from
   stop to stop;
 - positions that are not on the grid, which nobody rounded;
+- an object that shares its audio channel with another one, and, when the
+  stream gives channels to other objects, every object until it is placed
+  again;
 - decoded frames that would have more than eight updates of an object once
   redrawn, which is all the renderer holds at a time: very long ones, or ones
   with many short ramps;

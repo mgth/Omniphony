@@ -1,0 +1,769 @@
+//! What a stream is heard as with the movements redrawn, against what it is
+//! heard as without, whatever it states: objects that swap channels, leave
+//! theirs, come back or share one, gains and places stated again or left out,
+//! objects that stand beside one that moves, updates of a few objects or of
+//! none, no rate, drains, seeks and resets, the option turned off and on again,
+//! decoded inline or on its thread.
+//!
+//! A channel at a time, each with a level that does not change: what is heard
+//! is then where it is and how loud, sample by sample.
+
+use super::MOST_DRAWN;
+use crate::bridge_loader::{BridgeLibs, LoadedBridge};
+use crate::bridge_set::BridgeSet;
+use crate::decode_step::LogLevelSync;
+use crate::renderer_build::{HostBuildOptions, build_spatial_renderer};
+use crate::{Engine, LookAheadMode, RenderedAudio};
+use abi_stable::prefix_type::PrefixTypeTrait;
+use abi_stable::sabi_trait::prelude::TD_Opaque;
+use abi_stable::std_types::{ROption, RSlice, RStr, RString, RVec};
+use bridge_api::*;
+use renderer::live_params::RendererControl;
+use renderer::speaker_layout::SpeakerLayout;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// One fixed channel, then one for each object there can be at once.
+const FIXED: u32 = 1;
+const CHANNELS: u32 = 5;
+/// More objects than channels: some are left out. The first ones walk.
+const OBJECTS: u32 = 6;
+/// The stereo layout: left, right and the low frequencies.
+const SPEAKERS: usize = 3;
+const RATE: u64 = 48_000;
+
+/// Nothing is stated from this long before the end: an object is known to have
+/// stopped after two seconds, and goes back to its path in a quarter of one.
+const QUIET: u64 = 120_000;
+
+/// How much louder or softer in a speaker an object is for being drawn, at
+/// most, to one at full level: that of half a step on each axis.
+const HALF_A_STEP: f32 = 0.03;
+
+/// The same numbers each time (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        let mut random = Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        random.below(2);
+        random
+    }
+
+    fn below(&mut self, most: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) % most
+    }
+
+    fn one_in(&mut self, times: u64) -> bool {
+        self.below(times) == 0
+    }
+
+    fn gain(&mut self) -> i8 {
+        [0, -3, -20, i8::MIN][self.below(4) as usize]
+    }
+}
+
+/// What the host does before a packet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Host {
+    Feed,
+    /// It takes all there is.
+    Drain,
+    /// It takes all there is, and goes elsewhere in the stream.
+    Seek,
+    /// The option is turned off, or on again.
+    Turn,
+    /// It takes all there is, then the option is turned.
+    DrainTurn,
+}
+
+struct Packet {
+    host: Host,
+    did_reset: bool,
+    frames: Vec<RDecodedFrame>,
+}
+
+struct Stream {
+    packets: Vec<Packet>,
+    /// The channels one that walks was ever on.
+    walked: Vec<bool>,
+    samples: u64,
+    /// Where audio comes after a frame without any. The renderer starts a
+    /// movement there from the gains of another object, curves or not, and is
+    /// on its own ones [`STRIDE`] samples later: these are not compared.
+    after_none: Vec<usize>,
+}
+
+/// The samples the renderer looks an object's gains up once for.
+const STRIDE: usize = 8;
+
+fn place(place: [f64; 3]) -> [f64; 3] {
+    let step = |v: f64, codes: f64| (v * codes).round() / codes;
+    [
+        step(place[0], 31.0),
+        step(place[1], 31.0),
+        step(place[2], 15.0),
+    ]
+}
+
+fn stream(seed: u64) -> Stream {
+    let random = &mut Random::new(seed);
+    let samples = [40, 480, 1536, 4096][random.below(4) as usize];
+    // Without a rate, all along or for a while.
+    let rateless = random.one_in(8);
+    let walkers = 1 + random.below(2) as u32;
+    let ahead = [0, 0, 900, 5000][random.below(4) as usize];
+    // How rare what is not a walk is: some streams state little else.
+    let rare = [6, 20, 60][random.below(3) as usize] * (1536 / samples).max(1);
+    // And what the host does: in some it is most of what happens.
+    let turns = match random.one_in(3) {
+        true => 25 * (1536 / samples).max(1),
+        false => 6 * rare,
+    };
+    let length = 190_000 + random.below(30_000);
+
+    let mut declared: Vec<(u32, u32)> = (0..CHANNELS - FIXED).map(|i| (i, FIXED + i)).collect();
+    let mut walked = vec![false; CHANNELS as usize];
+    let mut places = [[0.0; 3]; OBJECTS as usize];
+    let mut sizes = [0.0; OBJECTS as usize];
+    let mut gains = [0i8; OBJECTS as usize];
+    for (id, place) in places.iter_mut().enumerate() {
+        *place = [[1.0, -1.0, 0.0][id % 3], [1.0, 0.0, -1.0][id / 2], 0.0];
+    }
+    let speed: [f64; 2] = [0, 1].map(|_| 0.05 + random.below(20) as f64 / 100.0);
+    let walk = |id: u32, at: u64| {
+        let way = at as f64 / RATE as f64 * speed[id as usize] - 0.3;
+        match id {
+            0 => place([way, 1.0, 0.0]),
+            _ => place([-way, -way, 0.0]),
+        }
+    };
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut after_none = Vec::new();
+    let mut at = 0;
+    let mut all_again = true;
+    let mut no_rate_until = 0;
+    while at < length {
+        let quiet = at + QUIET > length;
+        let odd = |random: &mut Random, times: u64| !quiet && at > 0 && random.one_in(times);
+        let mut packet = Packet {
+            host: Host::Feed,
+            did_reset: false,
+            frames: Vec::new(),
+        };
+        let mut new_segment = false;
+        if odd(random, turns) {
+            let host = [Host::Drain, Host::Seek, Host::Turn, Host::DrainTurn];
+            packet.host = host[random.below(4) as usize];
+            all_again |= packet.host == Host::Seek;
+        } else if odd(random, 20 * rare) {
+            packet.did_reset = true;
+            all_again = true;
+        } else if odd(random, 20 * rare) {
+            new_segment = true;
+            all_again = true;
+        }
+        if odd(random, 30 * rare) {
+            no_rate_until = at + random.below(6) * samples;
+        }
+        // What comes with what the host does is not known of ahead.
+        let rare = if packet.host == Host::Feed { rare } else { 2 };
+        let rate = if rateless || at < no_rate_until {
+            0
+        } else {
+            RATE
+        };
+
+        let event = |id: u32, at: u64, place: [f64; 3], gain: i8, size: f64, ramp: u32| REvent {
+            id,
+            sample_pos: at,
+            has_pos: true,
+            pos: place,
+            gain_db: gain,
+            size: [size; 3],
+            ramp_duration: ramp,
+        };
+        let mut payloads: Vec<RMetadataFrame> = Vec::new();
+        let payload = || RMetadataFrame {
+            events: RVec::new(),
+            object_channels: RVec::new(),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: at,
+            ramp_duration: 0,
+        };
+        let declaration = |declared: &[(u32, u32)]| -> RVec<RObjectChannel> {
+            let all = declared.iter();
+            all.map(|&(id, channel)| RObjectChannel { id, channel })
+                .collect()
+        };
+        if std::mem::take(&mut all_again) {
+            let mut first = payload();
+            first.object_channels = declaration(&declared);
+            for id in 0..OBJECTS {
+                let slot = id as usize;
+                if id < walkers {
+                    places[slot] = walk(id, at);
+                }
+                first
+                    .events
+                    .push(event(id, at, places[slot], gains[slot], sizes[slot], 0));
+            }
+            let channel_gains = (0..FIXED).map(|channel| RChannelGain {
+                channel,
+                gain_db: -3,
+            });
+            first.channel_gains = channel_gains.collect();
+            payloads.push(first);
+        }
+        // Who is on what channel.
+        if odd(random, 2 * rare) {
+            let last = declared.len();
+            match random.below(7) {
+                // Two swap, or one takes a channel another keeps.
+                0 | 1 if last > 1 => {
+                    let (a, b) = (random.below(last as u64), random.below(last as u64));
+                    let (a, b) = (a as usize, b as usize);
+                    (declared[a].1, declared[b].1) = (declared[b].1, declared[a].1);
+                }
+                2 if last > 1 => {
+                    let a = random.below(last as u64) as usize;
+                    declared[a].1 = FIXED + random.below(u64::from(CHANNELS - FIXED)) as u32;
+                }
+                // One leaves.
+                3 if last > 1 => {
+                    declared.remove(random.below(last as u64) as usize);
+                }
+                // One comes, or comes back, wherever that is.
+                4 | 5 if last < 2 * CHANNELS as usize => declared.push((
+                    random.below(u64::from(OBJECTS)) as u32,
+                    FIXED + random.below(u64::from(CHANNELS - FIXED)) as u32,
+                )),
+                // In another order, or the same again.
+                _ => declared.rotate_left(random.below(last as u64) as usize),
+            }
+            let mut told = payload();
+            told.object_channels = declaration(&declared);
+            if random.one_in(3) {
+                for id in 0..OBJECTS {
+                    if random.one_in(2) {
+                        continue;
+                    }
+                    let slot = id as usize;
+                    let mut event = event(id, at, places[slot], gains[slot], sizes[slot], 0);
+                    event.has_pos = random.one_in(2);
+                    told.events.push(event);
+                }
+            }
+            if random.one_in(3) {
+                after_none.push(at as usize);
+                packet.frames.push(frame(0, rate, vec![told]));
+            } else {
+                payloads.push(told);
+            }
+        }
+        for &(id, channel) in &declared {
+            walked[channel as usize] |= id < walkers;
+        }
+        // The walk.
+        let date = at + ahead;
+        let mut steps = payload();
+        for id in 0..walkers {
+            let there = walk(id, date);
+            if !quiet && there != places[id as usize] {
+                places[id as usize] = there;
+                let gain = gains[id as usize];
+                steps.events.push(event(id, date, there, gain, 0.0, 1536));
+            }
+        }
+        // The others with it, or not.
+        if !steps.events.is_empty() {
+            for id in walkers..OBJECTS {
+                if random.one_in(4) {
+                    let slot = id as usize;
+                    let again = event(id, date, places[slot], gains[slot], sizes[slot], 1536);
+                    steps.events.push(again);
+                }
+            }
+            payloads.push(steps);
+        }
+        // What is stated beside it: a gain, a place, a size, of an object or
+        // of several, once or twice, soon or later.
+        let mut packets_before = Vec::new();
+        while odd(random, rare) {
+            let mut aside = payload();
+            for _ in 0..random.below(4) {
+                let id = random.below(u64::from(OBJECTS)) as u32;
+                let slot = id as usize;
+                gains[slot] = random.gain();
+                let alone = random.one_in(2);
+                if id >= walkers && !alone {
+                    places[slot][1] = random.below(3) as f64 - 1.0;
+                    sizes[slot] = random.below(3) as f64 / 4.0;
+                }
+                let date = match random.below(4) {
+                    0 => date + random.below(3000),
+                    1 => at.saturating_sub(random.below(3000)),
+                    _ => date,
+                };
+                let ramp = [0, 1, 1536, 9000][random.below(4) as usize];
+                let mut event = event(id, date, places[slot], gains[slot], sizes[slot], ramp);
+                event.has_pos = !alone;
+                aside.events.push(event);
+            }
+            if random.one_in(2) {
+                let one_of = if random.one_in(6) { CHANNELS } else { FIXED };
+                aside.channel_gains.push(RChannelGain {
+                    channel: random.below(u64::from(one_of)) as u32,
+                    gain_db: random.gain(),
+                });
+            }
+            let way = random.below(4);
+            if way < 2 {
+                after_none.push(at as usize);
+            }
+            match way {
+                // In a frame without audio, or a packet of its own.
+                0 => packet.frames.push(frame(0, rate, vec![aside])),
+                1 if packet.host == Host::Feed && !packet.did_reset => {
+                    packets_before.push(Packet {
+                        host: Host::Feed,
+                        did_reset: false,
+                        frames: vec![frame(0, rate, vec![aside])],
+                    });
+                }
+                2 => payloads.insert(0, aside),
+                _ => payloads.push(aside),
+            }
+        }
+        if new_segment || packet.did_reset || packet.host == Host::Seek {
+            // What starts anew comes first.
+            packet.frames.clear();
+        }
+        let mut sounding = frame(samples, rate, payloads);
+        sounding.is_new_segment = new_segment;
+        if matches!(packet.host, Host::Turn | Host::DrainTurn)
+            && !packet.frames.is_empty()
+            && random.one_in(2)
+        {
+            // What has no audio, in a packet of its own.
+            packets.push(Packet {
+                host: std::mem::replace(&mut packet.host, Host::Feed),
+                did_reset: false,
+                frames: std::mem::take(&mut packet.frames),
+            });
+        }
+        packet.frames.push(sounding);
+        packets.append(&mut packets_before);
+        packets.push(packet);
+        at += samples;
+    }
+    Stream {
+        packets,
+        walked,
+        samples: at,
+        after_none,
+    }
+}
+
+/// A frame without its audio: [`Scripted`] makes it, for one channel.
+fn frame(samples: u64, rate: u64, metadata: Vec<RMetadataFrame>) -> RDecodedFrame {
+    RDecodedFrame {
+        sampling_frequency: rate as u32,
+        sample_count: samples as u32,
+        channel_count: CHANNELS,
+        pcm: RVec::new(),
+        channel_labels: (0..CHANNELS)
+            .map(|channel| match channel < FIXED {
+                true => RChannelLabel::L,
+                false => RChannelLabel::Object,
+            })
+            .collect(),
+        metadata: metadata.into(),
+        drc_gain: 1.0,
+        drc_ramp_duration: 0,
+        dialogue_level: ROption::RNone,
+        is_new_segment: false,
+    }
+}
+
+/// A bridge that finds the next packet of a stream in each packet, with
+/// nothing but `channel` in it.
+struct Scripted {
+    packets: std::vec::IntoIter<Packet>,
+    channel: usize,
+}
+
+impl FormatBridge for Scripted {
+    fn push_packet(&mut self, data: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RPushResult {
+        // (An empty one asks for what is held back: nothing.)
+        let packet = (!data.is_empty()).then(|| self.packets.next()).flatten();
+        let did_reset = packet.as_ref().is_some_and(|packet| packet.did_reset);
+        let mut frames = packet.map(|packet| packet.frames).unwrap_or_default();
+        for frame in &mut frames {
+            let mut pcm = vec![0; frame.sample_count as usize * CHANNELS as usize];
+            let channel = pcm.iter_mut().skip(self.channel);
+            channel
+                .step_by(CHANNELS as usize)
+                .for_each(|s| *s = 1 << 22);
+            frame.pcm = pcm.into();
+        }
+        RPushResult {
+            frames: frames.into(),
+            error_message: RString::new(),
+            did_reset,
+        }
+    }
+    fn reset(&mut self) {}
+    fn is_ready(&self) -> bool {
+        true
+    }
+    fn has_objects(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, _: RStr<'_>, _: RStr<'_>) -> bool {
+        true
+    }
+    fn coordinate_format(&self) -> RCoordinateFormat {
+        RCoordinateFormat::Cartesian
+    }
+    fn vbap_cartesian_defaults(&self) -> RVbapCartesianDefaults {
+        RVbapCartesianDefaults {
+            x_size: 3,
+            y_size: 3,
+            z_size: 3,
+            z_neg_size: 0,
+            allow_negative_z: false,
+        }
+    }
+    fn preferred_vbap_table_mode(&self) -> RVbapTableMode {
+        RVbapTableMode::Cartesian
+    }
+    fn supported_drc_modes(&self) -> RVec<RString> {
+        RVec::new()
+    }
+    fn set_drc_mode(&mut self, _: RStr<'_>) -> bool {
+        false
+    }
+    fn fixed_channel_poses(&self) -> RVec<RChannelPose> {
+        RVec::new()
+    }
+    fn source_label(&self) -> RString {
+        RString::new()
+    }
+}
+
+extern "C" fn new_bridge(_: bool) -> FormatBridgeBox {
+    unreachable!()
+}
+extern "C" fn log_sink(_: usize) {}
+extern "C" fn source_families() -> RVec<RSourceFamily> {
+    RVec::new()
+}
+extern "C" fn probe(data: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RProbe {
+    RProbe::none(data.len() as u32)
+}
+extern "C" fn input_codecs() -> RVec<RString> {
+    RVec::new()
+}
+
+fn engine(packets: Vec<Packet>, channel: usize, threaded: bool) -> (Engine, Arc<RendererControl>) {
+    let scripted = Scripted {
+        packets: packets.into_iter(),
+        channel,
+    };
+    let bridge = FormatBridge_TO::from_value(scripted, TD_Opaque);
+    let renderer = build_spatial_renderer(
+        &HostBuildOptions::default(),
+        SpeakerLayout::preset_stereo().unwrap(),
+        RATE as u32,
+        bridge.vbap_cartesian_defaults(),
+        bridge.preferred_vbap_table_mode(),
+        None,
+    )
+    .unwrap();
+    let control = renderer.renderer_control();
+    let lib = BridgeLib {
+        new_bridge,
+        set_host_log_sink: log_sink,
+        source_families,
+        probe,
+        input_codecs,
+    }
+    .leak_into_prefix();
+    let loaded = LoadedBridge {
+        libs: BridgeLibs::single(lib),
+        bridge: BridgeSet::single(bridge),
+        log_level: LogLevelSync::new(),
+    };
+    let mut engine = Engine::new(loaded, renderer, RATE as u32);
+    engine.set_decode_thread(threaded).unwrap();
+    engine.set_look_ahead_mode(LookAheadMode::Live);
+    (engine, control)
+}
+
+/// What is heard of a channel of a stream: the level in each speaker.
+struct Heard {
+    levels: Vec<[f32; SPEAKERS]>,
+    /// The most an object was drawn in a frame.
+    drawn: u32,
+    active: bool,
+}
+
+fn play(stream: Stream, channel: usize, on: bool, threaded: bool) -> Heard {
+    let hosts: Vec<Host> = stream.packets.iter().map(|packet| packet.host).collect();
+    let (mut engine, control) = engine(stream.packets, channel, threaded);
+    control.live.write().options.object_curves = on;
+    MOST_DRAWN.set(0);
+    let mut heard = Heard {
+        levels: Vec::new(),
+        drawn: 0,
+        active: false,
+    };
+    fn take(heard: &mut Heard, engine: &mut Engine, blocks: Vec<RenderedAudio>) -> bool {
+        for block in &blocks {
+            assert_eq!(block.n_channels as usize, SPEAKERS);
+            let (levels, _) = block.samples.as_chunks::<SPEAKERS>();
+            heard.levels.extend_from_slice(levels);
+        }
+        let any = !blocks.is_empty();
+        engine.recycle(blocks);
+        any
+    }
+    let drain = |heard: &mut Heard, engine: &mut Engine| {
+        loop {
+            let blocks = engine.drain().unwrap();
+            if !take(heard, engine, blocks) {
+                return;
+            }
+        }
+    };
+    for host in hosts {
+        if matches!(host, Host::Drain | Host::Seek | Host::DrainTurn) {
+            drain(&mut heard, &mut engine);
+        }
+        if matches!(host, Host::Turn | Host::DrainTurn) && on {
+            let object_curves = &mut control.live.write().options.object_curves;
+            *object_curves = !*object_curves;
+        }
+        if host == Host::Seek {
+            engine.reset();
+        }
+        let blocks = engine.process_raw(&[0]).unwrap();
+        take(&mut heard, &mut engine, blocks);
+        heard.active |= control.object_curves_state().as_str() == "active";
+    }
+    drain(&mut heard, &mut engine);
+    heard.drawn = MOST_DRAWN.get();
+    heard
+}
+
+/// What is wrong with how `stream` is heard with its movements redrawn, and
+/// whether any was.
+fn compared(
+    name: &str,
+    stream: &dyn Fn() -> Stream,
+    channels: Range<usize>,
+    threaded: bool,
+) -> (Vec<String>, bool) {
+    let Stream {
+        walked,
+        samples,
+        after_none,
+        ..
+    } = stream();
+    let mut wrong = Vec::new();
+    let mut active = false;
+    for channel in channels {
+        let off = play(stream(), channel, false, false);
+        let mut on = play(stream(), channel, true, threaded);
+        active |= on.active;
+        let mut say = |what: String| wrong.push(format!("{name}, channel {channel}: {what}"));
+        assert_eq!(off.levels.len() as u64, samples);
+        if on.levels.len() != off.levels.len() {
+            say(format!(
+                "{} samples of {}",
+                on.levels.len(),
+                off.levels.len()
+            ));
+            continue;
+        }
+        for &at in &after_none {
+            on.levels[at..at + STRIDE].copy_from_slice(&off.levels[at..at + STRIDE]);
+        }
+        // A knot every 32 ms, and what the stream states and the renderer can
+        // hold in a frame.
+        if on.drawn > 32 {
+            say(format!("objects drawn {} times in a frame", on.drawn));
+        }
+        let both = || off.levels.iter().zip(&on.levels);
+        let first = |differs: &dyn Fn(&[f32; SPEAKERS], &[f32; SPEAKERS]) -> bool| {
+            let count = both().filter(|(off, on)| differs(off, on)).count();
+            let at = both().position(|(off, on)| differs(off, on));
+            at.map(|at| (at, count, off.levels[at], on.levels[at]))
+        };
+        if let Some(what) = first(&|off, on| (*off == [0.0; SPEAKERS]) != (*on == [0.0; SPEAKERS]))
+        {
+            say(format!("silent in one and not in the other: {what:?}"));
+        }
+        if !walked[channel]
+            && let Some(what) = first(&|off, on| off != on)
+        {
+            say(format!("not what stands there: {what:?}"));
+        }
+        let far = |off: &[f32; SPEAKERS], on: &[f32; SPEAKERS]| {
+            (0..SPEAKERS).any(|speaker| (off[speaker] - on[speaker]).abs() > HALF_A_STEP)
+        };
+        if let Some(what) = first(&far) {
+            say(format!("not on the path: {what:?}"));
+        }
+        if off.levels.last() != on.levels.last() {
+            let (off, on) = (off.levels.last(), on.levels.last());
+            say(format!("not where it ends: {off:?}, {on:?}"));
+        }
+    }
+    (wrong, active)
+}
+
+/// An object that walks and one that stands, until something is stated at
+/// `until` that is not known of ahead: the host has taken all there was before
+/// it, or turns the option off there. Nothing is stated after it.
+fn cut(until: u64, host: Host, silent: bool, what: &RMetadataFrame) -> Stream {
+    const SAMPLES: u64 = 480;
+    let walk = |at: u64| place([at as f64 / RATE as f64 * 0.15 - 0.3, 1.0, 0.0]);
+    let payload = |events: Vec<REvent>, channels: &[(u32, u32)], at: u64| RMetadataFrame {
+        events: events.into(),
+        object_channels: channels
+            .iter()
+            .map(|&(id, channel)| RObjectChannel { id, channel })
+            .collect(),
+        channel_gains: RVec::new(),
+        name_updates: RVec::new(),
+        sample_pos: at,
+        ramp_duration: 0,
+    };
+    let event = |id: u32, at: u64, pos: [f64; 3], gain_db: i8| REvent {
+        id,
+        sample_pos: at,
+        has_pos: true,
+        pos,
+        gain_db,
+        size: [0.0; 3],
+        ramp_duration: 1536,
+    };
+    let mut packets = Vec::new();
+    for at in (0..until + QUIET).step_by(SAMPLES as usize) {
+        let mut packet = Packet {
+            host: Host::Feed,
+            did_reset: false,
+            frames: Vec::new(),
+        };
+        let mut payloads = Vec::new();
+        if at == 0 {
+            let events = vec![event(0, 0, walk(0), 0), event(1, 0, [1.0, -1.0, 0.0], -20)];
+            payloads.push(payload(events, &[(0, 1), (1, 2)], 0));
+        } else if at < until && walk(at) != walk(at - SAMPLES) {
+            payloads.push(payload(vec![event(0, at, walk(at), 0)], &[], at));
+        } else if at == until {
+            packet.host = host;
+            let mut told = payload(Vec::new(), &[], at);
+            told.object_channels = what.object_channels.clone();
+            told.channel_gains = what.channel_gains.clone();
+            match silent {
+                true => packet.frames.push(frame(0, RATE, vec![told])),
+                false => payloads.push(told),
+            }
+        }
+        packet.frames.push(frame(SAMPLES, RATE, payloads));
+        packets.push(packet);
+    }
+    Stream {
+        samples: packets.len() as u64 * SAMPLES,
+        packets,
+        // Either channel is where the walk was left.
+        walked: (0..CHANNELS).map(|channel| channel == 1).collect(),
+        after_none: vec![until as usize],
+    }
+}
+
+/// Where it is too late to give an object back before its channel is another
+/// one's, or before its gain is stated as a fixed channel's, it is given back
+/// for what it was.
+#[test]
+fn what_is_not_known_of_ahead_is_not_undone() {
+    let (swapped, left) = (vec![(0, 2), (1, 1)], vec![(1, 2)]);
+    let (kept, gain) = (vec![], Some(-20));
+    let mut wrong = Vec::new();
+    let mut drawn = 0;
+    for (index, (declared, gain)) in [(swapped, None), (left, None), (kept, gain)]
+        .into_iter()
+        .enumerate()
+    {
+        for host in [Host::Drain, Host::Turn, Host::DrainTurn] {
+            for silent in [false, true] {
+                for until in [100_320, 105_600] {
+                    let object = |&(id, channel): &(u32, u32)| RObjectChannel { id, channel };
+                    let gains = gain.iter().map(|&gain_db| RChannelGain {
+                        channel: 1,
+                        gain_db,
+                    });
+                    let what = RMetadataFrame {
+                        events: RVec::new(),
+                        object_channels: declared.iter().map(object).collect(),
+                        channel_gains: gains.collect(),
+                        name_updates: RVec::new(),
+                        sample_pos: 0,
+                        ramp_duration: 0,
+                    };
+                    let name = format!("{index} {host:?} {silent} {until}");
+                    let stream = || cut(until, host, silent, &what);
+                    let (what, active) = compared(&name, &stream, 1..3, false);
+                    wrong.extend(what);
+                    drawn += usize::from(active);
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(drawn, 36);
+}
+
+/// Streams enough for what they state to meet. More of them, or one, with
+/// `CURVES_CONTRACT_SEEDS=<first>..<last>`.
+#[test]
+fn a_stream_is_heard_as_without_whatever_it_states() {
+    let asked = std::env::var("CURVES_CONTRACT_SEEDS").ok();
+    let asked = asked.and_then(|asked| {
+        let (first, last) = asked.split_once("..")?;
+        Some(first.parse().ok()?..last.parse().ok()?)
+    });
+    let asked: Option<Range<u64>> = asked;
+    // (The last ones found what the first do not.)
+    let seeds: Vec<u64> = asked.map_or_else(
+        || (0..8).chain([62, 72, 107, 1206]).collect(),
+        Iterator::collect,
+    );
+    let (mut wrong, mut active, all) = (Vec::new(), 0, seeds.len());
+    for seed in seeds {
+        let name = format!("stream {seed}");
+        let threaded = seed % 2 == 1;
+        let (what, moved) = compared(&name, &|| stream(seed), 0..CHANNELS as usize, threaded);
+        wrong.extend(what);
+        active += usize::from(moved);
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert!(all < 12 || active * 3 > all, "{active} of {all} drawn");
+}
