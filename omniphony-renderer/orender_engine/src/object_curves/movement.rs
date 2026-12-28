@@ -215,6 +215,8 @@ impl Finder {
         // The last move had not got where it was sent when something else took
         // over: what follows the same way carries it on.
         let mut under_way = false;
+        // (The leaps come in order, like the corners.)
+        let mut leap = 0;
         for (index, (a, b)) in track
             .points
             .iter()
@@ -231,7 +233,10 @@ impl Finder {
                 continue;
             }
             let by = (b.place[axis] - a.place[axis]) / GRID[axis];
-            let leaps = self.leaps.iter().any(|l| l.0 < end && l.1 > start);
+            while self.leaps.get(leap).is_some_and(|l| l.1 <= start) {
+                leap += 1;
+            }
+            let leaps = self.leaps.get(leap).is_some_and(|l| l.0 < end);
             let cut = barred || leaps;
             match self.moves.last_mut() {
                 Some(last) if under_way && !cut && last.by * by > 0.0 => {

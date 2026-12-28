@@ -81,8 +81,17 @@ const MAX_BREAKS: usize = 64;
 /// took less than a hundredth of it, 32 objects all on their way at once take
 /// half at most. Past that, those there is nothing left for are given back to
 /// the stream until there is.
+///
+/// Following the stream has as much, on its own: past that, a payload is not
+/// followed.
 const WORK_A_SECOND: u64 = 10_000_000;
 const WORK_IN_A_ROW: u64 = 250_000;
+
+/// The work that so many samples cover. At no rate, they last no time.
+fn covered(samples: u32, rate: u32) -> u64 {
+    let work = u64::from(samples) * WORK_A_SECOND;
+    work.checked_div(u64::from(rate)).unwrap_or(0)
+}
 
 /// The room a list may have and be kept for its memory: the objects of a
 /// presentation, stated twice over.
@@ -347,10 +356,12 @@ impl ObjectCurves {
     /// What is kept of a stream: of each kind, how many there are, and how many
     /// there can be whatever the stream does. (The dates and the scratch lists
     /// not named here are as long as one of these, or of a fixed length.)
-    pub fn kept(&self) -> [(&'static str, usize, usize); 14] {
+    pub fn kept(&self) -> [(&'static str, usize, usize); 16] {
         let (events, gains, lists) = (&self.spare_events, &self.spare_gains, &self.spare_lists);
         let spare = events.0.len().max(gains.0.len()).max(lists.0.len());
         let room = events.room().max(gains.room()).max(lists.room());
+        let points = self.paths.tracks.iter().map(|track| track.points.len());
+        let points = points.max().unwrap_or(0);
         // (Where there is room for one more object, a payload may state as many
         // again.)
         [
@@ -365,6 +376,8 @@ impl ObjectCurves {
             ("objects followed", self.curves.len(), 2 * MAX_OBJECTS),
             ("corners", self.paths.corners.len(), path::MAX_CORNERS),
             ("starts", self.paths.starts.len(), path::MAX_CORNERS),
+            ("points of an object", points, path::MAX_CORNERS),
+            ("labels", self.labels.len(), MAX_ROOM),
             ("spare paths", self.paths.spare.len(), 2 * MAX_OBJECTS),
             ("spare lists", spare, MADE),
             ("room in a spare list", room, MAX_ROOM),
@@ -395,12 +408,17 @@ impl ObjectCurves {
     fn note_frame(&mut self, frame: &RDecodedFrame) {
         let start = self.noted;
         self.noted += u64::from(frame.sample_count);
+        let covered = covered(frame.sample_count, frame.sampling_frequency);
+        self.paths.work = self.paths.work.saturating_sub(covered);
         let anew = frame.is_new_segment || frame.sampling_frequency != self.noted_rate;
         if anew || frame.channel_labels[..] != self.labels[..] {
             self.break_off(start, anew);
             self.noted_rate = frame.sampling_frequency;
             self.labels.clear();
-            self.labels.extend_from_slice(&frame.channel_labels);
+            // (More than there can be are new ones each time.)
+            if frame.channel_labels.len() <= MAX_ROOM {
+                self.labels.extend_from_slice(&frame.channel_labels);
+            }
         }
         if std::mem::take(&mut self.joining) {
             // What is stated until then may be older than what is not known.
@@ -448,6 +466,7 @@ impl ObjectCurves {
             let in_order = earliest == latest && earliest >= self.latest;
             self.latest = self.latest.max(latest);
             if !(together && in_order)
+                || rate == 0
                 || meta.events.len() > MAX_OBJECTS
                 || self.paths.tracks.len() > MAX_OBJECTS
                 || !self.paths.state(
@@ -505,8 +524,7 @@ impl ObjectCurves {
         let start = self.released;
         self.released += u64::from(frame.sample_count);
         self.rate = frame.sampling_frequency;
-        let samples = u64::from(frame.sample_count);
-        let covered = samples * WORK_A_SECOND / u64::from(self.rate.max(1));
+        let covered = covered(frame.sample_count, self.rate);
         self.work = self.work.saturating_sub(covered);
         let anew = |b: &Break| b.anew && b.at <= start;
         if let Some(last) = self.breaks.iter().rposition(anew) {
@@ -556,6 +574,11 @@ impl ObjectCurves {
         if own >= MADE || self.uncounted > 0 || start < self.unknown_until {
             return true;
         }
+        // Objects on their way back to their paths are still work, and there
+        // are frames that last no time. Nor is a list of any length kept.
+        if self.work >= 2 * WORK_IN_A_ROW || frame.metadata.len() > MAX_ROOM / 2 {
+            return true;
+        }
         self.own.clear();
         self.own.extend(dates(frame, start, self.rate));
         let last = self.released.saturating_sub(1);
@@ -583,12 +606,13 @@ impl ObjectCurves {
     /// Whether the renderer can hold the updates `added` in the frame that
     /// starts at `start`, in it and in those to come: beside the ones it holds
     /// already, and the stream's own.
-    fn room_for_added(&self, start: u64) -> bool {
+    fn room_for_added(&mut self, start: u64) -> bool {
         let last = self.added.iter().copied().max().unwrap_or(0);
         let mut latest = self.held;
         self.added.iter().for_each(|&at| latest.add(at));
         let mut frame = start;
         for &(with, at) in &self.to_come {
+            self.work += 1;
             // All that comes with a frame, then the next frame.
             if with > frame {
                 if latest.too_many_after(frame) {
@@ -738,7 +762,8 @@ impl ObjectCurves {
     fn state_objects(&mut self, meta: &RMetadataFrame, start: u64, rate: u32, until: u64) {
         for event in meta.events.iter() {
             let at = due(event, meta.sample_pos, start, rate);
-            if at >= until {
+            // (The renderer takes in nothing of an object not declared.)
+            if at >= until || !self.declared.contains(&event.id) {
                 continue;
             }
             let track = self.track(event.id);
@@ -917,6 +942,11 @@ impl ObjectCurves {
         };
         let mut any = false;
         for index in 0..self.curves.len() {
+            // Nobody hears one that is not declared.
+            if !self.declared.contains(&self.paths.tracks[index].id) {
+                self.curves[index] = Curve::default();
+                continue;
+            }
             self.draw_object(index, next, seen);
             any |= self.curves[index].update.is_some();
         }
@@ -940,8 +970,11 @@ impl ObjectCurves {
             starts, corners, ..
         } = &self.paths;
         let start = starts.get(starts.partition_point(|&at| at <= now)).copied();
-        let mut breaks = self.breaks.iter().map(|b| b.at.saturating_sub(1));
-        let start = start.into_iter().chain(breaks.find(|&at| at > now)).min();
+        let after = self
+            .breaks
+            .partition_point(|b| b.at.saturating_sub(1) <= now);
+        let before_break = self.breaks.get(after).map(|b| b.at - 1);
+        let start = start.into_iter().chain(before_break).min();
         let corner = corners
             .get(corners.partition_point(|&at| at <= now + least))
             .copied();

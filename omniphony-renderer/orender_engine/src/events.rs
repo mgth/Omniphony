@@ -100,10 +100,17 @@ impl From<&bridge_api::RMetadataFrame> for Configuration {
     }
 }
 
+/// The events whose memory is kept from one payload to the next: more than the
+/// objects of any presentation.
+pub(crate) const KEPT_EVENTS: usize = 256;
+
 impl Configuration {
     /// What `frame` states in place of what was here, in the same memory.
     pub fn refill(&mut self, frame: &bridge_api::RMetadataFrame) {
         self.events.clear();
+        // (One payload with any number of them does not leave their memory
+        // behind for ever.)
+        self.events.shrink_to(KEPT_EVENTS);
         self.events
             .extend(frame.events.iter().cloned().map(Event::from));
     }

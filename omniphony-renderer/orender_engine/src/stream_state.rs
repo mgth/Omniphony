@@ -601,6 +601,10 @@ impl StreamState {
         if undeclared {
             self.shown.truncate(self.shown_fixed + self.shown_ids.len());
         }
+        // (What a payload with any number of objects took is not kept.)
+        self.payload_objects.truncate(crate::events::KEPT_EVENTS);
+        self.payload_objects.shrink_to(crate::events::KEPT_EVENTS);
+        self.payload_ids.shrink_to(crate::events::KEPT_EVENTS);
         // A name update reaches the objects the payload leaves out too.
         let names_changed = std::mem::take(&mut self.names_changed);
         for (object, id) in self.shown[self.shown_fixed..]
@@ -611,7 +615,7 @@ impl StreamState {
             if let Some(name) = self.object_names.get(id)
                 && object.name != *name
             {
-                object.name.clone_from(name);
+                crate::osc::set_text(&mut object.name, name);
             }
         }
         if !undeclared {

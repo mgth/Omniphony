@@ -93,6 +93,9 @@ pub(super) struct Paths {
     last: u64,
     /// Where the stream broke off, when nothing has been stated since.
     broken: Option<u64>,
+    /// How many points have been gone over to follow the stream, less what the
+    /// audio noted since covers.
+    pub work: u64,
 }
 
 impl Paths {
@@ -103,6 +106,9 @@ impl Paths {
         if self.corners.get(index) == Some(&t) {
             return index;
         }
+        // (Making room for a point is less work than working one out.)
+        let moved = (self.corners.len() - index) as u64 / 8;
+        self.work += self.tracks.len() as u64 * (1 + moved);
         for track in &mut self.tracks {
             let before = index.checked_sub(1).map(|at| (at, track.points[at]));
             let (place, arrived) = if t >= track.ramp.start {
@@ -149,32 +155,47 @@ impl Paths {
         if self.tracks.is_empty() || self.broken.is_some_and(|at| at <= t) {
             return false;
         }
-        self.broken = Some(t);
+        let broken = self.broken.replace(t);
         // From the sample before: where an object starts again is the corner
         // at `t`, and it did not go there from where it was.
-        // (Without room for that corner, from the one before it.)
-        let index = if self.corners.len() < MAX_CORNERS {
+        // (Without room for that corner, or work left for it, from the one
+        // before it.)
+        let index = if self.corners.len() < MAX_CORNERS && !self.spent() {
             self.corner(t.saturating_sub(1))
         } else {
             let after = self.corners.partition_point(|&at| at < t);
             after.saturating_sub(1)
         };
+        // It is broken off already from a later corner on.
+        let until = broken.map_or(self.corners.len(), |at| {
+            self.corners.partition_point(|&corner| corner < at)
+        });
+        if broken.is_some() && index >= until {
+            return true;
+        }
+        self.work += self.tracks.len() as u64 * (until - index) as u64;
         for track in &mut self.tracks {
             track.fresh = true;
             track.barred = true;
-            for point in track.points.range_mut(index..) {
+            for point in track.points.range_mut(index..until) {
                 point.barred = true;
             }
         }
         true
     }
 
+    /// Whether following the stream has cost all it may for now.
+    fn spent(&self) -> bool {
+        self.work >= super::WORK_IN_A_ROW
+    }
+
     /// A payload states objects, from sample `start` on, over `ramp` samples,
     /// too few to be a movement when `at_once`.
     /// Returns false when it cannot be followed, which the caller answers by
-    /// breaking off there: one from before the last, or too many of them.
+    /// breaking off there: one from before the last, or too many of them, or
+    /// too much work.
     pub fn state(&mut self, start: u64, ramp: u32, at_once: bool, events: &[REvent]) -> bool {
-        if start < self.last || self.corners.len() + 2 > MAX_CORNERS {
+        if start < self.last || self.corners.len() + 2 > MAX_CORNERS || self.spent() {
             return false;
         }
         self.last = start;
@@ -186,15 +207,20 @@ impl Paths {
         let end = start + u64::from(ramp.max(1));
         let first = self.corner(start);
         let last = self.corner(end);
+        self.work += events.len() as u64 * (self.corners.len() - first) as u64;
         for (slot, event) in events.iter().enumerate() {
             // A payload states the same objects in the same order as the one
             // before it.
             let index = match self.tracks.get(slot) {
                 Some(track) if track.id == event.id => Some(slot),
-                _ => self.tracks.iter().position(|track| track.id == event.id),
+                _ => {
+                    self.work += self.tracks.len() as u64 / 8;
+                    self.tracks.iter().position(|track| track.id == event.id)
+                }
             };
             let index = index.unwrap_or_else(|| {
                 // The one with the most room: a small one would grow again.
+                self.work += self.spare.len() as u64 / 8;
                 let spare = self.spare.iter().enumerate();
                 let roomiest = spare.max_by_key(|(_, points)| points.capacity());
                 let roomiest = roomiest.map(|(index, _)| index);
@@ -259,6 +285,7 @@ impl Paths {
         self.forget_tracks(|_| true);
         self.last = 0;
         self.broken = None;
+        self.work = 0;
     }
 }
 

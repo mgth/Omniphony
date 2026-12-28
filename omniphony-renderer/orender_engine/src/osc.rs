@@ -667,7 +667,7 @@ impl Clone for ObjectMeta {
     /// Field by field, so the strings reuse their buffers: the render path
     /// copies each object frame into a list the telemetry thread handed back.
     fn clone_from(&mut self, source: &Self) {
-        self.name.clone_from(&source.name);
+        set_text(&mut self.name, &source.name);
         self.x = source.x;
         self.y = source.y;
         self.z = source.z;
@@ -677,9 +677,43 @@ impl Clone for ObjectMeta {
         self.priority = source.priority;
         self.size = source.size;
         self.fixed = source.fixed;
-        self.label.clone_from(&source.label);
+        set_text(&mut self.label, &source.label);
         self.kind = source.kind;
         self.still = source.still;
+    }
+}
+
+/// The memory of a text kept for the next one, in bytes, when that is shorter:
+/// a name of any length is not left behind in every object that had it.
+const KEPT_TEXT: usize = 256;
+
+/// `text` is `source` from now on, in the memory it has when that will do.
+pub(crate) fn set_text(text: &mut String, source: &str) {
+    if text.capacity() > KEPT_TEXT.max(source.len()) {
+        *text = String::new();
+    }
+    text.clear();
+    text.push_str(source);
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    /// A long name is not left behind where it was, and a short one takes no
+    /// memory of its own.
+    #[test]
+    fn a_text_is_replaced_in_place_but_for_a_long_one() {
+        let mut text = String::from("a name");
+        let memory = text.as_ptr();
+        set_text(&mut text, "other");
+        assert_eq!((text.as_str(), text.as_ptr()), ("other", memory));
+        let long = "n".repeat(100_000);
+        set_text(&mut text, &long);
+        assert_eq!(text, long);
+        set_text(&mut text, "short");
+        assert_eq!(text, "short");
+        assert!(text.capacity() <= KEPT_TEXT);
     }
 }
 

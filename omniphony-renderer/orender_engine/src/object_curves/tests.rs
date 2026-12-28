@@ -1484,6 +1484,129 @@ fn a_stop_at_another_rate_gives_nothing_back() {
     }
 }
 
+/// A payload that states `ids`, `ahead` samples after its frame starts.
+fn stating_at(ids: std::ops::Range<u32>, x: f64, ahead: u64, ramp: u32) -> RMetadataFrame {
+    let events = ids.map(|id| REvent {
+        sample_pos: ahead,
+        ramp_duration: ramp,
+        ..event(id, rounded([x, 0.0, 0.0]))
+    });
+    RMetadataFrame {
+        events: events.collect(),
+        object_channels: RVec::new(),
+        channel_gains: RVec::new(),
+        name_updates: RVec::new(),
+        sample_pos: 0,
+        ramp_duration: ramp,
+    }
+}
+
+/// Following a stream costs so much at once and no more, whatever a packet
+/// says: payloads each dated before the last, and objects sent back and forth
+/// before hundreds of corners.
+#[test]
+fn what_following_costs_is_bounded() {
+    let back = (0..2)
+        .map(|half| stating_at(128 * half..128 * (half + 1), 0.0, 47_999, 1))
+        .chain((0..5000).map(|i| stating_at(0..1, 0.0, 47_998 - i, 1)));
+    let forth = (0..300)
+        .map(|i| stating_at(0..1, 0.0, 0, 2 * i + 1))
+        .chain((0..3000).map(|i| stating_at(0..128, f64::from(i % 2) * 0.5, 0, 1)));
+    for payloads in [back.collect::<Vec<_>>(), forth.collect()] {
+        let mut curves = ObjectCurves::default();
+        curves.note(&packet(payloads, 0));
+        // The last one may start with a little left.
+        let work = curves.paths.work;
+        assert!(
+            (WORK_IN_A_ROW / 4..2 * WORK_IN_A_ROW).contains(&work),
+            "{work}"
+        );
+        // What plays covers it.
+        curves.note(&packet(Vec::new(), RATE / 10));
+        assert_eq!(curves.paths.work, 0);
+    }
+}
+
+/// Where the drawing has cost all it may, payloads that come with no sample to
+/// play do not have the objects looked at again and again on their way back.
+#[test]
+fn payloads_without_samples_cost_no_more_than_the_rest() {
+    let moves = |id: usize| move |t: f64| walk(t + id as f64 * 0.1);
+    let paths: Vec<_> = (0..64).map(moves).collect();
+    let paths: Vec<&dyn Fn(f64) -> [f64; 3]> = paths.iter().map(|p| p as _).collect();
+    let mut stream = packets(&encoded(120, &paths), 120 * BLOCK, BLOCK);
+    // The first one, on its way as it was.
+    let again = stream[79].result.frames[0].metadata[0].events[0].clone();
+    let idle = (0..1500).map(|_| {
+        let mut meta = stating_at(0..1, 0.0, 0, again.ramp_duration);
+        meta.events[0].pos = again.pos;
+        packet(vec![meta], 0)
+    });
+    stream.splice(80..80, idle);
+    let mut curves = ObjectCurves::default();
+    let (mut most, mut ahead) = (0, 0);
+    let mut held = VecDeque::new();
+    for packet in stream {
+        curves.note(&packet);
+        ahead += length(&packet);
+        held.push_back(packet);
+        while let Some(length) = held.front().map(length)
+            && ahead - length >= AHEAD
+        {
+            ahead -= length;
+            release(&mut curves, &mut held.pop_front().unwrap());
+            most = most.max(curves.work);
+        }
+    }
+    println!("{most}");
+    assert!((WORK_IN_A_ROW..3 * WORK_IN_A_ROW).contains(&most), "{most}");
+}
+
+/// The renderer takes in nothing of an object that is not declared: its
+/// movement is not redrawn, and no update is added for it.
+#[test]
+fn an_object_not_declared_is_left_alone() {
+    let stream = || packets(&encoded(150, &[&walk, &walk]), 150 * BLOCK, 480);
+    let of = |stream: &[DecodedPacket], id: u32| -> Vec<String> {
+        let ours = format!("REvent {{ id: {id},");
+        let all = events(stream).into_iter();
+        all.filter(|event| event.contains(&ours)).collect()
+    };
+    let payloads = |stream: &[DecodedPacket]| -> usize {
+        let frames = stream.iter().map(|packet| &packet.result.frames[0]);
+        frames.map(|frame| frame.metadata.len()).sum()
+    };
+    for declared in [&[][..], &[(1, 1)]] {
+        let mut curves = ObjectCurves::default();
+        let mut drawn = stream();
+        drawn.iter().for_each(|packet| curves.note(packet));
+        for packet in &mut drawn {
+            curves.release(&mut packet.result.frames[0], declared);
+        }
+        assert!(!of(&stream(), 0).is_empty());
+        assert_eq!(of(&drawn, 0), of(&stream(), 0));
+        let left = declared.is_empty();
+        assert_eq!(of(&drawn, 1) == of(&stream(), 1), left);
+        assert_eq!(payloads(&drawn) == payloads(&stream()), left);
+    }
+}
+
+/// At no rate a frame lasts no time: nothing is followed there.
+#[test]
+fn a_stream_at_no_rate_is_left_alone() {
+    let stream = || {
+        let mut stream = packets(&encoded(150, &[&walk]), 150 * BLOCK, 480);
+        for packet in &mut stream {
+            packet.result.frames[0].sampling_frequency = 0;
+        }
+        stream
+    };
+    assert_eq!(events(&curved(stream())), events(&stream()));
+    let mut curves = ObjectCurves::default();
+    stream().iter().for_each(|packet| curves.note(packet));
+    assert!(curves.paths.tracks.is_empty());
+}
+
 /// No stream makes the objects followed, or the time they take, grow.
 #[test]
 fn objects_without_number_are_not_kept() {

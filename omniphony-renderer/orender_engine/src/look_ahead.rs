@@ -22,6 +22,10 @@ const LOOK_AHEAD_NS: u64 = 500_000_000;
 /// otherwise pile up. The shortest access units are 600 to the half second.
 const MAX_PACKETS: usize = 1024;
 
+/// Samples held at most, whatever rate they are said to be at: half a second
+/// at 384 kHz.
+const MAX_SAMPLES: u64 = 192_000;
+
 /// One packet waiting to be rendered.
 pub(crate) struct HeldPacket {
     pub packet: DecodedPacket,
@@ -31,6 +35,8 @@ pub(crate) struct HeldPacket {
     /// exact however long the stream and 600 packets of a 1200th of a second
     /// make the half second.
     ns: u64,
+    /// The same in samples.
+    samples: u64,
 }
 
 impl HeldPacket {
@@ -51,6 +57,7 @@ pub(crate) struct LookAhead {
     on: bool,
     packets: VecDeque<HeldPacket>,
     held_ns: u64,
+    held_samples: u64,
 }
 
 impl LookAhead {
@@ -84,13 +91,23 @@ impl LookAhead {
             return;
         }
         // The frames of one that failed are not rendered.
-        let ns = if result.error_message.is_empty() {
-            (packet.duration_secs() * 1e9).ceil() as u64
+        let (ns, samples) = if result.error_message.is_empty() {
+            let frames = result.frames.iter();
+            (
+                (packet.duration_secs() * 1e9).ceil() as u64,
+                frames.map(|frame| u64::from(frame.sample_count)).sum(),
+            )
         } else {
-            0
+            (0, 0)
         };
         self.held_ns = self.held_ns.saturating_add(ns);
-        self.packets.push_back(HeldPacket { packet, pts, ns });
+        self.held_samples = self.held_samples.saturating_add(samples);
+        self.packets.push_back(HeldPacket {
+            packet,
+            pts,
+            ns,
+            samples,
+        });
     }
 
     /// The oldest packet, once enough audio waits behind it; at once if it has
@@ -104,7 +121,8 @@ impl LookAhead {
         } else {
             0
         };
-        if behind < wanted && self.packets.len() <= MAX_PACKETS {
+        let samples_behind = self.held_samples.saturating_sub(front.samples);
+        if behind < wanted && self.packets.len() <= MAX_PACKETS && samples_behind < MAX_SAMPLES {
             return None;
         }
         self.pop()
@@ -114,6 +132,7 @@ impl LookAhead {
     pub fn pop(&mut self) -> Option<HeldPacket> {
         let held = self.packets.pop_front()?;
         self.held_ns = self.held_ns.saturating_sub(held.ns);
+        self.held_samples = self.held_samples.saturating_sub(held.samples);
         self.release_memory();
         Some(held)
     }
@@ -132,6 +151,7 @@ impl LookAhead {
     pub fn clear(&mut self) {
         self.packets.clear();
         self.held_ns = 0;
+        self.held_samples = 0;
         self.release_memory();
     }
 
@@ -234,5 +254,22 @@ mod tests {
             held.push(silent_packet(), None);
         }
         assert_eq!(held.packets.len(), MAX_PACKETS);
+    }
+
+    /// Nor can samples said to take no time, or next to none.
+    #[test]
+    fn samples_at_any_rate_are_bounded() {
+        for rate in [0, u32::MAX] {
+            let mut held = LookAhead::default();
+            held.set(true);
+            for _ in 0..500 {
+                held.push(packet(1536, rate), None);
+                held.pop_due();
+                assert!(held.held_samples <= MAX_SAMPLES + 1536);
+            }
+            assert_eq!(held.packets.len() as u64, MAX_SAMPLES / 1536);
+            while held.pop().is_some() {}
+            assert_eq!(held.held_samples, 0);
+        }
     }
 }

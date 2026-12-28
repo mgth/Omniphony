@@ -110,11 +110,11 @@ pub fn build_object_metas<'a>(
             ),
             None => Default::default(),
         };
-        name.clear();
-        match object_names.get(&id) {
-            Some(known) => name.push_str(known),
+        let known = object_names.get(&id).map_or("", String::as_str);
+        crate::osc::set_text(&mut name, known);
+        if !object_names.contains_key(&id) {
             // (Writing to a string does not fail.)
-            None => _ = write!(name, "Obj_{id}"),
+            _ = write!(name, "Obj_{id}");
         }
         mode.clear();
         mode.push_str(coord_mode);
