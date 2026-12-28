@@ -701,7 +701,7 @@ fn format_object_label(name: &str) -> String {
     }
     // Strip ^obj[_:-]
     let b = name.as_bytes();
-    if b.len() >= 4 && name[..3].eq_ignore_ascii_case("obj") && matches!(b[3], b'_' | b':' | b'-') {
+    if b.len() >= 4 && b[..3].eq_ignore_ascii_case(b"obj") && matches!(b[3], b'_' | b':' | b'-') {
         name = &name[4..];
     }
     // Keep the part after the first underscore, if any.
@@ -1737,6 +1737,9 @@ mod tests {
         assert_eq!(format_object_label("Obj_5"), "5");
         assert_eq!(format_object_label("music_left"), "left");
         assert_eq!(format_object_label("Ambience"), "Ambience");
+        // A character over the length of the prefix is no place to cut.
+        assert_eq!(format_object_label("Scène"), "Scène");
+        assert_eq!(format_object_label("obj_Scène"), "Scène");
     }
 
     #[test]
