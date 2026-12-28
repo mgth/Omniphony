@@ -990,6 +990,10 @@ fn packets_without_samples_give_no_audio_their_timestamp() {
         let expected = sounds.map(|block| 1000 * (block.sample_pos / 40) as i64);
         let given = engine.last_output_input_pts();
         assert_eq!(given.map(|pts| pts / 1_000_000), expected, "{case}");
+        // On the blocks themselves too, a block without a sample has none.
+        for block in blocks.iter().filter(|block| block.n_frames == 0) {
+            assert_eq!(block.input_pts_us, None, "{case}");
+        }
         engine.recycle(blocks);
     }
     for threaded in [false, true] {

@@ -1500,9 +1500,8 @@ impl Engine {
         if declaration.is_some() {
             self.carried_declaration = declaration;
         }
-        // On the first one with audio: it is what the timestamp is of.
-        let stamped = out.iter().position(|block| block.n_frames > 0);
-        if let Some(block) = out.get_mut(stamped.unwrap_or(0)) {
+        // On the first one with audio, if any: it is what the timestamp is of.
+        if let Some(block) = out.iter_mut().find(|block| block.n_frames > 0) {
             block.input_pts_us = pts;
         }
         Ok(out)
