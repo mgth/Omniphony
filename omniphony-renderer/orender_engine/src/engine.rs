@@ -61,6 +61,12 @@ pub struct OscOptions {
     pub remote_control: Option<std::net::SocketAddrV4>,
 }
 
+/// Whether there is any audio in `blocks`: a frame of metadata alone renders
+/// to a block of no length.
+fn plays(blocks: &[RenderedAudio]) -> bool {
+    blocks.iter().any(|block| block.n_frames > 0)
+}
+
 /// One block of rendered, interleaved multichannel `f32` PCM.
 pub struct RenderedAudio {
     /// Interleaved samples: `[s0c0, s0c1, …, s0c(N-1), s1c0, …]`, length
@@ -1882,7 +1888,7 @@ impl Engine {
             while let Some(held) = self.look_ahead.pop() {
                 let failed = held.failed();
                 match self.render_held(held) {
-                    Ok(out) if out.is_empty() => {}
+                    Ok(out) if !plays(&out) => self.recycle(out),
                     // See `drain`.
                     Err(e) if failed => log::warn!("packet dropped while draining: {e:#}"),
                     done => return done,
@@ -1895,9 +1901,10 @@ impl Engine {
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
             let done = self.decode_worker.as_mut().unwrap().wait()?;
             let out = self.render_now(done.packet, done.pts)?;
-            if !out.is_empty() {
+            if plays(&out) {
                 return Ok(out);
             }
+            self.recycle(out);
         }
         Ok(Vec::new())
     }
@@ -1929,9 +1936,10 @@ impl Engine {
                     None => Vec::new(),
                 }
             };
-            if !out.is_empty() {
+            if plays(&out) {
                 return Ok(out);
             }
+            self.recycle(out);
         }
         Ok(Vec::new())
     }

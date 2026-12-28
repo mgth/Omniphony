@@ -52,6 +52,11 @@ fn resync_packet_in(frames: u16, layout: u8) -> [u8; 5] {
     [lo, hi, ms, layout, 4]
 }
 
+/// A packet whose frame has metadata and no sample.
+fn sampleless_packet(layout: u8) -> [u8; 5] {
+    [0, 0, 0, layout, 5]
+}
+
 /// A packet whose frame the bridge holds back until the input ends.
 fn held_packet(frames: u16) -> [u8; 5] {
     let [lo, hi, ms] = packet(frames, 0);
@@ -76,6 +81,10 @@ impl FormatBridge for ScriptedBridge {
             _ if data.is_empty() => self.held.pop_front(),
             Some(3) => {
                 self.held.push_back(data[..4].to_vec());
+                None
+            }
+            Some(6) => {
+                self.held.push_back(sampleless_packet(data[3]).to_vec());
                 None
             }
             _ => Some(data.to_vec()),
@@ -151,7 +160,7 @@ impl FormatBridge for ScriptedBridge {
             is_new_segment,
         };
         let mut out = Vec::new();
-        if frames > 0 {
+        if frames > 0 || data.get(4) == Some(&5) {
             out.push(frame(false));
             if restart {
                 out.push(frame(true));
@@ -399,6 +408,17 @@ fn a_finish_gives_what_the_bridge_held_back() {
             assert_eq!(finish(&mut engine), [100, 200], "{threaded}");
             assert!(finish(&mut engine).is_empty());
         }
+        // A frame of metadata alone is not the end of it.
+        feed(
+            &mut engine,
+            [
+                held_packet(100),
+                [0, 0, 0, 0, 6],
+                [0, 0, 0, 0, 6],
+                held_packet(200),
+            ],
+        );
+        assert_eq!(finish(&mut engine), [100, 200], "{threaded}");
         // Without a drain first, what is in flight comes before.
         let fed = feed(&mut engine, [packet_in(512, 0, false), held_packet(100)]);
         let finished = finish(&mut engine);
@@ -781,30 +801,65 @@ fn a_failed_packet_does_not_end_the_drain_of_the_look_ahead() {
     assert_eq!(drain(&mut engine), [40; 200]);
 }
 
+/// A frame may have metadata and no sample: the audio that follows it still
+/// comes out, one packet's a call, in a drain and when the bridge is told of
+/// the end.
+#[test]
+fn packets_without_samples_do_not_end_a_drain() {
+    for threaded in [false, true] {
+        for look_ahead in [false, true] {
+            for layout in [0, 3] {
+                let (mut engine, _, _) = engine_with_control();
+                engine.set_decode_thread(threaded).unwrap();
+                engine.set_look_ahead(look_ahead);
+                let played = |frames| packet_in(frames, layout, false);
+                let without = sampleless_packet(layout);
+                let packets = [
+                    played(480),
+                    without,
+                    without,
+                    played(480),
+                    without,
+                    played(480),
+                ];
+                let fed = feed(&mut engine, packets);
+                let drained = drain(&mut engine);
+                assert!(drained.iter().all(|&frames| frames == 480));
+                assert_eq!(fed + drained.iter().sum::<usize>(), 3 * 480);
+                assert!(!look_ahead || fed == 0, "held for what follows");
+            }
+        }
+    }
+}
+
 /// Where nothing plays, an error reaches the host as soon as without the
 /// look-ahead: at the start of a stream and after a seek, whatever the packets
 /// with nothing to play that come before it.
 #[test]
 fn an_error_does_not_wait_where_nothing_plays() {
-    let first_errors = |engine: &mut Engine| -> Vec<usize> {
+    let first_errors = |engine: &mut Engine, without_samples: bool| -> Vec<usize> {
         // Declares a layout, and has no audio.
         let mut packets = vec![packet_in(0, 1, false).to_vec()];
+        if without_samples {
+            packets = vec![sampleless_packet(1).to_vec()];
+        }
         packets.extend(vec![failing_packet_in(40, 1).to_vec(); 200]);
         let failed = |p: &Vec<u8>| engine.process_raw(p).is_err();
         let failed: Vec<bool> = packets.iter().map(failed).collect();
         (0..failed.len()).filter(|&i| failed[i]).collect()
     };
-    for threaded in [false, true] {
+    for (threaded, without_samples) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut seen = Vec::new();
         for look_ahead in [false, true] {
             let (mut engine, _, _) = engine_with_control();
             engine.set_decode_thread(threaded).unwrap();
             engine.set_look_ahead(look_ahead);
-            let start = first_errors(&mut engine);
+            let start = first_errors(&mut engine, without_samples);
             engine.reset();
             feed(&mut engine, (0..300).map(|_| packet_in(40, 0, false)));
             engine.reset();
-            seen.push((start, first_errors(&mut engine)));
+            seen.push((start, first_errors(&mut engine, without_samples)));
         }
         if threaded {
             // When the thread hands one back depends on its speed, up to the
