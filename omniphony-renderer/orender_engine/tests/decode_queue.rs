@@ -63,6 +63,13 @@ fn held_packet(frames: u16) -> [u8; 5] {
     [lo, hi, ms, 0, 3]
 }
 
+/// A packet with the objects that states nothing of them; before that, with
+/// `muted`, a frame without samples silences those whose bit is set.
+fn unstated_packet(frames: u16, muted: u8) -> [u8; 6] {
+    let [lo, hi, ms] = packet(frames, 0);
+    [lo, hi, ms, 3, 8, muted]
+}
+
 struct ScriptedBridge {
     /// Packets of [`held_packet`], one given back per empty packet.
     held: std::collections::VecDeque<Vec<u8>>,
@@ -111,7 +118,7 @@ impl FormatBridge for ScriptedBridge {
         // them: object 0 hard left, object 1 hard right (ADM cartesian).
         let has_objects = self.labels.contains(&Object);
         let metadata = || -> RVec<RMetadataFrame> {
-            if !has_objects {
+            if !has_objects || data.get(4) == Some(&8) {
                 return RVec::new();
             }
             let step = data.get(5).map(|&step| f64::from(step as i8));
@@ -164,6 +171,32 @@ impl FormatBridge for ScriptedBridge {
             is_new_segment,
         };
         let mut out = Vec::new();
+        if let (Some(8), Some(&muted @ 1..)) = (data.get(4), data.get(5)) {
+            let silenced = (0..2).filter(|id| muted >> id & 1 == 1);
+            let events = silenced.map(|id| REvent {
+                id,
+                sample_pos: 0,
+                has_pos: false,
+                pos: [0.0; 3],
+                gain_db: i8::MIN,
+                size: [0.0; 3],
+                ramp_duration: 0,
+            });
+            let meta = RMetadataFrame {
+                events: events.collect(),
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: 0,
+                ramp_duration: 0,
+            };
+            out.push(RDecodedFrame {
+                sample_count: 0,
+                pcm: RVec::new(),
+                metadata: vec![meta].into(),
+                ..frame(false)
+            });
+        }
         if frames > 0 || data.get(4) == Some(&5) {
             out.push(frame(false));
             if restart {
@@ -628,13 +661,7 @@ fn stamped(engine: &mut Engine, chunks: Vec<RenderedAudio>, into: &mut Vec<Stamp
 
 /// Feed `packets`, each with its index as its timestamp, then drain.
 fn play(engine: &mut Engine, packets: &[Vec<u8>]) -> Vec<Stamped> {
-    let mut out = Vec::new();
-    for (i, packet) in packets.iter().enumerate() {
-        engine.set_input_pts(Some(i as i64));
-        if let Ok(chunks) = engine.process_raw(packet) {
-            stamped(engine, chunks, &mut out);
-        }
-    }
+    let mut out = play_on(engine, packets);
     loop {
         match engine.drain() {
             Ok(chunks) if chunks.is_empty() => return out,
@@ -1404,6 +1431,86 @@ fn no_movement_is_told_of_once_the_option_is_off() {
             engine.recycle(blocks);
             drain(&mut engine);
             assert_eq!(control.object_curves_state().as_str(), "idle", "{threaded}");
+        }
+    }
+}
+
+/// What comes out as `packets` go in: more of the stream is to come.
+fn play_on(engine: &mut Engine, packets: &[Vec<u8>]) -> Vec<Stamped> {
+    let mut out = Vec::new();
+    for (i, packet) in packets.iter().enumerate() {
+        engine.set_input_pts(Some(i as i64));
+        if let Ok(chunks) = engine.process_raw(packet) {
+            stamped(engine, chunks, &mut out);
+        }
+    }
+    out
+}
+
+/// Objects silenced by metadata alone where the option is turned off stay
+/// silent, the one that was being redrawn and the one beside it: whether the
+/// next audio is in the same packet or the next, played on or drained.
+#[test]
+fn an_object_silenced_where_the_curves_stop_stays_silent() {
+    silenced_where_the_curves_stop(false);
+}
+
+/// Nor with the decode on its own thread.
+#[test]
+fn an_object_silenced_where_the_curves_stop_stays_silent_threaded() {
+    silenced_where_the_curves_stop(true);
+}
+
+fn silenced_where_the_curves_stop(threaded: bool) {
+    // The packets that silence, and those after them. (One without samples is
+    // rendered with the packet before it: it takes a second one to stop at.)
+    let packets = |muted: u8, together: bool| -> Vec<Vec<u8>> {
+        let silencing = match together {
+            true => vec![unstated_packet(1536, muted)],
+            false => vec![
+                unstated_packet(0, 4),
+                unstated_packet(0, muted),
+                unstated_packet(1536, 0),
+            ],
+        };
+        let rest = std::iter::repeat_n(unstated_packet(1536, 0), 20);
+        let after = silencing.into_iter().chain(rest).map(|p| p.to_vec());
+        walk().into_iter().take(60).chain(after).collect()
+    };
+    // A quarter of a second later the walker is back on its path.
+    let settled = |blocks: Vec<Stamped>| -> Vec<f32> {
+        let sounds = blocks.into_iter().map(|block| block.2);
+        let sounds: Vec<_> = sounds.filter(|samples| !samples.is_empty()).collect();
+        assert_eq!(sounds.len(), 81);
+        sounds.into_iter().skip(70).flatten().collect()
+    };
+    for (muted, together) in [(1, true), (1, false), (2, true), (2, false), (3, true)] {
+        let packets = packets(muted, together);
+        let (mut engine, _, _) = engine_with_control();
+        let expected = settled(play(&mut engine, &packets));
+        assert_eq!(expected.iter().all(|&s| s == 0.0), muted == 3);
+        for off in 75..79 {
+            for drained in [false, true] {
+                let (mut engine, _, control) = engine_with_control();
+                engine.set_decode_thread(threaded).unwrap();
+                engine.set_look_ahead_mode(LookAheadMode::Live);
+                control.live.write().options.object_curves = true;
+                let mut out = play_on(&mut engine, &packets[..off]);
+                assert_eq!(control.object_curves_state().as_str(), "active");
+                control.live.write().options.object_curves = false;
+                if drained {
+                    out.extend(play(&mut engine, &[]));
+                }
+                out.extend(play(&mut engine, &packets[off..]));
+                let out = settled(out);
+                assert_eq!(out.len(), expected.len());
+                let off_by = out.iter().zip(&expected).map(|(a, b)| (a - b).abs());
+                let most = off_by.fold(0f32, f32::max);
+                assert!(
+                    most < 1e-5,
+                    "{muted} silenced, {together}, off at {off}, drained {drained}: {most}"
+                );
+            }
         }
     }
 }
