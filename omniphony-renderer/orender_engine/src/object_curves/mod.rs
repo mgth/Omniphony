@@ -160,7 +160,8 @@ pub struct ObjectCurves {
     /// A packet has gone by as it is since the last frame released: what it
     /// states is only known in part.
     passed_by: bool,
-    /// The dates of the updates released already and not due yet.
+    /// The dates of the updates released already and not due yet, the latest
+    /// ones: see [`Self::hold`].
     held: Vec<u64>,
     /// The start of the frame each update noted and not released yet comes
     /// with, and its date.
@@ -401,8 +402,22 @@ impl ObjectCurves {
         }
         self.to_come.drain(..own.min(self.to_come.len()));
         let end = self.released;
-        let dates = dates(frame, start, self.rate);
-        self.held.extend(dates.filter(|&at| at > end));
+        self.hold(dates(frame, start, self.rate).filter(|&at| at > end));
+    }
+
+    /// Updates released for later are due at `dates`. Of those, the latest are
+    /// enough to tell when the renderer has room for one more, and a stream
+    /// may state more of them without a sample for as long as it likes.
+    fn hold(&mut self, dates: impl Iterator<Item = u64>) {
+        for at in dates {
+            if self.held.len() <= HELD {
+                self.held.push(at);
+            } else if let Some(first) = self.held.iter_mut().min()
+                && *first < at
+            {
+                *first = at;
+            }
+        }
     }
 
     /// Whether the renderer would have more updates of an object to hold than
@@ -460,7 +475,9 @@ impl ObjectCurves {
         for meta in frame.metadata.iter() {
             self.state(meta, start, self.rate, u64::MAX);
         }
+        // All that is noted is cut there, and so are the breaks in it.
         self.paths.break_off(start, false);
+        self.breaks.retain(|b| b.anew);
         self.forget_objects();
     }
 
@@ -539,10 +556,7 @@ impl ObjectCurves {
         self.latest = dates(frame, start, rate).fold(self.latest, u64::max);
         let own = dates(frame, start, rate).count();
         self.to_come.drain(..own.min(self.to_come.len()));
-        // (A stream may go on without a sample for as long as it likes.)
-        let room = MAX_OBJECTS.saturating_sub(self.held.len());
-        let later = dates(frame, start, rate).filter(|&at| at > start);
-        self.held.extend(later.take(room));
+        self.hold(dates(frame, start, rate).filter(|&at| at > start));
         self.passed_by = true;
     }
 

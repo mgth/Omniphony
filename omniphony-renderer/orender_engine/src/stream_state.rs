@@ -588,6 +588,10 @@ impl StreamState {
             self.shown_ids.clear();
         }
         for (&id, object) in self.payload_ids.iter().zip(payload) {
+            // Dropped below, and its strings with it.
+            if !undeclared && self.object_channels.iter().all(|&(of, _)| of != id) {
+                continue;
+            }
             let kept = self.shown_ids.iter().position(|&shown| shown == id);
             let slot = kept.unwrap_or(self.shown_ids.len());
             if kept.is_none() {

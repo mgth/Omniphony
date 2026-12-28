@@ -279,7 +279,8 @@ void orender_reset(struct OrenderRenderer *r);
 // drain at end of stream. The same goes, inline too, for a host that lets the
 // engine read ahead (`look_ahead` = `live`): while the user's
 // `render.object_curves` option is on, a packet's audio comes back half a
-// second of audio later.
+// second of audio later, unless the bridge gives positions as angles, which
+// nothing is held back for.
 //
 // An empty packet (`pkt_len` 0, `pkt` still not NULL) tells the decoder that
 // the input ends, so that it gives what it was holding back: see
@@ -331,9 +332,10 @@ int orender_drain(struct OrenderRenderer *r,
 // Inline and with nothing held back, that is the packet the call was given.
 // It is an earlier one with the `decode_thread` option on, a few calls
 // earlier, and while the engine reads ahead (`look_ahead` = `live` with the
-// user's `render.object_curves` option on), half a second of audio earlier,
-// inline too. This says which packet it was, so a host that stamps its output
-// with its input timestamps stamps it right. When a call returns two packets' audio, it is
+// user's `render.object_curves` option on and a bridge that does not give
+// positions as angles), half a second of audio earlier, inline too. This says
+// which packet it was, so a host that stamps its output with its input
+// timestamps stamps it right. When a call returns two packets' audio, it is
 // the first one's.
 //
 // Returns 1 and writes `*pts_us` when the last call returned audio; 0 when it
@@ -475,7 +477,8 @@ const char *orender_build_id(void);
 //   nothing back. A host that never sets it changes nothing.
 // - `look_ahead` = `off` | `live` (ABI 0.13; default `off`): with `live`, the
 //   engine may hold half a second of decoded packets back while the user's
-//   `render.object_curves` option (config.yaml, Studio, OSC) is on. A
+//   `render.object_curves` option (config.yaml, Studio, OSC) is on and the
+//   bridge does not give positions as angles, which the option leaves alone. A
 //   packet's audio then comes back that much later, as with `decode_thread`
 //   and on the same conditions: from a later `orender_process` call (one
 //   packet's per call, two at most while what is held goes down) or from

@@ -132,8 +132,9 @@ pub enum LookAheadMode {
     Off,
     /// Always, whether something uses it or not.
     On,
-    /// While an option that needs it is on: `object_curves`. A host picks this
-    /// when it stamps its output from [`RenderedAudio::input_pts_us`] and
+    /// While an option that needs it is on: `object_curves`, which a bridge
+    /// that gives positions as angles has no use for. A host picks this when
+    /// it stamps its output from [`RenderedAudio::input_pts_us`] and
     /// drains at end of stream.
     Live,
 }

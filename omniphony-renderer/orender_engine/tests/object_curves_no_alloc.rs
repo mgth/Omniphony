@@ -402,12 +402,53 @@ fn wait_for_an_object_frame(client: &std::net::UdpSocket) {
     }
 }
 
+/// What becomes of the last object, a second out of two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Last {
+    Stays,
+    /// Another one takes its channel.
+    IsReplaced,
+    /// It is not declared.
+    IsLeftOut,
+}
+
+impl Last {
+    /// The stream's `index`th packet.
+    fn packet(self, index: u64) -> DecodedPacket {
+        let mut packet = packet(index);
+        if self == Self::Stays {
+            return packet;
+        }
+        for meta in packet.result.frames[0].metadata.iter_mut() {
+            if index / 100 % 2 == 1 {
+                let last = meta.events.pop().unwrap();
+                if self == Self::IsReplaced {
+                    meta.events.push(REvent {
+                        id: OBJECTS,
+                        ..last
+                    });
+                }
+            }
+            let channels = meta.events.iter().zip(1..);
+            meta.object_channels = channels
+                .map(|(event, channel)| RObjectChannel {
+                    id: event.id,
+                    channel,
+                })
+                .collect();
+        }
+        packet
+    }
+}
+
 /// Nor does planning and showing the updates it adds, in frames that brought
-/// none, whoever is shown the objects.
+/// none, whoever is shown the objects, and whichever these are.
 #[test]
 fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
     let _overlay = OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
-    for shown in [Shown::ToNobody, Shown::ToAnOscClient, Shown::OnTheOverlay] {
+    let whom = [Shown::ToNobody, Shown::ToAnOscClient, Shown::OnTheOverlay];
+    let lasts = [Last::Stays, Last::IsReplaced, Last::IsLeftOut];
+    for (shown, last) in whom.into_iter().flat_map(|w| lasts.map(|last| (w, last))) {
         let mut renderer = renderer();
         let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         client
@@ -423,7 +464,7 @@ fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
         let mut held: VecDeque<(bool, DecodedPacket)> = VecDeque::new();
         let (mut added, mut allocating) = (0, 0);
         for index in 0..2000 {
-            let packet = packet(index);
+            let packet = last.packet(index);
             curves.note(&packet);
             let states = !packet.result.frames[0].metadata.is_empty();
             held.push_back((states, packet));
@@ -458,7 +499,8 @@ fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
             let objects = pipeline.stream.shown_objects().iter();
             let objects = objects.filter(|object| !object.fixed).count();
             if !matches!(shown, Shown::ToNobody) {
-                assert_eq!(objects, OBJECTS as usize);
+                let least = OBJECTS as usize - usize::from(last == Last::IsLeftOut);
+                assert!((least..=OBJECTS as usize).contains(&objects), "{objects}");
             }
             curves.recycle(&mut packet.result.frames[0]);
         }
@@ -466,7 +508,10 @@ fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
         // The thread that sends to the client hands each list back once it has
         // sent it: one more is made the first times it is not back yet.
         let late = if osc.is_some() { 3 } else { 0 };
-        assert!(allocating <= late, "{shown:?}: {allocating} of {added}");
+        assert!(
+            allocating <= late,
+            "{shown:?}, the last {last:?}: {allocating} of {added}"
+        );
     }
 }
 

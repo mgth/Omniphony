@@ -73,9 +73,10 @@ quarter of a second at most.
 ## Where it works
 
 The engine has to know what comes next, so it holds half a second of decoded
-audio back. The sound stays in time with the picture: each block keeps its
-timestamp and the player reads that much further ahead in the file. So it
-needs a file, and a player that knows that audio can come back later.
+audio back (none from a decoder that gives positions as angles, which the
+option leaves alone). The sound stays in time with the picture: each block
+keeps its timestamp and the player reads that much further ahead in the file.
+So it needs a file, and a player that knows that audio can come back later.
 
 | | |
 |---|---|

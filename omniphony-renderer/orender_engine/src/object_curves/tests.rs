@@ -913,6 +913,83 @@ fn what_is_dated_out_of_order_is_neither_undone_nor_brought_forward() {
     assert!(added > 1000, "{added}");
 }
 
+/// A stream may go on without a sample for as long as it likes, whatever its
+/// frames state and for when, with a frame that has some now and then: what is
+/// kept of it is bounded, and movements are drawn again after it.
+#[test]
+fn what_is_kept_of_a_stream_without_samples_is_bounded() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15;
+    for case in 0..24 {
+        let mut pick = |most: u64| (noise(&mut seed) * most as f64) as u64;
+        let mut curves = ObjectCurves::default();
+        // Frames without samples only; then one in so many has some.
+        let some = [u64::MAX, 40, 4][case % 3];
+        let mut after = 0;
+        let mut frames = |curves: &mut ObjectCurves, index: u64| {
+            let samples = if index % some == some - 1 { 480 } else { 0 };
+            let clock = 5_000;
+            let mut metadata = Vec::new();
+            for _ in 0..[1, 1, 12][case / 3 % 3] {
+                let mut events = Vec::new();
+                for id in 0..1 + pick(3) as u32 {
+                    let mut event = event(id, [pick(31) as f64 / 31.0, 0.0, 0.0]);
+                    // For the same date, or later and later, or any.
+                    after += pick(20);
+                    event.sample_pos = clock
+                        + match case / 9 {
+                            0 => 240,
+                            1 => after % 40_000,
+                            _ => pick(40_000),
+                        };
+                    event.ramp_duration = BLOCK as u32;
+                    events.push(event);
+                }
+                if case % 2 == 0 {
+                    let date = events[0].sample_pos;
+                    events.iter_mut().for_each(|event| event.sample_pos = date);
+                }
+                metadata.push(RMetadataFrame {
+                    events: events.into(),
+                    object_channels: RVec::new(),
+                    channel_gains: RVec::new(),
+                    name_updates: RVec::new(),
+                    sample_pos: clock,
+                    ramp_duration: 0,
+                });
+            }
+            let mut packet = packet(metadata, samples);
+            curves.note(&packet);
+            release(curves, &mut packet);
+            let ObjectCurves { paths, .. } = &*curves;
+            let kept = [
+                curves.held.len(),
+                curves.breaks.len(),
+                curves.to_come.len(),
+                curves.added.len(),
+                curves.stated.len(),
+                paths.tracks.len(),
+            ];
+            assert!(kept.iter().all(|&kept| kept <= 32), "{case}: {kept:?}");
+            let corners = paths.corners.len().max(paths.starts.len());
+            assert!(corners <= 700, "case {case}: {corners} corners");
+        };
+        for index in 0..4000 {
+            frames(&mut curves, index);
+        }
+        let length = 200 * BLOCK;
+        let mut stream = packets(&walked(length, BLOCK, BLOCK), length, BLOCK);
+        let stated = events(&stream);
+        stream[..16].iter().for_each(|packet| curves.note(packet));
+        for index in 0..stream.len() {
+            if let Some(packet) = stream.get(index + 16) {
+                curves.note(packet);
+            }
+            release(&mut curves, &mut stream[index]);
+        }
+        assert_ne!(events(&stream), stated, "case {case}: nothing is drawn");
+    }
+}
+
 /// What was before a cut changes nothing after it.
 #[test]
 fn nothing_crosses_a_new_segment_or_a_reset() {
