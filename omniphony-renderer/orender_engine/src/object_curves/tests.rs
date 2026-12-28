@@ -1682,7 +1682,27 @@ fn an_object_not_declared_is_left_alone() {
     }
 }
 
-/// At no rate a frame lasts no time: nothing is followed there.
+/// A frame that states no rate is at the one before it, or at the renderer's.
+#[test]
+fn a_frame_without_a_rate_is_at_the_one_before_it() {
+    let stream = |without: fn(usize) -> bool| {
+        let mut stream = packets(&encoded(150, &[&walk]), 150 * BLOCK, 480);
+        for (index, packet) in stream.iter_mut().enumerate() {
+            if without(index) {
+                packet.result.frames[0].sampling_frequency = 0;
+            }
+        }
+        events(&curved_by(&mut ObjectCurves::new(RATE), stream))
+    };
+    let all = stream(|_| false);
+    let untouched = events(&packets(&encoded(150, &[&walk]), 150 * BLOCK, 480));
+    assert_ne!(all, untouched);
+    assert_eq!(stream(|_| true), all);
+    assert_eq!(stream(|index| index % 100 > 50), all);
+}
+
+/// At no rate ever known a frame lasts no time: nothing is followed there, nor
+/// looked for.
 #[test]
 fn a_stream_at_no_rate_is_left_alone() {
     let stream = || {
@@ -1692,7 +1712,9 @@ fn a_stream_at_no_rate_is_left_alone() {
         }
         stream
     };
+    MOST_DRAWN.set(0);
     assert_eq!(events(&curved(stream())), events(&stream()));
+    assert_eq!(MOST_DRAWN.get(), 0);
     let mut curves = ObjectCurves::default();
     stream().iter().for_each(|packet| curves.note(packet));
     assert!(curves.paths.tracks.is_empty());
@@ -1763,7 +1785,7 @@ fn an_update_from_before_the_curves_is_kept() {
     for on in silent - 20..silent + 3 {
         let mut before = stream();
         let after = before.split_off(on);
-        let drawn = curved_by(&mut ObjectCurves::joining(), after);
+        let drawn = curved_by(&mut ObjectCurves::joining(RATE, &DECLARED), after);
         // What is due once the option is on, or the curves say, of the
         // second object: in the order of their dates, silence is the last.
         let mut told: Vec<(u64, i8)> = Vec::new();

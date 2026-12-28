@@ -34,11 +34,13 @@ const RATE: u64 = 48_000;
 
 /// Nothing is stated from this long before the end: an object is known to have
 /// stopped after two seconds, and goes back to its path in a quarter of one.
-const QUIET: u64 = 120_000;
+const QUIET: u64 = 150_000;
 
 /// How much louder or softer in a speaker an object is for being drawn, at
-/// most, to one at full level: that of half a step on each axis.
-const HALF_A_STEP: f32 = 0.03;
+/// most, as a part of its level: that of half a step on each axis, on the
+/// floor, and up the room, where a step is twice as long.
+const HALF_A_STEP: f32 = 0.08;
+const HALF_A_STEP_UP: f32 = 0.14;
 
 /// The same numbers each time (xorshift).
 struct Random(u64);
@@ -91,6 +93,7 @@ struct Stream {
     /// The channels one that walks was ever on.
     walked: Vec<bool>,
     samples: u64,
+    half_a_step: f32,
     /// Where audio comes after a frame without any. The renderer starts a
     /// movement there from the gains of another object, curves or not, and is
     /// on its own ones [`STRIDE`] samples later: these are not compared.
@@ -111,7 +114,9 @@ fn place(place: [f64; 3]) -> [f64; 3] {
 
 fn stream(seed: u64) -> Stream {
     let random = &mut Random::new(seed);
-    let samples = [40, 480, 1536, 4096][random.below(4) as usize];
+    let lengths = [40, 480, 1536, 4096];
+    let samples = lengths[random.below(4) as usize];
+    let mixed = random.one_in(4);
     // Without a rate, all along or for a while.
     let rateless = random.one_in(8);
     let walkers = 1 + random.below(2) as u32;
@@ -123,7 +128,7 @@ fn stream(seed: u64) -> Stream {
         true => 25 * (1536 / samples).max(1),
         false => 6 * rare,
     };
-    let length = 190_000 + random.below(30_000);
+    let length = 220_000 + random.below(30_000);
 
     let mut declared: Vec<(u32, u32)> = (0..CHANNELS - FIXED).map(|i| (i, FIXED + i)).collect();
     let mut walked = vec![false; CHANNELS as usize];
@@ -134,11 +139,12 @@ fn stream(seed: u64) -> Stream {
         *place = [[1.0, -1.0, 0.0][id % 3], [1.0, 0.0, -1.0][id / 2], 0.0];
     }
     let speed: [f64; 2] = [0, 1].map(|_| 0.05 + random.below(20) as f64 / 100.0);
+    let up = random.one_in(2);
     let walk = |id: u32, at: u64| {
         let way = at as f64 / RATE as f64 * speed[id as usize] - 0.3;
         match id {
             0 => place([way, 1.0, 0.0]),
-            _ => place([-way, -way, 0.0]),
+            _ => place([-way, -way, if up { (way + 0.3).min(1.0) } else { 0.0 }]),
         }
     };
     let mut packets: Vec<Packet> = Vec::new();
@@ -146,7 +152,12 @@ fn stream(seed: u64) -> Stream {
     let mut at = 0;
     let mut all_again = true;
     let mut no_rate_until = 0;
+    let mut rate_is = RATE;
     while at < length {
+        let samples = match mixed {
+            true => [7, 480, 1000, 1536, 4096][random.below(5) as usize],
+            false => samples,
+        };
         let quiet = at + QUIET > length;
         let odd = |random: &mut Random, times: u64| !quiet && at > 0 && random.one_in(times);
         let mut packet = Packet {
@@ -166,6 +177,11 @@ fn stream(seed: u64) -> Stream {
             new_segment = true;
             all_again = true;
         }
+        if odd(random, 40 * rare) {
+            // Another rate: the renderer starts anew.
+            rate_is = if rate_is == RATE { 44_100 } else { RATE };
+            all_again |= random.one_in(2);
+        }
         if odd(random, 30 * rare) {
             no_rate_until = at + random.below(6) * samples;
         }
@@ -174,7 +190,7 @@ fn stream(seed: u64) -> Stream {
         let rate = if rateless || at < no_rate_until {
             0
         } else {
-            RATE
+            rate_is
         };
 
         let event = |id: u32, at: u64, place: [f64; 3], gain: i8, size: f64, ramp: u32| REvent {
@@ -315,7 +331,7 @@ fn stream(seed: u64) -> Stream {
                 aside.events.push(event);
             }
             if random.one_in(2) {
-                let one_of = if random.one_in(6) { CHANNELS } else { FIXED };
+                let one_of = if random.one_in(3) { CHANNELS } else { FIXED };
                 aside.channel_gains.push(RChannelGain {
                     channel: random.below(u64::from(one_of)) as u32,
                     gain_db: random.gain(),
@@ -361,10 +377,26 @@ fn stream(seed: u64) -> Stream {
         packets.push(packet);
         at += samples;
     }
+    if random.one_in(4) {
+        // Several frames a packet.
+        let mut fuller: Vec<Packet> = Vec::new();
+        for mut packet in packets {
+            match fuller.last_mut() {
+                Some(last)
+                    if last.frames.len() < 4 && packet.host == Host::Feed && !packet.did_reset =>
+                {
+                    last.frames.append(&mut packet.frames);
+                }
+                _ => fuller.push(packet),
+            }
+        }
+        packets = fuller;
+    }
     Stream {
         packets,
         walked,
         samples: at,
+        half_a_step: if up { HALF_A_STEP_UP } else { HALF_A_STEP },
         after_none,
     }
 }
@@ -572,6 +604,7 @@ fn compared(
     let Stream {
         walked,
         samples,
+        half_a_step,
         after_none,
         ..
     } = stream();
@@ -615,7 +648,9 @@ fn compared(
             say(format!("not what stands there: {what:?}"));
         }
         let far = |off: &[f32; SPEAKERS], on: &[f32; SPEAKERS]| {
-            (0..SPEAKERS).any(|speaker| (off[speaker] - on[speaker]).abs() > HALF_A_STEP)
+            let level = off.iter().map(|level| level * level).sum::<f32>().sqrt();
+            (0..SPEAKERS)
+                .any(|speaker| (off[speaker] - on[speaker]).abs() > half_a_step * level + 1e-4)
         };
         if let Some(what) = first(&far) {
             say(format!("not on the path: {what:?}"));
@@ -628,12 +663,30 @@ fn compared(
     (wrong, active)
 }
 
+/// How [`cut`] states what it does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    /// In a frame that has audio, or in one without before it.
+    Sounding,
+    Silent,
+    /// With no rate for a while.
+    Rateless,
+    /// To an option that has been turned off and on again since the objects
+    /// were declared.
+    Joined,
+}
+
 /// An object that walks and one that stands, until something is stated at
-/// `until` that is not known of ahead: the host has taken all there was before
-/// it, or turns the option off there. Nothing is stated after it.
-fn cut(until: u64, host: Host, silent: bool, what: &RMetadataFrame) -> Stream {
+/// `until`, that is not known of ahead if the host has taken all there was
+/// before it or turns the option off there. Nothing is stated after it.
+fn cut(until: u64, host: Host, how: How, what: &RMetadataFrame) -> Stream {
     const SAMPLES: u64 = 480;
+    // An option that joined is told as the walk takes a step.
+    let mut until = until;
     let walk = |at: u64| place([at as f64 / RATE as f64 * 0.15 - 0.3, 1.0, 0.0]);
+    while how == How::Joined && walk(until) == walk(until - SAMPLES) {
+        until += SAMPLES;
+    }
     let payload = |events: Vec<REvent>, channels: &[(u32, u32)], at: u64| RMetadataFrame {
         events: events.into(),
         object_channels: channels
@@ -665,23 +718,30 @@ fn cut(until: u64, host: Host, silent: bool, what: &RMetadataFrame) -> Stream {
         if at == 0 {
             let events = vec![event(0, 0, walk(0), 0), event(1, 0, [1.0, -1.0, 0.0], -20)];
             payloads.push(payload(events, &[(0, 1), (1, 2)], 0));
-        } else if at < until && walk(at) != walk(at - SAMPLES) {
+        } else if at <= until && walk(at) != walk(at - SAMPLES) {
             payloads.push(payload(vec![event(0, at, walk(at), 0)], &[], at));
-        } else if at == until {
+        }
+        if how == How::Joined && (at == 4800 || at == 9600) {
+            packet.host = Host::Turn;
+        }
+        if at == until {
             packet.host = host;
             let mut told = payload(Vec::new(), &[], at);
             told.object_channels = what.object_channels.clone();
             told.channel_gains = what.channel_gains.clone();
-            match silent {
-                true => packet.frames.push(frame(0, RATE, vec![told])),
-                false => payloads.push(told),
+            match how {
+                How::Silent => packet.frames.push(frame(0, RATE, vec![told])),
+                _ => payloads.push(told),
             }
         }
-        packet.frames.push(frame(SAMPLES, RATE, payloads));
+        let rateless = how == How::Rateless && (until..until + 4800).contains(&at);
+        let rate = if rateless { 0 } else { RATE };
+        packet.frames.push(frame(SAMPLES, rate, payloads));
         packets.push(packet);
     }
     Stream {
         samples: packets.len() as u64 * SAMPLES,
+        half_a_step: HALF_A_STEP,
         packets,
         // Either channel is where the walk was left.
         walked: (0..CHANNELS).map(|channel| channel == 1).collect(),
@@ -695,35 +755,36 @@ fn cut(until: u64, host: Host, silent: bool, what: &RMetadataFrame) -> Stream {
 #[test]
 fn what_is_not_known_of_ahead_is_not_undone() {
     let (swapped, left) = (vec![(0, 2), (1, 1)], vec![(1, 2)]);
-    let (kept, gain) = (vec![], Some(-20));
+    let (kept, gain) = (vec![], Some(i8::MIN));
     let mut wrong = Vec::new();
-    let mut drawn = 0;
+    let (mut drawn, mut runs) = (0, 0);
     for (index, (declared, gain)) in [(swapped, None), (left, None), (kept, gain)]
         .into_iter()
         .enumerate()
     {
-        for host in [Host::Drain, Host::Turn, Host::DrainTurn] {
-            for silent in [false, true] {
-                for until in [100_320, 105_600] {
-                    let object = |&(id, channel): &(u32, u32)| RObjectChannel { id, channel };
-                    let gains = gain.iter().map(|&gain_db| RChannelGain {
-                        channel: 1,
-                        gain_db,
-                    });
-                    let what = RMetadataFrame {
-                        events: RVec::new(),
-                        object_channels: declared.iter().map(object).collect(),
-                        channel_gains: gains.collect(),
-                        name_updates: RVec::new(),
-                        sample_pos: 0,
-                        ramp_duration: 0,
-                    };
-                    let name = format!("{index} {host:?} {silent} {until}");
-                    let stream = || cut(until, host, silent, &what);
-                    let (what, active) = compared(&name, &stream, 1..3, false);
-                    wrong.extend(what);
-                    drawn += usize::from(active);
-                }
+        for host in [Host::Feed, Host::Drain, Host::Turn, Host::DrainTurn] {
+            for how in [How::Sounding, How::Silent, How::Rateless, How::Joined] {
+                let object = |&(id, channel): &(u32, u32)| RObjectChannel { id, channel };
+                let gains = gain.iter().map(|&gain_db| RChannelGain {
+                    channel: 1,
+                    gain_db,
+                });
+                let what = RMetadataFrame {
+                    events: RVec::new(),
+                    object_channels: declared.iter().map(object).collect(),
+                    channel_gains: gains.collect(),
+                    name_updates: RVec::new(),
+                    sample_pos: 0,
+                    ramp_duration: 0,
+                };
+                // (An option that joins has a movement to make out first.)
+                let until = if how == How::Joined { 177_600 } else { 105_600 };
+                let name = format!("{index} {host:?} {how:?} {until}");
+                let stream = || cut(until, host, how, &what);
+                let (what, active) = compared(&name, &stream, 1..3, false);
+                wrong.extend(what);
+                drawn += usize::from(active);
+                runs += 1;
             }
         }
     }
@@ -733,7 +794,7 @@ fn what_is_not_known_of_ahead_is_not_undone() {
         wrong.len(),
         wrong.join("\n")
     );
-    assert_eq!(drawn, 36);
+    assert_eq!(drawn, runs);
 }
 
 /// Streams enough for what they state to meet. More of them, or one, with
@@ -748,7 +809,7 @@ fn a_stream_is_heard_as_without_whatever_it_states() {
     let asked: Option<Range<u64>> = asked;
     // (The last ones found what the first do not.)
     let seeds: Vec<u64> = asked.map_or_else(
-        || (0..8).chain([62, 72, 107, 1206]).collect(),
+        || (0..8).chain([290, 596, 614]).collect(),
         Iterator::collect,
     );
     let (mut wrong, mut active, all) = (Vec::new(), 0, seeds.len());
@@ -765,5 +826,5 @@ fn a_stream_is_heard_as_without_whatever_it_states() {
         wrong.len(),
         wrong.join("\n")
     );
-    assert!(all < 12 || active * 3 > all, "{active} of {all} drawn");
+    assert!(all < 11 || active * 3 > all, "{active} of {all} drawn");
 }

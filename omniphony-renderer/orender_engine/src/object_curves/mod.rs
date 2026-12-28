@@ -218,7 +218,8 @@ pub struct ObjectCurves {
     last_knot: u64,
     /// The last knot an object was being drawn at.
     drawn: Option<u64>,
-    /// The rate of the frame being released.
+    /// The rate of the frame being released: that of the renderer. A frame that
+    /// states none is at the one before it, there as here.
     rate: u32,
     /// What a noted frame is compared to the one before for.
     noted_rate: u32,
@@ -315,6 +316,11 @@ fn most_stated(events: &[REvent]) -> usize {
     most.unwrap_or(0)
 }
 
+/// The rate a frame states, or the one `before` it when it states none.
+fn or_as_before(rate: u32, before: u32) -> u32 {
+    if rate == 0 { before } else { rate }
+}
+
 /// How many samples an object that is `off` the path stated, in steps, takes
 /// to go back to it.
 fn way_back(off: [f64; 3], rate: u32) -> u64 {
@@ -332,13 +338,30 @@ fn walls(track: &Track) -> [[f64; 2]; 3] {
 }
 
 impl ObjectCurves {
-    /// Take a stream up in the middle: the renderer may hold updates of it that
-    /// this knows nothing of. They are all due within a second, and until then
-    /// frames are left as they are.
-    pub fn joining() -> Self {
+    /// For a renderer at `rate`, which it keeps through frames that state none.
+    pub fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            noted_rate: rate,
+            ..Self::default()
+        }
+    }
+
+    /// Take a stream up in the middle, with the objects `declared` to the
+    /// renderer by then: it may hold updates that this knows nothing of. They
+    /// are all due within a second, and until then frames are left as they are.
+    pub fn joining(rate: u32, declared: &[(u32, usize)]) -> Self {
+        // (Too many to follow, they are none.)
+        let declared = declared.iter().filter(|_| declared.len() <= MAX_OBJECTS);
+        let channel = |channel: usize| u32::try_from(channel).unwrap_or(u32::MAX);
+        let channels = declared.map(|&(id, at)| RObjectChannel {
+            id,
+            channel: channel(at),
+        });
         Self {
             joining: true,
-            ..Self::default()
+            channels: channels.collect(),
+            ..Self::new(rate)
         }
     }
 
@@ -348,6 +371,7 @@ impl ObjectCurves {
         self.curves.clear();
         self.breaks.clear();
         self.noted = 0;
+        self.noted_rate = self.rate;
         self.latest = 0;
         self.released = 0;
         self.knot = None;
@@ -419,14 +443,15 @@ impl ObjectCurves {
     fn note_frame(&mut self, frame: &RDecodedFrame) {
         let start = self.noted;
         self.noted += u64::from(frame.sample_count);
-        let covered = covered(frame.sample_count, frame.sampling_frequency);
+        let rate = or_as_before(frame.sampling_frequency, self.noted_rate);
+        let covered = covered(frame.sample_count, rate);
         // (What little is done past the cap is not owed for ever.)
         let work = self.paths.work.min(2 * WORK_IN_A_ROW);
         self.paths.work = work.saturating_sub(covered);
-        let anew = frame.is_new_segment || frame.sampling_frequency != self.noted_rate;
+        let anew = frame.is_new_segment || rate != self.noted_rate;
         if anew || frame.channel_labels[..] != self.labels[..] {
             self.break_off(start, anew);
-            self.noted_rate = frame.sampling_frequency;
+            self.noted_rate = rate;
             self.labels.clear();
             // (More than there can be are new ones each time.)
             if frame.channel_labels.len() <= MAX_ROOM {
@@ -483,7 +508,6 @@ impl ObjectCurves {
             let Some(first) = meta.events.first() else {
                 continue;
             };
-            let rate = self.noted_rate;
             let at = due(first, meta.sample_pos, start, rate);
             let (mut earliest, mut latest) = (at, at);
             let mut together = true;
@@ -557,7 +581,7 @@ impl ObjectCurves {
         }
         let start = self.released;
         self.released += u64::from(frame.sample_count);
-        self.rate = frame.sampling_frequency;
+        self.rate = or_as_before(frame.sampling_frequency, self.rate);
         let covered = covered(frame.sample_count, self.rate);
         self.work = self.work.saturating_sub(covered);
         let anew = |b: &Break| b.anew && b.at <= start;
@@ -606,7 +630,7 @@ impl ObjectCurves {
     }
 
     /// Nothing can be drawn in the frame being released: no object is followed,
-    /// or nothing tells how long it lasts.
+    /// or nothing ever told how long it lasts.
     fn idle(&self) -> bool {
         self.rate == 0 || self.paths.tracks.is_empty()
     }
@@ -739,7 +763,8 @@ impl ObjectCurves {
         let rate = self.rate;
         let mut first = None;
         for frame in packet.result.frames.iter_mut() {
-            anew |= frame.is_new_segment || (rate != 0 && frame.sampling_frequency != rate);
+            let own = or_as_before(frame.sampling_frequency, rate);
+            anew |= frame.is_new_segment || (rate != 0 && own != rate);
             if frame.sample_count > 0 {
                 first = Some(frame);
                 break;
@@ -763,7 +788,9 @@ impl ObjectCurves {
     /// Take in a frame without a sample that is rendered as it is, at `start`,
     /// before the objects are given back.
     fn pass_by(&mut self, start: u64, frame: &mut RDecodedFrame) {
-        let rate = frame.sampling_frequency;
+        let rate = or_as_before(frame.sampling_frequency, self.rate);
+        // (Before one is added.)
+        let own = dates(frame, start, rate).count();
         // What is given back on the first sample comes after it.
         let until = start.max(self.last_knot) + 1;
         self.state_gains(start, &frame.metadata);
@@ -775,7 +802,6 @@ impl ObjectCurves {
         }
         // (It may not have been noted: the option was off.)
         self.latest = dates(frame, start, rate).fold(self.latest, u64::max);
-        let own = dates(frame, start, rate).count();
         self.no_longer_to_come(own);
         dates(frame, start, rate).for_each(|at| self.held.add(at));
         self.passed_by = true;
@@ -908,7 +934,7 @@ impl ObjectCurves {
         let end = self.released;
         let anew = self.breaks.iter().find(|b| b.anew);
         let anew = anew.map_or(u64::MAX, |b| b.at);
-        let rate = frame.sampling_frequency;
+        let rate = self.rate;
         self.state_gains(start, &frame.metadata);
         if self.idle() {
             for meta in frame.metadata.iter() {
@@ -1330,6 +1356,8 @@ impl ObjectCurves {
     ) -> bool {
         let clock = self.bridge_clock;
         let mut events = self.spare_events.take();
+        // (For all there may be another time: a list grows once.)
+        events.reserve(self.curves.len());
         let date = now.wrapping_add(clock);
         events.extend((0..self.curves.len()).filter_map(|index| self.told(index, date)));
         if events.is_empty() {

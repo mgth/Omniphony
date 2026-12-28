@@ -1747,10 +1747,12 @@ impl Engine {
         }
         self.curves_on = want && look_ahead && self.cartesian;
         if self.curves_on && self.curves.is_none() {
-            let mut curves = Box::new(if self.pipeline.stream.has_objects {
-                ObjectCurves::joining()
+            let rate = self.renderer.sample_rate();
+            let stream = &self.pipeline.stream;
+            let mut curves = Box::new(if stream.has_objects {
+                ObjectCurves::joining(rate, &stream.object_channels)
             } else {
-                ObjectCurves::default()
+                ObjectCurves::new(rate)
             });
             for packet in self.look_ahead.held() {
                 curves.note(packet);
