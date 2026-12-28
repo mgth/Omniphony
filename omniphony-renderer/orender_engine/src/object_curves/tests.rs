@@ -1525,6 +1525,24 @@ fn what_following_costs_is_bounded() {
         curves.note(&packet(Vec::new(), RATE / 10));
         assert_eq!(curves.paths.work, 0);
     }
+    // Nor is what little is done past that owed for ever.
+    let mut curves = ObjectCurves::default();
+    let ids = |half: u32| 128 * half..128 * (half + 1);
+    curves.note(&packet(
+        (0..2)
+            .map(|half| stating_at(ids(half), 0.0, 0, 1))
+            .collect(),
+        100,
+    ));
+    let back = (0..40_000).map(|i| stating_at(0..1, 0.0, 47_999 - i, 1));
+    curves.note(&packet(back.collect(), 0));
+    assert!(
+        curves.paths.work > 2 * WORK_IN_A_ROW,
+        "{}",
+        curves.paths.work
+    );
+    curves.note(&packet(Vec::new(), RATE / 10));
+    assert_eq!(curves.paths.work, 0);
 }
 
 /// Where the drawing has cost all it may, payloads that come with no sample to

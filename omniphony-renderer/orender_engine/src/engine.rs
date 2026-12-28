@@ -1146,7 +1146,7 @@ impl Engine {
         // decoded and waits to be rendered.
         self.discard_in_flight();
         self.look_ahead.clear();
-        if !self.curves_on {
+        if !self.live_object_curves() {
             self.curves = None;
         }
         if let Some(curves) = self.curves.as_mut() {

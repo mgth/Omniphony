@@ -409,7 +409,9 @@ impl ObjectCurves {
         let start = self.noted;
         self.noted += u64::from(frame.sample_count);
         let covered = covered(frame.sample_count, frame.sampling_frequency);
-        self.paths.work = self.paths.work.saturating_sub(covered);
+        // (What little is done past the cap is not owed for ever.)
+        let work = self.paths.work.min(2 * WORK_IN_A_ROW);
+        self.paths.work = work.saturating_sub(covered);
         let anew = frame.is_new_segment || frame.sampling_frequency != self.noted_rate;
         if anew || frame.channel_labels[..] != self.labels[..] {
             self.break_off(start, anew);

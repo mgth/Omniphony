@@ -220,7 +220,7 @@ impl Paths {
             };
             let index = index.unwrap_or_else(|| {
                 // The one with the most room: a small one would grow again.
-                self.work += self.spare.len() as u64 / 8;
+                self.work += (self.spare.len() / 8 + self.corners.len()) as u64;
                 let spare = self.spare.iter().enumerate();
                 let roomiest = spare.max_by_key(|(_, points)| points.capacity());
                 let roomiest = roomiest.map(|(index, _)| index);
