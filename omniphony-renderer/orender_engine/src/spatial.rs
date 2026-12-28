@@ -2,12 +2,12 @@
 //! per-channel events. Shared by the engine and the CLI host.
 
 use crate::events::{Configuration, Event};
+use crate::object_name::ObjectName;
 use crate::osc::ObjectMeta;
 use bridge_api::{RChannelGain, RChannelLabel, RCoordinateFormat};
 use renderer::spatial_renderer::SpatialChannelEvent;
 
 use std::collections::HashMap;
-use std::fmt::Write;
 
 /// Wrap an azimuth in degrees into `[-180, 180]`.
 pub use omniphony_geometry::f32::normalize_deg as normalize_azimuth_deg;
@@ -63,26 +63,25 @@ pub fn derive_bed_indices(channel_labels: &[RChannelLabel]) -> Vec<usize> {
 /// event position in the bridge's coordinate format, named from the
 /// accumulated `object_names` map (falling back to `Obj_<id>`).
 ///
-/// `ids` is left holding each entry's object id, and `objects` the entries,
-/// which are returned: what it held past them stays, for its strings to serve
-/// a later payload.
+/// `ids` is left holding each entry's object id, and `objects` the entries.
 ///
 /// One entry per object id, in order of first appearance: a payload may carry
 /// several timed events for the same object (IAMF hands one position every
 /// 256 samples), and the broadcast shows where each object ends up — the last
 /// event wins, the fields it leaves out keep the earlier event's values.
-pub fn build_object_metas<'a>(
+pub fn build_object_metas(
     conf: &Configuration,
     coordinate_format: RCoordinateFormat,
-    object_names: &HashMap<u32, String>,
+    object_names: &HashMap<u32, ObjectName>,
     ids: &mut Vec<u32>,
-    objects: &'a mut Vec<ObjectMeta>,
-) -> &'a [ObjectMeta] {
+    objects: &mut Vec<ObjectMeta>,
+) {
     let coord_mode = match coordinate_format {
         RCoordinateFormat::Cartesian => "cartesian",
         RCoordinateFormat::Polar => "polar",
     };
     ids.clear();
+    objects.clear();
     for event in &conf.events {
         let Some(id) = event.id() else {
             continue;
@@ -100,32 +99,15 @@ pub fn build_object_metas<'a>(
             }
             continue;
         }
-        let slot = ids.len();
-        ids.push(id);
-        let (mut name, mut mode, mut label) = match objects.get_mut(slot) {
-            Some(before) => (
-                std::mem::take(&mut before.name),
-                std::mem::take(&mut before.coord_mode),
-                std::mem::take(&mut before.label),
-            ),
-            None => Default::default(),
-        };
-        let known = object_names.get(&id).map_or("", String::as_str);
-        crate::osc::set_text(&mut name, known);
-        if !object_names.contains_key(&id) {
-            // (Writing to a string does not fail.)
-            _ = write!(name, "Obj_{id}");
-        }
-        mode.clear();
-        mode.push_str(coord_mode);
-        label.clear();
         let [x, y, z] = event_pos_raw(event).unwrap_or([0.0; 3]);
-        let object = ObjectMeta {
-            name,
+        ids.push(id);
+        let name = object_names.get(&id).cloned();
+        objects.push(ObjectMeta {
+            name: name.unwrap_or_else(|| ObjectName::of_id(id)),
             x: x as f32,
             y: y as f32,
             z: z as f32,
-            coord_mode: mode,
+            coord_mode,
             direct_speaker_index: None,
             gain: event
                 .gain_db()
@@ -136,18 +118,13 @@ pub fn build_object_metas<'a>(
                 .map(|s| [s[0] as f32, s[1] as f32, s[2] as f32])
                 .unwrap_or([0.0, 0.0, 0.0]),
             fixed: false,
-            label,
+            label: ObjectName::default(),
             // Carried by the stream, not synthesized here.
             kind: crate::object_gen::ObjectKind::Dynamic,
             // The renderer's to say (`StreamState::refresh_still`).
             still: false,
-        };
-        match objects.get_mut(slot) {
-            Some(before) => *before = object,
-            None => objects.push(object),
-        }
+        });
     }
-    &objects[..ids.len()]
 }
 
 /// Resolve an event's position to ADM Cartesian `[x, y, z]`, converting from the
@@ -396,15 +373,15 @@ mod tests {
         event.set_pos([0.1, 0.2, 0.3]);
         event.set_gain_db(-3);
         let conf = Configuration::new(vec![event]);
-        let names = HashMap::from([(10, "Music".to_string())]);
+        let names = HashMap::from([(10, "Music".into())]);
 
-        let mut kept = Vec::new();
-        let metas = build_object_metas(
+        let mut metas = Vec::new();
+        build_object_metas(
             &conf,
             RCoordinateFormat::Cartesian,
             &names,
             &mut Vec::new(),
-            &mut kept,
+            &mut metas,
         );
 
         assert_eq!(metas.len(), 1);
@@ -431,13 +408,13 @@ mod tests {
             at(7, -0.3),
         ]);
 
-        let mut kept = Vec::new();
-        let metas = build_object_metas(
+        let mut metas = Vec::new();
+        build_object_metas(
             &conf,
             RCoordinateFormat::Cartesian,
             &HashMap::new(),
             &mut Vec::new(),
-            &mut kept,
+            &mut metas,
         );
 
         let names: Vec<_> = metas.iter().map(|m| m.name.as_str()).collect();
@@ -449,13 +426,13 @@ mod tests {
     #[test]
     fn unnamed_objects_fall_back_to_their_id() {
         let conf = Configuration::new(vec![Event::with_id(12)]);
-        let mut kept = Vec::new();
-        let metas = build_object_metas(
+        let mut metas = Vec::new();
+        build_object_metas(
             &conf,
             RCoordinateFormat::Cartesian,
             &HashMap::new(),
             &mut Vec::new(),
-            &mut kept,
+            &mut metas,
         );
         assert_eq!(metas[0].name, "Obj_12");
     }

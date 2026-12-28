@@ -100,65 +100,17 @@ impl From<&bridge_api::RMetadataFrame> for Configuration {
     }
 }
 
-/// The events whose memory is kept from one payload to the next: more than the
-/// objects of any presentation.
+/// The events whose memory is kept whatever the stream does: more than most
+/// payloads have. What longer ones take is given back once there has been none
+/// for a while (`FramePipeline::prepare`), not after each: a stream may state
+/// a few objects between two of them.
 pub(crate) const KEPT_EVENTS: usize = 256;
 
 impl Configuration {
     /// What `frame` states in place of what was here, in the same memory.
     pub fn refill(&mut self, frame: &bridge_api::RMetadataFrame) {
-        let before = self.events.len();
         self.events.clear();
-        // (One payload with any number of them does not leave their memory
-        // behind for ever; a stream of long ones keeps it.)
-        if before <= KEPT_EVENTS {
-            self.events.shrink_to(KEPT_EVENTS);
-        }
         self.events
             .extend(frame.events.iter().cloned().map(Event::from));
-    }
-}
-
-#[cfg(test)]
-mod refill_tests {
-    use super::*;
-    use abi_stable::std_types::RVec;
-
-    fn payload(events: u32) -> bridge_api::RMetadataFrame {
-        let event = |id| bridge_api::REvent {
-            id,
-            sample_pos: 0,
-            has_pos: true,
-            pos: [0.0; 3],
-            gain_db: 0,
-            size: [0.0; 3],
-            ramp_duration: 0,
-        };
-        bridge_api::RMetadataFrame {
-            events: (0..events).map(event).collect(),
-            object_channels: RVec::new(),
-            channel_gains: RVec::new(),
-            name_updates: RVec::new(),
-            sample_pos: 0,
-            ramp_duration: 0,
-        }
-    }
-
-    /// Payloads as long as the last are taken in without new memory, whatever
-    /// their length; one long payload does not leave its own behind.
-    #[test]
-    fn the_memory_kept_is_what_the_stream_needs() {
-        let mut configuration = Configuration::default();
-        for events in [40, 1000] {
-            configuration.refill(&payload(events));
-            let memory = configuration.events.as_ptr();
-            for _ in 0..3 {
-                configuration.refill(&payload(events));
-                assert_eq!(configuration.events.as_ptr(), memory);
-            }
-        }
-        configuration.refill(&payload(40));
-        configuration.refill(&payload(40));
-        assert!(configuration.events.capacity() <= KEPT_EVENTS);
     }
 }

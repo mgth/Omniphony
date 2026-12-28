@@ -713,6 +713,122 @@ fn the_look_ahead_holds_half_a_second() {
     assert_eq!(drain(&mut engine), [40; 600]);
 }
 
+/// Packets that get longer and shorter come back whole, in order, two per call
+/// at most, through drains and seeks; what is held for the longer ones is
+/// bounded all the same.
+#[test]
+fn packets_that_change_length_all_come_back() {
+    for threaded in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        engine.set_look_ahead(true);
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |most: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) as usize % most
+        };
+        // The packets not back yet, and their audio.
+        let mut waiting = std::collections::VecDeque::<(i64, usize)>::new();
+        let (mut fed, mut held, mut most) = (0, 0, 0);
+        for run in 0..60 {
+            // (The first two are the worst: short ones, then long ones.)
+            let samples = match run {
+                0 => 40,
+                1 => 1536,
+                _ => [1, 40, 480, 1536][below(4)],
+            };
+            for _ in 0..if run < 2 { 700 } else { 1 + below(400) } {
+                engine.set_input_pts(Some(fed));
+                waiting.push_back((fed, samples));
+                (fed, held) = (fed + 1, held + samples);
+                let blocks = engine.process_raw(&packet(samples as u16, 0)).unwrap();
+                assert!(blocks.len() <= 2, "{} packets in a call", blocks.len());
+                for block in &blocks {
+                    let first = waiting.pop_front().unwrap();
+                    assert_eq!(
+                        (block.input_pts_us, block.n_frames),
+                        (Some(first.0), first.1)
+                    );
+                    held -= block.n_frames;
+                }
+                engine.recycle(blocks);
+                most = most.max(held);
+            }
+            match below(6) {
+                _ if run == 0 => {}
+                0 => {
+                    let lengths: Vec<usize> = waiting.drain(..).map(|(_, n)| n).collect();
+                    assert_eq!(drain(&mut engine), lengths, "run {run}");
+                    held = 0;
+                }
+                1 => {
+                    engine.reset();
+                    waiting.clear();
+                    held = 0;
+                }
+                _ => {}
+            }
+        }
+        // 600 of 40 samples, then half as many of 1536: and what is on the
+        // decode thread, 32 at most.
+        let half = 300 * 1536;
+        assert!(
+            (half - 40 * 1536..half + 33 * 1536).contains(&most),
+            "{most}"
+        );
+    }
+}
+
+/// What is held stays bounded for a host that drains a packet now and then, and
+/// when every other packet fails while the others get longer and shorter: with
+/// the decode on its own thread too, where a call may find nothing ready.
+#[test]
+fn drains_and_failures_do_not_make_the_look_ahead_grow() {
+    for (threaded, slow) in [(false, 0), (true, 0), (true, 1)] {
+        for drains in [2, 16] {
+            let (mut engine, _, _) = engine_with_control();
+            engine.set_decode_thread(threaded).unwrap();
+            engine.set_look_ahead(true);
+            let mut waiting = 0;
+            for i in 1..4000 {
+                waiting += 1;
+                let blocks = engine.process_raw(&packet(40, slow)).unwrap();
+                waiting -= blocks.len();
+                engine.recycle(blocks);
+                if i % drains == 0 {
+                    let blocks = engine.drain().unwrap();
+                    waiting -= blocks.len();
+                    engine.recycle(blocks);
+                }
+                // Half a second, and what the thread may have.
+                assert!(waiting <= 634, "{threaded}, {slow}, {drains}: {waiting}");
+            }
+        }
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        engine.set_look_ahead(true);
+        let mut waiting = 0;
+        for i in 0..30 * 760 {
+            let samples = if i % 760 < 700 { 1 } else { 1536 };
+            waiting += 1;
+            let result = match i % 2 {
+                0 => engine.process_raw(&packet(samples, 0)),
+                _ => engine.process_raw(&failing_packet_in(samples, 0)),
+            };
+            match result {
+                Ok(blocks) => {
+                    waiting -= blocks.len();
+                    engine.recycle(blocks);
+                }
+                Err(_) => waiting -= 1,
+            }
+            assert!(waiting <= 1024 + 33, "{threaded}: {waiting} held");
+        }
+    }
+}
+
 /// A seek drops what was held for the look-ahead: the first block after it is
 /// the first of the new position.
 #[test]

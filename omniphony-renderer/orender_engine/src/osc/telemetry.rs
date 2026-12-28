@@ -348,7 +348,7 @@ impl Telemetry {
         }
     }
 
-    /// An object list to fill, with the strings of an earlier one to reuse,
+    /// An object list to fill, with the memory of an earlier one to reuse,
     /// and whether the frame it held was to go out in full.
     ///
     /// A frame a full ring held back comes first: the new frame supersedes it,
@@ -671,7 +671,6 @@ impl Worker {
     }
 
     fn recycle_objects(&mut self, objects: Vec<ObjectMeta>) {
-        // Kept whole: the strings are what the render path reuses.
         let _ = self.spare_objects.push(objects);
     }
 
@@ -926,13 +925,13 @@ mod tests {
             x,
             y: 0.5,
             z: 0.0,
-            coord_mode: "cartesian".into(),
+            coord_mode: "cartesian",
             direct_speaker_index: None,
             gain: 0.0,
             priority: 0.0,
             size: [0.0; 3],
             fixed: false,
-            label: String::new(),
+            label: Default::default(),
             kind: Default::default(),
             still: false,
         }

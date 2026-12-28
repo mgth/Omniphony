@@ -29,6 +29,7 @@ use crate::channel_objects::{
 use crate::decode_step::{ChannelTag, Declaration};
 use crate::events::Configuration;
 use crate::object_gen::{PrepareCtx, layout_has_height};
+use crate::object_name::ObjectName;
 use crate::osc::{ObjectMeta, OscSender};
 use crate::virtual_bed::{
     BedChannelPlanner, BedPlanKind, FixedChannelPlanner, OutputWarp, OwnedPlacement,
@@ -246,7 +247,7 @@ pub struct StreamState {
     /// whether or not anyone is listening: a Studio attaching mid-stream would
     /// otherwise show unnamed objects until the next declaration, which for
     /// most content never comes.
-    pub object_names: HashMap<u32, String>,
+    pub object_names: HashMap<u32, ObjectName>,
     /// An object frame's events: the fixed prefix's plan events, then the
     /// metadata's. Filled by [`plan_object_frame`](Self::plan_object_frame);
     /// the host renders and clears it.
@@ -269,9 +270,8 @@ pub struct StreamState {
     /// The plan the fixed prefix was made from
     /// ([`FixedChannelPlanner::revision`]); `None` before the first.
     shown_plan: Option<u64>,
-    /// The ids of the payload being shown, in its order, and its objects
-    /// (then those of longer ones, kept for their strings): a payload in
-    /// every frame is shown without allocating.
+    /// The ids of the payload being shown, in its order, and its objects: kept
+    /// for their memory, so that a payload in every frame allocates nothing.
     payload_ids: Vec<u32>,
     payload_objects: Vec<ObjectMeta>,
     /// The sample position and ramp of the payload last shown: what a
@@ -492,8 +492,11 @@ impl StreamState {
             }
         }
         for update in meta.name_updates.iter() {
-            if self.object_names.get(&update.id).map(String::as_str) != Some(update.name.as_str()) {
-                self.object_names.insert(update.id, update.name.to_string());
+            if self.object_names.get(&update.id).map(ObjectName::as_str)
+                != Some(update.name.as_str())
+            {
+                self.object_names
+                    .insert(update.id, update.name.as_str().into());
                 self.names_changed = true;
             }
         }
@@ -575,7 +578,7 @@ impl StreamState {
         renderer: Option<&SpatialRenderer>,
         conf: &Configuration,
     ) -> &[ObjectMeta] {
-        let payload = crate::spatial::build_object_metas(
+        crate::spatial::build_object_metas(
             conf,
             self.coordinate_format,
             &self.object_names,
@@ -587,7 +590,7 @@ impl StreamState {
         if undeclared {
             self.shown_ids.clear();
         }
-        for (&id, object) in self.payload_ids.iter().zip(payload) {
+        for (&id, object) in self.payload_ids.iter().zip(&self.payload_objects) {
             let kept = self.shown_ids.iter().position(|&shown| shown == id);
             let slot = kept.unwrap_or(self.shown_ids.len());
             if kept.is_none() {
@@ -601,10 +604,6 @@ impl StreamState {
         if undeclared {
             self.shown.truncate(self.shown_fixed + self.shown_ids.len());
         }
-        // (What a payload with any number of objects took is not kept.)
-        self.payload_objects.truncate(crate::events::KEPT_EVENTS);
-        self.payload_objects.shrink_to(crate::events::KEPT_EVENTS);
-        self.payload_ids.shrink_to(crate::events::KEPT_EVENTS);
         // A name update reaches the objects the payload leaves out too.
         let names_changed = std::mem::take(&mut self.names_changed);
         for (object, id) in self.shown[self.shown_fixed..]
@@ -615,7 +614,7 @@ impl StreamState {
             if let Some(name) = self.object_names.get(id)
                 && object.name != *name
             {
-                crate::osc::set_text(&mut object.name, name);
+                object.name.clone_from(name);
             }
         }
         if !undeclared {
@@ -677,6 +676,26 @@ impl StreamState {
             changed |= std::mem::replace(&mut object.still, still) != still;
         }
         changed
+    }
+
+    /// Keep the memory of `objects` at most, or of those shown.
+    pub fn shrink_shown(&mut self, objects: usize) {
+        self.payload_ids.clear();
+        self.payload_ids.shrink_to(objects);
+        self.payload_objects.clear();
+        self.payload_objects.shrink_to(objects);
+        self.shown.shrink_to(objects);
+        self.shown_ids.shrink_to(objects);
+        self.shown_channels.shrink_to(objects);
+    }
+
+    /// The most objects any of these lists has the memory of.
+    #[cfg(test)]
+    pub(crate) fn shown_room(&self) -> usize {
+        let lists = [self.payload_objects.capacity(), self.shown.capacity()];
+        let ids = [self.payload_ids.capacity(), self.shown_ids.capacity()];
+        let all = lists.into_iter().chain(ids);
+        all.max().unwrap().max(self.shown_channels.capacity())
     }
 
     /// Nobody is shown the objects: forget them, so a client that attaches

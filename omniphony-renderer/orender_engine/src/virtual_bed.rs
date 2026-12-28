@@ -9,6 +9,7 @@
 //! entry. Shared by the `orender` CLI and the embedded engine for identical
 //! behaviour.
 
+use crate::object_name::ObjectName;
 use crate::osc::ObjectMeta;
 use bridge_api::{RChannelLabel, RChannelPose};
 use renderer::live_params::SurroundPlacement;
@@ -665,13 +666,13 @@ pub fn build_virtual_bed_objects(
         // Named by the canonical label whatever gave the pose (a layout
         // entry's own spelling, a corner's, a direction's), so a channel
         // keeps its name across the placement modes.
-        let name = bridge_api::labels::canonical_name(*label).to_string();
+        let name = ObjectName::from(bridge_api::labels::canonical_name(*label));
         objects.push(ObjectMeta {
             name: name.clone(),
             x,
             y,
             z,
-            coord_mode: "cartesian".to_string(),
+            coord_mode: "cartesian",
             direct_speaker_index,
             gain,
             priority: 0.0,

@@ -23,7 +23,9 @@ It leaves alone, update for update:
 - decoded frames that would have more than eight updates of an object once
   redrawn, which is all the renderer holds at a time: very long ones, or ones
   with many short ramps;
-- levels, and object sizes but for less than a millisecond of time;
+- levels, and object sizes, but that one that is changing may be less than a
+  millisecond off, and settle up to a quarter of a second late where an object
+  that was being redrawn goes back to the stream's position;
 - fixed channels.
 
 It applies to objects with positions in the room, the ones that object-based
@@ -52,7 +54,7 @@ second. Outside those stretches, objects were moved by more than a twentieth
 of a step 2 % of the time.
 
 On those mixes it costs less than 0.1 % of a desktop core. The worst case is
-far from that, and it is capped, at about a tenth of a core and a few
+far from that, and it is capped, at about 15 % of a core and a few
 milliseconds in one call. 32 objects made to move all the time took 7 % of a
 core; with twice as many or more, those that there is nothing left for follow
 the stream as it is until there is. A film mix, over the minute it was counted

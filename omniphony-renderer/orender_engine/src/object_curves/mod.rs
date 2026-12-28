@@ -69,7 +69,8 @@ const MAX_KNOTS: usize = 64;
 const MAX_OBJECTS: usize = 128;
 
 /// Updates noted and not released yet, at most: the shortest access units are
-/// 600 to the half second. With more, frames are left as they are.
+/// 600 to the half second. With more, frames are left as they are until those
+/// there was no room for are released.
 const MAX_TO_COME: usize = 2048;
 
 /// Breaks noted and not released yet, at most. With more, frames are left as
@@ -77,7 +78,7 @@ const MAX_TO_COME: usize = 2048;
 const MAX_BREAKS: usize = 64;
 
 /// What drawing may cost, in the solver's units of work: so much a second of
-/// audio, a tenth of a desktop core's, and so much in a row. A film measured
+/// audio, a tenth of a desktop core's or a little more, and so much in a row. A film measured
 /// took less than a hundredth of it, 32 objects all on their way at once take
 /// half at most. Past that, those there is nothing left for are given back to
 /// the stream until there is.
@@ -224,8 +225,10 @@ pub struct ObjectCurves {
     /// The start of the frame each update noted and not released yet comes
     /// with, and its date.
     to_come: VecDeque<(u64, u64)>,
-    /// How many more there are after these, too many to have them all here.
+    /// How many there are after the first `before_uncounted` of these and
+    /// before the others, that there was no room for.
     uncounted: usize,
+    before_uncounted: usize,
     /// The dates of a frame's own updates, and of those that redrawing it would
     /// add.
     own: Vec<u64>,
@@ -351,6 +354,7 @@ impl ObjectCurves {
         self.work = 0;
         self.to_come.clear();
         self.uncounted = 0;
+        self.before_uncounted = 0;
     }
 
     /// What is kept of a stream: of each kind, how many there are, and how many
@@ -429,7 +433,15 @@ impl ObjectCurves {
             self.unknown_until = at;
         }
         for at in dates(frame, start, self.noted_rate) {
-            if self.uncounted == 0 && self.to_come.len() < MAX_TO_COME {
+            if self.to_come.len() >= MAX_TO_COME {
+                // All but those before the first there was no room for.
+                if self.uncounted == 0 {
+                    self.before_uncounted = self.to_come.len();
+                }
+                self.uncounted += self.to_come.len() - self.before_uncounted;
+                self.to_come.truncate(self.before_uncounted);
+            }
+            if self.to_come.len() < MAX_TO_COME {
                 self.to_come.push_back((start, at));
             } else {
                 self.uncounted += 1;
@@ -558,9 +570,16 @@ impl ObjectCurves {
 
     /// `own` updates noted are released.
     fn no_longer_to_come(&mut self, own: usize) {
-        let counted = own.min(self.to_come.len());
-        self.to_come.drain(..counted);
-        self.uncounted = self.uncounted.saturating_sub(own - counted);
+        let mut own = own;
+        if self.uncounted > 0 {
+            let before = own.min(self.before_uncounted);
+            self.to_come.drain(..before);
+            self.before_uncounted -= before;
+            let uncounted = (own - before).min(self.uncounted);
+            self.uncounted -= uncounted;
+            own -= before + uncounted;
+        }
+        self.to_come.drain(..own.min(self.to_come.len()));
     }
 
     /// Whether the renderer would have more updates of an object to hold than

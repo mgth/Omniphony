@@ -1882,7 +1882,10 @@ impl Engine {
         } else {
             match worker.poll()? {
                 Some(done) => done,
-                None => return Ok(Vec::new()),
+                // What is held may still be due: a drain takes all there is on
+                // the thread and gives one packet back, so a host that drains
+                // now and then would have more and more held.
+                None => return self.render_due(),
             }
         };
         let held = !self.look_ahead.is_idle();

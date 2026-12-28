@@ -20,7 +20,7 @@ impl OscSender {
     /// Queue one object frame for the telemetry thread, which sends the
     /// objects that changed since the last frame it sent (all of them after a
     /// content change or a forced resend). The list is copied into one the
-    /// thread handed back, reusing its strings.
+    /// thread handed back, reusing its memory.
     pub fn send_object_frame(
         &mut self,
         sample_pos: u64,
@@ -206,7 +206,7 @@ impl ObjectDeltas {
                     addr: format!("/omniphony/object/{}/meta", object_id),
                     args: vec![
                         OscType::Int(i32::from(obj.fixed)),
-                        OscType::String(obj.label.clone()),
+                        OscType::String(obj.label.as_str().to_owned()),
                         OscType::Long(self.generation as i64),
                         // Appended, so a client reading the first three by
                         // index is unaffected. Empty for an ordinary object.
@@ -239,7 +239,7 @@ impl ObjectDeltas {
                         OscType::Float(obj.priority),
                         OscType::Int(ramp_duration as i32),
                         OscType::Long(self.generation as i64),
-                        OscType::String(obj.name.clone()),
+                        OscType::String(obj.name.as_str().to_owned()),
                     ],
                 };
                 let bytes = rosc::encoder::encode(&OscPacket::Message(msg))?;

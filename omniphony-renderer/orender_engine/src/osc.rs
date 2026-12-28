@@ -53,6 +53,7 @@ use self::transport::{
     broadcast_string, ensure_send_buffer, flush_pending_logs, resolve_register_addr,
     send_buffered_logs_to_client, send_control_error, send_metering_state, send_raw_filtered,
 };
+use crate::object_name::ObjectName;
 use runtime_control::osc_contract;
 
 /// Timeout after which a registered client (one that must heartbeat) is considered dead.
@@ -623,13 +624,16 @@ pub fn negotiate_rx_port(bind: Ipv4Addr, rx_port: u16) -> bool {
 }
 
 /// Generic description of a single spatial audio object for OSC broadcast.
-/// Built by the caller from whatever source format it uses.
+/// Built by the caller from whatever source format it uses. A copy allocates
+/// nothing, so neither does a list copied into one with the room.
+#[derive(Clone)]
 pub struct ObjectMeta {
-    pub name: String,
+    pub name: ObjectName,
     pub x: f32,
     pub y: f32,
     pub z: f32,
-    pub coord_mode: String,
+    /// `cartesian` or `polar`.
+    pub coord_mode: &'static str,
     pub direct_speaker_index: Option<u32>,
     /// Gain in dB (integer, -128 = silent).
     pub gain: f32,
@@ -644,7 +648,7 @@ pub struct ObjectMeta {
     pub fixed: bool,
     /// Canonical channel-label name for a fixed channel (`"L"`, `"TFL"`…);
     /// empty for dynamic objects.
-    pub label: String,
+    pub label: ObjectName,
     /// What this object is, as the generator that made it knows. Explicit for
     /// the same reason as `fixed`: clients used to read it off the name with a
     /// regular expression, so a rename silently reclassified everything.
@@ -654,83 +658,20 @@ pub struct ObjectMeta {
     pub still: bool,
 }
 
-impl Clone for ObjectMeta {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name.clone(),
-            coord_mode: self.coord_mode.clone(),
-            label: self.label.clone(),
-            ..*self
-        }
-    }
-
-    /// Field by field, so the strings reuse their buffers: the render path
-    /// copies each object frame into a list the telemetry thread handed back.
-    fn clone_from(&mut self, source: &Self) {
-        set_text(&mut self.name, &source.name);
-        self.x = source.x;
-        self.y = source.y;
-        self.z = source.z;
-        self.coord_mode.clone_from(&source.coord_mode);
-        self.direct_speaker_index = source.direct_speaker_index;
-        self.gain = source.gain;
-        self.priority = source.priority;
-        self.size = source.size;
-        self.fixed = source.fixed;
-        set_text(&mut self.label, &source.label);
-        self.kind = source.kind;
-        self.still = source.still;
-    }
-}
-
-/// The memory of a text kept for the next one, in bytes, when that is shorter:
-/// a name of any length is not left behind in every object that had it.
-const KEPT_TEXT: usize = 256;
-
-/// `text` is `source` from now on, in the memory it has when that will do.
-pub(crate) fn set_text(text: &mut String, source: &str) {
-    if text.capacity() > KEPT_TEXT.max(source.len()) {
-        *text = String::new();
-    }
-    text.clear();
-    text.push_str(source);
-}
-
-#[cfg(test)]
-mod text_tests {
-    use super::*;
-
-    /// A long name is not left behind where it was, and a short one takes no
-    /// memory of its own.
-    #[test]
-    fn a_text_is_replaced_in_place_but_for_a_long_one() {
-        let mut text = String::from("a name");
-        let memory = text.as_ptr();
-        set_text(&mut text, "other");
-        assert_eq!((text.as_str(), text.as_ptr()), ("other", memory));
-        let long = "n".repeat(100_000);
-        set_text(&mut text, &long);
-        assert_eq!(text, long);
-        set_text(&mut text, "short");
-        assert_eq!(text, "short");
-        assert!(text.capacity() <= KEPT_TEXT);
-    }
-}
-
 /// Epsilon for position/float comparison in delta OSC sending.
 const OBJECT_EPSILON: f32 = 1e-6;
 
 /// Snapshot of an object's comparable fields for delta detection.
 #[derive(Clone)]
 struct ObjectSnapshot {
-    name: String,
+    name: ObjectName,
     fixed: bool,
-    label: String,
+    label: ObjectName,
     still: bool,
     x: f32,
     y: f32,
     z: f32,
-    coord_mode: String,
+    coord_mode: &'static str,
     direct_speaker_index: Option<u32>,
     gain: f32,
     priority: f32,
@@ -747,7 +688,7 @@ impl ObjectSnapshot {
             x: o.x,
             y: o.y,
             z: o.z,
-            coord_mode: o.coord_mode.clone(),
+            coord_mode: o.coord_mode,
             direct_speaker_index: o.direct_speaker_index,
             gain: o.gain,
             priority: o.priority,

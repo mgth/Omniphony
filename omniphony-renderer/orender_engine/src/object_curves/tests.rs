@@ -256,12 +256,14 @@ fn heard(stream: &[DecodedPacket], id: u32) -> Vec<(Place, i8)> {
     out
 }
 
-/// The most object `id` is off its path stated, in steps; its sizes and its
-/// gains are the stream's all along.
+/// The most object `id` is off its path stated, in steps; its gains are the
+/// stream's all along, and so are its sizes but where it goes back to its path:
+/// one that is changing then takes as long.
 fn furthest(stated: &[DecodedPacket], drawn: &[DecodedPacket], id: u32) -> f64 {
     let (stated, drawn) = (heard(stated, id), heard(drawn, id));
     assert_eq!(stated.len(), drawn.len());
     let mut most = 0.0f64;
+    let mut late = 0;
     for (index, (a, b)) in stated.iter().zip(&drawn).enumerate() {
         assert_eq!(a.1, b.1, "gain at {index}");
         // But for what a place or a size changes by in the millisecond a
@@ -274,10 +276,17 @@ fn furthest(stated: &[DecodedPacket], drawn: &[DecodedPacket], id: u32) -> f64 {
         };
         for (i, step) in GRID.iter().enumerate() {
             most = most.max(((a.0[i] - b.0[i]).abs() - slack(i)) / step);
-            let off = slack(i + 3);
-            let (low, high) = (a.0[i + 3] - off, a.0[i + 3] + off);
+            let (off, size) = (slack(i + 3), b.0[i + 3]);
+            if (size - a.0[i + 3]).abs() <= off {
+                continue;
+            }
+            // Behind the stream's, by a quarter of a second at most.
+            late += 1;
+            let before = &stated[index.saturating_sub(12_000 / LOOK as usize)..=index];
+            let sizes = before.iter().map(|place| place.0[i + 3]);
+            let (low, high) = sizes.fold((1.0f64, 0.0f64), |(l, h), s| (l.min(s), h.max(s)));
             assert!(
-                (low..=high).contains(&b.0[i + 3]),
+                (low - off..=high + off).contains(&size),
                 "size at {index}: {:?} for {:?}",
                 b.0,
                 a.0
@@ -289,6 +298,11 @@ fn furthest(stated: &[DecodedPacket], drawn: &[DecodedPacket], id: u32) -> f64 {
             b.0
         );
     }
+    assert!(
+        late * 100 <= drawn.len(),
+        "late {late} times of {}",
+        drawn.len()
+    );
     most
 }
 
@@ -999,6 +1013,57 @@ fn what_is_kept_of_a_stream_without_samples_is_bounded() {
             release(&mut curves, &mut stream[index]);
         }
         assert_ne!(events(&stream), stated, "case {case}: nothing is drawn");
+    }
+}
+
+/// More updates than there is room to date leave the frames as they are only
+/// until they are released, whatever the stream goes on stating.
+#[test]
+fn a_burst_of_updates_stops_the_drawing_for_a_while_only() {
+    for (many, most) in [(100, false), (1500, true), (5000, true)] {
+        let mut stream = packets(&encoded(300, &[&walk]), 300 * BLOCK, BLOCK);
+        for packet in &mut stream[60..80] {
+            let metadata = &mut packet.result.frames[0].metadata;
+            let Some(first) = metadata.first() else {
+                continue;
+            };
+            let (events, sample_pos) = (first.events.clone(), first.sample_pos);
+            let again = || RMetadataFrame {
+                events: events.clone(),
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos,
+                ramp_duration: 0,
+            };
+            metadata.extend((1..many).map(|_| again()));
+        }
+        let stated = events(&stream);
+        let mut curves = ObjectCurves::default();
+        let mut past = false;
+        stream[..16].iter().for_each(|packet| curves.note(packet));
+        for index in 0..stream.len() {
+            if let Some(packet) = stream.get(index + 16) {
+                curves.note(packet);
+            }
+            // Each one is still known of, or counted.
+            let held = &stream[index..stream.len().min(index + 17)];
+            let frames = held.iter().map(|packet| &packet.result.frames[0]);
+            let held: usize = frames.map(|frame| dates(frame, 0, 48_000).count()).sum();
+            assert_eq!(curves.to_come.len() + curves.uncounted, held, "{index}");
+            assert!(curves.to_come.len() <= MAX_TO_COME);
+            past |= curves.uncounted > 0;
+            release(&mut curves, &mut stream[index]);
+        }
+        assert_eq!(past, most, "{many}");
+        assert_eq!((curves.to_come.len(), curves.uncounted), (0, 0));
+        assert_ne!(
+            events(&stream[100..]),
+            stated[100..],
+            "{many}: nothing is drawn"
+        );
+        let (still, _) = gait(&stream, 0, 0, 3.5, 6.0);
+        assert!(still < 0.05, "{many}: {still}");
     }
 }
 

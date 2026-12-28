@@ -11,6 +11,14 @@
 //! It delays when a packet's audio comes out of the engine, never what comes
 //! out nor its place in the stream, so it is no latency of the rendered audio
 //! and is not part of `Engine::output_latency_samples`.
+//!
+//! It holds that much, and one packet, as long as the packets are of one
+//! length. It cannot promise it when they get longer: a host is given two
+//! packets' audio per call at most (it sizes its buffer for that, see
+//! `ABI.md`), so the short ones held leave two for each long one that comes
+//! in, and it holds more for as long as they last.
+//! What always holds is the count: 1,024 packets, and those a drain took off
+//! the decode thread, 33 at most.
 
 use crate::decode_step::DecodedPacket;
 use std::collections::VecDeque;
@@ -18,13 +26,14 @@ use std::collections::VecDeque;
 /// Audio waiting behind a packet when it is rendered.
 const LOOK_AHEAD_NS: u64 = 500_000_000;
 
-/// Packets held at most, whatever they last: frames that state no length would
-/// otherwise pile up. The shortest access units are 600 to the half second.
-const MAX_PACKETS: usize = 1024;
+/// Packets behind which one is rendered whatever they last: frames that state
+/// no length would otherwise pile up. No more are held. The shortest access
+/// units are 600 to the half second.
+const ENOUGH_PACKETS: usize = 1024;
 
-/// Samples held at most, whatever rate they are said to be at: half a second
-/// at 384 kHz.
-const MAX_SAMPLES: u64 = 192_000;
+/// Samples behind which one is rendered whatever rate they are said to be at:
+/// half a second at 384 kHz.
+const ENOUGH_SAMPLES: u64 = 192_000;
 
 /// One packet waiting to be rendered.
 pub(crate) struct HeldPacket {
@@ -122,7 +131,10 @@ impl LookAhead {
             0
         };
         let samples_behind = self.held_samples.saturating_sub(front.samples);
-        if behind < wanted && self.packets.len() <= MAX_PACKETS && samples_behind < MAX_SAMPLES {
+        if behind < wanted
+            && self.packets.len() <= ENOUGH_PACKETS
+            && samples_behind < ENOUGH_SAMPLES
+        {
             return None;
         }
         self.pop()
@@ -248,12 +260,102 @@ mod tests {
     fn packets_of_no_length_are_bounded() {
         let mut held = LookAhead::default();
         held.set(true);
-        for _ in 0..3 * MAX_PACKETS {
+        for _ in 0..3 * ENOUGH_PACKETS {
             held.push(packet(40, 0), None);
             held.pop_due();
             held.push(silent_packet(), None);
         }
-        assert_eq!(held.packets.len(), MAX_PACKETS);
+        assert_eq!(held.packets.len(), ENOUGH_PACKETS);
+    }
+
+    /// What it can hold when its packets are of `longest` samples at most, a
+    /// call taking one in (as with the decode inline) and up to two out. Where nothing was due there were
+    /// less than `ENOUGH_SAMPLES + longest`; from there each call takes in
+    /// `longest` at most and leaves one packet fewer, of `longest` at most.
+    fn most_samples(longest: u64) -> u64 {
+        let enough = ENOUGH_SAMPLES + longest;
+        enough.max((enough + ENOUGH_PACKETS as u64 * longest) / 2)
+    }
+
+    /// The bounds hold whatever becomes of the packets' length and rate, with
+    /// drains and seeks in between, and every packet comes out once, in order.
+    #[test]
+    fn packets_that_change_length_are_bounded() {
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |most: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) % most
+        };
+        for case in 0..60 {
+            let longest = [40, 1536, 6000][below(3) as usize];
+            let fails = case % 3 == 0;
+            let mut held = LookAhead::default();
+            held.set(true);
+            let (mut next, mut fed) = (0, 0);
+            for _ in 0..12 {
+                let samples = [1, 40, 480, 1536, 6000][below(5) as usize].min(longest);
+                let rate = [48_000, 48_000, 192_000, 0, u32::MAX][below(5) as usize];
+                for _ in 0..below(1300) {
+                    let mut packet = packet(samples as u32, rate);
+                    if fails && below(2) == 0 {
+                        packet.result.error_message = "damaged".into();
+                    }
+                    held.push(packet, Some(fed));
+                    fed += 1;
+                    // As the engine takes them: a failed one alone.
+                    for call in 0..2 {
+                        if call == 1 && held.next_failed() {
+                            break;
+                        }
+                        let Some(due) = held.pop_due() else { break };
+                        assert_eq!(due.pts, Some(next));
+                        next += 1;
+                        if due.failed() {
+                            break;
+                        }
+                    }
+                    assert!(held.packets.len() <= ENOUGH_PACKETS);
+                    let most = match fails {
+                        true => ENOUGH_PACKETS as u64 * longest,
+                        false => most_samples(longest),
+                    };
+                    assert!(held.held_samples <= most, "{} held", held.held_samples);
+                }
+                match below(8) {
+                    0 => {
+                        while let Some(due) = held.pop() {
+                            assert_eq!(due.pts, Some(next));
+                            next += 1;
+                        }
+                        assert_eq!((next, held.held_samples, held.held_ns), (fed, 0, 0));
+                    }
+                    1 => {
+                        held.clear();
+                        next = fed;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// And come near them: 1,024 short packets, then long ones.
+    #[test]
+    fn longer_packets_are_held_past_the_look_ahead() {
+        let mut held = LookAhead::default();
+        held.set(true);
+        let mut most = 0;
+        for i in 0..3000 {
+            held.push(packet(if i < 1024 { 1 } else { 1536 }, 0), None);
+            _ = held.pop_due();
+            _ = held.pop_due();
+            most = most.max(held.held_samples);
+        }
+        assert!(most > most_samples(1536) * 8 / 10 && most <= most_samples(1536));
+        // And no more once the long ones are the rule.
+        assert!(held.held_samples <= ENOUGH_SAMPLES);
     }
 
     /// Nor can samples said to take no time, or next to none.
@@ -265,9 +367,9 @@ mod tests {
             for _ in 0..500 {
                 held.push(packet(1536, rate), None);
                 held.pop_due();
-                assert!(held.held_samples <= MAX_SAMPLES + 1536);
+                assert!(held.held_samples <= ENOUGH_SAMPLES + 1536);
             }
-            assert_eq!(held.packets.len() as u64, MAX_SAMPLES / 1536);
+            assert_eq!(held.packets.len() as u64, ENOUGH_SAMPLES / 1536);
             while held.pop().is_some() {}
             assert_eq!(held.held_samples, 0);
         }

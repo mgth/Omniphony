@@ -19,6 +19,7 @@
 //! pseudo-3D projection, wireframe cube, depth lines, circles, trails (line /
 //! diffuse), colour palette and constants.
 
+use crate::object_name::ObjectName;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -146,10 +147,8 @@ struct OverlayState {
     trails: HashMap<u32, Trail>,
     /// A/B colour override per object id (set by Studio over OSC control).
     tags: HashMap<u32, char>,
-    /// Formatted display label per object id (mirrors Studio's 3D-view labels).
-    labels: HashMap<u32, String>,
-    /// The names `labels` were made from.
-    names: HashMap<u32, String>,
+    /// Name per object id, drawn as Studio's 3D view labels it.
+    names: HashMap<u32, ObjectName>,
     /// Whether object labels are drawn (mirrors Studio's `objectLabelsEnabled`).
     labels_enabled: bool,
     /// Whether the objects themselves (markers + labels + trails + depth lines)
@@ -182,7 +181,6 @@ impl Default for OverlayState {
             levels: HashMap::new(),
             trails: HashMap::new(),
             tags: HashMap::new(),
-            labels: HashMap::new(),
             names: HashMap::new(),
             labels_enabled: true,   // on by default, like Studio's 3D view
             objects_visible: true,  // on by default
@@ -305,9 +303,11 @@ pub fn is_active() -> bool {
 }
 
 /// Replace the current object positions `(id, x, y, z, name)`. Cheap (stores
-/// positions + formatted labels); trails are advanced at draw time, mirroring
-/// the former Lua redraw flow. The label is cleaned like Studio's 3D view.
-pub fn update_positions<N: AsRef<str>>(objects: impl IntoIterator<Item = (u32, f64, f64, f64, N)>) {
+/// positions and names); trails are advanced and labels made at draw time,
+/// mirroring the former Lua redraw flow.
+pub fn update_positions<N: Into<ObjectName>>(
+    objects: impl IntoIterator<Item = (u32, f64, f64, f64, N)>,
+) {
     if let Ok(mut s) = overlay().state.lock() {
         s.set_positions(objects);
     }
@@ -316,7 +316,7 @@ pub fn update_positions<N: AsRef<str>>(objects: impl IntoIterator<Item = (u32, f
 /// [`update_positions`] for a caller that must not wait while the overlay is
 /// being drawn: `false`, and nothing done, when it is. To be tried again.
 #[must_use]
-pub fn try_update_positions<N: AsRef<str>>(
+pub fn try_update_positions<N: Into<ObjectName>>(
     objects: impl IntoIterator<Item = (u32, f64, f64, f64, N)>,
 ) -> bool {
     match overlay().state.try_lock() {
@@ -328,30 +328,16 @@ pub fn try_update_positions<N: AsRef<str>>(
 }
 
 impl OverlayState {
-    /// Allocates nothing while the objects and their names stay the same.
-    fn set_positions<N: AsRef<str>>(
+    /// Allocates nothing once it has had as many objects.
+    fn set_positions<N: Into<ObjectName>>(
         &mut self,
         objects: impl IntoIterator<Item = (u32, f64, f64, f64, N)>,
     ) {
         self.positions.clear();
+        self.names.clear();
         for (id, x, y, z, name) in objects {
-            let name = name.as_ref();
-            if self.names.get(&id).map(String::as_str) != Some(name) {
-                self.names.insert(id, name.to_owned());
-                let label = format_object_label(name);
-                if label.is_empty() {
-                    self.labels.remove(&id);
-                } else {
-                    self.labels.insert(id, label);
-                }
-            }
+            self.names.insert(id, name.into());
             self.positions.push((id, x, y, z));
-        }
-        if self.names.len() > self.positions.len() {
-            let positions = &self.positions;
-            let there = |id: &u32| positions.iter().any(|(shown, ..)| shown == id);
-            self.names.retain(|id, _| there(id));
-            self.labels.retain(|id, _| there(id));
         }
     }
 }
@@ -371,7 +357,6 @@ pub fn clear() {
         s.positions.clear();
         s.levels.clear();
         s.trails.clear();
-        s.labels.clear();
         s.names.clear();
     }
 }
@@ -728,7 +713,7 @@ pub fn build_ass(res_x: u32, res_y: u32) -> String {
 /// Clean an object name into a display label, matching Studio's 3D-view rules:
 /// strip a leading `a_`/`v_`/`obj_` (or `:`/`-` separator) prefix, then keep the
 /// part after the first remaining underscore.
-fn format_object_label(name: &str) -> String {
+fn format_object_label(name: &str) -> &str {
     let mut name = name.trim();
     // Strip ^[av][_:-]
     let b = name.as_bytes();
@@ -747,10 +732,10 @@ fn format_object_label(name: &str) -> String {
     if let Some(idx) = name.find('_') {
         let cleaned = &name[idx + 1..];
         if !cleaned.is_empty() {
-            return cleaned.to_string();
+            return cleaned;
         }
     }
-    name.to_string()
+    name
 }
 
 /// Make a string safe to drop into ASS event text: the override-block braces and
@@ -1457,7 +1442,9 @@ fn render(s: &mut OverlayState, res_x: f64, res_y: f64, now: f64) -> String {
             // Object label centred on the object (like Studio's 3D view), large,
             // white text + black outline for readability over the video.
             if s.labels_enabled {
-                if let Some(label) = s.labels.get(&id) {
+                let name = s.names.get(&id).map_or("", ObjectName::as_str);
+                let label = format_object_label(name);
+                if !label.is_empty() {
                     out.push(format!(
                         "{{\\an5\\pos({:.1},{:.1})\\fs{:.0}\\bord2\\1c&HFFFFFF&\\3c&H000000&}}{}",
                         sx,
@@ -1807,7 +1794,7 @@ mod tests {
         set_labels_enabled(true);
     }
 
-    /// A label is made again when the name changes, and goes with its object.
+    /// A label follows the name, and goes with its object.
     #[test]
     fn labels_follow_the_names_and_the_objects() {
         let _g = guard();

@@ -384,7 +384,7 @@ fn renderer() -> SpatialRenderer {
 static OVERLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Who is shown the objects.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Shown {
     ToNobody,
     ToAnOscClient,
@@ -442,80 +442,148 @@ impl Last {
     }
 }
 
+/// How many frames did so, once warm.
+#[derive(Default, Debug)]
+struct Shows {
+    /// That brought an update of the stream's own, and those that allocated.
+    own: u32,
+    own_allocating: u32,
+    /// The same for those that only have one added.
+    added: u32,
+    added_allocating: u32,
+}
+
+/// Plan and show 2,000 packets, the objects' movements redrawn or `as_is`.
+fn show(shown: Shown, as_is: bool, packet: impl Fn(u64) -> DecodedPacket) -> Shows {
+    let mut renderer = renderer();
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let std::net::SocketAddr::V4(address) = client.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let mut osc = matches!(shown, Shown::ToAnOscClient)
+        .then(|| OscSender::listening_on(address, std::net::Ipv4Addr::LOCALHOST).unwrap());
+    let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+    let mut curves = ObjectCurves::default();
+    let mut held: VecDeque<(bool, DecodedPacket)> = VecDeque::new();
+    let mut shows = Shows::default();
+    for index in 0..2000 {
+        let packet = packet(index);
+        curves.note(&packet);
+        let states = !packet.result.frames[0].metadata.is_empty();
+        held.push_back((states, packet));
+        if held.len() <= 50 {
+            continue;
+        }
+        let (states, mut packet) = held.pop_front().unwrap();
+        let frame = &mut packet.result.frames[0];
+        if !as_is {
+            curves.release(frame, &pipeline.stream.object_channels);
+        }
+        if matches!(shown, Shown::OnTheOverlay) {
+            // Drawn, as a player does: it is only fed while it is.
+            orender_engine::overlay::build_ass(640, 360);
+        }
+        let at = (index - 50) * FRAME;
+        ALLOCATIONS.set(Some(0));
+        let result = pipeline.prepare(frame, at, Some(&mut renderer), osc.as_mut());
+        let allocating = u32::from(ALLOCATIONS.replace(None) != Some(0));
+        result.unwrap();
+        pipeline.stream.frame_events.clear();
+        if index >= 800 && states {
+            shows.own += 1;
+            shows.own_allocating += allocating;
+        } else if index >= 800 && !frame.metadata.is_empty() {
+            shows.added += 1;
+            shows.added_allocating += allocating;
+        }
+        if osc.is_some() && !frame.metadata.is_empty() {
+            wait_for_an_object_frame(&client);
+        }
+        let objects = pipeline.stream.shown_objects().iter();
+        let objects = objects.filter(|object| !object.fixed).count();
+        if !matches!(shown, Shown::ToNobody) {
+            let all = OBJECTS as usize;
+            assert!((all - 1..=all).contains(&objects), "{objects}");
+        }
+        if !as_is {
+            curves.recycle(frame);
+        }
+    }
+    shows
+}
+
+impl Shown {
+    const EACH: [Self; 3] = [Self::ToNobody, Self::ToAnOscClient, Self::OnTheOverlay];
+
+    /// The thread that sends to the client hands each list back once it has
+    /// sent it: one more is made the first times it is not back yet.
+    fn late(self) -> u32 {
+        if self == Self::ToAnOscClient { 3 } else { 0 }
+    }
+}
+
 /// Nor does planning and showing the updates it adds, in frames that brought
 /// none, whoever is shown the objects, and whichever these are.
 #[test]
 fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
     let _overlay = OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
-    let whom = [Shown::ToNobody, Shown::ToAnOscClient, Shown::OnTheOverlay];
     let lasts = [Last::Stays, Last::IsReplaced, Last::IsLeftOut];
-    for (shown, last) in whom.into_iter().flat_map(|w| lasts.map(|last| (w, last))) {
-        let mut renderer = renderer();
-        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-            .unwrap();
-        let std::net::SocketAddr::V4(address) = client.local_addr().unwrap() else {
-            unreachable!()
-        };
-        let mut osc = matches!(shown, Shown::ToAnOscClient)
-            .then(|| OscSender::listening_on(address, std::net::Ipv4Addr::LOCALHOST).unwrap());
-        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
-        let mut curves = ObjectCurves::default();
-        let mut held: VecDeque<(bool, DecodedPacket)> = VecDeque::new();
-        let (mut added, mut allocating) = (0, 0);
-        for index in 0..2000 {
-            let packet = last.packet(index);
-            curves.note(&packet);
-            let states = !packet.result.frames[0].metadata.is_empty();
-            held.push_back((states, packet));
-            if held.len() <= 50 {
-                continue;
-            }
-            let (states, mut packet) = held.pop_front().unwrap();
-            curves.release(
-                &mut packet.result.frames[0],
-                &pipeline.stream.object_channels,
-            );
-            let frame = &packet.result.frames[0];
-            if matches!(shown, Shown::OnTheOverlay) {
-                // Drawn, as a player does: it is only fed while it is.
-                orender_engine::overlay::build_ass(640, 360);
-            }
-            ALLOCATIONS.set(Some(0));
-            pipeline
-                .prepare(
-                    frame,
-                    (index - 50) * FRAME,
-                    Some(&mut renderer),
-                    osc.as_mut(),
-                )
-                .unwrap();
-            let allocations = ALLOCATIONS.replace(None).unwrap();
-            pipeline.stream.frame_events.clear();
-            if index >= 800 && !states && !frame.metadata.is_empty() {
-                added += 1;
-                allocating += u32::from(allocations != 0);
-            }
-            if osc.is_some() && !frame.metadata.is_empty() {
-                wait_for_an_object_frame(&client);
-            }
-            let objects = pipeline.stream.shown_objects().iter();
-            let objects = objects.filter(|object| !object.fixed).count();
-            if !matches!(shown, Shown::ToNobody) {
-                let least = OBJECTS as usize - usize::from(last == Last::IsLeftOut);
-                assert!((least..=OBJECTS as usize).contains(&objects), "{objects}");
-            }
-            curves.recycle(&mut packet.result.frames[0]);
-        }
-        assert!(added > 50, "{added} frames with an update added");
-        // The thread that sends to the client hands each list back once it has
-        // sent it: one more is made the first times it is not back yet.
-        let late = if osc.is_some() { 3 } else { 0 };
+    for (shown, last) in Shown::EACH
+        .into_iter()
+        .flat_map(|w| lasts.map(|last| (w, last)))
+    {
+        let shows = show(shown, false, |index| last.packet(index));
+        assert!(shows.added > 50, "{shows:?}");
         assert!(
-            allocating <= late,
-            "{shown:?}, the last {last:?}: {allocating} of {added}"
+            shows.added_allocating <= shown.late(),
+            "{shown:?}, the last {last:?}: {shows:?}"
         );
+    }
+}
+
+/// Neither do the stream's own updates, nor any mix of the two, whatever the
+/// length of the objects' names, stated once or each time, and wherever in a
+/// payload each object is.
+#[test]
+fn names_of_any_length_are_shown_without_allocating() {
+    let _overlay = OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let lengths = [3, 250, 257, 300, 5000];
+    for (shown, again) in Shown::EACH
+        .into_iter()
+        .flat_map(|w| [false, true].map(|again| (w, again)))
+    {
+        let named = |index: u64| {
+            let mut packet = packet(index);
+            for meta in packet.result.frames[0].metadata.iter_mut() {
+                // Another one first each time, and some left out.
+                let block = index * FRAME / 1536;
+                let mut events: Vec<REvent> = meta.events.drain(..).collect();
+                events.rotate_left(block as usize % OBJECTS as usize);
+                events.truncate(OBJECTS as usize - (block % 4) as usize);
+                meta.events = events.into();
+                if again || index < 200 {
+                    let names = (0..OBJECTS).map(|id| RNameUpdate {
+                        id,
+                        name: "n".repeat(lengths[id as usize % lengths.len()]).into(),
+                    });
+                    meta.name_updates = names.collect();
+                }
+            }
+            packet
+        };
+        for as_is in [true, false] {
+            let shows = show(shown, as_is, named);
+            assert!(shows.own > 300, "{shows:?}");
+            assert_eq!(shows.added > 50, !as_is, "{shows:?}");
+            let allocating = shows.own_allocating + shows.added_allocating;
+            assert!(
+                allocating <= shown.late(),
+                "{shown:?}, named again {again}, as it is {as_is}: {shows:?}"
+            );
+        }
     }
 }
 
@@ -563,7 +631,7 @@ fn odd_stream(mut seed: u64, packets: usize) -> Vec<Vec<RDecodedFrame>> {
                         2 => (0..8).map(|id| id + 8 * (one % 2) * (id / 7)).collect(),
                         // New ones each time, too many, and some twice.
                         3 => (0..8).map(|id| id + 8 * one).collect(),
-                        4 => (0..200).collect(),
+                        4 => (0..200 + 100 * (one % 2)).collect(),
                         _ => (0..8).map(|id| (id * one) % 5).collect(),
                     };
                     let date = pick(ahead);
