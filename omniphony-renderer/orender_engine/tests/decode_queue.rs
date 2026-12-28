@@ -832,6 +832,75 @@ fn packets_without_samples_do_not_end_a_drain() {
     }
 }
 
+/// The same given back by the bridge only once it is told that the input ends,
+/// to a player that goes by ABI.md, "End of stream": it is told of the end by
+/// calls that return nothing, and has to be given all the audio before.
+#[test]
+fn packets_without_samples_do_not_end_the_input_of_a_player() {
+    // What a call returns, taken with a buffer too short first.
+    fn whole(mut call: impl FnMut(usize) -> Option<Vec<RenderedAudio>>) -> usize {
+        let blocks = call(1).or_else(|| call(1 << 20)).unwrap();
+        blocks.iter().map(|block| block.n_frames).sum()
+    }
+    for threaded in [false, true] {
+        for look_ahead in [false, true] {
+            let (mut engine, _, _) = engine_with_control();
+            engine.set_decode_thread(threaded).unwrap();
+            engine.set_look_ahead(look_ahead);
+            let held = held_packet(480);
+            let without = [0, 0, 0, 0, 6];
+            feed(
+                &mut engine,
+                [held, without, without, held, without, held, without],
+            );
+            let drain = |engine: &mut Engine| {
+                let mut played = 0;
+                loop {
+                    match whole(|room| engine.drain_with_capacity(room).unwrap()) {
+                        0 => return played,
+                        frames => {
+                            assert_eq!(frames, 480, "one packet's audio a call");
+                            played += frames;
+                        }
+                    }
+                }
+            };
+            let case = format!("threaded {threaded}, look-ahead {look_ahead}");
+            assert_eq!(
+                drain(&mut engine),
+                0,
+                "a drain does not end the input: {case}"
+            );
+            let mut played = 0;
+            loop {
+                let given = whole(|room| engine.process_raw_within(&[], room).unwrap());
+                let drained = drain(&mut engine);
+                if given + drained == 0 {
+                    break;
+                }
+                played += given + drained;
+            }
+            assert_eq!(played, 3 * 480, "{case}");
+            // More input may follow, that a drain does not end either.
+            feed(&mut engine, [held]);
+            assert_eq!(drain(&mut engine), 0, "{case}");
+            assert_eq!(finish(&mut engine), [480], "{case}");
+        }
+    }
+}
+
+/// A bridge that has nothing but metadata to give, for ever, is left alone.
+#[test]
+fn metadata_for_ever_does_not_hold_the_end_up() {
+    for threaded in [false, true] {
+        let (mut engine, _, _) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        feed(&mut engine, (0..5000).map(|_| [0, 0, 0, 0, 6]));
+        feed(&mut engine, [held_packet(480)]);
+        assert!(finish(&mut engine).is_empty());
+    }
+}
+
 /// Where nothing plays, an error reaches the host as soon as without the
 /// look-ahead: at the start of a stream and after a seek, whatever the packets
 /// with nothing to play that come before it.

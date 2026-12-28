@@ -61,6 +61,14 @@ pub struct OscOptions {
     pub remote_control: Option<std::net::SocketAddrV4>,
 }
 
+/// Whether `packet` gives frames, and none of them with a sample.
+fn only_metadata(packet: &DecodedPacket) -> bool {
+    let result = &packet.result;
+    result.error_message.is_empty()
+        && !result.frames.is_empty()
+        && result.frames.iter().all(|frame| frame.sample_count == 0)
+}
+
 /// Whether there is any audio in `blocks`: a frame of metadata alone renders
 /// to a block of no length.
 fn plays(blocks: &[RenderedAudio]) -> bool {
@@ -209,6 +217,11 @@ pub struct Engine {
     /// Raw input has come since the bridge was last told that it ended
     /// (see [`Engine::finish`]).
     raw_input_open: bool,
+    /// The last packet the host gave was an empty raw one: it says that the
+    /// input ends.
+    told_of_the_end: bool,
+    /// The last packet decoded gave frames, and none of them with a sample.
+    only_metadata: bool,
     /// The packet [`HeldFor::Packet`] output was rendered from.
     held_packet: Vec<u8>,
     /// Whether the host or the live option decides on the decode thread.
@@ -422,6 +435,8 @@ impl Engine {
             held_packet: Vec::new(),
             decode_thread_mode: DecodeThreadMode::Off,
             raw_input_open: false,
+            told_of_the_end: false,
+            only_metadata: false,
             input_pts_us: None,
             last_output_input_pts: None,
             osc: None,
@@ -1134,6 +1149,7 @@ impl Engine {
         }
         self.tell_object_curves(false);
         self.raw_input_open = false;
+        self.told_of_the_end = false;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
         // Nothing is in flight now: a switch the live option asked for while
@@ -1241,6 +1257,7 @@ impl Engine {
             bail!("drain output is pending; retry drain with a larger buffer before new input");
         }
         self.raw_input_open = transport == RInputTransport::Raw;
+        self.told_of_the_end = self.raw_input_open && data.is_empty();
         // Push any DRC-mode, log-level or decode-thread change (config-seeded
         // or OSC-driven) to the decoder before it decodes this packet.
         self.sync_live_options();
@@ -1352,6 +1369,7 @@ impl Engine {
 
     /// Put a decoded packet in the look-ahead.
     fn hold(&mut self, packet: DecodedPacket, pts: Option<i64>) {
+        self.only_metadata = only_metadata(&packet);
         if let Some(curves) = self.curves.as_mut() {
             curves.note(&packet);
         }
@@ -1364,6 +1382,7 @@ impl Engine {
         mut packet: DecodedPacket,
         pts: Option<i64>,
     ) -> Result<Vec<RenderedAudio>> {
+        self.only_metadata = only_metadata(&packet);
         self.stop_curves(&mut packet);
         self.render_decoded(packet, pts, false)
     }
@@ -1558,7 +1577,11 @@ impl Engine {
     /// a drain that fails, and half a second of good audio may follow it.
     ///
     /// The bridge is told nothing, so a host may also drain between two
-    /// packets; [`finish`](Self::finish) is for the end of the input.
+    /// packets; [`finish`](Self::finish) is for the end of the input. A host
+    /// that gave an empty raw packet has told of the end itself. When the
+    /// bridge answers with metadata alone, returning nothing would say that it
+    /// has given everything: it is asked again, until it gives audio or no
+    /// frame.
     ///
     /// Not a [`reset`](Self::reset): the renderer keeps its per-object and ramp
     /// state, because these frames are the continuation of the ones before them.
@@ -1571,7 +1594,11 @@ impl Engine {
             Some((HeldFor::Packet, held)) => self.recycle(held),
             None => {}
         }
-        self.next_in_flight()
+        let out = self.next_in_flight()?;
+        if out.is_empty() && self.told_of_the_end && self.only_metadata {
+            return self.end_raw_input();
+        }
+        Ok(out)
     }
 
     /// [`drain`](Self::drain) at the end of the input: then also what the
@@ -1913,7 +1940,13 @@ impl Engine {
     /// was holding back; nothing once it has given it all. Only while nothing
     /// is in flight.
     fn end_raw_input(&mut self) -> Result<Vec<RenderedAudio>> {
-        while std::mem::take(&mut self.raw_input_open) {
+        // Answers of metadata alone, at most: a bridge that gives nothing else
+        // for ever must not keep the host here.
+        const MOST_SILENT: usize = 1024;
+        for _ in 0..MOST_SILENT {
+            if !std::mem::take(&mut self.raw_input_open) {
+                return Ok(Vec::new());
+            }
             let packet = match self.decode_worker.as_mut() {
                 // Through the thread: it is the one that tracks the bridge's
                 // declarations.
@@ -1941,6 +1974,10 @@ impl Engine {
             }
             self.recycle(out);
         }
+        log::warn!(
+            "the decoder gives metadata without audio at the end of the input: stopped asking"
+        );
+        self.raw_input_open = false;
         Ok(Vec::new())
     }
 

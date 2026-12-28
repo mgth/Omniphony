@@ -305,7 +305,9 @@ int orender_process(struct OrenderRenderer *r,
 // what came before. Once it has returned 0 frames it keeps returning 0 until
 // new input. `out` and the out-parameters are as for `orender_process`.
 //
-// It tells the decoder nothing, so a host may call it between two packets.
+// It tells the decoder nothing, so a host may call it between two packets
+// (after an empty one, which says that the input ends, it asks a decoder that
+// answered with metadata alone again).
 // Audio that the decoder holds back until it knows what follows comes after an
 // empty packet: at the end of the input, drain until 0 frames, pass one empty
 // packet to `orender_process`, drain again, and repeat from the empty packet

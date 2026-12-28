@@ -110,6 +110,9 @@ packets gets everything with:
 3. `orender_drain` again until it returns 0 frames;
 4. from 2 again, unless neither 2 nor 3 returned a frame.
 
+A decoder may answer an empty packet with metadata and no audio. The drain in 3
+then asks it again, so that 0 frames from both does mean the end.
+
 The drain in 3 matters with `decode_thread` on: the empty packet is decoded on
 the thread too, so the call in 2 usually returns 0 frames and its audio comes
 from the drain.
