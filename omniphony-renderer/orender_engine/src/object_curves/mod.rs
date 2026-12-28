@@ -68,6 +68,48 @@ const MAX_KNOTS: usize = 64;
 /// Objects followed, at most: what a presentation can hold.
 const MAX_OBJECTS: usize = 128;
 
+/// Updates noted and not released yet, at most: the shortest access units are
+/// 600 to the half second. With more, frames are left as they are.
+const MAX_TO_COME: usize = 2048;
+
+/// Breaks noted and not released yet, at most. With more, frames are left as
+/// they are until the last.
+const MAX_BREAKS: usize = 64;
+
+/// What drawing may cost, in the solver's units of work: so much a second of
+/// audio, a tenth of a desktop core's, and so much in a row. A film measured
+/// took less than a hundredth of it, 32 objects all on their way at once take
+/// half at most. Past that, those there is nothing left for are given back to
+/// the stream until there is.
+const WORK_A_SECOND: u64 = 10_000_000;
+const WORK_IN_A_ROW: u64 = 250_000;
+
+/// The room a list may have and be kept for its memory: the objects of a
+/// presentation, stated twice over.
+const MAX_ROOM: usize = 4 * MAX_OBJECTS;
+
+/// The latest of the dates added to it, enough of them to tell whether the
+/// renderer has more than [`HELD`] updates to hold.
+#[derive(Clone, Copy, Default)]
+struct Latest {
+    dates: [u64; HELD + 1],
+}
+
+impl Latest {
+    fn add(&mut self, at: u64) {
+        if let Some(first) = self.dates.iter_mut().min()
+            && *first < at
+        {
+            *first = at;
+        }
+    }
+
+    /// Whether more than [`HELD`] of them come after `now`.
+    fn too_many_after(&self, now: u64) -> bool {
+        self.dates.iter().all(|&at| at > now)
+    }
+}
+
 /// What is drawn of one object.
 #[derive(Clone, Copy, Debug, Default)]
 struct Curve {
@@ -134,6 +176,11 @@ pub struct ObjectCurves {
     curves: Vec<Curve>,
     /// Those noted and not released, in order.
     breaks: VecDeque<Break>,
+    /// Frames that start before this are left as they are: something that
+    /// comes before it is not known.
+    unknown_until: u64,
+    /// The next packet is not the first of the stream.
+    joining: bool,
     /// Samples noted and released: the clock everything here is dated on.
     noted: u64,
     released: u64,
@@ -157,21 +204,29 @@ pub struct ObjectCurves {
     /// added says of an object that is not drawn is what the stream does.
     stated: Vec<Stated>,
     gains: RVec<RChannelGain>,
+    /// The objects declared as of what is released. What an update says of
+    /// another one goes nowhere.
+    declared: Vec<u32>,
     /// A packet has gone by as it is since the last frame released: what it
     /// states is only known in part.
     passed_by: bool,
-    /// The dates of the updates released already and not due yet, the latest
-    /// ones: see [`Self::hold`].
-    held: Vec<u64>,
+    /// The dates of the updates released already.
+    held: Latest,
     /// The start of the frame each update noted and not released yet comes
     /// with, and its date.
     to_come: VecDeque<(u64, u64)>,
-    /// The dates of the updates that redrawing a frame would add.
+    /// How many more there are after these, too many to have them all here.
+    uncounted: usize,
+    /// The dates of a frame's own updates, and of those that redrawing it would
+    /// add.
+    own: Vec<u64>,
     added: Vec<u64>,
     /// The bridge's clock less this one.
     bridge_clock: u64,
     finder: Finder,
     solver: Solver,
+    /// What drawing has cost that the audio played since does not cover.
+    work: u64,
     times: Vec<u64>,
     paced: Vec<f64>,
     /// The memory of frames already rendered, to make the updates from. Each
@@ -227,12 +282,14 @@ fn most_stated(events: &[REvent]) -> usize {
     if events.len() > MAX_OBJECTS {
         return events.len();
     }
-    let times = |id| events.iter().filter(|event| event.id == id).count();
-    events
-        .iter()
-        .map(|event| times(event.id))
-        .max()
-        .unwrap_or(0)
+    let mut ids = [0; MAX_OBJECTS];
+    let ids = &mut ids[..events.len()];
+    ids.iter_mut()
+        .zip(events)
+        .for_each(|(id, event)| *id = event.id);
+    ids.sort_unstable();
+    let most = ids.chunk_by(|a, b| a == b).map(<[u32]>::len).max();
+    most.unwrap_or(0)
 }
 
 /// How many samples an object that is `off` the path stated, in steps, takes
@@ -252,6 +309,16 @@ fn walls(track: &Track) -> [[f64; 2]; 3] {
 }
 
 impl ObjectCurves {
+    /// Take a stream up in the middle: the renderer may hold updates of it that
+    /// this knows nothing of. They are all due within a second, and until then
+    /// frames are left as they are.
+    pub fn joining() -> Self {
+        Self {
+            joining: true,
+            ..Self::default()
+        }
+    }
+
     /// Forget everything: the next packet noted and released starts a stream.
     pub fn clear(&mut self) {
         self.paths.clear();
@@ -268,8 +335,40 @@ impl ObjectCurves {
         self.stated.clear();
         self.gains.clear();
         self.passed_by = false;
-        self.held.clear();
+        self.declared.clear();
+        self.unknown_until = 0;
+        self.joining = false;
+        self.held = Latest::default();
+        self.work = 0;
         self.to_come.clear();
+        self.uncounted = 0;
+    }
+
+    /// What is kept of a stream: of each kind, how many there are, and how many
+    /// there can be whatever the stream does. (The dates and the scratch lists
+    /// not named here are as long as one of these, or of a fixed length.)
+    pub fn kept(&self) -> [(&'static str, usize, usize); 14] {
+        let (events, gains, lists) = (&self.spare_events, &self.spare_gains, &self.spare_lists);
+        let spare = events.0.len().max(gains.0.len()).max(lists.0.len());
+        let room = events.room().max(gains.room()).max(lists.room());
+        // (Where there is room for one more object, a payload may state as many
+        // again.)
+        [
+            ("breaks", self.breaks.len(), MAX_BREAKS),
+            ("updates to come", self.to_come.len(), MAX_TO_COME),
+            ("updates to add", self.added.len(), MAX_BREAKS + HELD + 1),
+            ("updates of a frame", self.own.len(), MADE * (HELD + 1)),
+            ("objects stated", self.stated.len(), MAX_OBJECTS),
+            ("objects declared", self.declared.len(), MAX_OBJECTS),
+            ("objects declared ahead", self.channels.len(), MAX_OBJECTS),
+            ("gains", self.gains.len(), MAX_OBJECTS),
+            ("objects followed", self.curves.len(), 2 * MAX_OBJECTS),
+            ("corners", self.paths.corners.len(), path::MAX_CORNERS),
+            ("starts", self.paths.starts.len(), path::MAX_CORNERS),
+            ("spare paths", self.paths.spare.len(), 2 * MAX_OBJECTS),
+            ("spare lists", spare, MADE),
+            ("room in a spare list", room, MAX_ROOM),
+        ]
     }
 
     /// Whether an object is being drawn, or was in the last two seconds: a
@@ -303,8 +402,19 @@ impl ObjectCurves {
             self.labels.clear();
             self.labels.extend_from_slice(&frame.channel_labels);
         }
-        let dates = dates(frame, start, self.noted_rate);
-        self.to_come.extend(dates.map(|at| (start, at)));
+        if std::mem::take(&mut self.joining) {
+            // What is stated until then may be older than what is not known.
+            let at = start + u64::from(self.noted_rate);
+            self.breaks.push_back(Break { at, anew: true });
+            self.unknown_until = at;
+        }
+        for at in dates(frame, start, self.noted_rate) {
+            if self.uncounted == 0 && self.to_come.len() < MAX_TO_COME {
+                self.to_come.push_back((start, at));
+            } else {
+                self.uncounted += 1;
+            }
+        }
         for meta in frame.metadata.iter() {
             let declared = &meta.object_channels[..];
             let same =
@@ -315,7 +425,10 @@ impl ObjectCurves {
             {
                 self.break_off(start, false);
                 self.channels.clear();
-                self.channels.extend(declared.iter().copied());
+                // (Too many to follow, they are a new declaration each time.)
+                if declared.len() <= MAX_OBJECTS {
+                    self.channels.extend(declared.iter().copied());
+                }
             }
             let Some(first) = meta.events.first() else {
                 continue;
@@ -352,9 +465,22 @@ impl ObjectCurves {
     }
 
     fn break_off(&mut self, at: u64, anew: bool) {
-        if self.paths.break_off(at, anew) || anew {
-            let index = self.breaks.partition_point(|b| b.at <= at);
-            self.breaks.insert(index, Break { at, anew });
+        if !self.paths.break_off(at, anew) && !anew {
+            return;
+        }
+        let full = self.breaks.len() >= MAX_BREAKS;
+        let index = self.breaks.partition_point(|b| b.at <= at);
+        match self.breaks.back_mut() {
+            // What was stated before may not hold after those that are missing.
+            Some(last) if full => {
+                last.at = last.at.max(at);
+                last.anew = true;
+                self.unknown_until = last.at;
+            }
+            _ => match index.checked_sub(1).map(|index| &mut self.breaks[index]) {
+                Some(before) if before.at == at => before.anew |= anew,
+                _ => self.breaks.insert(index, Break { at, anew }),
+            },
         }
     }
 
@@ -370,21 +496,27 @@ impl ObjectCurves {
 
     /// Rewrite the metadata of a frame about to be rendered, the oldest one
     /// noted and not released yet. (Not those of a packet that failed: they
-    /// are neither noted nor rendered.)
-    pub fn release(&mut self, frame: &mut RDecodedFrame) {
+    /// are neither noted nor rendered.) The objects `declared` to the renderer
+    /// before it, each with its channel, are the ones updates are added for.
+    pub fn release(&mut self, frame: &mut RDecodedFrame, declared: &[(u32, usize)]) {
+        // (Which a segment that starts empties.)
+        let declared = declared.iter().filter(|_| !frame.is_new_segment);
+        self.declare(declared.map(|&(id, _)| id));
         let start = self.released;
         self.released += u64::from(frame.sample_count);
         self.rate = frame.sampling_frequency;
+        let samples = u64::from(frame.sample_count);
+        let covered = samples * WORK_A_SECOND / u64::from(self.rate.max(1));
+        self.work = self.work.saturating_sub(covered);
         let anew = |b: &Break| b.anew && b.at <= start;
         if let Some(last) = self.breaks.iter().rposition(anew) {
             self.breaks.drain(..=last);
             self.forget_objects();
             self.stated.clear();
             self.gains.clear();
-            self.held.clear();
+            self.held = Latest::default();
             self.passed_by = false;
         }
-        self.held.retain(|&at| at > start);
         // (Taken out below, once it is known what the frame gets.)
         let own = dates(frame, start, self.rate).count();
         if let Some(meta) = frame.metadata.first() {
@@ -400,24 +532,15 @@ impl ObjectCurves {
         } else {
             self.release_frame(start, frame);
         }
-        self.to_come.drain(..own.min(self.to_come.len()));
-        let end = self.released;
-        self.hold(dates(frame, start, self.rate).filter(|&at| at > end));
+        self.no_longer_to_come(own);
+        dates(frame, start, self.rate).for_each(|at| self.held.add(at));
     }
 
-    /// Updates released for later are due at `dates`. Of those, the latest are
-    /// enough to tell when the renderer has room for one more, and a stream
-    /// may state more of them without a sample for as long as it likes.
-    fn hold(&mut self, dates: impl Iterator<Item = u64>) {
-        for at in dates {
-            if self.held.len() <= HELD {
-                self.held.push(at);
-            } else if let Some(first) = self.held.iter_mut().min()
-                && *first < at
-            {
-                *first = at;
-            }
-        }
+    /// `own` updates noted are released.
+    fn no_longer_to_come(&mut self, own: usize) {
+        let counted = own.min(self.to_come.len());
+        self.to_come.drain(..counted);
+        self.uncounted = self.uncounted.saturating_sub(own - counted);
     }
 
     /// Whether the renderer would have more updates of an object to hold than
@@ -428,8 +551,15 @@ impl ObjectCurves {
         if self.paths.tracks.is_empty() {
             return false;
         }
-        let dates = || dates(frame, start, self.rate);
-        let last = dates().fold(self.released.saturating_sub(1), u64::max);
+        // One more may be added on the first sample, where nothing is held.
+        let own = stating(frame);
+        if own >= MADE || self.uncounted > 0 || start < self.unknown_until {
+            return true;
+        }
+        self.own.clear();
+        self.own.extend(dates(frame, start, self.rate));
+        let last = self.released.saturating_sub(1);
+        let last = self.own.iter().copied().fold(last, u64::max);
         // What comes with the frames until then is to be known.
         if last > self.noted {
             return true;
@@ -437,9 +567,9 @@ impl ObjectCurves {
         // A break not known of in time gives the objects back beside them.
         let breaks = self.breaks.iter().filter(|b| b.at <= last);
         self.added.extend(breaks.map(|_| last));
-        let mut knot = self.knot.into_iter().chain(dates()).min();
+        let mut knot = self.knot.into_iter().chain(self.own.iter().copied()).min();
         while let Some(now) = knot.filter(|&now| now <= last) {
-            if now > start && dates().all(|at| at != now) {
+            if now > start && !self.own.contains(&now) {
                 self.added.push(now);
             }
             if self.added.len() > HELD {
@@ -447,8 +577,6 @@ impl ObjectCurves {
             }
             knot = Some(self.next_knot(now));
         }
-        // One more may be added on the first sample, where nothing is held.
-        let own = stating(frame);
         own + self.added.len() >= MADE || !self.room_for_added(start)
     }
 
@@ -457,15 +585,23 @@ impl ObjectCurves {
     /// already, and the stream's own.
     fn room_for_added(&self, start: u64) -> bool {
         let last = self.added.iter().copied().max().unwrap_or(0);
-        let later = self.to_come.iter().map(|&(frame, _)| frame);
-        let mut frames = std::iter::once(start).chain(later.take_while(|&frame| frame < last));
-        frames.all(|frame| {
-            let after = |at: &&u64| **at > frame;
-            let own = self.to_come.iter().take_while(|&&(with, _)| with <= frame);
-            let own = own.filter(|&&(_, at)| at > frame).count();
-            let released = self.held.iter().filter(after).count();
-            own + released + self.added.iter().filter(after).count() <= HELD
-        })
+        let mut latest = self.held;
+        self.added.iter().for_each(|&at| latest.add(at));
+        let mut frame = start;
+        for &(with, at) in &self.to_come {
+            // All that comes with a frame, then the next frame.
+            if with > frame {
+                if latest.too_many_after(frame) {
+                    return false;
+                }
+                if with >= last {
+                    return true;
+                }
+                frame = with;
+            }
+            latest.add(at);
+        }
+        self.uncounted == 0 && !latest.too_many_after(frame)
     }
 
     /// Leave a frame as the stream has it: the objects are given back to it on
@@ -512,17 +648,19 @@ impl ObjectCurves {
     /// packet has no sample to do it on: the next one is to be given too, or
     /// released if the drawing is to go on after all.
     #[must_use]
-    pub fn stop(&mut self, packet: &mut DecodedPacket) -> bool {
+    pub fn stop(&mut self, packet: &mut DecodedPacket, declared: &[(u32, usize)]) -> bool {
         if !packet.result.error_message.is_empty() {
             return false;
         }
         let start = self.released;
+        self.declare(declared.iter().map(|&(id, _)| id));
         // What starts anew has nothing to be given back.
         let mut anew =
             packet.result.did_reset || self.breaks.iter().any(|b| b.anew && b.at <= start);
+        let rate = self.rate;
         let mut frames = packet.result.frames.iter_mut();
         let first = frames.find(|frame| {
-            anew |= frame.is_new_segment;
+            anew |= frame.is_new_segment || (rate != 0 && frame.sampling_frequency != rate);
             let plays = frame.sample_count > 0;
             if !plays {
                 self.pass_by(start, frame);
@@ -555,25 +693,46 @@ impl ObjectCurves {
         // (It may not have been noted: the option was off.)
         self.latest = dates(frame, start, rate).fold(self.latest, u64::max);
         let own = dates(frame, start, rate).count();
-        self.to_come.drain(..own.min(self.to_come.len()));
-        self.hold(dates(frame, start, rate).filter(|&at| at > start));
+        self.no_longer_to_come(own);
+        dates(frame, start, rate).for_each(|at| self.held.add(at));
         self.passed_by = true;
     }
 
     /// Take in what a payload of the stream states, in a frame that starts at
     /// `start`: of the objects, what is due before `until`.
     fn state(&mut self, meta: &RMetadataFrame, start: u64, rate: u32, until: u64) {
-        self.state_gains(meta);
+        self.state_channels(meta);
         self.state_objects(meta, start, rate, until);
     }
 
-    /// The gains of the fixed channels are due as they come, whatever the date
-    /// of their payload.
-    fn state_gains(&mut self, meta: &RMetadataFrame) {
+    /// The gains of the fixed channels, and the objects declared, hold as they
+    /// come, whatever the date of their payload.
+    fn state_channels(&mut self, meta: &RMetadataFrame) {
         if !meta.channel_gains.is_empty() {
             self.gains.clear();
-            self.gains.extend(meta.channel_gains.iter().copied());
+            // (Left out of an update, they stay as they are.)
+            if meta.channel_gains.len() <= MAX_OBJECTS {
+                self.gains.extend(meta.channel_gains.iter().copied());
+            }
         }
+        if !meta.object_channels.is_empty() {
+            self.declare(meta.object_channels.iter().map(|object| object.id));
+        }
+    }
+
+    /// The objects declared are `ids`: none when they are too many to follow.
+    fn declare(&mut self, ids: impl Iterator<Item = u32>) {
+        self.declared.clear();
+        self.declared.extend(ids.take(MAX_OBJECTS + 1));
+        if self.declared.len() > MAX_OBJECTS {
+            self.declared.clear();
+        }
+    }
+
+    /// An update may be added for object `id`: the stream has it, and it is
+    /// followed. Left out, it stays as it is.
+    fn may_be_told(&self, id: u32) -> bool {
+        self.declared.contains(&id) && self.track(id).is_some()
     }
 
     fn state_objects(&mut self, meta: &RMetadataFrame, start: u64, rate: u32, until: u64) {
@@ -599,11 +758,17 @@ impl ObjectCurves {
                 }
                 None => {
                     if self.stated.len() >= MAX_OBJECTS {
-                        // In the place of one that is not followed.
-                        let of = |told: &Stated| self.track(told.event.id).is_none();
-                        let Some(old) = self.stated.iter().position(of) else {
+                        // In the place of the one stated longest ago.
+                        let date = |&(_, told): &(usize, &Stated)| told.gain_at.max(told.place_at);
+                        let old = self.stated.iter().enumerate().min_by_key(date);
+                        let Some((old, told)) = old else {
                             continue;
                         };
+                        // (Unless it has to be given back.)
+                        let drawn = self.track(told.event.id);
+                        if drawn.is_some_and(|index| self.curves[index].drawn) {
+                            continue;
+                        }
                         self.stated.swap_remove(old);
                     }
                     self.stated.push(Stated {
@@ -642,7 +807,7 @@ impl ObjectCurves {
             let payload = match frame.metadata.get(index) {
                 Some(meta) => {
                     let Some(first) = meta.events.first() else {
-                        self.state_gains(meta);
+                        self.state_channels(meta);
                         index += 1;
                         continue;
                     };
@@ -665,7 +830,7 @@ impl ObjectCurves {
             if now >= anew {
                 // The renderer has started anew by then: it is never played,
                 // but for its gains.
-                self.state_gains(&frame.metadata[index]);
+                self.state_channels(&frame.metadata[index]);
                 index += 1;
                 continue;
             }
@@ -800,7 +965,10 @@ impl ObjectCurves {
         let mut moving = false;
         let mut barred = false;
         let lately = track.moved_until as f64 + LONGEST_HOLD * seen.rate >= now as f64;
-        if lately || curve.off != off {
+        // (With nothing left to draw it with, an object goes back to the path
+        // stated along that path.)
+        let spent = self.work >= WORK_IN_A_ROW;
+        if (lately && !spent) || curve.off != off {
             // The interval the knot is in, and the first one after it that
             // nothing may be drawn in.
             let here = self
@@ -809,6 +977,8 @@ impl ObjectCurves {
                 .partition_point(|&at| at <= now)
                 .saturating_sub(1);
             self.finder.look_at(&self.paths, track, seen);
+            // (A corner looked at costs a third of a unit.)
+            self.work += track.points.len() as u64 / 3;
             let bar = (here..track.points.len()).find(|&i| track.points[i].barred);
             let bar = bar.map(|i| self.paths.corners[i]);
             let leap = self.finder.leaps.iter().find(|leap| leap.1 > now);
@@ -817,12 +987,15 @@ impl ObjectCurves {
             barred = bar.is_some_and(|bar| bar <= now);
             if !barred {
                 for (axis, off) in off.iter_mut().enumerate() {
-                    let drawn = self
-                        .finder
-                        .movement(&self.paths, &self.paths.tracks[index], axis, seen)
-                        .and_then(|movement| {
-                            self.draw_axis(index, axis, next, seen, bar, movement)
-                        });
+                    let track = &self.paths.tracks[index];
+                    let movement = if spent {
+                        None
+                    } else {
+                        self.finder.movement(&self.paths, track, axis, seen)
+                    };
+                    let drawn = movement.and_then(|movement| {
+                        self.draw_axis(index, axis, next, seen, bar, movement)
+                    });
                     moving |= drawn.is_some();
                     *off = drawn.unwrap_or_else(|| {
                         let was = curve.off[axis];
@@ -953,9 +1126,12 @@ impl ObjectCurves {
             self.path[0] = self.path[1];
         }
         let fixed_end = stop.is_some() && !full;
-        self.solver
-            .least_acceleration(&self.paced, &mut self.path, &self.bounds, fixed_end)
-            .then(|| self.path[2] - stated)
+        let before = self.solver.work;
+        let solved =
+            self.solver
+                .least_acceleration(&self.paced, &mut self.path, &self.bounds, fixed_end);
+        self.work += self.solver.work - before;
+        solved.then(|| self.path[2] - stated)
     }
 
     /// Have a payload state what is drawn of the objects, not their path as it
@@ -976,6 +1152,7 @@ impl ObjectCurves {
             let id = self.stated[index].event.id;
             if meta.events[..others].iter().all(|event| event.id != id)
                 && self.drawn_of(id).is_some()
+                && self.may_be_told(id)
             {
                 self.spare_events.make_room(&mut meta.events);
                 meta.events.push(self.told(index, sample_pos));
@@ -1013,9 +1190,8 @@ impl ObjectCurves {
         let clock = self.bridge_clock;
         let mut events = self.spare_events.take();
         let date = now.wrapping_add(clock);
-        // (One that is not followed is not drawn: left out, it stays as it is.)
-        let followed = |index: &usize| self.track(self.stated[*index].event.id).is_some();
-        let stated = (0..self.stated.len()).filter(followed);
+        let told = |index: &usize| self.may_be_told(self.stated[*index].event.id);
+        let stated = (0..self.stated.len()).filter(told);
         events.extend(stated.map(|index| self.told(index, date)));
         let mut channel_gains = self.spare_gains.take();
         channel_gains.extend(self.gains.iter().copied());
@@ -1043,8 +1219,9 @@ impl<T> Default for Spare<T> {
 
 impl<T> Spare<T> {
     fn keep(&mut self, mut list: RVec<T>) {
-        // (One without memory would take the place of one with some.)
-        if list.capacity() == 0 {
+        // (One without memory would take the place of one with some, and what
+        // is kept has a bound.)
+        if list.capacity() == 0 || list.capacity() > MAX_ROOM {
             return;
         }
         list.clear();
@@ -1055,6 +1232,11 @@ impl<T> Spare<T> {
         {
             *least = list;
         }
+    }
+
+    /// The most there is in one.
+    fn room(&self) -> usize {
+        self.0.iter().map(RVec::capacity).max().unwrap_or(0)
     }
 
     /// An empty list, the one with the most room: a small one would have to

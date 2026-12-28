@@ -1275,7 +1275,8 @@ fn brisk_walk(n: i32) -> Vec<Vec<u8>> {
 
 /// The option is followed while what is held comes out, too: turned off before
 /// a drain or on its way, the objects are the stream's again from there, and
-/// turned on again they are redrawn.
+/// turned on again they stay so: what is held is over before the second the
+/// renderer may hold older updates for.
 #[test]
 fn a_drain_follows_the_option() {
     let packets = &brisk_walk(120);
@@ -1328,7 +1329,7 @@ fn a_drain_follows_the_option() {
         assert!(!redrawn[off + 8..].iter().all(|own| *own));
     }
     let again = run(Some(0), Some(2));
-    assert!(again[8..].iter().any(|own| !*own), "on again");
+    assert!(again[8..].iter().all(|own| *own), "on again");
 }
 
 /// A movement is told of when it is redrawn, be it while the last packets
@@ -1621,6 +1622,10 @@ fn object_curves_let_go_past_packets_that_do_not_play_and_a_seek() {
             };
             let out = play_all(&mut engine, &turn);
             assert_eq!(out.len(), expected.len(), "off at {off}, on {on_again:?}");
+            // On again, the movement is redrawn from a second later on.
+            let mut later = out[200..230].iter().zip(&expected[200..230]);
+            let own = later.all(|(a, b)| a.2.iter().zip(&b.2).all(|(a, b)| (a - b).abs() < 1e-5));
+            assert_eq!(own, on_again.is_none(), "off at {off}, on {on_again:?}");
             // At rest, whatever was drawn is over.
             for (a, b) in out.iter().zip(&expected).skip(300) {
                 assert!(a.0 == b.0 && a.2.len() == b.2.len());

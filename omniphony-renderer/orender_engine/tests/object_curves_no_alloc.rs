@@ -323,6 +323,7 @@ fn a_redraw_of_a_payload_an_object_allocates_nothing() {
 fn redraw(stream: &mut dyn Iterator<Item = DecodedPacket>) -> usize {
     let mut curves = ObjectCurves::default();
     let mut held: VecDeque<DecodedPacket> = VecDeque::with_capacity(64);
+    let declared: Vec<_> = (0..OBJECTS).map(|id| (id, id as usize + 1)).collect();
     let (mut stated, mut played) = (0, 0);
     let (mut most, mut fullest) = (0, 0);
     for (index, packet) in stream.enumerate() {
@@ -336,7 +337,7 @@ fn redraw(stream: &mut dyn Iterator<Item = DecodedPacket>) -> usize {
         let ahead = 24_000 / packet_samples as usize + 1;
         let due = (held.len() >= ahead.max(2)).then(|| held.pop_front().unwrap());
         let mut done = due.map(|mut packet| {
-            curves.release(&mut packet.result.frames[0]);
+            curves.release(&mut packet.result.frames[0], &declared);
             packet
         });
         let updates = done
@@ -472,7 +473,10 @@ fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
                 continue;
             }
             let (states, mut packet) = held.pop_front().unwrap();
-            curves.release(&mut packet.result.frames[0]);
+            curves.release(
+                &mut packet.result.frames[0],
+                &pipeline.stream.object_channels,
+            );
             let frame = &packet.result.frames[0];
             if matches!(shown, Shown::OnTheOverlay) {
                 // Drawn, as a player does: it is only fed while it is.
@@ -514,6 +518,204 @@ fn what_a_redraw_adds_is_planned_and_shown_without_allocating() {
         );
     }
 }
+
+/// Pseudo-random numbers below `most`.
+fn below(seed: &mut u64, most: u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed >> 11) % most.max(1)
+}
+
+/// The packets of a stream that does what none should, a way for so many
+/// packets and then another: frames without samples, or of any length, and any
+/// number of them in a packet; objects that change at every payload, more of
+/// them than can be followed, stated twice, or not declared; payloads dated far
+/// ahead, or going back; any number of gains, and segments that start again.
+fn odd_stream(mut seed: u64, packets: usize) -> Vec<Vec<RDecodedFrame>> {
+    let mut at = 0;
+    let mut stream = Vec::new();
+    while stream.len() < packets {
+        let mut pick = |most: u64| below(&mut seed, most);
+        let samples = [0, 0, 1, 40, 480, 1536][pick(6) as usize];
+        let frames = [1, 1, 1, 3, 40][pick(5) as usize];
+        let payloads = [1, 1, 1, 2, 10, 20][pick(6) as usize];
+        let ahead = [1, 1, samples, 240, 40_000, 60_000][pick(6) as usize];
+        let ids = pick(6);
+        let declares = pick(4);
+        let gains = [0, 0, 1, 1, 200][pick(5) as usize];
+        let (sparse, segments) = (pick(3) == 0, pick(8) == 0);
+        for _ in 0..40 + pick(120) {
+            let packet = (0..frames).map(|_| {
+                let start = at;
+                at += samples;
+                let mut metadata = Vec::new();
+                for _ in 0..payloads {
+                    // (Most frames state something, or few do.)
+                    if sparse && below(&mut seed, 8) > 0 {
+                        continue;
+                    }
+                    let mut pick = |most: u64| below(&mut seed, most);
+                    let one = pick(1000) as u32;
+                    let ids: Vec<u32> = match ids {
+                        // The same ones, or one of them comes and goes.
+                        0 | 1 => (0..8).collect(),
+                        2 => (0..8).map(|id| id + 8 * (one % 2) * (id / 7)).collect(),
+                        // New ones each time, too many, and some twice.
+                        3 => (0..8).map(|id| id + 8 * one).collect(),
+                        4 => (0..200).collect(),
+                        _ => (0..8).map(|id| (id * one) % 5).collect(),
+                    };
+                    let date = pick(ahead);
+                    let together = pick(8) > 0;
+                    let block = (at / 1536) as f64 * 0.032;
+                    let events = ids.iter().map(|&id| REvent {
+                        id,
+                        sample_pos: start + if together { date } else { pick(ahead) },
+                        has_pos: together || pick(4) > 0,
+                        pos: position(id % 16, block),
+                        gain_db: -((one % 20) as i8),
+                        size: [0.0; 3],
+                        ramp_duration: 1536,
+                    });
+                    let events: Vec<_> = events.collect();
+                    let mut declared: Vec<u32> = ids;
+                    declared.sort_unstable();
+                    declared.dedup();
+                    // Never, or each time, all of them or all but one.
+                    declared.truncate(match declares {
+                        0 => 0,
+                        1 => declared.len() - 1,
+                        _ => declared.len(),
+                    });
+                    metadata.push(RMetadataFrame {
+                        events: events.into(),
+                        object_channels: declared
+                            .iter()
+                            .zip(1..)
+                            .map(|(&id, channel)| RObjectChannel { id, channel })
+                            .collect(),
+                        channel_gains: (0..gains)
+                            .map(|_| RChannelGain {
+                                channel: 0,
+                                gain_db: -((one % 30) as i8),
+                            })
+                            .collect(),
+                        name_updates: RVec::new(),
+                        sample_pos: start,
+                        ramp_duration: 1536,
+                    });
+                }
+                let mut frame = frame(0, samples, 0);
+                frame.metadata = metadata.into();
+                frame.is_new_segment = segments && below(&mut seed, 4) == 0;
+                frame
+            });
+            stream.push(packet.collect());
+        }
+    }
+    stream
+}
+
+/// Whatever a stream does, the memory kept for it has a fixed bound, and
+/// once it has done all it does twice, playing it again while the objects are
+/// shown allocates exactly what it does without the curves.
+#[test]
+fn an_odd_stream_makes_nothing_grow_and_allocates_nothing_more() {
+    let _overlay = OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = 0;
+    for seed in 1..=SEEDS {
+        let play = || odd_stream(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 800);
+        let mut allocated = [0, 0];
+        for on in [false, true] {
+            let mut renderer = renderer();
+            let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+            let mut curves = ObjectCurves::default();
+            let mut held: VecDeque<(DecodedPacket, usize)> = VecDeque::new();
+            let (mut behind, mut at) = (0, 0);
+            // The clock goes on from one time to the next.
+            let first = play();
+            let once = first.len();
+            let samples = first.iter().flatten().map(|f| u64::from(f.sample_count));
+            let length: u64 = samples.sum();
+            for (index, mut frames) in first.into_iter().chain(play()).chain(play()).enumerate() {
+                let times = (index / once) as u64;
+                for frame in &mut frames {
+                    for meta in frame.metadata.iter_mut() {
+                        let more = times * length;
+                        meta.sample_pos += more;
+                        meta.events.iter_mut().for_each(|e| e.sample_pos += more);
+                    }
+                }
+                let stated = frames.iter().map(|frame| frame.metadata.len()).sum();
+                let mut packet = packet_of(frame(0, 0, 0));
+                packet.result.frames = frames.into();
+                let samples = |packet: &DecodedPacket| -> u64 {
+                    let frames = packet.result.frames.iter();
+                    frames.map(|frame| u64::from(frame.sample_count)).sum()
+                };
+                ALLOCATIONS.set(Some(0));
+                if on {
+                    curves.note(&packet);
+                }
+                let mut counted = ALLOCATIONS.replace(None).unwrap();
+                behind += samples(&packet);
+                held.push_back((packet, stated));
+                // Half a second behind; the option is turned off now and then.
+                let stops = index % once % 300 == 299;
+                while let Some((packet, _)) = held.front() {
+                    let own = samples(packet);
+                    if !stops && own > 0 && behind - own < 24_000 && held.len() <= 1024 {
+                        break;
+                    }
+                    let (mut packet, stated) = held.pop_front().unwrap();
+                    behind -= own;
+                    let mut played = 0;
+                    if on && stops {
+                        ALLOCATIONS.set(Some(0));
+                        let _ = curves.stop(&mut packet, &pipeline.stream.object_channels);
+                        counted += ALLOCATIONS.replace(None).unwrap();
+                    }
+                    for frame in packet.result.frames.iter_mut() {
+                        if frame.is_new_segment {
+                            pipeline.stream.begin_segment(&renderer, None);
+                        }
+                        // Drawn, as a player does: it is only fed while it is.
+                        orender_engine::overlay::build_ass(640, 360);
+                        ALLOCATIONS.set(Some(0));
+                        if on && !stops {
+                            curves.release(frame, &pipeline.stream.object_channels);
+                        }
+                        let result = pipeline.prepare(frame, at, Some(&mut renderer), None);
+                        pipeline.stream.frame_events.clear();
+                        played += frame.metadata.len();
+                        if on && !stops {
+                            curves.recycle(frame);
+                        }
+                        counted += ALLOCATIONS.replace(None).unwrap();
+                        result.unwrap();
+                        at += u64::from(frame.sample_count);
+                    }
+                    added += played.saturating_sub(stated);
+                }
+                if times == 2 {
+                    allocated[usize::from(on)] += counted;
+                }
+                if stops {
+                    curves.clear();
+                }
+                for (what, kept, most) in curves.kept() {
+                    assert!(kept <= most, "stream {seed}: {kept} {what}, not {most}");
+                }
+            }
+        }
+        let [off, on] = allocated;
+        assert_eq!(on, off, "stream {seed}: with the curves, and without");
+    }
+    assert!(added > 300, "{added} updates added");
+}
+
+const SEEDS: u64 = 8;
 
 /// A bridge that finds some [`frame`]s in each packet.
 struct Frames {

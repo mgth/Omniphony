@@ -1409,7 +1409,7 @@ impl Engine {
     /// objects back to the stream, or the next one with a sample does.
     fn stop_curves(&mut self, packet: &mut DecodedPacket) {
         if let Some(curves) = self.curves.as_mut()
-            && curves.stop(packet)
+            && curves.stop(packet, &self.pipeline.stream.object_channels)
         {
             self.curves = None;
             self.tell_object_curves(false);
@@ -1475,7 +1475,7 @@ impl Engine {
             // the updates added to a packet of any length need the memory of
             // one frame's.
             if redrawn && let Some(curves) = self.curves.as_mut() {
-                curves.release(frame);
+                curves.release(frame, &self.pipeline.stream.object_channels);
             }
             let declaration = if i == declaration_frame {
                 declaration.take()
@@ -1744,7 +1744,11 @@ impl Engine {
         }
         self.curves_on = want && look_ahead && self.cartesian;
         if self.curves_on && self.curves.is_none() {
-            let mut curves = Box::<ObjectCurves>::default();
+            let mut curves = Box::new(if self.pipeline.stream.has_objects {
+                ObjectCurves::joining()
+            } else {
+                ObjectCurves::default()
+            });
             for packet in self.look_ahead.held() {
                 curves.note(packet);
             }

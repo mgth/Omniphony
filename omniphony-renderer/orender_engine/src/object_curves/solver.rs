@@ -14,6 +14,9 @@ pub(super) struct Solver {
     step: Vec<f64>,
     trial: Vec<f64>,
     descent: Vec<f64>,
+    /// How many times it has gone over a value of a path so far: ten
+    /// nanoseconds or so each on a desktop.
+    pub work: u64,
 }
 
 /// How strongly the path keeps to the middle of the tube, against
@@ -70,6 +73,7 @@ impl Solver {
             step,
             trial,
             descent,
+            work,
         } = self;
 
         let cost = |x: &[f64], softened: f64| -> f64 {
@@ -87,6 +91,7 @@ impl Solver {
         // where Newton's method is at home, then the one asked for.
         for softened in [1000.0, 100.0, 10.0, 1.0] {
             for _ in 0..30 {
+                *work += n as u64;
                 diagonals.fill([0.0; 3]);
                 step.fill(0.0);
                 for (i, c) in bend.iter().enumerate() {
@@ -137,6 +142,7 @@ impl Solver {
                 let now = cost(x, softened);
                 let mut better = false;
                 for _ in 0..30 {
+                    *work += n as u64;
                     for i in 0..n {
                         trial[i] = x[i] + length * step[i];
                     }

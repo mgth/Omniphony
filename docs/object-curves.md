@@ -52,8 +52,12 @@ second. Outside those stretches, objects were moved by more than a twentieth
 of a step 2 % of the time.
 
 On those mixes it costs less than 0.1 % of a desktop core. The worst case is
-far from that: with 128 objects made to move on three axes all the time, it
-took 4.8 % of a core, and up to 2.1 ms in one call.
+far from that, and it is capped, at about a tenth of a core and a few
+milliseconds in one call. 32 objects made to move all the time took 7 % of a
+core; with twice as many or more, those that there is nothing left for follow
+the stream as it is until there is. A film mix, over the minute it was counted
+in, took less than a hundredth of what is allowed. None of this was measured
+on embedded hardware.
 
 These are figures about paths, not about what is heard. Whether it can be
 heard depends on the mix, the speakers and the room, and it may well not be.
@@ -65,10 +69,11 @@ Try it on a slow movement you know, and judge for yourself.
 command line, or `/omniphony/control/option object_curves 1` over OSC. Like
 every option that changes what is heard, it is kept only by a Save.
 
-It takes effect at the next packet, in both directions. Turned on in the
-middle of a film, the engine first fills its half second. Turned off, an
-object that was being redrawn goes back to the stream's position over a
-quarter of a second at most.
+It is followed from the next packet, in both directions. Turned on in the
+middle of a film, the engine first fills its half second, and redraws from a
+second later: until then the renderer may hold updates it was given before.
+Turned off, an object that was being redrawn goes back to the stream's
+position over a quarter of a second at most.
 
 ## Where it works
 

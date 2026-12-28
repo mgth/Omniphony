@@ -14,7 +14,7 @@ pub(super) const ON_GRID: f64 = 0.02;
 
 /// Corners held at most. A payload makes two, and one comes every 32 ms at
 /// most in the streams this is for: 300 for the time looked at.
-const MAX_CORNERS: usize = 640;
+pub(super) const MAX_CORNERS: usize = 640;
 
 /// A position, then a size: what one ramp takes an object to.
 pub(super) type Place = [f64; 6];
@@ -88,7 +88,7 @@ pub(super) struct Paths {
     pub tracks: Vec<Track>,
     /// The points of forgotten tracks, empty, for the memory: a stream that
     /// breaks off again and again has its objects followed anew each time.
-    spare: Vec<VecDeque<Point>>,
+    pub spare: Vec<VecDeque<Point>>,
     /// The start of the last payload.
     last: u64,
     /// Where the stream broke off, when nothing has been stated since.
@@ -152,7 +152,13 @@ impl Paths {
         self.broken = Some(t);
         // From the sample before: where an object starts again is the corner
         // at `t`, and it did not go there from where it was.
-        let index = self.corner(t.saturating_sub(1));
+        // (Without room for that corner, from the one before it.)
+        let index = if self.corners.len() < MAX_CORNERS {
+            self.corner(t.saturating_sub(1))
+        } else {
+            let after = self.corners.partition_point(|&at| at < t);
+            after.saturating_sub(1)
+        };
         for track in &mut self.tracks {
             track.fresh = true;
             track.barred = true;
@@ -188,7 +194,11 @@ impl Paths {
                 _ => self.tracks.iter().position(|track| track.id == event.id),
             };
             let index = index.unwrap_or_else(|| {
-                let points = self.spare.pop().unwrap_or_default();
+                // The one with the most room: a small one would grow again.
+                let spare = self.spare.iter().enumerate();
+                let roomiest = spare.max_by_key(|(_, points)| points.capacity());
+                let roomiest = roomiest.map(|(index, _)| index);
+                let points = roomiest.map_or_else(VecDeque::new, |i| self.spare.swap_remove(i));
                 self.tracks
                     .push(Track::unknown(event.id, self.corners.len(), points));
                 self.tracks.len() - 1
