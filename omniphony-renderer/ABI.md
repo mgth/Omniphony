@@ -96,6 +96,9 @@ returns 1 with zero frames and keeps the audio: call drain again with a larger
 buffer before sending more input — `orender_process` refuses input until it has
 been collected. `orender_reset` discards it.
 
+A packet the decoder fails on does not end the drain: it is logged and skipped,
+and the call returns the audio that follows it.
+
 A drain tells the decoder nothing: a host may drain between two packets. A
 decoder bridge that holds audio back until it knows what follows
 ([BRIDGE_API.md](BRIDGE_API.md#end-of-raw-input)) learns from an empty packet
