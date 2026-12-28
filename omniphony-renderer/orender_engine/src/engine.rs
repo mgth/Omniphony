@@ -1447,9 +1447,10 @@ impl Engine {
     /// the host calls this at end of stream until it returns nothing, and plays
     /// what comes back.
     ///
-    /// With the look-ahead on, a packet the bridge failed on is logged and
-    /// skipped, where a call would otherwise return its error: a host gives up
-    /// a drain that fails, and half a second of good audio may follow it.
+    /// A packet the bridge failed on is logged and skipped, where
+    /// [`process`](Self::process) returns its error: a host gives up a drain
+    /// that fails, and good audio may follow it, half a second with the
+    /// look-ahead on.
     ///
     /// The bridge is told nothing, so a host may also drain between two
     /// packets; [`finish`](Self::finish) is for the end of the input.
@@ -1719,9 +1720,12 @@ impl Engine {
         }
         while self.decode_worker.as_ref().is_some_and(|w| w.in_flight > 0) {
             let done = self.decode_worker.as_mut().unwrap().wait()?;
-            let out = self.render_decoded(done.packet, done.pts)?;
-            if !out.is_empty() {
-                return Ok(out);
+            let failed = !done.packet.result.error_message.is_empty();
+            match self.render_decoded(done.packet, done.pts) {
+                Ok(out) if out.is_empty() => {}
+                // See `drain`.
+                Err(e) if failed => log::warn!("packet dropped while draining: {e:#}"),
+                done => return done,
             }
         }
         Ok(Vec::new())
