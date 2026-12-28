@@ -64,9 +64,7 @@ pub struct OscOptions {
 /// Whether `packet` gives frames, and none of them with a sample.
 fn only_metadata(packet: &DecodedPacket) -> bool {
     let result = &packet.result;
-    result.error_message.is_empty()
-        && !result.frames.is_empty()
-        && result.frames.iter().all(|frame| frame.sample_count == 0)
+    result.error_message.is_empty() && !result.frames.is_empty() && !packet.has_samples()
 }
 
 /// Whether there is any audio in `blocks`: a frame of metadata alone renders
@@ -91,8 +89,8 @@ pub struct RenderedAudio {
     /// samples (monotonic across the stream; reset by [`Engine::reset`]).
     pub sample_pos: u64,
     /// The host's timestamp for the packet this block was decoded from, as
-    /// given to [`Engine::set_input_pts`], on the first block of that packet
-    /// only; `None` on the others and when the host gave none. With the
+    /// given to [`Engine::set_input_pts`], on that packet's first block with
+    /// audio only; `None` on the others and when the host gave none. With the
     /// decode thread on, a packet's audio comes out a few calls after the
     /// packet went in, so this is how a host that stamps its output with its
     /// input timestamps finds which packet it is looking at.
@@ -220,6 +218,8 @@ pub struct Engine {
     /// The last packet the host gave was an empty raw one: it says that the
     /// input ends.
     told_of_the_end: bool,
+    /// The host's timestamp for that packet.
+    end_pts_us: Option<i64>,
     /// The last packet decoded gave frames, and none of them with a sample.
     only_metadata: bool,
     /// The packet [`HeldFor::Packet`] output was rendered from.
@@ -229,7 +229,7 @@ pub struct Engine {
     /// The host's timestamp for the packet about to be pushed, from
     /// [`set_input_pts`](Self::set_input_pts); taken by that packet.
     input_pts_us: Option<i64>,
-    /// [`RenderedAudio::input_pts_us`] of the first block the last
+    /// [`RenderedAudio::input_pts_us`] of the first block with audio the last
     /// bounded-buffer call handed back, for hosts reading it through the C ABI.
     last_output_input_pts: Option<i64>,
 
@@ -436,6 +436,7 @@ impl Engine {
             decode_thread_mode: DecodeThreadMode::Off,
             raw_input_open: false,
             told_of_the_end: false,
+            end_pts_us: None,
             only_metadata: false,
             input_pts_us: None,
             last_output_input_pts: None,
@@ -1150,6 +1151,7 @@ impl Engine {
         self.tell_object_curves(false);
         self.raw_input_open = false;
         self.told_of_the_end = false;
+        self.end_pts_us = None;
         self.input_pts_us = None;
         self.last_output_input_pts = None;
         // Nothing is in flight now: a switch the live option asked for while
@@ -1262,6 +1264,7 @@ impl Engine {
         // or OSC-driven) to the decoder before it decodes this packet.
         self.sync_live_options();
         let pts = self.input_pts_us.take();
+        self.end_pts_us = pts.filter(|_| self.told_of_the_end);
 
         if self.decode_worker.is_some() {
             return self.process_pipelined(data, transport, data_type, pts);
@@ -1496,8 +1499,10 @@ impl Engine {
         if declaration.is_some() {
             self.carried_declaration = declaration;
         }
-        if let Some(first) = out.first_mut() {
-            first.input_pts_us = pts;
+        // On the first one with audio: it is what the timestamp is of.
+        let stamped = out.iter().position(|block| block.n_frames > 0);
+        if let Some(block) = out.get_mut(stamped.unwrap_or(0)) {
+            block.input_pts_us = pts;
         }
         Ok(out)
     }
@@ -1560,7 +1565,8 @@ impl Engine {
             self.last_output_input_pts = None;
             return None;
         }
-        self.last_output_input_pts = chunks.first().and_then(|c| c.input_pts_us);
+        let first = chunks.iter().find(|c| c.n_frames > 0);
+        self.last_output_input_pts = first.and_then(|c| c.input_pts_us);
         Some(chunks)
     }
 
@@ -1596,7 +1602,7 @@ impl Engine {
         }
         let out = self.next_in_flight()?;
         if out.is_empty() && self.told_of_the_end && self.only_metadata {
-            return self.end_raw_input();
+            return self.end_raw_input(self.end_pts_us);
         }
         Ok(out)
     }
@@ -1612,7 +1618,7 @@ impl Engine {
         if !out.is_empty() {
             return Ok(out);
         }
-        self.end_raw_input()
+        self.end_raw_input(None)
     }
 
     /// Drain for a host with bounded output capacity. None means retry this
@@ -1937,9 +1943,9 @@ impl Engine {
     }
 
     /// Tell the bridge that its raw input is over, and render the next audio it
-    /// was holding back; nothing once it has given it all. Only while nothing
+    /// was holding back, stamped `pts`; nothing once it has given it all. Only while nothing
     /// is in flight.
-    fn end_raw_input(&mut self) -> Result<Vec<RenderedAudio>> {
+    fn end_raw_input(&mut self, pts: Option<i64>) -> Result<Vec<RenderedAudio>> {
         // Answers of metadata alone, at most: a bridge that gives nothing else
         // for ever must not keep the host here.
         const MOST_SILENT: usize = 1024;
@@ -1961,9 +1967,9 @@ impl Engine {
             self.raw_input_open = !result.frames.is_empty() && result.error_message.is_empty();
             // Nothing is held here, and nothing comes after it.
             let out = if self.look_ahead.is_idle() {
-                self.render_now(packet, None)?
+                self.render_now(packet, pts)?
             } else {
-                self.hold(packet, None);
+                self.hold(packet, pts);
                 match self.look_ahead.pop() {
                     Some(held) => self.render_held(held)?,
                     None => Vec::new(),

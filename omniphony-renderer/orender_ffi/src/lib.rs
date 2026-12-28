@@ -1611,6 +1611,9 @@ static SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod live_handle_tests;
 
 #[cfg(test)]
+mod end_of_stream_tests;
+
+#[cfg(test)]
 mod source_label_tests {
     use super::*;
 

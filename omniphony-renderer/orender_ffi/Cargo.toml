@@ -24,6 +24,9 @@ env_logger.workspace = true
 [dev-dependencies]
 # The OrenderChannelLabel ↔ RChannelLabel discriminant-parity unit test.
 bridge_api.workspace = true
+# The decoder scripted in-process of the end-of-stream tests.
+abi_stable.workspace = true
+renderer.workspace = true
 # Not linked: depending on it makes `cargo test` build its cdylib, the bridge
 # the live-session tests load.
 reference_bridge.workspace = true

@@ -832,6 +832,83 @@ fn packets_without_samples_do_not_end_a_drain() {
     }
 }
 
+/// Each packet's audio goes out with that packet's timestamp, whatever packets
+/// without a sample come out in the same call, and those have no audio to
+/// give a timestamp for.
+#[test]
+fn packets_without_samples_give_no_audio_their_timestamp() {
+    fn check(engine: &mut Engine, blocks: Vec<RenderedAudio>, case: &str) {
+        let sounds = blocks.iter().find(|block| block.n_frames > 0);
+        // The packet a place in the stream comes from, by its length.
+        let expected = sounds.map(|block| 1000 * (block.sample_pos / 40) as i64);
+        let given = engine.last_output_input_pts();
+        assert_eq!(given.map(|pts| pts / 1_000_000), expected, "{case}");
+        engine.recycle(blocks);
+    }
+    for threaded in [false, true] {
+        for look_ahead in [false, true] {
+            for without in 0..5 {
+                let case = format!("threaded {threaded}, look-ahead {look_ahead}, {without}");
+                let (mut engine, _, _) = engine_with_control();
+                engine.set_decode_thread(threaded).unwrap();
+                engine.set_look_ahead(look_ahead);
+                let mut sent = 0;
+                for i in 0..400 {
+                    let silent = i % 40 >= 40 - without;
+                    // The packet's place, in thousands, above its own number.
+                    engine.set_input_pts(Some(1_000_000_000 * sent + i));
+                    let packet = if silent {
+                        sampleless_packet(0)
+                    } else {
+                        sent += 1;
+                        packet_in(40, 0, false)
+                    };
+                    let blocks = engine
+                        .process_raw_within(&packet, 1 << 20)
+                        .unwrap()
+                        .unwrap();
+                    check(&mut engine, blocks, &case);
+                    if i == 300 {
+                        engine.set_look_ahead(false);
+                    }
+                }
+                loop {
+                    let blocks = engine.drain_with_capacity(1 << 20).unwrap().unwrap();
+                    if blocks.is_empty() {
+                        break;
+                    }
+                    check(&mut engine, blocks, &case);
+                }
+            }
+        }
+    }
+}
+
+/// What the bridge gives after metadata at the end of the input is stamped as
+/// what it gives at once: with the timestamp of the player's empty packet.
+#[test]
+fn the_audio_of_the_end_has_the_timestamp_of_the_empty_packet() {
+    for threaded in [false, true] {
+        for look_ahead in [false, true] {
+            for without in 0..3 {
+                let (mut engine, _, _) = engine_with_control();
+                engine.set_decode_thread(threaded).unwrap();
+                engine.set_look_ahead(look_ahead);
+                feed(&mut engine, vec![[0, 0, 0, 0, 6]; without]);
+                feed(&mut engine, [held_packet(480)]);
+                engine.set_input_pts(Some(777));
+                let mut blocks = engine.process_raw_within(&[], 1 << 20).unwrap().unwrap();
+                if blocks.iter().all(|block| block.n_frames == 0) {
+                    assert_eq!(engine.last_output_input_pts(), None);
+                    blocks = engine.drain_with_capacity(1 << 20).unwrap().unwrap();
+                }
+                assert_eq!(blocks[0].n_frames, 480);
+                assert_eq!(engine.last_output_input_pts(), Some(777), "{without}");
+            }
+        }
+    }
+}
+
 /// The same given back by the bridge only once it is told that the input ends,
 /// to a player that goes by ABI.md, "End of stream": it is told of the end by
 /// calls that return nothing, and has to be given all the audio before.

@@ -42,8 +42,7 @@ impl HeldPacket {
     /// Rendering it gives audio. One that failed, or that only carries a
     /// declaration or metadata, has none to look ahead for.
     fn plays(&self) -> bool {
-        let mut frames = self.packet.result.frames.iter();
-        !self.failed() && frames.any(|frame| frame.sample_count > 0)
+        !self.failed() && self.packet.has_samples()
     }
 }
 
