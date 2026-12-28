@@ -586,10 +586,13 @@ fn fixed_channels_keep_their_own_gains() {
     assert!(stopped > 50, "{stopped} given back");
 }
 
+/// Values, each with the date it is stated for.
+type Dated<T> = Vec<(u64, T)>;
+
 /// What the renderer is told of object `id`, each time that changes: its gain
 /// and where it is sent. An update waits for its date, among those of the
 /// frames before and after.
-fn told(stream: &[DecodedPacket], id: u32) -> (Vec<(u64, i8)>, Vec<(u64, Place)>) {
+fn told(stream: &[DecodedPacket], id: u32) -> (Dated<i8>, Dated<Place>) {
     let mut start = 0;
     let mut updates: Vec<(u64, &REvent)> = Vec::new();
     for frame in stream.iter().flat_map(|p| p.result.frames.iter()) {
@@ -826,6 +829,88 @@ fn a_stop_takes_nothing_of_its_own_packet_back() {
 fn events_in(packet: &DecodedPacket) -> usize {
     let frames = packet.result.frames.iter();
     frames.map(|frame| frame.metadata.len()).sum()
+}
+
+/// An object stated out of the order of its dates, its gain and its place
+/// together or apart, keeps each until the date of the next: no update added
+/// for the one that moves beside it takes it back, nor brings it forward, with
+/// the option on or turned off somewhere.
+#[test]
+fn what_is_dated_out_of_order_is_neither_undone_nor_brought_forward() {
+    let mut added = 0;
+    // (The last ones catch what the first do not.)
+    for case in (0..600).chain([8495, 37007, 45662, 49949]) {
+        let mut seed = (case as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut pick = |most: u64| (noise(&mut seed) * most as f64) as u64;
+        let length = 120 * BLOCK;
+        let mut payloads = walked(length, 3 * BLOCK, BLOCK);
+        payloads[0].events.push(event(1, [0.5, 0.5, 0.0]));
+        payloads[0].events.push(event(2, [0.5, 0.5, 0.0]));
+        let mut stream = packets(&payloads, length, BLOCK);
+        let most = [600, BLOCK, 4000][case % 3];
+        let seldom = [3, 5, 12][case / 3 % 3];
+        for (index, packet) in stream.iter_mut().enumerate().skip(1) {
+            if pick(seldom) > 0 {
+                continue;
+            }
+            let clock = 5_000 + index as u64 * BLOCK;
+            // One of them or both, each for its own date.
+            let mut beside = Vec::new();
+            for id in 1 + pick(2) as u32..3 {
+                let mut event = event(id, [pick(3) as f64 / 2.0, 0.5, 0.0]);
+                event.has_pos = pick(2) == 0;
+                event.gain_db = -(pick(100) as i8);
+                event.sample_pos = clock + pick(most);
+                beside.push(event);
+            }
+            let alone = RMetadataFrame {
+                events: beside.into(),
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: clock,
+                ramp_duration: 0,
+            };
+            let metadata = &mut packet.result.frames[0].metadata;
+            metadata.insert(pick(metadata.len() as u64 + 1) as usize, alone);
+            if case % 2 == 1 && pick(3) == 0 {
+                // Too much for a frame: it is left as it is.
+                let mut walker = payloads[index / 3].events[0].clone();
+                walker.has_pos = false;
+                walker.sample_pos = clock;
+                for _ in 0..MADE {
+                    let events = vec![walker.clone()].into();
+                    metadata.push(RMetadataFrame {
+                        events,
+                        object_channels: RVec::new(),
+                        channel_gains: RVec::new(),
+                        name_updates: RVec::new(),
+                        sample_pos: clock,
+                        ramp_duration: 0,
+                    });
+                }
+            }
+        }
+        let stated = [1, 2].map(|id| told(&stream, id));
+        let updates = |stream: &[DecodedPacket]| stream.iter().map(events_in).sum::<usize>();
+        let before = updates(&stream);
+        let stop = (pick(2) == 0).then(|| 40 + pick(60) as usize);
+        let mut curves = ObjectCurves::default();
+        stream[..16].iter().for_each(|packet| curves.note(packet));
+        for index in 0..stop.unwrap_or(stream.len()) {
+            if let Some(packet) = stream.get(index + 16) {
+                curves.note(packet);
+            }
+            release(&mut curves, &mut stream[index]);
+        }
+        if let Some(stop) = stop {
+            assert!(curves.stop(&mut stream[stop]));
+        }
+        let played = [1, 2].map(|id| told(&stream, id));
+        assert_eq!(stated, played, "case {case}, stopped at {stop:?}");
+        added += updates(&stream) - before;
+    }
+    assert!(added > 1000, "{added}");
 }
 
 /// What was before a cut changes nothing after it.
