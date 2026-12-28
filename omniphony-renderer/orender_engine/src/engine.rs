@@ -1390,6 +1390,10 @@ impl Engine {
         pts: Option<i64>,
     ) -> Result<Vec<RenderedAudio>> {
         self.only_metadata = only_metadata(&packet);
+        // (They may go on after it: it is noted like any other.)
+        if let Some(curves) = self.curves.as_mut() {
+            curves.note(&packet);
+        }
         self.stop_curves(&mut packet);
         self.render_decoded(packet, pts, false)
     }

@@ -674,6 +674,9 @@ enum How {
     /// To an option that has been turned off and on again since the objects
     /// were declared.
     Joined,
+    /// To an option turned off for one packet, without audio, that gave the
+    /// object that walks the channel it has.
+    Away,
 }
 
 /// An object that walks and one that stands, until something is stated at
@@ -681,10 +684,10 @@ enum How {
 /// before it or turns the option off there. Nothing is stated after it.
 fn cut(until: u64, host: Host, how: How, what: &RMetadataFrame) -> Stream {
     const SAMPLES: u64 = 480;
-    // An option that joined is told as the walk takes a step.
+    // Once the option was off, it is told as the walk takes a step.
     let mut until = until;
     let walk = |at: u64| place([at as f64 / RATE as f64 * 0.15 - 0.3, 1.0, 0.0]);
-    while how == How::Joined && walk(until) == walk(until - SAMPLES) {
+    while matches!(how, How::Joined | How::Away) && walk(until) == walk(until - SAMPLES) {
         until += SAMPLES;
     }
     let payload = |events: Vec<REvent>, channels: &[(u32, u32)], at: u64| RMetadataFrame {
@@ -717,11 +720,24 @@ fn cut(until: u64, host: Host, how: How, what: &RMetadataFrame) -> Stream {
         let mut payloads = Vec::new();
         if at == 0 {
             let events = vec![event(0, 0, walk(0), 0), event(1, 0, [1.0, -1.0, 0.0], -20)];
-            payloads.push(payload(events, &[(0, 1), (1, 2)], 0));
+            let first = if how == How::Away { 3 } else { 1 };
+            payloads.push(payload(events, &[(0, first), (1, 2)], 0));
         } else if at <= until && walk(at) != walk(at - SAMPLES) {
             payloads.push(payload(vec![event(0, at, walk(at), 0)], &[], at));
         }
         if how == How::Joined && (at == 4800 || at == 9600) {
+            packet.host = Host::Turn;
+        }
+        if how == How::Away && at == 96_000 {
+            packets.push(Packet {
+                host: Host::DrainTurn,
+                did_reset: false,
+                frames: vec![frame(
+                    0,
+                    RATE,
+                    vec![payload(Vec::new(), &[(0, 1), (1, 2)], at)],
+                )],
+            });
             packet.host = Host::Turn;
         }
         if at == until {
@@ -740,7 +756,7 @@ fn cut(until: u64, host: Host, how: How, what: &RMetadataFrame) -> Stream {
         packets.push(packet);
     }
     Stream {
-        samples: packets.len() as u64 * SAMPLES,
+        samples: (until + QUIET).next_multiple_of(SAMPLES),
         half_a_step: HALF_A_STEP,
         packets,
         // Either channel is where the walk was left.
@@ -763,7 +779,13 @@ fn what_is_not_known_of_ahead_is_not_undone() {
         .enumerate()
     {
         for host in [Host::Feed, Host::Drain, Host::Turn, Host::DrainTurn] {
-            for how in [How::Sounding, How::Silent, How::Rateless, How::Joined] {
+            for how in [
+                How::Sounding,
+                How::Silent,
+                How::Rateless,
+                How::Joined,
+                How::Away,
+            ] {
                 let object = |&(id, channel): &(u32, u32)| RObjectChannel { id, channel };
                 let gains = gain.iter().map(|&gain_db| RChannelGain {
                     channel: 1,
@@ -778,7 +800,10 @@ fn what_is_not_known_of_ahead_is_not_undone() {
                     ramp_duration: 0,
                 };
                 // (An option that joins has a movement to make out first.)
-                let until = if how == How::Joined { 177_600 } else { 105_600 };
+                let until = match how {
+                    How::Joined | How::Away => 177_600,
+                    _ => 105_600,
+                };
                 let name = format!("{index} {host:?} {how:?} {until}");
                 let stream = || cut(until, host, how, &what);
                 let (what, active) = compared(&name, &stream, 1..3, false);

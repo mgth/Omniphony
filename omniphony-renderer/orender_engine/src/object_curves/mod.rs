@@ -744,7 +744,7 @@ impl ObjectCurves {
         }
     }
 
-    /// Stop at a packet that is rendered as it is: give every object back to
+    /// Stop at a packet, noted, that is rendered as it is: give every object back to
     /// the stream on its first sample, and forget everything. False when the
     /// packet has no sample to do it on: the next one is to be given too, or
     /// released if the drawing is to go on after all.
@@ -800,8 +800,6 @@ impl ObjectCurves {
             self.state(&frame.metadata[index], start, rate, until);
             index += 1;
         }
-        // (It may not have been noted: the option was off.)
-        self.latest = dates(frame, start, rate).fold(self.latest, u64::max);
         self.no_longer_to_come(own);
         dates(frame, start, rate).for_each(|at| self.held.add(at));
         self.passed_by = true;
