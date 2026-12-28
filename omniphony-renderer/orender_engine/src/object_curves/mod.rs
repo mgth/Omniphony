@@ -92,6 +92,15 @@ impl Curve {
         (self.to, u32::try_from(ramp).unwrap_or(u32::MAX))
     }
 
+    /// The stream sends it to `to` at `at`.
+    fn send(&mut self, to: Place, at: u64, ramp: u32) {
+        // Sent there already, it keeps its ramp.
+        if self.to != to || self.end == 0 {
+            self.to = to;
+            self.end = at + u64::from(ramp);
+        }
+    }
+
     /// How far it is from the path stated, `part` of the way from the last
     /// knot to the next.
     fn off_at(&self, part: f64) -> [f64; 3] {
@@ -99,10 +108,10 @@ impl Curve {
     }
 }
 
-/// What an object was last told.
+/// What the stream last stated of an object: never what is drawn of it.
 struct Stated {
     event: REvent,
-    /// When the stream stated it. An update added tells it again, later.
+    /// When it did.
     at: u64,
 }
 
@@ -137,9 +146,11 @@ pub struct ObjectCurves {
     noted_rate: u32,
     labels: Vec<RChannelLabel>,
     channels: Vec<RObjectChannel>,
-    /// What the renderer was last told of each object, in the stream's order,
-    /// and of the fixed channels: an update between two payloads states them
-    /// all again, as a payload does.
+    /// What the stream last stated of each object, in its order, and of the
+    /// fixed channels: an update between two payloads states them all again,
+    /// as a payload does. Every payload is taken in by [`Self::state`], drawn
+    /// over or left as it is, and nothing else changes these: what an update
+    /// added says of an object that is not drawn is what the stream does.
     stated: Vec<Stated>,
     gains: RVec<RChannelGain>,
     /// A packet has gone by as it is since the last frame released: what it
@@ -169,8 +180,8 @@ pub struct ObjectCurves {
 }
 
 /// The sample `event`, of a payload at `sample_pos`, takes effect on, on the
-/// clock `start`, the first sample of its frame, is on. As the engine dates it: one before its frame, or a
-/// second or more after it, is due at once.
+/// clock `start`, the first sample of its frame, is on. As the engine dates it:
+/// one before its frame, or a second or more after it, is due at once.
 fn due(event: &REvent, sample_pos: u64, start: u64, rate: u32) -> u64 {
     let offset = event.sample_pos.saturating_sub(sample_pos);
     if offset >= u64::from(rate.max(1)) {
@@ -432,7 +443,7 @@ impl ObjectCurves {
     fn leave_frame(&mut self, start: u64, frame: &mut RDecodedFrame) {
         self.give_back(start, &mut frame.metadata);
         for meta in frame.metadata.iter() {
-            self.note_gains(meta);
+            self.state_gains(meta);
         }
         self.paths.break_off(start, false);
         self.forget_objects();
@@ -444,13 +455,23 @@ impl ObjectCurves {
         // An update released already may be due only later: that is one more to
         // hold. Without room for it, the stream's own take the objects back.
         let now = start.max(self.last_knot);
-        for meta in metadata.iter() {
-            self.take_in(meta, start, self.rate, now);
+        let rate = self.rate;
+        // Among the payloads by its date, and after what they state before it.
+        let after = |meta: &RMetadataFrame| {
+            let first = meta.events.first();
+            first.is_some_and(|event| due(event, meta.sample_pos, start, rate) >= now)
+        };
+        let index = metadata.iter().position(after).unwrap_or(metadata.len());
+        for meta in &metadata[..index] {
+            self.state(meta, start, rate, now);
+        }
+        for meta in &metadata[index..] {
+            self.state_objects(meta, start, rate, now);
         }
         self.added.clear();
         self.added.push(now);
         if self.let_go(now) && (now == start || self.room_for_added(start)) {
-            self.insert_in_order(metadata, now, start);
+            self.insert(metadata, index, now, start, 0);
         }
     }
 
@@ -497,8 +518,7 @@ impl ObjectCurves {
         // What is given back on the first sample comes after it.
         let until = start.max(self.last_knot) + 1;
         for meta in frame.metadata.iter() {
-            self.note_gains(meta);
-            self.take_in(meta, start, rate, until);
+            self.state(meta, start, rate, until);
         }
         let own = dates(frame, start, rate).count();
         self.to_come.drain(..own.min(self.to_come.len()));
@@ -509,21 +529,48 @@ impl ObjectCurves {
         self.passed_by = true;
     }
 
-    /// Take in what a payload that is left as it is, in a frame that starts at
-    /// `start`, tells the objects before `until`: an update that states them
-    /// again there must not take it back.
-    fn take_in(&mut self, meta: &RMetadataFrame, start: u64, rate: u32, until: u64) {
+    /// Take in what a payload of the stream states, in a frame that starts at
+    /// `start`: of the objects, what is due before `until`.
+    fn state(&mut self, meta: &RMetadataFrame, start: u64, rate: u32, until: u64) {
+        self.state_gains(meta);
+        self.state_objects(meta, start, rate, until);
+    }
+
+    /// The gains of the fixed channels are due as they come, whatever the date
+    /// of their payload.
+    fn state_gains(&mut self, meta: &RMetadataFrame) {
+        if !meta.channel_gains.is_empty() {
+            self.gains.clear();
+            self.gains.extend(meta.channel_gains.iter().copied());
+        }
+    }
+
+    fn state_objects(&mut self, meta: &RMetadataFrame, start: u64, rate: u32, until: u64) {
         for event in meta.events.iter() {
             let at = due(event, meta.sample_pos, start, rate);
-            let told = self
-                .stated
-                .iter_mut()
-                .find(|told| told.event.id == event.id);
-            // (One not stated yet is left out of the update, and so left as it
-            // is.)
-            if let Some(told) = told.filter(|told| at < until && told.at <= at) {
-                told.state(event, at);
-                self.send(event, at);
+            // One that is not followed is never drawn: left out of an update,
+            // it stays as it is.
+            let Some(track) = self.track(event.id).filter(|_| at < until) else {
+                continue;
+            };
+            let mut told = self.stated.iter_mut();
+            match told.find(|told| told.event.id == event.id) {
+                Some(told) if told.at > at => continue,
+                Some(told) => {
+                    told.at = at;
+                    if event.has_pos {
+                        told.event = event.clone();
+                    } else {
+                        told.event.gain_db = event.gain_db;
+                    }
+                }
+                None => self.stated.push(Stated {
+                    event: event.clone(),
+                    at,
+                }),
+            }
+            if event.has_pos {
+                self.curves[track].send(place_of(event), at, event.ramp_duration);
             }
         }
     }
@@ -549,7 +596,7 @@ impl ObjectCurves {
             let payload = match frame.metadata.get(index) {
                 Some(meta) => {
                     let Some(first) = meta.events.first() else {
-                        self.note_gains(meta);
+                        self.state_gains(meta);
                         index += 1;
                         continue;
                     };
@@ -572,7 +619,7 @@ impl ObjectCurves {
             if now >= anew {
                 // The renderer has started anew by then: it is never played,
                 // but for its gains.
-                self.note_gains(&frame.metadata[index]);
+                self.state_gains(&frame.metadata[index]);
                 index += 1;
                 continue;
             }
@@ -589,56 +636,23 @@ impl ObjectCurves {
             }
             let on_payload = payload == Some(now);
             if on_payload && frame.metadata[index].events.len() > MAX_OBJECTS {
-                self.note_gains(&frame.metadata[index]);
+                self.state_gains(&frame.metadata[index]);
                 index += 1;
                 continue;
             }
             if on_payload {
-                self.follow(now, &frame.metadata[index].events);
+                let rate = frame.sampling_frequency;
+                self.state(&frame.metadata[index], start, rate, u64::MAX);
             }
             let ramp = self.draw(now);
             if on_payload {
-                let meta = &mut frame.metadata[index];
-                self.note_gains(meta);
-                self.rewrite(meta, start);
+                self.rewrite(&mut frame.metadata[index]);
             } else if let Some(ramp) = ramp {
                 self.insert(&mut frame.metadata, index, now, start, ramp);
             } else {
                 continue;
             }
             index += 1;
-        }
-    }
-
-    /// The last gains stated, which an update added after them states again:
-    /// it may be the first to come after the fixed channels were planned anew.
-    fn note_gains(&mut self, meta: &RMetadataFrame) {
-        if !meta.channel_gains.is_empty() {
-            self.gains.clear();
-            self.gains.extend(meta.channel_gains.iter().copied());
-        }
-    }
-
-    /// Take in where a payload being released sends the objects.
-    fn follow(&mut self, now: u64, events: &[REvent]) {
-        for event in events {
-            self.send(event, now);
-        }
-    }
-
-    /// Take in where an event sends its object at `at`.
-    fn send(&mut self, event: &REvent, at: u64) {
-        let Some(index) = self.track(event.id).filter(|_| event.has_pos) else {
-            return;
-        };
-        let curve = &mut self.curves[index];
-        let [x, y, z] = event.pos;
-        let [w, d, h] = event.size;
-        let to = [x, y, z, w, d, h];
-        // Sent there already, it keeps its ramp.
-        if curve.to != to || curve.end == 0 {
-            curve.to = to;
-            curve.end = at + u64::from(event.ramp_duration);
         }
     }
 
@@ -901,25 +915,11 @@ impl ObjectCurves {
 
     /// Have a payload state what is drawn of the objects, not their path as it
     /// states it.
-    fn rewrite(&mut self, meta: &mut RMetadataFrame, start: u64) {
-        let sample_pos = meta.sample_pos;
+    fn rewrite(&mut self, meta: &mut RMetadataFrame) {
         for event in meta.events.iter_mut() {
-            let at = due(event, sample_pos, start, self.rate);
-            let track = self.track(event.id);
-            if let Some((place, ramp)) = track.and_then(|index| self.curves[index].update) {
-                place_event(event, &place);
-                event.ramp_duration = ramp;
-            }
-            let told = self.stated.iter_mut().find(|t| t.event.id == event.id);
-            match told {
-                Some(told) => told.state(event, at),
-                // One that is not followed is never drawn: left out of an
-                // update, it stays as it is.
-                None if track.is_some() => self.stated.push(Stated {
-                    event: event.clone(),
-                    at,
-                }),
-                None => {}
+            let drawn = self.drawn_of(event.id);
+            if let Some((place, ramp)) = drawn {
+                place_event(event, &place, ramp);
             }
         }
         // An object this payload leaves out.
@@ -930,48 +930,33 @@ impl ObjectCurves {
         for index in 0..self.stated.len() {
             let id = self.stated[index].event.id;
             if meta.events[..others].iter().all(|event| event.id != id)
-                && self.tell(index, sample_pos)
+                && self.drawn_of(id).is_some()
             {
                 self.spare_events.make_room(&mut meta.events);
-                meta.events.push(self.stated[index].event.clone());
+                meta.events.push(self.told(index, sample_pos));
             }
         }
     }
 
-    /// Bring what the object at `index` in [`Self::stated`] was told up to the
-    /// update of this knot. False when there is none.
-    fn tell(&mut self, index: usize, sample_pos: u64) -> bool {
-        let track = self.track(self.stated[index].event.id);
-        let told = &mut self.stated[index].event;
-        told.sample_pos = sample_pos;
-        let Some((place, ramp)) = track.and_then(|index| self.curves[index].update) else {
-            return false;
-        };
-        place_event(told, &place);
-        told.ramp_duration = ramp;
-        true
+    /// The update of this knot for object `id`, when there is one.
+    fn drawn_of(&self, id: u32) -> Option<(Place, u32)> {
+        self.track(id).and_then(|index| self.curves[index].update)
     }
 
-    /// [`insert`](Self::insert) an update that gives objects back, among the
-    /// payloads of `metadata` by its date `now`.
-    fn insert_in_order(&mut self, metadata: &mut RVec<RMetadataFrame>, now: u64, start: u64) {
-        let rate = self.rate;
-        let after = |meta: &RMetadataFrame| {
-            meta.events
-                .first()
-                .is_some_and(|event| due(event, meta.sample_pos, start, rate) >= now)
-        };
-        let index = metadata.iter().position(after).unwrap_or(metadata.len());
-        // Those that come before it, it must not take back.
-        for meta in &metadata[..index] {
-            self.note_gains(meta);
+    /// What an update added at this knot says of the object at `index` in
+    /// [`Self::stated`]: what is drawn of it, or else what the stream states.
+    fn told(&self, index: usize, sample_pos: u64) -> REvent {
+        let mut event = self.stated[index].event.clone();
+        event.sample_pos = sample_pos;
+        if let Some((place, ramp)) = self.drawn_of(event.id) {
+            place_event(&mut event, &place, ramp);
         }
-        self.insert(metadata, index, now, start, 0);
+        event
     }
 
     /// Put a payload in `metadata` for a knot the stream states nothing on. It
-    /// says of every object what it was last told, which leaves it as it is,
-    /// but for those with an update.
+    /// says of every object what the stream last stated, which leaves it as it
+    /// is, but for those with an update.
     fn insert(
         &mut self,
         metadata: &mut RVec<RMetadataFrame>,
@@ -981,11 +966,9 @@ impl ObjectCurves {
         ramp: u32,
     ) {
         let clock = self.bridge_clock;
-        for index in 0..self.stated.len() {
-            self.tell(index, now.wrapping_add(clock));
-        }
         let mut events = self.spare_events.take();
-        events.extend(self.stated.iter().map(|told| told.event.clone()));
+        let date = now.wrapping_add(clock);
+        events.extend((0..self.stated.len()).map(|index| self.told(index, date)));
         let mut channel_gains = self.spare_gains.take();
         channel_gains.extend(self.gains.iter().copied());
         let meta = RMetadataFrame {
@@ -1044,23 +1027,19 @@ impl<T> Spare<T> {
     }
 }
 
-impl Stated {
-    /// Take in what the stream states of the object at `at`.
-    fn state(&mut self, event: &REvent, at: u64) {
-        self.at = at;
-        if event.has_pos {
-            self.event = event.clone();
-        } else {
-            self.event.gain_db = event.gain_db;
-        }
-    }
+/// Where an event sends its object.
+fn place_of(event: &REvent) -> Place {
+    let ([x, y, z], [w, d, h]) = (event.pos, event.size);
+    [x, y, z, w, d, h]
 }
 
-fn place_event(event: &mut REvent, place: &Place) {
+/// Have an event send its object to `place` instead.
+fn place_event(event: &mut REvent, place: &Place, ramp: u32) {
     let [x, y, z, w, d, h] = *place;
     event.has_pos = true;
     event.pos = [x, y, z];
     event.size = [w, d, h];
+    event.ramp_duration = ramp;
 }
 
 #[cfg(test)]
