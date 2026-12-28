@@ -1411,6 +1411,7 @@ impl Engine {
             && curves.stop(packet)
         {
             self.curves = None;
+            self.tell_object_curves(false);
         }
     }
 
@@ -1943,6 +1944,8 @@ impl Engine {
                 done => return done,
             }
         }
+        // (Here too: the option may have been turned off in a movement.)
+        self.tell_object_curves(false);
         Ok(Vec::new())
     }
 
@@ -1967,17 +1970,26 @@ impl Engine {
                 None => self.decode_inline(&[], RInputTransport::Raw, 0),
             };
             let result = &packet.result;
-            // A bridge that fails here has nothing more to give.
-            self.raw_input_open = !result.frames.is_empty() && result.error_message.is_empty();
+            // A bridge that fails here has nothing more to give: it is at its
+            // end, and the host has no use for the error (see `drain`).
+            let failed = !result.error_message.is_empty();
+            self.raw_input_open = !result.frames.is_empty() && !failed;
             // Nothing is held here, and nothing comes after it.
             let out = if self.look_ahead.is_idle() {
-                self.render_now(packet, pts)?
+                self.render_now(packet, pts)
             } else {
                 self.hold(packet, pts);
                 match self.look_ahead.pop() {
-                    Some(held) => self.render_held(held)?,
-                    None => Vec::new(),
+                    Some(held) => self.render_held(held),
+                    None => Ok(Vec::new()),
                 }
+            };
+            let out = match out {
+                Err(e) if failed => {
+                    log::warn!("packet dropped at the end of the input: {e:#}");
+                    return Ok(Vec::new());
+                }
+                out => out?,
             };
             if plays(&out) {
                 return Ok(out);

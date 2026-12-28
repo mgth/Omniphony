@@ -83,6 +83,10 @@ impl FormatBridge for ScriptedBridge {
                 self.held.push_back(data[..4].to_vec());
                 None
             }
+            Some(7) => {
+                self.held.push_back(failing_packet_in(40, 0).to_vec());
+                None
+            }
             Some(6) => {
                 self.held.push_back(sampleless_packet(data[3]).to_vec());
                 None
@@ -1109,6 +1113,36 @@ fn packets_without_samples_do_not_end_the_input_of_a_player() {
     }
 }
 
+/// A bridge that fails on what it held back is at its end, and a drain has no
+/// error to give for it, whether the host or the drain asked.
+#[test]
+fn a_bridge_that_fails_at_the_end_ends_the_drain() {
+    for threaded in [false, true] {
+        for look_ahead in [false, true] {
+            for ended_by_host in [false, true] {
+                let (mut engine, _, _) = engine_with_control();
+                engine.set_decode_thread(threaded).unwrap();
+                engine.set_look_ahead(look_ahead);
+                feed(
+                    &mut engine,
+                    [held_packet(480), [0, 0, 0, 0, 6], [0, 0, 0, 0, 7]],
+                );
+                let mut played = 0;
+                if ended_by_host {
+                    for _ in 0..2 {
+                        played += feed(&mut engine, [[0u8; 0]]);
+                        played += drain(&mut engine).iter().sum::<usize>();
+                    }
+                } else {
+                    played += finish(&mut engine).iter().sum::<usize>();
+                }
+                assert_eq!(played, 480, "{threaded}, {look_ahead}, {ended_by_host}");
+                assert!(drain(&mut engine).is_empty());
+            }
+        }
+    }
+}
+
 /// A bridge that has nothing but metadata to give, for ever, is left alone.
 #[test]
 fn metadata_for_ever_does_not_hold_the_end_up() {
@@ -1340,6 +1374,34 @@ fn positions_in_angles_are_left_alone() {
         assert_eq!(control.object_curves_state().as_str(), "idle");
     }
     assert!(out == expected);
+}
+
+/// Nor once the option is off and what was held has come out, whether or not
+/// there is a sample to give the objects back with.
+#[test]
+fn no_movement_is_told_of_once_the_option_is_off() {
+    for threaded in [false, true] {
+        for last in [
+            object_packet(1536, 4).to_vec(),
+            sampleless_packet(3).to_vec(),
+        ] {
+            let (mut engine, _, control) = engine_with_control();
+            engine.set_decode_thread(threaded).unwrap();
+            engine.set_look_ahead_mode(LookAheadMode::Live);
+            control.live.write().options.object_curves = true;
+            for packet in &walk()[..120] {
+                let blocks = engine.process_raw(packet).unwrap();
+                engine.recycle(blocks);
+            }
+            assert_eq!(control.object_curves_state().as_str(), "active");
+            drain(&mut engine);
+            control.live.write().options.object_curves = false;
+            let blocks = engine.process_raw(&last).unwrap();
+            engine.recycle(blocks);
+            drain(&mut engine);
+            assert_eq!(control.object_curves_state().as_str(), "idle", "{threaded}");
+        }
+    }
 }
 
 /// Once the stream is over, or left by a seek, no movement is being redrawn.
