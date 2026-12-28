@@ -417,10 +417,10 @@ impl ObjectCurves {
     /// Leave a frame as the stream has it: the objects are given back to it on
     /// the first sample, and followed again from what is decoded next.
     fn leave_frame(&mut self, start: u64, frame: &mut RDecodedFrame) {
+        self.give_back(start, &mut frame.metadata);
         for meta in frame.metadata.iter() {
             self.note_gains(meta);
         }
-        self.give_back(start, &mut frame.metadata);
         self.paths.break_off(start, false);
         self.forget_objects();
     }
@@ -453,7 +453,13 @@ impl ObjectCurves {
         let mut frames = packet.result.frames.iter_mut();
         let first = frames.find(|frame| {
             anew |= frame.is_new_segment;
-            frame.sample_count > 0
+            let plays = frame.sample_count > 0;
+            if !plays {
+                for meta in frame.metadata.iter() {
+                    self.note_gains(meta);
+                }
+            }
+            plays
         });
         match first {
             Some(frame) if !anew => {
@@ -511,7 +517,9 @@ impl ObjectCurves {
                 return;
             };
             if now >= anew {
-                // The renderer has started anew by then: it is never played.
+                // The renderer has started anew by then: it is never played,
+                // but for its gains.
+                self.note_gains(&frame.metadata[index]);
                 index += 1;
                 continue;
             }
@@ -549,6 +557,8 @@ impl ObjectCurves {
         }
     }
 
+    /// The last gains stated, which an update added after them states again:
+    /// it may be the first to come after the fixed channels were planned anew.
     fn note_gains(&mut self, meta: &RMetadataFrame) {
         if !meta.channel_gains.is_empty() {
             self.gains.clear();
@@ -889,6 +899,10 @@ impl ObjectCurves {
                 .is_some_and(|event| due(event, meta, start, rate) >= now)
         };
         let index = metadata.iter().position(after).unwrap_or(metadata.len());
+        // Those that come before it, it must not take back.
+        for meta in &metadata[..index] {
+            self.note_gains(meta);
+        }
         self.insert(metadata, index, now, start, 0);
     }
 

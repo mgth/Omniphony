@@ -474,6 +474,118 @@ fn an_update_between_two_payloads_states_the_fixed_channels_too() {
     assert!(payloads > 200, "{payloads}");
 }
 
+fn without_samples() -> RDecodedFrame {
+    packet(Vec::new(), 0).result.frames.remove(0)
+}
+
+/// The gains two fixed channels are left with by each frame: each keeps its
+/// own until an update states another.
+fn fixed_gains(stream: &[DecodedPacket]) -> Vec<[i8; 2]> {
+    let mut gains = [0; 2];
+    let frames = stream.iter().flat_map(|p| p.result.frames.iter());
+    frames
+        .map(|frame| {
+            for gain in frame.metadata.iter().flat_map(|m| m.channel_gains.iter()) {
+                gains[gain.channel as usize] = gain.gain_db;
+            }
+            gains
+        })
+        .collect()
+}
+
+/// The fixed channels play as without the curves, however the stream states
+/// their gains: with some payloads or all, or on their own, before or after a
+/// payload; in frames that are redrawn, too crowded to be, or without samples;
+/// and where the option is turned off.
+#[test]
+fn fixed_channels_keep_their_own_gains() {
+    let mut seed = 11;
+    let mut stopped = 0;
+    for case in 0..300 {
+        let mut pick = |most: u64| (noise(&mut seed) * most as f64) as u64;
+        let (frame, by) = ([480, BLOCK, 4096, 8192][case % 4], pick(2) * 900);
+        let length = 300_000 / frame * frame;
+        // One frame has too many payloads.
+        let crowded = |p: &Payload| p.at / frame == 100_000 / frame;
+        let mut payloads = walked(length, BLOCK, [BLOCK, BLOCK / 2][case % 2]);
+        payloads.retain(|p| !crowded(p));
+        payloads.extend(walked(length, 240, 120).into_iter().filter(crowded));
+        payloads.sort_by_key(|p| p.at);
+        let mut stream = ahead(&payloads, length, frame, by);
+        // How often, out of ten, a payload states gains and a frame has some of
+        // their own.
+        let (with, apart) = ([0, 0, 1, 5, 10][pick(5) as usize], pick(4));
+        let gains = |level: u64| {
+            RVec::from(vec![RChannelGain {
+                channel: level as u32 % 2,
+                gain_db: -(level as i8),
+            }])
+        };
+        for (index, packet) in stream.iter_mut().enumerate() {
+            let metadata = &mut packet.result.frames[0].metadata;
+            for meta in metadata.iter_mut() {
+                meta.channel_gains = match pick(10) < with {
+                    true => gains(pick(100)),
+                    false => RVec::new(),
+                };
+            }
+            if pick(10) < apart {
+                let alone = RMetadataFrame {
+                    events: RVec::new(),
+                    object_channels: RVec::new(),
+                    channel_gains: gains(pick(100)),
+                    name_updates: RVec::new(),
+                    sample_pos: 5_000 + index as u64 * frame,
+                    ramp_duration: 0,
+                };
+                metadata.insert(pick(metadata.len() as u64 + 1) as usize, alone);
+            }
+            // A frame without samples before it, which has its gains.
+            if pick(3) == 0 {
+                let mut empty = without_samples();
+                let frames = &mut packet.result.frames;
+                let alone = |meta: &RMetadataFrame| meta.events.is_empty();
+                if let Some(at) = frames[0].metadata.iter().position(alone) {
+                    empty.metadata.push(frames[0].metadata.remove(at));
+                }
+                frames.insert(0, empty);
+            }
+        }
+        let stated = fixed_gains(&stream);
+        // Redrawn to somewhere in the stream, and as it is from there on.
+        let mut curves = ObjectCurves::default();
+        let stop = 20 + pick(stream.len() as u64 - 20) as usize;
+        let ahead = (AHEAD / frame) as usize + 1;
+        stream[..ahead]
+            .iter()
+            .for_each(|packet| curves.note(packet));
+        for index in 0..=stop {
+            if let Some(packet) = stream.get(index + ahead) {
+                curves.note(packet);
+            }
+            let packet = &mut stream[index];
+            if index < stop {
+                release(&mut curves, packet);
+                continue;
+            }
+            let updates = |packet: &DecodedPacket| {
+                let frames = packet.result.frames.iter();
+                frames.map(|frame| frame.metadata.len()).sum::<usize>()
+            };
+            let before = updates(packet);
+            assert!(curves.stop(packet));
+            stopped += updates(packet) - before;
+        }
+        for (index, (stated, played)) in stated.iter().zip(fixed_gains(&stream)).enumerate() {
+            assert_eq!(
+                *stated, played,
+                "case {case}, frame {index}, stopped at {stop}"
+            );
+        }
+    }
+    assert!(stopped > 50, "{stopped} given back");
+}
+
 /// What was before a cut changes nothing after it.
 #[test]
 fn nothing_crosses_a_new_segment_or_a_reset() {

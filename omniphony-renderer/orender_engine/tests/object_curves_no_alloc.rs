@@ -18,6 +18,7 @@ use renderer::speaker_layout::SpeakerLayout;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<u64>> = const { Cell::new(None) };
@@ -139,7 +140,7 @@ impl Gains {
         let gain = || {
             vec![RChannelGain {
                 channel: 0,
-                gain_db: -3,
+                gain_db: -(index as i8 & 31),
             }]
             .into()
         };
@@ -485,7 +486,14 @@ impl FormatBridge for Frames {
             // nothing.)
             let mut frame = frame(self.index * self.samples, self.samples, 1);
             self.gains.state(self.index, &mut frame);
-            frame.pcm = vec![0; self.samples as usize * (OBJECTS as usize + 1)].into();
+            // Only the fixed channel makes a sound.
+            frame.channel_labels[0] = RChannelLabel::L;
+            let channels = OBJECTS as usize + 1;
+            let mut pcm = vec![0; self.samples as usize * channels];
+            for (at, sample) in pcm.iter_mut().step_by(channels).enumerate() {
+                *sample = ((at as i32 % 97) - 48) << 14;
+            }
+            frame.pcm = pcm.into();
             self.index += 1;
             frame
         });
@@ -545,6 +553,30 @@ extern "C" fn input_codecs() -> RVec<RString> {
 /// What the engine allocates over the last packets of a stream, with `a_packet`
 /// frames of so many `samples` in each, the option `on` or off.
 fn allocated(a_packet: u64, samples: u64, gains: Gains, on: bool) -> u64 {
+    let (mut engine, control) = engine(a_packet, samples, gains);
+    control.live.write().options.object_curves = on;
+    let mut allocated = 0;
+    // Twenty seconds, the second ten once it has all it has to make room for.
+    let packets = 960_000 / (samples * a_packet);
+    for index in 0..packets {
+        ALLOCATIONS.set(Some(0));
+        let blocks = engine.process_raw(&[0]).unwrap();
+        engine.recycle(blocks);
+        let allocations = ALLOCATIONS.replace(None).unwrap();
+        if index >= packets / 2 {
+            allocated += allocations;
+        }
+    }
+    assert_eq!(control.object_curves_state().as_str() == "active", on);
+    allocated
+}
+
+/// An engine that plays such a stream, to a host that lets it read ahead.
+fn engine(
+    a_packet: u64,
+    samples: u64,
+    gains: Gains,
+) -> (Engine, Arc<renderer::live_params::RendererControl>) {
     let lib = BridgeLib {
         new_bridge,
         set_host_log_sink: log_sink,
@@ -572,21 +604,7 @@ fn allocated(a_packet: u64, samples: u64, gains: Gains, on: bool) -> u64 {
         48_000,
     );
     engine.set_look_ahead_mode(LookAheadMode::Live);
-    control.live.write().options.object_curves = on;
-    let mut allocated = 0;
-    // Twenty seconds, the second ten once it has all it has to make room for.
-    let packets = 960_000 / (samples * a_packet);
-    for index in 0..packets {
-        ALLOCATIONS.set(Some(0));
-        let blocks = engine.process_raw(&[0]).unwrap();
-        engine.recycle(blocks);
-        let allocations = ALLOCATIONS.replace(None).unwrap();
-        if index >= packets / 2 {
-            allocated += allocations;
-        }
-    }
-    assert_eq!(control.object_curves_state().as_str() == "active", on);
-    allocated
+    (engine, control)
 }
 
 /// Nor does it with many frames in a packet, as the decoder finds them in a
@@ -603,5 +621,46 @@ fn an_engine_that_redraws_allocates_no_more_than_one_that_does_not() {
             on, off,
             "{a_packet} frames of {samples} a packet, {gains:?}"
         );
+    }
+}
+
+/// The fixed channels are heard as without the option, bit for bit, however
+/// their gains are stated, and where it is turned on and off.
+#[test]
+fn a_fixed_channel_is_heard_as_without_the_curves() {
+    let _overlay = OVERLAY.lock().unwrap_or_else(|e| e.into_inner());
+    for gains in Gains::ALL {
+        for samples in [480, 1536, 4096] {
+            let play = |on: &dyn Fn(u64) -> bool| {
+                let (mut engine, control) = engine(1, samples, gains);
+                let mut heard = Vec::new();
+                let mut active = false;
+                for index in 0..480_000 / samples {
+                    control.live.write().options.object_curves = on(index);
+                    for block in engine.process_raw(&[0]).unwrap() {
+                        heard.extend_from_slice(&block.samples);
+                    }
+                    active |= control.object_curves_state().as_str() == "active";
+                }
+                loop {
+                    let blocks = engine.drain().unwrap();
+                    if blocks.is_empty() {
+                        return (heard, active);
+                    }
+                    for block in blocks {
+                        heard.extend_from_slice(&block.samples);
+                    }
+                }
+            };
+            let (off, _) = play(&|_| false);
+            assert!(off.iter().any(|&sample| sample.abs() > 0.01));
+            // (Turned off at one place after another in a movement.)
+            let third = 160_000 / samples;
+            for from in [u64::MAX, third, third + 1, third + 2, third + 7] {
+                let (on, active) = play(&|index| index < from || index > 2 * from);
+                assert!(active, "{gains:?}, frames of {samples}, off at {from}");
+                assert!(on == off, "{gains:?}, frames of {samples}, off at {from}");
+            }
+        }
     }
 }
