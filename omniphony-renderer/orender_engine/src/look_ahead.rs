@@ -67,6 +67,8 @@ pub(crate) struct LookAhead {
     packets: VecDeque<HeldPacket>,
     held_ns: u64,
     held_samples: u64,
+    /// The rate the last frame taken in is played at.
+    rate: u32,
 }
 
 impl LookAhead {
@@ -89,8 +91,9 @@ impl LookAhead {
     }
 
     /// Take a decoded packet in. One with nothing to render or to report is
-    /// dropped here.
-    pub fn push(&mut self, packet: DecodedPacket, pts: Option<i64>) {
+    /// dropped here. A frame that states no rate is at the one before it, or at
+    /// `rate`, the renderer's, when all of those before are rendered.
+    pub fn push(&mut self, packet: DecodedPacket, pts: Option<i64>, rate: u32) {
         let result = &packet.result;
         if result.frames.is_empty()
             && result.error_message.is_empty()
@@ -99,16 +102,23 @@ impl LookAhead {
         {
             return;
         }
+        if self.packets.is_empty() {
+            self.rate = rate;
+        }
+        let (mut secs, mut samples) = (0.0, 0);
         // The frames of one that failed are not rendered.
-        let (ns, samples) = if result.error_message.is_empty() {
-            let frames = result.frames.iter();
-            (
-                (packet.duration_secs() * 1e9).ceil() as u64,
-                frames.map(|frame| u64::from(frame.sample_count)).sum(),
-            )
-        } else {
-            (0, 0)
-        };
+        if result.error_message.is_empty() {
+            for frame in &result.frames {
+                if frame.sampling_frequency != 0 {
+                    self.rate = frame.sampling_frequency;
+                }
+                if self.rate != 0 {
+                    secs += f64::from(frame.sample_count) / f64::from(self.rate);
+                }
+                samples += u64::from(frame.sample_count);
+            }
+        }
+        let ns = (secs * 1e9).ceil() as u64;
         self.held_ns = self.held_ns.saturating_add(ns);
         self.held_samples = self.held_samples.saturating_add(samples);
         self.packets.push_back(HeldPacket {
@@ -219,7 +229,7 @@ mod tests {
         assert!(held.is_idle());
         held.set(true);
         assert!(!held.is_idle());
-        held.push(packet(40, 48_000), None);
+        held.push(packet(40, 48_000), None, 0);
         held.set(false);
         assert!(!held.is_idle(), "what it held still has to come out");
         assert!(held.pop_due().is_some());
@@ -237,7 +247,7 @@ mod tests {
             let packet_ns = (f64::from(samples) / f64::from(rate) * 1e9).ceil() as u64;
             let mut out = 0;
             for i in 0..5000i64 {
-                held.push(packet(samples, rate), Some(i));
+                held.push(packet(samples, rate), Some(i), 0);
                 if let Some(due) = held.pop_due() {
                     assert_eq!(due.pts, Some(out));
                     assert!(held.held_ns >= LOOK_AHEAD_NS);
@@ -261,9 +271,9 @@ mod tests {
         let mut held = LookAhead::default();
         held.set(true);
         for _ in 0..3 * ENOUGH_PACKETS {
-            held.push(packet(40, 0), None);
+            held.push(packet(40, 0), None, 0);
             held.pop_due();
-            held.push(silent_packet(), None);
+            held.push(silent_packet(), None, 0);
         }
         assert_eq!(held.packets.len(), ENOUGH_PACKETS);
     }
@@ -302,7 +312,7 @@ mod tests {
                     if fails && below(2) == 0 {
                         packet.result.error_message = "damaged".into();
                     }
-                    held.push(packet, Some(fed));
+                    held.push(packet, Some(fed), 0);
                     fed += 1;
                     // As the engine takes them: a failed one alone.
                     for call in 0..2 {
@@ -348,7 +358,7 @@ mod tests {
         held.set(true);
         let mut most = 0;
         for i in 0..3000 {
-            held.push(packet(if i < 1024 { 1 } else { 1536 }, 0), None);
+            held.push(packet(if i < 1024 { 1 } else { 1536 }, 0), None, 0);
             _ = held.pop_due();
             _ = held.pop_due();
             most = most.max(held.held_samples);
@@ -365,7 +375,7 @@ mod tests {
             let mut held = LookAhead::default();
             held.set(true);
             for _ in 0..500 {
-                held.push(packet(1536, rate), None);
+                held.push(packet(1536, rate), None, 0);
                 held.pop_due();
                 assert!(held.held_samples <= ENOUGH_SAMPLES + 1536);
             }

@@ -1542,7 +1542,8 @@ pub extern "C" fn orender_build_id() -> *const c_char {
 /// - `look_ahead` = `off` | `live` (ABI 0.13; default `off`): with `live`, the
 ///   engine may hold half a second of decoded packets back while the user's
 ///   `render.object_curves` option (config.yaml, Studio, OSC) is on and the
-///   bridge does not give positions as angles, which the option leaves alone. A
+///   bridge does not give positions as angles, which the option leaves alone, as
+///   it does everything while the ramp mode is `off` or `interp`. A
 ///   packet's audio then comes back that much later, as with `decode_thread`
 ///   and on the same conditions: from a later `orender_process` call (one
 ///   packet's per call, two at most while what is held goes down) or from

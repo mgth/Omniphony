@@ -24,6 +24,7 @@ use bridge_api::{RChannelLabel, RDecodedFrame, RInputTransport};
 use renderer::config::{Config, RenderConfig};
 use renderer::live_params::ObjectCurvesState;
 use renderer::metering::AudioMeter;
+use renderer::options::DeclaredOptions;
 use renderer::spatial_renderer::SpatialRenderer;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +60,12 @@ pub struct OscOptions {
     /// Where the authenticated listener for clients on other machines
     /// binds (`render.remote_control_port`); `None`, there is none.
     pub remote_control: Option<std::net::SocketAddrV4>,
+}
+
+/// Whether `options` have the objects' movements redrawn. The paths are made of
+/// ramps: a mode that goes by where they end alone would play them as jumps.
+fn redraws(options: &DeclaredOptions) -> bool {
+    options.object_curves && options.ramp_mode.follows_ramps()
 }
 
 /// Whether `packet` gives frames, and none of them with a sample.
@@ -133,7 +140,8 @@ pub enum LookAheadMode {
     /// Always, whether something uses it or not.
     On,
     /// While an option that needs it is on: `object_curves`, which a bridge
-    /// that gives positions as angles has no use for. A host picks this when
+    /// that gives positions as angles has no use for, nor a ramp mode that does
+    /// not follow the ramps. A host picks this when
     /// it stamps its output from [`RenderedAudio::input_pts_us`] and
     /// drains at end of stream.
     Live,
@@ -1235,7 +1243,7 @@ impl Engine {
             (
                 self.drc_mode.update(&live.options.drc_mode),
                 live.options.decode_thread,
-                live.options.object_curves,
+                redraws(&live.options),
             )
         };
         if drc_changed {
@@ -1380,7 +1388,8 @@ impl Engine {
         if let Some(curves) = self.curves.as_mut() {
             curves.note(&packet);
         }
-        self.look_ahead.push(packet, pts);
+        let rate = self.renderer.sample_rate();
+        self.look_ahead.push(packet, pts, rate);
     }
 
     /// Render a packet that never was in the look-ahead.
@@ -1731,11 +1740,11 @@ impl Engine {
         self.follow_object_curves(self.live_object_curves());
     }
 
-    /// The live `object_curves` option.
+    /// Whether the live options ask for the objects' movements to be redrawn.
     fn live_object_curves(&self) -> bool {
         let control = self.renderer.renderer_control();
         let live = control.live.read();
-        live.options.object_curves
+        redraws(&live.options)
     }
 
     /// Bring the look-ahead and the redraw of the objects' movements in line

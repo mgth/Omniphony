@@ -13,7 +13,7 @@ use orender_engine::bridge_loader::LoadedBridge;
 use orender_engine::decode_step::LogLevelSync;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use orender_engine::{DecodeThreadMode, Engine, LookAheadMode, RenderedAudio};
-use renderer::live_params::RendererControl;
+use renderer::live_params::{RampMode, RendererControl};
 use renderer::speaker_layout::SpeakerLayout;
 
 /// A packet is `[frames lo, frames hi, decode ms]`: one stereo frame of that
@@ -68,6 +68,17 @@ fn held_packet(frames: u16) -> [u8; 5] {
 fn unstated_packet(frames: u16, muted: u8) -> [u8; 6] {
     let [lo, hi, ms] = packet(frames, 0);
     [lo, hi, ms, 3, 8, muted]
+}
+
+/// [`object_packet`] that states no rate, or says it is at 96 kHz.
+fn object_packet_at(frames: u16, step: i8, rate: u32) -> [u8; 6] {
+    let mut packet = object_packet(frames, step);
+    packet[4] = match rate {
+        0 => 9,
+        96_000 => 10,
+        _ => 0,
+    };
+    packet
 }
 
 struct ScriptedBridge {
@@ -148,7 +159,11 @@ impl FormatBridge for ScriptedBridge {
         let restart = data.get(4) == Some(&1);
         let channels = self.labels.len() as u32;
         let frame = |is_new_segment| RDecodedFrame {
-            sampling_frequency: 48_000,
+            sampling_frequency: match data.get(4) {
+                Some(9) => 0,
+                Some(10) => 96_000,
+                _ => 48_000,
+            },
             sample_count: frames,
             channel_count: channels,
             // With objects, only the objects carry signal: what comes out is
@@ -1501,6 +1516,115 @@ fn a_stream_picked_up_goes_on_with_what_is_held() {
     let over = run(false, Some(200));
     assert_eq!(over.len(), packets.len());
     assert_eq!(over[200].0, 0, "the timeline starts over");
+}
+
+/// A ramp mode that goes by the targets alone would hear the points a path is
+/// made of as so many jumps, and what moves on another axis held back by them:
+/// nothing is redrawn then, and nothing waits. It is followed as it changes.
+#[test]
+fn a_ramp_mode_without_the_ramps_leaves_the_movements_alone() {
+    let packets = walk();
+    let set = |control: &RendererControl, mode| control.live.write().options.ramp_mode = mode;
+    for mode in [RampMode::Off, RampMode::Interp] {
+        let (mut engine, _, control) = engine_with_control();
+        set(&control, mode);
+        let expected = play(&mut engine, &packets);
+        let (mut engine, _, control) = engine_with_control();
+        set(&control, mode);
+        engine.set_look_ahead_mode(LookAheadMode::Live);
+        control.live.write().options.object_curves = true;
+        let mut out = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            engine.set_input_pts(Some(i as i64));
+            let chunks = engine.process_raw(packet).unwrap();
+            assert!(!chunks.is_empty(), "{mode:?}: packet {i} was held back");
+            stamped(&mut engine, chunks, &mut out);
+            assert_eq!(control.object_curves_state().as_str(), "idle");
+        }
+        assert!(out == expected, "{mode:?}");
+
+        // Chosen in the middle of the movement, and left again.
+        for threaded in [false, true] {
+            let (mut engine, _, control) = engine_with_control();
+            engine.set_decode_thread(threaded).unwrap();
+            engine.set_look_ahead_mode(LookAheadMode::Live);
+            control.live.write().options.object_curves = true;
+            let mut out = play_on(&mut engine, &packets[..80]);
+            assert_eq!(control.object_curves_state().as_str(), "active");
+            set(&control, mode);
+            let from = out.len();
+            out.extend(play_on(&mut engine, &packets[80..160]));
+            assert_eq!(control.object_curves_state().as_str(), "idle");
+            // (The gains of a block may start from those of the one before.)
+            for i in from + 2..out.len() {
+                let same = out[i].2.iter().zip(&expected[i].2);
+                let most = same.map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(most < 1e-5, "{mode:?}, {threaded}, block {i}: {most}");
+            }
+            set(&control, RampMode::Sample);
+            // (A second until what the renderer holds is known, and the look-ahead.)
+            out.extend(play_on(&mut engine, &packets[160..250]));
+            assert_eq!(control.object_curves_state().as_str(), "active");
+            out.extend(play(&mut engine, &packets[250..]));
+            let places = |blocks: &[Stamped]| -> Vec<_> { blocks.iter().map(|b| b.0).collect() };
+            assert_eq!(places(&out), places(&expected));
+        }
+    }
+}
+
+/// A frame that states no rate is at the one before it, or at the renderer's:
+/// it waits as long as one that states it, and is heard the same.
+#[test]
+fn a_rate_left_out_counts_in_the_look_ahead() {
+    // Which packets state it, and what the host does before one.
+    let stated: [fn(usize) -> bool; 4] = [|i| i == 0, |i| i % 50 == 0, |i| i > 90, |_| false];
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Host {
+        Plays,
+        Drains,
+        Seeks,
+        TurnsOn,
+    }
+    for rate in [48_000, 96_000] {
+        for (which, stated) in stated.iter().enumerate() {
+            if rate != 48_000 && which > 1 {
+                continue;
+            }
+            for host in [Host::Plays, Host::Drains, Host::Seeks, Host::TurnsOn] {
+                let run = |stated: &dyn Fn(usize) -> bool| {
+                    let (mut engine, _, control) = engine_with_control();
+                    engine.set_look_ahead_mode(LookAheadMode::Live);
+                    control.live.write().options.object_curves = host != Host::TurnsOn;
+                    let mut out = Vec::new();
+                    let mut calls = Vec::new();
+                    for i in 0..300 {
+                        if i == 60 {
+                            match host {
+                                Host::Plays => {}
+                                Host::Drains => out.extend(play(&mut engine, &[])),
+                                Host::Seeks => engine.reset(),
+                                Host::TurnsOn => control.live.write().options.object_curves = true,
+                            }
+                        }
+                        let step = ((i / 8).min(30) as i32 - 15) as i8;
+                        let rate = if stated(i) { rate } else { 0 };
+                        let packet = object_packet_at(1536, step, rate);
+                        let chunks = engine.process_raw(&packet).unwrap();
+                        calls.push(chunks.len());
+                        stamped(&mut engine, chunks, &mut out);
+                    }
+                    out.extend(play(&mut engine, &[]));
+                    (calls, out)
+                };
+                let (every, some) = (run(&|_| true), run(stated));
+                let case = format!("{rate}, {which}, {host:?}");
+                let held = every.0.iter().filter(|&&blocks| blocks == 0).count();
+                assert!(held >= 16, "{case}: {held}");
+                assert_eq!(every.0, some.0, "{case}");
+                assert!(every.1 == some.1, "{case}");
+            }
+        }
+    }
 }
 
 /// Positions stated as angles are not on the grid: nothing is held back for

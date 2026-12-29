@@ -136,6 +136,12 @@ impl RampMode {
         }
     }
 
+    /// Whether an object is taken along the stream's ramps, however long. In
+    /// the other modes only where they end counts.
+    pub const fn follows_ramps(self) -> bool {
+        matches!(self, Self::Frame | Self::Sample)
+    }
+
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),

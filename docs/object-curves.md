@@ -107,7 +107,7 @@ So it needs a file, and a player that knows that audio can come back later.
 | `off` | The option is off |
 | `unsupported` | On, but the player has not said that it can wait |
 | `live_input` | On, but what plays is live |
-| `idle` | On, with no movement to redraw in what plays now, or nothing playing for want of a bridge; always so for a stream whose positions are angles |
+| `idle` | On, with no movement to redraw in what plays now, or nothing playing for want of a bridge; always so for a stream whose positions are angles, and while the ramp mode is `off` or `interp` |
 | `active` | On, and redrawing a movement now or in the last two seconds |
 
 Changing the output device or its settings in the middle of a film opens it
@@ -123,7 +123,9 @@ bit.
 - **DRC mode**: applied as the stream is decoded, so a change is heard half a
   second later while the option is on.
 - **Object ramp mode** (`ramp_mode`): the paths are smoothest with `sample`,
-  the default, which follows a ramp sample by sample.
+  the default, which follows a ramp sample by sample; `frame` follows it from
+  block to block. `off` and `interp` go by where a ramp ends and not by how long
+  it is: nothing is redrawn in them, and nothing waits.
 - **Mute static objects**: a redrawn object starts a little before the first
   step the stream sends and settles a little after the last, by half the time
   of a step at most, and counts as moving for that time.
