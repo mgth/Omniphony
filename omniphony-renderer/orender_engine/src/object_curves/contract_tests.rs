@@ -18,7 +18,7 @@ use abi_stable::prefix_type::PrefixTypeTrait;
 use abi_stable::sabi_trait::prelude::TD_Opaque;
 use abi_stable::std_types::{ROption, RSlice, RStr, RString, RVec};
 use bridge_api::*;
-use renderer::live_params::{RampMode, RendererControl};
+use renderer::live_params::{RampMode, RendererControl, SurroundPlacement};
 use renderer::speaker_layout::SpeakerLayout;
 use std::ops::Range;
 use std::sync::Arc;
@@ -555,11 +555,13 @@ fn engine(packets: Vec<Packet>, channel: usize, threaded: bool) -> (Engine, Arc<
     (engine, control)
 }
 
-/// How the renderer is asked to follow a movement.
+/// How the renderer is asked to follow a movement, and where to have the
+/// surrounds: that places the fixed channels anew.
 #[derive(Clone, Copy, Debug)]
 struct Follow {
     mode: RampMode,
     stride: usize,
+    surrounds: SurroundPlacement,
 }
 
 impl Follow {
@@ -574,6 +576,10 @@ impl Follow {
         Self {
             mode: modes[random.below(5) as usize],
             stride: [1, 8, 32][random.below(3) as usize],
+            surrounds: match random.one_in(2) {
+                true => SurroundPlacement::Side,
+                false => SurroundPlacement::Back,
+            },
         }
     }
 }
@@ -609,22 +615,30 @@ fn with_long_ramps(seed: u64, mut stream: Stream) -> Stream {
 /// What is heard of a channel of a stream: the level in each speaker.
 struct Heard {
     levels: Vec<[f32; SPEAKERS]>,
-    /// The settings made, each with the sample it was heard from.
-    set: Vec<(usize, Follow)>,
+    /// The settings made, each with [where](Self::reached) it was heard from.
+    set: Vec<((usize, usize), Follow)>,
+    /// The blocks without a sample since the last one with any.
+    silent: usize,
     /// The most an object was drawn in a frame.
     drawn: u32,
     active: bool,
 }
 
-/// Play `stream` with the option `on`, each of `settings` made before the packet
-/// it is given with. Without the option nothing waits: they are given with the
-/// sample they were heard from.
+impl Heard {
+    fn reached(&self) -> (usize, usize) {
+        (self.levels.len(), self.silent)
+    }
+}
+
+/// Play `stream` with the option `on`, or off if not, each of `settings` made
+/// before the packet it is given with, or [where](Heard::reached) it is given
+/// for: without the option nothing waits.
 fn play(
     stream: Stream,
     channel: usize,
     on: bool,
     threaded: bool,
-    settings: &[(usize, Follow)],
+    settings: &[((usize, usize), Follow)],
 ) -> Heard {
     let hosts: Vec<Host> = stream.packets.iter().map(|packet| packet.host).collect();
     let (mut engine, control) = engine(stream.packets, channel, threaded);
@@ -633,6 +647,7 @@ fn play(
     let mut heard = Heard {
         levels: Vec::new(),
         set: Vec::new(),
+        silent: 0,
         drawn: 0,
         active: false,
     };
@@ -641,6 +656,10 @@ fn play(
             assert_eq!(block.n_channels as usize, SPEAKERS);
             let (levels, _) = block.samples.as_chunks::<SPEAKERS>();
             heard.levels.extend_from_slice(levels);
+            heard.silent = match levels.is_empty() {
+                true => heard.silent + 1,
+                false => 0,
+            };
         }
         let any = !blocks.is_empty();
         engine.recycle(blocks);
@@ -656,12 +675,13 @@ fn play(
     };
     let mut settings = settings.iter().peekable();
     for (index, host) in hosts.into_iter().enumerate() {
-        let now = if on { index } else { heard.levels.len() };
+        let now = if on { (index, 0) } else { heard.reached() };
         while let Some(&(_, follow)) = settings.next_if(|(at, _)| *at <= now) {
             let options = &mut control.live.write().options;
             options.ramp_mode = follow.mode;
             options.sample_ramp_stride = follow.stride;
-            heard.set.push((heard.levels.len(), follow));
+            options.surround_placement = follow.surrounds;
+            heard.set.push((heard.reached(), follow));
         }
         if matches!(host, Host::Drain | Host::Seek | Host::DrainTurn) {
             drain(&mut heard, &mut engine);
@@ -701,11 +721,13 @@ fn compared(
     let mut wrong = Vec::new();
     let mut active = false;
     for channel in channels {
-        let mut on = play(stream(), channel, true, threaded, settings);
+        let given: Vec<_> = settings.iter().map(|&(at, set)| ((at, 0), set)).collect();
+        let mut on = play(stream(), channel, true, threaded, &given);
         let off = play(stream(), channel, false, false, &on.set);
         active |= on.active;
         let mut say = |what: String| wrong.push(format!("{name}, channel {channel}: {what}"));
         assert_eq!(off.levels.len() as u64, samples);
+        assert_eq!(off.set.len(), on.set.len());
         if on.levels.len() != off.levels.len() {
             say(format!(
                 "{} samples of {}",
@@ -940,8 +962,9 @@ fn a_stream_is_heard_as_without_whatever_it_states() {
 /// Nor whatever way of following a movement is set, and when.
 #[test]
 fn a_stream_is_heard_as_without_however_it_is_followed() {
-    // (The last ones find a redraw where ramps are not followed.)
-    streams((0..8).chain([62, 78, 145]).collect(), true);
+    // (The last ones find a redraw where ramps are not followed, and updates
+    // added that place the fixed channels anew.)
+    streams((0..8).chain([62, 22, 40, 98, 134]).collect(), true);
 }
 
 /// Compare the streams of `seeds`, or those asked for, `set` while they play or

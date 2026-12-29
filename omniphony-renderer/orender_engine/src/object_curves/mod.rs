@@ -223,6 +223,30 @@ thread_local! {
     static MOST_DRAWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Which payloads of a frame are not the stream's but made here.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Made {
+    at: [usize; MADE],
+    count: usize,
+}
+
+impl Made {
+    /// One is made at `index`, before those that follow.
+    fn insert(&mut self, index: usize) {
+        for at in &mut self.at[..self.count] {
+            *at += usize::from(*at >= index);
+        }
+        if let Some(at) = self.at.get_mut(self.count) {
+            *at = index;
+            self.count += 1;
+        }
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.at[..self.count].contains(&index)
+    }
+}
+
 /// See the [module docs](self).
 #[derive(Default)]
 pub struct ObjectCurves {
@@ -287,6 +311,9 @@ pub struct ObjectCurves {
     /// The memory of frames already rendered, to make the updates from.
     spare_events: Spare<REvent>,
     spare_lists: Spare<RMetadataFrame>,
+    /// Those of the frame last gone through.
+    made: Made,
+    given_back: Option<(usize, Made)>,
     bounds: Vec<[f64; 2]>,
     path: Vec<f64>,
 }
@@ -607,6 +634,7 @@ impl ObjectCurves {
     /// are neither noted nor rendered.) The objects `declared` to the renderer
     /// before it, each with its channel, are the ones updates are added for.
     pub fn release(&mut self, frame: &mut RDecodedFrame, declared: &[(u32, usize)]) {
+        self.made = Made::default();
         // (Which a segment that starts empties.)
         let declared = declared.iter().filter(|_| !frame.is_new_segment);
         if self.read_declaration(declared.copied()) {
@@ -646,6 +674,11 @@ impl ObjectCurves {
         }
         self.no_longer_to_come(own);
         dates(frame, start, self.rate).for_each(|at| self.held.add(at));
+    }
+
+    /// The payloads the frame last [released](Self::release) was given.
+    pub fn made(&self) -> Made {
+        self.made
     }
 
     /// `own` updates noted are released.
@@ -783,6 +816,8 @@ impl ObjectCurves {
     /// released if the drawing is to go on after all.
     #[must_use]
     pub fn stop(&mut self, packet: &mut DecodedPacket, declared: &[(u32, usize)]) -> bool {
+        self.made = Made::default();
+        self.given_back = None;
         if !packet.result.error_message.is_empty() {
             return false;
         }
@@ -795,27 +830,42 @@ impl ObjectCurves {
             packet.result.did_reset || self.breaks.iter().any(|b| b.anew && b.at <= start);
         let rate = self.rate;
         let mut first = None;
-        for frame in packet.result.frames.iter_mut() {
+        for (index, frame) in packet.result.frames.iter_mut().enumerate() {
             let own = or_as_before(frame.sampling_frequency, rate);
             anew |= frame.is_new_segment || (rate != 0 && own != rate);
             if frame.sample_count > 0 {
-                first = Some(frame);
+                first = Some((index, frame));
                 break;
             }
             self.pass_by(start, frame);
+            self.note_given_back(index);
         }
         match first {
-            Some(frame) if !anew => {
+            Some((index, frame)) if !anew => {
                 if let Some(meta) = frame.metadata.first() {
                     self.bridge_clock = meta.sample_pos.wrapping_sub(start);
                 }
                 self.give_back(start, &mut frame.metadata);
+                self.note_given_back(index);
             }
             None if !anew => return false,
             _ => {}
         }
         self.clear();
         true
+    }
+
+    /// The frame of the packet last [stopped at](Self::stop) that gives the
+    /// objects back, and the payload it was given for that.
+    pub fn given_back(&self) -> Option<(usize, Made)> {
+        self.given_back
+    }
+
+    /// (Given back once, they are not again.)
+    fn note_given_back(&mut self, frame: usize) {
+        if self.given_back.is_none() && self.made.count > 0 {
+            self.given_back = Some((frame, self.made));
+        }
     }
 
     /// Take in a frame without a sample that is rendered as it is, at `start`,
@@ -1411,6 +1461,7 @@ impl ObjectCurves {
         };
         self.spare_lists.make_room(metadata);
         metadata.insert(index, meta);
+        self.made.insert(index);
         true
     }
 }

@@ -32,6 +32,7 @@ use renderer::spatial_renderer::SpatialRenderer;
 
 use crate::channel_objects::StageCounts;
 use crate::events::{Configuration, KEPT_EVENTS};
+use crate::object_curves::Made;
 use crate::object_name::ObjectName;
 use crate::osc::{MeterTimings, ObjectMeta, OscSender};
 use crate::render_metering::{meter_render_input, meter_render_output};
@@ -95,6 +96,9 @@ pub struct FramePipeline {
     /// The overlay was being drawn when the objects last moved: they are
     /// handed to it again on the next frame.
     overlay_behind: bool,
+    /// The payloads of the next frame that are not the stream's
+    /// ([`object_curves`](crate::object_curves)).
+    pub made: Made,
 }
 
 impl FramePipeline {
@@ -110,6 +114,7 @@ impl FramePipeline {
             payload: Configuration::default(),
             long_payload_at: 0,
             overlay_behind: false,
+            made: Made::default(),
         }
     }
 
@@ -134,6 +139,7 @@ impl FramePipeline {
         mut renderer: Option<&mut SpatialRenderer>,
         mut osc: Option<&mut OscSender>,
     ) -> Result<()> {
+        let made = std::mem::take(&mut self.made);
         if let Some(osc) = osc.as_deref_mut() {
             osc.render_at(sample_pos);
         }
@@ -170,7 +176,7 @@ impl FramePipeline {
             return Ok(());
         }
         let overlay_active = overlay::is_active();
-        for meta in frame.metadata.iter() {
+        for (index, meta) in frame.metadata.iter().enumerate() {
             // Cached whether or not anyone is listening: names are declared
             // sparsely, typically once at the start of a stream, so a Studio
             // attaching mid-playback would otherwise show an object list that
@@ -183,8 +189,10 @@ impl FramePipeline {
             }
             let conf = &self.payload;
             if let Some(renderer) = renderer {
-                self.stream
-                    .plan_object_frame(&frame.channel_labels, meta, conf, renderer);
+                if !made.contains(index) {
+                    self.stream.plan_fixed(&frame.channel_labels, renderer);
+                }
+                self.stream.plan_object_frame(meta, conf);
             }
             self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             if !(want_osc || overlay_active) {

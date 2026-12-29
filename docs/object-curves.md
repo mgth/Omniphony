@@ -127,8 +127,14 @@ bit.
   block to block. `off` and `interp` go by where a ramp ends and not by how long
   it is: nothing is redrawn in them, and nothing waits.
 - **Mute static objects**: a redrawn object starts a little before the first
-  step the stream sends and settles a little after the last, by half the time
-  of a step at most, and counts as moving for that time.
+  step the stream sends, by half the time of a step at most, and settles after
+  the last once it is clear that no other follows: up to about three times the
+  time of a step, and some two seconds at most. It counts as moving for that
+  time. With a hold under a tenth of a second, one that takes a second or so
+  over a step may be cut in and out more often than without the option: it
+  moves by too little at a time to count each time.
+- **Source box**: an object is in it or not by where it is drawn, so it is
+  muted or heard up to half a step sooner or later.
 
 ## How it works
 

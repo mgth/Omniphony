@@ -14,7 +14,7 @@ use crate::decode_step::{
 };
 use crate::frame_pipeline::{FrameOutput, FramePipeline};
 use crate::look_ahead::{HeldPacket, LookAhead};
-use crate::object_curves::ObjectCurves;
+use crate::object_curves::{Made, ObjectCurves};
 use crate::object_gen;
 use crate::osc::OscSender;
 use crate::overlay;
@@ -165,6 +165,9 @@ pub struct Engine {
     /// which gives the objects back to the stream.
     curves: Option<Box<ObjectCurves>>,
     curves_on: bool,
+    /// The frame of the packet about to be rendered that gives the objects back
+    /// to the stream, and the payload made for that.
+    given_back: Option<(usize, Made)>,
     /// Positions are Cartesian: the grid they are redrawn from is.
     cartesian: bool,
     /// The bridge's `has_objects`, stored by whoever last held the lock. Hosts
@@ -427,6 +430,7 @@ impl Engine {
             look_ahead_mode: LookAheadMode::default(),
             curves: None,
             curves_on: false,
+            given_back: None,
             cartesian: coordinate_format == bridge_api::RCoordinateFormat::Cartesian,
             bridge_has_objects,
             declarations: DeclarationTracker::new(),
@@ -1424,9 +1428,12 @@ impl Engine {
     /// The movements are no longer redrawn from `packet` on: it gives the
     /// objects back to the stream, or the next one with a sample does.
     fn stop_curves(&mut self, packet: &mut DecodedPacket) {
-        if let Some(curves) = self.curves.as_mut()
-            && curves.stop(packet, &self.pipeline.stream.object_channels)
-        {
+        let Some(curves) = self.curves.as_mut() else {
+            return;
+        };
+        let stopped = curves.stop(packet, &self.pipeline.stream.object_channels);
+        self.given_back = curves.given_back();
+        if stopped {
             self.curves = None;
             self.tell_object_curves(false);
         }
@@ -1456,6 +1463,7 @@ impl Engine {
         pts: Option<i64>,
         redrawn: bool,
     ) -> Result<Vec<RenderedAudio>> {
+        let given_back = self.given_back.take();
         let per_frame_decode_time_ms = packet.decode_ms_per_frame();
         let DecodedPacket {
             mut result,
@@ -1492,6 +1500,10 @@ impl Engine {
             // one frame's.
             if redrawn && let Some(curves) = self.curves.as_mut() {
                 curves.release(frame, &self.pipeline.stream.object_channels);
+                self.pipeline.made = curves.made();
+            } else {
+                let made = given_back.filter(|&(at, _)| at == i);
+                self.pipeline.made = made.map_or_else(Made::default, |(_, made)| made);
             }
             let declaration = if i == declaration_frame {
                 declaration.take()

@@ -502,18 +502,14 @@ impl StreamState {
         }
     }
 
-    /// Plan one metadata frame of an object stream into
-    /// [`frame_events`](Self::frame_events): the fixed prefix through the
-    /// shared channel planner (virtualized by default, per-entry direct opt-in,
-    /// exactly as channel content; cached until an input changes), then the
-    /// objects and the stream's channel gains.
-    pub fn plan_object_frame(
-        &mut self,
-        labels: &[RChannelLabel],
-        meta: &RMetadataFrame,
-        conf: &Configuration,
-        renderer: &SpatialRenderer,
-    ) {
+    /// Plan the fixed prefix of an object stream into
+    /// [`frame_events`](Self::frame_events), through the shared channel planner
+    /// (virtualized by default, per-entry direct opt-in, exactly as channel
+    /// content; cached until an input changes). Before each payload of the
+    /// stream, and not before one that `object_curves` made: planned anew, the
+    /// channels are at the gains of the bed, until the stream's own payload
+    /// states theirs.
+    pub fn plan_fixed(&mut self, labels: &[RChannelLabel], renderer: &SpatialRenderer) {
         self.fixed_planner.plan_object_stream_fixed(
             labels,
             self.declaration.family,
@@ -521,6 +517,13 @@ impl StreamState {
             renderer,
             &mut self.frame_events,
         );
+    }
+
+    /// Plan one metadata frame of an object stream into
+    /// [`frame_events`](Self::frame_events), after its
+    /// [fixed prefix](Self::plan_fixed): the objects and the stream's channel
+    /// gains.
+    pub fn plan_object_frame(&mut self, meta: &RMetadataFrame, conf: &Configuration) {
         // A declaration hands channels to objects, whether or not this
         // payload places them: each declared channel is claimed by its
         // object first, so no object inherits another's motion.
