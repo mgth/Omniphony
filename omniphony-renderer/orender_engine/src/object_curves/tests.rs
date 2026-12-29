@@ -2446,6 +2446,14 @@ fn a_ramp_kept_for_a_size_that_is_the_same_is_not_drawn_on() {
     let most = off.fold(0.0, f64::max);
     // (And what a corner passed over by a millisecond makes.)
     assert!((0.1..REACH + 0.05).contains(&most), "{most}");
+
+    // Being drawn, it goes back over the ramp it has kept.
+    let mut curve = Curve::default();
+    curve.send(place_of(&there(0.0, 0.25)), 1000, 96_000);
+    curve.send(place_of(&there(0.0, almost)), 2000, block);
+    assert_eq!(curve.end, 97_000);
+    curve.send(place_of(&there(0.0, 0.5)), 3000, block);
+    assert_eq!(curve.end, 3000 + BLOCK);
 }
 
 /// Where a segment starts, or the bridge resets itself, the objects are no

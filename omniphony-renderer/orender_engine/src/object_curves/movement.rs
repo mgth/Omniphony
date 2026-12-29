@@ -5,7 +5,7 @@
 //! rendered and half a second ahead of it, so it can also find a movement
 //! whose end is not known yet.
 
-use super::path::{GRID, ON_GRID, Paths, Point, Track};
+use super::path::{GRID, MAX_CORNERS, ON_GRID, Paths, Point, Track};
 
 /// A hold this many times longer than the pace around it is a stop, when the
 /// movement carries on the same way after it…
@@ -54,13 +54,24 @@ pub(super) struct Movement {
     pub end: Option<u64>,
 }
 
-/// Finds the movements, with working memory kept from one search to the next.
-#[derive(Debug, Default)]
+/// Finds the movements, with working memory for as long a path as is kept: it
+/// is looked for as the sound is rendered.
+#[derive(Debug)]
 pub(super) struct Finder {
     moves: Vec<Move>,
     paces: Vec<f64>,
     /// The jumps of the track last looked at: when each starts and ends.
     pub leaps: Vec<(u64, u64)>,
+}
+
+impl Default for Finder {
+    fn default() -> Self {
+        Self {
+            moves: Vec::with_capacity(MAX_CORNERS),
+            paces: Vec::with_capacity(MAX_CORNERS),
+            leaps: Vec::with_capacity(MAX_CORNERS),
+        }
+    }
 }
 
 /// What is known around the block being rendered.
