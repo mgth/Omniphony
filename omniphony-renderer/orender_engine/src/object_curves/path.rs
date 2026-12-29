@@ -19,6 +19,12 @@ pub(super) const MAX_CORNERS: usize = 640;
 /// A position, then a size: what one ramp takes an object to.
 pub(super) type Place = [f64; 6];
 
+/// Whether `a` and `b` are one place to the renderer, which keeps a size in
+/// less than it is stated in.
+pub(super) fn same_place(a: &Place, b: &Place) -> bool {
+    a[..3] == b[..3] && (3..6).all(|i| a[i] as f32 == b[i] as f32)
+}
+
 /// The last ramp an object was given.
 #[derive(Clone, Copy, Debug)]
 struct Ramp {
@@ -154,8 +160,8 @@ impl Paths {
         index
     }
 
-    /// The stream breaks off at `t`: nothing is drawn from there until each
-    /// object is stated again. Another one starts there when `anew`, and
+    /// The stream breaks off at `t`: nothing is drawn of an object from there
+    /// until its place is known again. Another one starts there when `anew`, and
     /// payloads of this one that were to come later never do. Returns whether
     /// there was anything to break off since the last time.
     pub fn break_off(&mut self, t: u64, anew: bool) -> bool {
@@ -375,7 +381,7 @@ impl Track {
             self.below |= z < 0.0;
             // Sent where it is going already, an object keeps its ramp
             // (`schedule::apply_move` in the renderer).
-            if self.fresh || to != self.ramp.to {
+            if self.fresh || !same_place(&to, &self.ramp.to) {
                 let (start, end) = (corners[first], corners[last]);
                 let from = if self.fresh { to } else { self.ramp.at(start) };
                 self.at_once = at_once;
@@ -522,7 +528,7 @@ mod tests {
     }
 
     /// Across a break there is no line, and nothing may be drawn until the
-    /// object is stated again.
+    /// object has been sent to a second place.
     #[test]
     fn no_line_crosses_a_break() {
         let mut paths = Paths::default();

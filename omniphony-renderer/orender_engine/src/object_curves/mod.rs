@@ -37,7 +37,7 @@ use crate::decode_step::DecodedPacket;
 use abi_stable::std_types::RVec;
 use bridge_api::{RChannelLabel, RDecodedFrame, REvent, RMetadataFrame, RObjectChannel};
 use movement::{Finder, LONGEST_HOLD, Seen};
-use path::{GRID, Paths, Place, Track};
+use path::{GRID, Paths, Place, Track, same_place};
 use solver::Solver;
 use std::collections::VecDeque;
 
@@ -175,7 +175,7 @@ impl Curve {
         }
         self.sent = at;
         // Sent there already, it keeps its ramp.
-        if self.to != to || self.end == 0 {
+        if !same_place(&self.to, &to) || self.end == 0 {
             self.to = to;
             self.end = at + u64::from(ramp);
         }
@@ -461,6 +461,8 @@ impl ObjectCurves {
         }
         if packet.result.did_reset {
             self.break_off(self.noted, true);
+            // It declares the objects again, if only as they were.
+            self.channels.clear();
         }
         for frame in packet.result.frames.iter() {
             self.note_frame(frame);
@@ -476,6 +478,9 @@ impl ObjectCurves {
         let work = self.paths.work.min(2 * WORK_IN_A_ROW);
         self.paths.work = work.saturating_sub(covered);
         let anew = frame.is_new_segment || rate != self.noted_rate;
+        if frame.is_new_segment {
+            self.channels.clear();
+        }
         if anew || frame.channel_labels[..] != self.labels[..] {
             self.break_off(start, anew);
             self.noted_rate = rate;
@@ -587,7 +592,7 @@ impl ObjectCurves {
         }
     }
 
-    /// Nothing is drawn from here until the objects are stated again. What the
+    /// Nothing is drawn from here until the objects' places are known again. What the
     /// stream has stated of them still holds.
     fn forget_objects(&mut self) {
         self.paths.forget_unstated();
@@ -873,7 +878,7 @@ impl ObjectCurves {
     }
 
     /// The declaration read holds from here on. (What the channels are left with
-    /// is not known here: an object is drawn once it is stated again.)
+    /// is not known here: an object is drawn once its place is known again.)
     fn take_declaration(&mut self) {
         for index in 0..self.declared.len() {
             let Holder { id, channel, .. } = self.declared[index];

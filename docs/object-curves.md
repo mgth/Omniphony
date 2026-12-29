@@ -21,9 +21,9 @@ It leaves alone, update for update:
   stop to stop;
 - positions that are not on the grid, which nobody rounded;
 - an object that shares its audio channel with another one;
-- every object, until it is placed again, once the stream gives channels to
-  other objects, or states for an object's channel a level meant for a fixed
-  one;
+- every object, until it has been sent to two different places, once the stream
+  gives channels to other objects, or states for an object's channel a level
+  meant for a fixed one;
 - decoded frames that would have more than eight updates of an object once
   redrawn, which is all the renderer holds at a time: very long ones, or ones
   with many short ramps;

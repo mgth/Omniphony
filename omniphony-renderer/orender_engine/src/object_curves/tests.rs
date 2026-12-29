@@ -2403,6 +2403,96 @@ fn a_ramp_that_is_not_followed_is_not_drawn_on() {
     }
 }
 
+/// So does one sent there again with a size that is another only past what the
+/// renderer keeps of it.
+#[test]
+fn a_ramp_kept_for_a_size_that_is_the_same_is_not_drawn_on() {
+    let to = rounded([0.5, 0.0, 0.0]);
+    let there = |x: f64, size: f64| {
+        let mut event = event(0, [to[0] + x * GRID[0], 0.0, 0.0]);
+        event.size = [size; 3];
+        event
+    };
+    let other = |x: f64| event(1, [x * GRID[0], 0.0, 0.0]);
+    let payload = |at: u64, ramp: u32, events: Vec<REvent>| Payload { at, ramp, events };
+    let block = BLOCK as u32;
+    let almost = 0.25 + 1e-12;
+    let mut start = there(0.0, 0.25);
+    start.pos = [0.0; 3];
+    let mut payloads = vec![
+        payload(0, block, vec![start, other(0.0)]),
+        payload(20 * BLOCK, 96_000, vec![there(0.0, 0.25), other(0.0)]),
+        payload(22 * BLOCK, block, vec![there(0.0, almost), other(0.0)]),
+    ];
+    for step in 1..20 {
+        let at = (22 + 4 * step) * BLOCK;
+        payloads.push(payload(at, block, vec![there(step as f64, almost)]));
+        payloads.push(payload(at + 40, block, vec![other((step % 2) as f64)]));
+    }
+    let stream = || packets(&payloads, 120 * BLOCK, BLOCK);
+    // (Taken in as the renderer does.)
+    let renderer = |mut stream: Vec<DecodedPacket>| {
+        for packet in &mut stream {
+            let metadata = packet.result.frames[0].metadata.iter_mut();
+            for event in metadata.flat_map(|meta| meta.events.iter_mut()) {
+                event.size = event.size.map(|size| f64::from(size as f32));
+            }
+        }
+        heard_every(1, &stream, 0)
+    };
+    let (stated, drawn) = (renderer(stream()), renderer(curved(stream())));
+    let off = stated.iter().zip(&drawn);
+    let off = off.map(|(a, b)| (a.0[0] - b.0[0]).abs() / GRID[0]);
+    let most = off.fold(0.0, f64::max);
+    // (And what a corner passed over by a millisecond makes.)
+    assert!((0.1..REACH + 0.05).contains(&most), "{most}");
+}
+
+/// Where a segment starts, or the bridge resets itself, the objects are no
+/// longer declared, and what is stated of them before they are again is of no
+/// effect: the same declaration as before is a new one.
+#[test]
+fn the_same_declaration_in_a_new_segment_is_a_new_one() {
+    let declaration = |stream: &mut Vec<DecodedPacket>, at: usize| {
+        let declared = DECLARED.iter().map(|&(id, channel)| RObjectChannel {
+            id,
+            channel: channel as u32,
+        });
+        let first = &mut stream[at].result.frames[0].metadata[0];
+        first.object_channels = declared.collect();
+    };
+    for reset in [false, true] {
+        for late in [false, true] {
+            let mut payloads = encoded(120, &[&walk]);
+            // Something stated in the packets of the declarations.
+            for at in [40, 64] {
+                let index = payloads.partition_point(|payload| payload.at < at * BLOCK);
+                if payloads[index].at != at * BLOCK {
+                    let mut again = payloads[index - 1].clone();
+                    again.at = at * BLOCK;
+                    payloads.insert(index, again);
+                }
+            }
+            let mut stream = packets(&payloads, 120 * BLOCK, BLOCK);
+            declaration(&mut stream, 0);
+            declaration(&mut stream, if late { 64 } else { 40 });
+            stream[40].result.did_reset = reset;
+            stream[40].result.frames[0].is_new_segment = !reset;
+            let mut curves = ObjectCurves::default();
+            stream.iter().for_each(|packet| curves.note(packet));
+            let points = curves.paths.tracks[0].points.iter();
+            let points = points.zip(&curves.paths.corners);
+            // Until it is sent on from where it is stated first, and is there.
+            let from = if late { 64 } else { 40 } * BLOCK;
+            let mut barred = points.filter(|&(point, &at)| at >= from && point.barred);
+            let first = barred.next().map(|(_, &at)| at);
+            assert_eq!(first, Some(from), "{reset}, {late}");
+            let last = barred.next_back().map_or(from, |(_, &at)| at);
+            assert_eq!(last > from, late, "{reset}, {late}: until {last}");
+        }
+    }
+}
+
 /// So does one on its way when the option is turned on.
 #[test]
 fn a_ramp_under_way_when_it_joins_is_not_drawn_on() {
