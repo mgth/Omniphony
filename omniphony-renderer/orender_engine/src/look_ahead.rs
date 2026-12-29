@@ -264,6 +264,34 @@ mod tests {
         }
     }
 
+    /// Each frame of a packet counts at its own rate, or at the one before it;
+    /// the first at the renderer's once nothing waits.
+    #[test]
+    fn a_rate_left_out_is_the_one_before_it() {
+        let mut held = LookAhead::default();
+        held.set(true);
+        let mut lasts = |rates: &[u32], renderer: u32| {
+            let mut whole = packet(0, 0);
+            let frames = rates.iter().map(|&rate| packet(480, rate).result.frames);
+            whole.result.frames = frames.flatten().collect();
+            let before = held.held_ns;
+            held.push(whole, None, renderer);
+            let lasts = held.held_ns - before;
+            if rates.is_empty() {
+                while held.pop().is_some() {}
+            }
+            lasts
+        };
+        let ms = 1_000_000;
+        assert_eq!(lasts(&[0, 0], 48_000), 20 * ms);
+        assert_eq!(lasts(&[0, 96_000, 0, 48_000], 1), 30 * ms);
+        assert_eq!(lasts(&[0, 96_000], 1), 15 * ms);
+        assert_eq!(lasts(&[0], 1), 5 * ms);
+        // (Everything is rendered, and the next one found at the renderer's.)
+        assert_eq!(lasts(&[], 1), 0);
+        assert_eq!(lasts(&[0], 192_000), 5 * ms / 2);
+    }
+
     /// Frames that state no length cannot pile up without bound, and packets
     /// with nothing in them are not held at all.
     #[test]

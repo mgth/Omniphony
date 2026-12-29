@@ -18,7 +18,7 @@ use abi_stable::prefix_type::PrefixTypeTrait;
 use abi_stable::sabi_trait::prelude::TD_Opaque;
 use abi_stable::std_types::{ROption, RSlice, RStr, RString, RVec};
 use bridge_api::*;
-use renderer::live_params::RendererControl;
+use renderer::live_params::{RampMode, RendererControl};
 use renderer::speaker_layout::SpeakerLayout;
 use std::ops::Range;
 use std::sync::Arc;
@@ -555,21 +555,84 @@ fn engine(packets: Vec<Packet>, channel: usize, threaded: bool) -> (Engine, Arc<
     (engine, control)
 }
 
+/// How the renderer is asked to follow a movement.
+#[derive(Clone, Copy, Debug)]
+struct Follow {
+    mode: RampMode,
+    stride: usize,
+}
+
+impl Follow {
+    fn any(random: &mut Random) -> Self {
+        let modes = [
+            RampMode::Sample,
+            RampMode::Sample,
+            RampMode::Frame,
+            RampMode::Interp,
+            RampMode::Off,
+        ];
+        Self {
+            mode: modes[random.below(5) as usize],
+            stride: [1, 8, 32][random.below(3) as usize],
+        }
+    }
+}
+
+/// What the listener sets while a stream of `packets` plays: how to follow a
+/// movement, from the start and at a few packets.
+fn settings(seed: u64, packets: usize) -> Vec<(usize, Follow)> {
+    let random = &mut Random::new(!seed);
+    let changes = random.below(5);
+    let mut at: Vec<usize> = (0..changes)
+        .map(|_| random.below(packets as u64) as usize)
+        .collect();
+    at.push(0);
+    at.sort_unstable();
+    at.into_iter().map(|at| (at, Follow::any(random))).collect()
+}
+
+/// `stream` with the ramps of a block four times as long in one of two: a path
+/// goes through several points on the way.
+fn with_long_ramps(seed: u64, mut stream: Stream) -> Stream {
+    if Random::new(!seed).one_in(2) {
+        let frames = stream.packets.iter_mut().flat_map(|p| &mut p.frames);
+        let payloads = frames.flat_map(|frame| frame.metadata.iter_mut());
+        for event in payloads.flat_map(|payload| payload.events.iter_mut()) {
+            if event.ramp_duration == 1536 {
+                event.ramp_duration = 4 * 1536;
+            }
+        }
+    }
+    stream
+}
+
 /// What is heard of a channel of a stream: the level in each speaker.
 struct Heard {
     levels: Vec<[f32; SPEAKERS]>,
+    /// The settings made, each with the sample it was heard from.
+    set: Vec<(usize, Follow)>,
     /// The most an object was drawn in a frame.
     drawn: u32,
     active: bool,
 }
 
-fn play(stream: Stream, channel: usize, on: bool, threaded: bool) -> Heard {
+/// Play `stream` with the option `on`, each of `settings` made before the packet
+/// it is given with. Without the option nothing waits: they are given with the
+/// sample they were heard from.
+fn play(
+    stream: Stream,
+    channel: usize,
+    on: bool,
+    threaded: bool,
+    settings: &[(usize, Follow)],
+) -> Heard {
     let hosts: Vec<Host> = stream.packets.iter().map(|packet| packet.host).collect();
     let (mut engine, control) = engine(stream.packets, channel, threaded);
     control.live.write().options.object_curves = on;
     MOST_DRAWN.set(0);
     let mut heard = Heard {
         levels: Vec::new(),
+        set: Vec::new(),
         drawn: 0,
         active: false,
     };
@@ -591,7 +654,15 @@ fn play(stream: Stream, channel: usize, on: bool, threaded: bool) -> Heard {
             }
         }
     };
-    for host in hosts {
+    let mut settings = settings.iter().peekable();
+    for (index, host) in hosts.into_iter().enumerate() {
+        let now = if on { index } else { heard.levels.len() };
+        while let Some(&(_, follow)) = settings.next_if(|(at, _)| *at <= now) {
+            let options = &mut control.live.write().options;
+            options.ramp_mode = follow.mode;
+            options.sample_ramp_stride = follow.stride;
+            heard.set.push((heard.levels.len(), follow));
+        }
         if matches!(host, Host::Drain | Host::Seek | Host::DrainTurn) {
             drain(&mut heard, &mut engine);
         }
@@ -618,6 +689,7 @@ fn compared(
     stream: &dyn Fn() -> Stream,
     channels: Range<usize>,
     threaded: bool,
+    settings: &[(usize, Follow)],
 ) -> (Vec<String>, bool) {
     let Stream {
         walked,
@@ -629,8 +701,8 @@ fn compared(
     let mut wrong = Vec::new();
     let mut active = false;
     for channel in channels {
-        let off = play(stream(), channel, false, false);
-        let mut on = play(stream(), channel, true, threaded);
+        let mut on = play(stream(), channel, true, threaded, settings);
+        let off = play(stream(), channel, false, false, &on.set);
         active |= on.active;
         let mut say = |what: String| wrong.push(format!("{name}, channel {channel}: {what}"));
         assert_eq!(off.levels.len() as u64, samples);
@@ -841,7 +913,7 @@ fn what_is_not_known_of_ahead_is_not_undone() {
                 };
                 let name = format!("{index} {host:?} {how:?} {until}");
                 let stream = || cut(until, host, how, &what);
-                let (what, active) = compared(&name, &stream, 1..3, false);
+                let (what, active) = compared(&name, &stream, 1..3, false, &[]);
                 wrong.extend(what);
                 drawn += usize::from(active);
                 runs += 1;
@@ -861,22 +933,44 @@ fn what_is_not_known_of_ahead_is_not_undone() {
 /// `CURVES_CONTRACT_SEEDS=<first>..<last>`.
 #[test]
 fn a_stream_is_heard_as_without_whatever_it_states() {
+    // (The last ones found what the first do not.)
+    streams((0..8).chain([9, 290, 596, 614, 2627]).collect(), false);
+}
+
+/// Nor whatever way of following a movement is set, and when.
+#[test]
+fn a_stream_is_heard_as_without_however_it_is_followed() {
+    // (The last ones find a redraw where ramps are not followed.)
+    streams((0..8).chain([62, 78, 145]).collect(), true);
+}
+
+/// Compare the streams of `seeds`, or those asked for, `set` while they play or
+/// left as they are by default.
+fn streams(seeds: Vec<u64>, set: bool) {
     let asked = std::env::var("CURVES_CONTRACT_SEEDS").ok();
     let asked = asked.and_then(|asked| {
         let (first, last) = asked.split_once("..")?;
         Some(first.parse().ok()?..last.parse().ok()?)
     });
     let asked: Option<Range<u64>> = asked;
-    // (The last ones found what the first do not.)
-    let seeds: Vec<u64> = asked.map_or_else(
-        || (0..8).chain([9, 290, 596, 614, 2627]).collect(),
-        Iterator::collect,
-    );
+    let seeds = asked.map_or(seeds, Iterator::collect);
     let (mut wrong, mut active, all) = (Vec::new(), 0, seeds.len());
     for seed in seeds {
-        let name = format!("stream {seed}");
+        let settings = match set {
+            true => settings(seed, stream(seed).packets.len()),
+            false => Vec::new(),
+        };
+        let name = match set {
+            true => format!("stream {seed} set {settings:?}"),
+            false => format!("stream {seed}"),
+        };
         let threaded = seed % 2 == 1;
-        let (what, moved) = compared(&name, &|| stream(seed), 0..CHANNELS as usize, threaded);
+        let channels = 0..CHANNELS as usize;
+        let stream = || match set {
+            true => with_long_ramps(seed, stream(seed)),
+            false => stream(seed),
+        };
+        let (what, moved) = compared(&name, &stream, channels, threaded, &settings);
         wrong.extend(what);
         active += usize::from(moved);
     }
@@ -886,5 +980,7 @@ fn a_stream_is_heard_as_without_whatever_it_states() {
         wrong.len(),
         wrong.join("\n")
     );
-    assert!(all < 8 || active * 3 > all, "{active} of {all} drawn");
+    // (Two ways of following a movement in five leave it alone.)
+    let some = if set { 6 } else { 3 };
+    assert!(all < 8 || active * some > all, "{active} of {all} drawn");
 }
