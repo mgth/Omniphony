@@ -807,9 +807,9 @@ pub unsafe extern "C" fn orender_reset(r: *mut OrenderRenderer) {
 /// timestamps from one of those two, not from the packet just passed in, and
 /// drain at end of stream. The same goes, inline too, for a host that lets the
 /// engine read ahead (`look_ahead` = `live`): while the user's
-/// `render.object_curves` option is on, a packet's audio comes back half a
-/// second of audio later, unless the bridge gives positions as angles, which
-/// nothing is held back for.
+/// `render.object_curves` option has it hold packets back, a packet's audio
+/// comes back half a second of audio later (when it does: see `look_ahead`
+/// under `orender_set_option`).
 ///
 /// An empty packet (`pkt_len` 0, `pkt` still not NULL) tells the decoder that
 /// the input ends, so that it gives what it was holding back: see
@@ -1004,9 +1004,9 @@ unsafe fn emit_chunks(
 ///
 /// Inline and with nothing held back, that is the packet the call was given.
 /// It is an earlier one with the `decode_thread` option on, a few calls
-/// earlier, and while the engine reads ahead (`look_ahead` = `live` with the
-/// user's `render.object_curves` option on and a bridge that does not give
-/// positions as angles), half a second of audio earlier, inline too. This says
+/// earlier, and while the engine holds packets back (when it does: see
+/// `look_ahead` under `orender_set_option`), half a second of audio earlier,
+/// inline too. This says
 /// which packet it was, so a host that stamps its output with its input
 /// timestamps stamps it right. When a call returns two packets' audio, it is
 /// the first one's.

@@ -266,10 +266,12 @@ impl Epoch {
         }
         self.close_device();
         let after_invalidation = std::mem::take(&mut self.reopening_after_invalidation);
-        if self.stream_rate.is_some_and(|rate| rate != format.rate) {
+        if self.stream_rate.is_some_and(|rate| rate != format.rate) && !engine.holds_back() {
             // Another rate with no new stream announced: what was counted
             // was in the old rate's frames. The count starts over at the
-            // next burst.
+            // next burst. (With a look-ahead the bursts at that rate are
+            // counted already. It is only for a file, whose count tells the
+            // gaps and nothing else.)
             self.restart_transport();
         }
         self.stream_rate = Some(format.rate);

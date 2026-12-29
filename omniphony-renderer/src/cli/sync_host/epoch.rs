@@ -456,6 +456,30 @@ impl Epoch {
         }
     }
 
+    /// What waits for the ring goes to it before its output is closed for one
+    /// at another rate: the look-ahead comes out at once at a gap and at the
+    /// end, with the change in it. No longer than it lasts, and a second.
+    fn play_out(&mut self, engine: &mut Engine) {
+        let Some(rate) = self.device.as_ref().map(|d| d.format.rate) else {
+            return;
+        };
+        let frames = self.pending.iter().map(|(b, from)| b.n_frames - from);
+        let lasts = frames.sum::<usize>() as f64 / f64::from(rate.max(1)) + 1.0;
+        let until = Instant::now() + Duration::from_secs_f64(lasts);
+        while !self.pending.is_empty()
+            && !self.output_lost()
+            && self
+                .device
+                .as_ref()
+                .is_some_and(|d| !d.output.invalidated())
+            && !sys::ShutdownHandle::is_requested()
+            && Instant::now() < until
+        {
+            self.wait_for_room();
+            self.pump_pending(engine);
+        }
+    }
+
     /// Once the stream is over and everything rendered is in the ring (or
     /// the file): set when the epoch closes, after what is queued has played.
     pub(super) fn finish_when_played(&mut self, held_target_ms: f64) {
@@ -601,6 +625,9 @@ pub(super) fn push_blocks(
             continue;
         }
         if ep.device.as_ref().is_none_or(|d| d.format != format) && !ep.device_failed {
+            if engine.holds_back() {
+                ep.play_out(engine);
+            }
             ep.open_device(engine, ctx, format);
         }
         let playable = ep.device.as_ref().is_some_and(|d| d.format == format);

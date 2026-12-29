@@ -28,6 +28,9 @@ const PERIOD: usize = 4 * PACKET;
 /// Those of the layout: left, right, and one above.
 const SPEAKERS: usize = 3;
 
+/// From this level on, packets are at another rate.
+const OTHER_RATE: u8 = 64;
+
 /// A decoder whose packet `[n, …]` is a stereo frame at the level `n`: what
 /// comes out says which packet it is.
 struct Levels;
@@ -35,7 +38,7 @@ struct Levels;
 impl FormatBridge for Levels {
     fn push_packet(&mut self, data: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RPushResult {
         let frame = data.first().map(|&level| RDecodedFrame {
-            sampling_frequency: 48_000,
+            sampling_frequency: if level < OTHER_RATE { 48_000 } else { 44_100 },
             sample_count: PACKET as u32,
             channel_count: 2,
             pcm: vec![i32::from(level) * 100_000; 2 * PACKET].into(),
@@ -105,8 +108,24 @@ extern "C" fn input_codecs() -> RVec<RString> {
     RVec::new()
 }
 
-/// An output that plays, and never asks for anything.
-struct Playing;
+/// What an output was given, and what of it has played.
+struct Given {
+    ring: Consumer,
+    played: Vec<f32>,
+}
+
+impl Given {
+    fn play(&mut self) {
+        let from = self.played.len();
+        self.played
+            .resize(from + self.ring.available() * SPEAKERS, 0.0);
+        assert!(self.ring.read_exact(&mut self.played[from..]));
+    }
+}
+
+/// An output that never asks for anything: it plays all it was given each time
+/// it is asked whether it does.
+struct Playing(Rc<RefCell<Given>>);
 
 impl OutputStream for Playing {
     fn is_streaming(&self) -> bool {
@@ -119,9 +138,13 @@ impl OutputStream for Playing {
         false
     }
     fn invalidated(&self) -> bool {
+        self.0.borrow_mut().play();
         false
     }
 }
+
+/// The samples kept ahead of the output: a tenth of a second.
+const AHEAD: usize = 4_800;
 
 /// The host, reading a file whose movements are to be redrawn or not.
 struct Host {
@@ -132,7 +155,7 @@ struct Host {
     controls: Controls,
     open_output: Box<OpenOutput>,
     /// What each output opened was given, in order.
-    outputs: Rc<RefCell<Vec<Consumer>>>,
+    outputs: Rc<RefCell<Vec<Rc<RefCell<Given>>>>>,
 }
 
 impl Host {
@@ -172,7 +195,7 @@ impl Host {
             ..controls::tests::config()
         };
         engine.set_look_ahead_mode(config.source.look_ahead());
-        let outputs = Rc::<RefCell<Vec<Consumer>>>::default();
+        let outputs = Rc::<RefCell<Vec<_>>>::default();
         let opened = Rc::clone(&outputs);
         Self {
             engine,
@@ -182,12 +205,16 @@ impl Host {
             config,
             open_output: Box::new(move |_, engine, _, format, _, _| {
                 assert_eq!(format.channels, SPEAKERS);
-                let capacity = 10 * 48_000;
-                let (producer, consumer) = frame_ring(format.channels, capacity);
-                opened.borrow_mut().push(consumer);
+                let (producer, ring) = frame_ring(format.channels, 48_000);
+                let given = Given {
+                    ring,
+                    played: Vec::new(),
+                };
+                let given = Rc::new(RefCell::new(given));
+                opened.borrow_mut().push(Rc::clone(&given));
                 let mapping = engine.output_channel_mapping();
-                let device = Device::playing(Box::new(Playing), producer, format, mapping);
-                Ok((device, Some(capacity)))
+                let device = Device::playing(Box::new(Playing(given)), producer, format, mapping);
+                Ok((device, Some(AHEAD)))
             }),
             outputs,
         }
@@ -218,6 +245,7 @@ impl Host {
         self.with(|engine, epoch, telemetry, ctx| {
             let ep = epoch_of_stream(engine, epoch, telemetry, None);
             feed_chunk(engine, ep, ctx, 0.0, bytes, 0);
+            wait(engine, ep);
         });
     }
 
@@ -226,7 +254,10 @@ impl Host {
     }
 
     fn end(&mut self) {
-        self.with(|engine, epoch, _, ctx| end_stream(engine, epoch, ctx));
+        self.with(|engine, epoch, _, ctx| {
+            end_stream(engine, epoch, ctx);
+            epoch.iter_mut().for_each(|ep| wait(engine, ep));
+        });
     }
 
     /// The run closes the output for one with other settings.
@@ -249,13 +280,22 @@ impl Host {
 
     /// What each output was given: its left channel.
     fn played(&self) -> Vec<Vec<f32>> {
-        let mut outputs = self.outputs.borrow_mut();
-        let played = outputs.iter_mut().map(|ring| {
-            let mut samples = vec![0.0; ring.available() * SPEAKERS];
-            assert!(ring.read_exact(&mut samples));
-            samples.iter().copied().step_by(SPEAKERS).collect()
+        let outputs = self.outputs.borrow();
+        let played = outputs.iter().map(|given| {
+            let given = &mut *given.borrow_mut();
+            given.play();
+            given.played.iter().copied().step_by(SPEAKERS).collect()
         });
         played.collect()
+    }
+}
+
+/// The run takes nothing more of a file until all there is has its place in
+/// the ring.
+fn wait(engine: &mut Engine, ep: &mut Epoch) {
+    while !ep.pending.is_empty() {
+        assert!(!ep.device.as_ref().unwrap().output.invalidated());
+        ep.pump_pending(engine);
     }
 }
 
@@ -279,30 +319,40 @@ fn a_straight_stream_is_its_packets_in_order() {
     assert_eq!(middle(40), 0.0);
 }
 
-/// The silence of a gap plays after all that came before the gap, held back
-/// or not.
-#[test]
-fn a_gap_is_filled_after_what_is_held() {
-    let play = |object_curves| {
-        let mut stream = Vec::new();
-        for level in 1..=40 {
-            let payload = [level; 64];
-            // AC-3's type: its burst lasts on its carrier what it plays.
-            stream.extend([0x72, 0xF8, 0x1F, 0x4E, 1, 0]);
-            stream.extend((8 * payload.len() as u16).to_le_bytes());
-            stream.extend(payload);
-            stream.resize(stream.len().next_multiple_of(PERIOD), 0);
-            if level == 25 {
-                stream.resize(stream.len() + 2 * PERIOD, 0);
-            }
+/// The IEC 61937 stream of the packets `levels`, two periods missing after the
+/// `before` first ones.
+fn with_a_gap(levels: impl Iterator<Item = u8>, before: usize) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for (n, level) in levels.enumerate() {
+        if n == before {
+            stream.resize(stream.len() + 2 * PERIOD, 0);
         }
+        let payload = [level; 64];
+        // AC-3's type: its burst lasts on its carrier what it plays.
+        stream.extend([0x72, 0xF8, 0x1F, 0x4E, 1, 0]);
+        stream.extend((8 * payload.len() as u16).to_le_bytes());
+        stream.extend(payload);
+        stream.resize(stream.len().next_multiple_of(PERIOD), 0);
+    }
+    stream
+}
+
+/// What each output plays of `stream`, held back or not.
+fn both(stream: &[u8]) -> [Vec<Vec<f32>>; 2] {
+    [false, true].map(|object_curves| {
         let mut host = Host::new(object_curves);
         stream.chunks(5000).for_each(|bytes| host.chunk(bytes));
         assert_eq!(host.engine.holds_back(), object_curves);
         host.end();
         host.played()
-    };
-    let (straight, held) = (play(false), play(true));
+    })
+}
+
+/// The silence of a gap plays after all that came before the gap, held back
+/// or not.
+#[test]
+fn a_gap_is_filled_after_what_is_held() {
+    let [straight, held] = both(&with_a_gap(1..=40, 25));
     assert_eq!(straight.len(), 1);
     assert_eq!(straight[0].len(), 42 * PACKET + LAST_CYCLE);
     let silent = |played: &[f32]| played.iter().all(|&sample| sample == 0.0);
@@ -310,6 +360,25 @@ fn a_gap_is_filled_after_what_is_held() {
     let gap: Vec<_> = (0..42).map(|n| (25..27).contains(&n)).collect();
     assert_eq!(packets, gap);
     assert!(held == straight, "not the same samples in the same place");
+}
+
+/// Another rate in what is held is another output, for which that of the rate
+/// before is closed: it plays what it was to play first, at the end of the
+/// stream and before a gap, and the gap is filled all the same.
+#[test]
+fn another_rate_in_what_is_held_takes_nothing_away() {
+    // The end, then a gap, come a few packets after the other rate.
+    let levels = || (1..=30).chain(OTHER_RATE..OTHER_RATE + 7);
+    for stream in [
+        with_a_gap(levels(), usize::MAX),
+        with_a_gap(levels().chain([OTHER_RATE + 7; 5]), 37),
+    ] {
+        let [straight, held] = both(&stream);
+        let lengths = |played: &[Vec<f32>]| played.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(straight.len(), 2, "one output for each rate");
+        assert_eq!(lengths(&held), lengths(&straight));
+        assert!(held == straight, "not the same samples in the same place");
+    }
 }
 
 /// What is held when the output is closed for another plays on that one,
