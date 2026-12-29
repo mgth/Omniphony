@@ -1075,7 +1075,7 @@ fn a_burst_of_updates_stops_the_drawing_for_a_while_only() {
             stated[100..],
             "{many}: nothing is drawn"
         );
-        let (still, _) = gait(&stream, 0, 0, 3.5, 6.0);
+        let (still, _) = gait(&stream, 0, 0, 4.0, 6.0);
         assert!(still < 0.05, "{many}: {still}");
     }
 }
@@ -2349,6 +2349,60 @@ fn a_ramp_that_outlasts_a_break_is_not_drawn_on() {
     }
 }
 
+/// So does one sent off by a payload that cannot be followed: its objects are
+/// not all sent for the same time, or on the same date.
+#[test]
+fn a_ramp_that_is_not_followed_is_not_drawn_on() {
+    let to = rounded([0.5, 0.0, 0.0]);
+    let there = |x: f64| event(0, [to[0] + x * GRID[0], 0.0, 0.0]);
+    let other = |x: f64| event(1, [x * GRID[0], 0.0, 0.0]);
+    let payload = |at: u64, events: Vec<REvent>| Payload {
+        at,
+        ramp: BLOCK as u32,
+        events,
+    };
+    for (apart, first) in [(false, false), (true, false), (false, true)] {
+        let mut payloads = vec![
+            payload(0, vec![event(0, [0.0; 3]), other(0.0)]),
+            payload(20 * BLOCK, vec![there(0.0), other(0.0)]),
+            payload(22 * BLOCK, vec![there(0.0), other(0.0)]),
+        ];
+        // Once a way back would be over.
+        for step in 1..20 {
+            let at = (28 + 4 * step) * BLOCK;
+            payloads.push(payload(at, vec![there(step as f64)]));
+            payloads.push(payload(at + 40, vec![other((step % 2) as f64)]));
+        }
+        let stream = || {
+            let mut stream = packets(&payloads, 120 * BLOCK, BLOCK);
+            let sent = &mut stream[20].result.frames[0].metadata[0].events;
+            sent[0].ramp_duration = 96_000;
+            if apart {
+                sent[1].ramp_duration = 96_000;
+                sent[1].sample_pos += 100;
+            }
+            if first {
+                // Nor can the one before it.
+                let sent = &mut stream[0].result.frames[0].metadata[0].events;
+                sent[0].ramp_duration = 1;
+            }
+            stream
+        };
+        let (stated, drawn) = (
+            heard_every(1, &stream(), 0),
+            heard_every(1, &curved(stream()), 0),
+        );
+        let off = stated.iter().zip(&drawn);
+        let off = off.map(|(a, b)| (a.0[0] - b.0[0]).abs() / GRID[0]);
+        let most = off.fold(0.0, f64::max);
+        // (And what a corner passed over by a millisecond makes.)
+        assert!(
+            (0.1..REACH + 0.05).contains(&most),
+            "{most}, {apart}, {first}"
+        );
+    }
+}
+
 /// So does one on its way when the option is turned on.
 #[test]
 fn a_ramp_under_way_when_it_joins_is_not_drawn_on() {
@@ -2367,7 +2421,14 @@ fn a_ramp_under_way_when_it_joins_is_not_drawn_on() {
         payloads.push(payload(at, block, vec![there]));
         payloads.push(payload(at + 40, block, vec![other(step % 2)]));
     }
-    let stream = || packets(&payloads, 150 * BLOCK, BLOCK);
+    let stream = || {
+        let mut stream = packets(&payloads, 150 * BLOCK, BLOCK);
+        // Nothing else tells that it is not the start.
+        for packet in &mut stream {
+            packet.result.frames[0].channel_labels.clear();
+        }
+        stream
+    };
     let mut drawn = stream();
     let after = drawn.split_off(20);
     drawn.extend(curved_by(

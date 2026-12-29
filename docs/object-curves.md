@@ -81,8 +81,9 @@ It is followed from the next packet, in both directions. Turned on in the
 middle of a film, the engine first fills its half second, and redraws from a
 second later: until then the renderer may hold updates it was given before.
 Turned off, an object that was being redrawn goes back to the stream's
-position over a quarter of a second at most, without ever being further from
-it than it was. The same holds wherever else the redrawing ends.
+position by the time it is where the stream was sending it, or over up to a
+quarter of a second when that is sooner, without ever being further from it
+than it was. The same holds wherever else the redrawing ends.
 
 ## Where it works
 

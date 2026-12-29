@@ -387,7 +387,7 @@ impl ObjectCurves {
             channels: channels.collect(),
             ..Self::new(rate)
         };
-        // Any of them may be on a ramp of any length.
+        // (As after a break.)
         joining.paths.settled = u64::MAX;
         joining
     }
@@ -559,6 +559,7 @@ impl ObjectCurves {
                     &meta.events,
                 )
             {
+                self.paths.stated = true;
                 self.break_off(earliest, false);
             }
         }
@@ -566,14 +567,8 @@ impl ObjectCurves {
             .resize(self.paths.tracks.len(), Curve::default());
     }
 
-    /// When an object given back to the stream at `now` is on its path again,
-    /// at the latest.
-    fn back_by(&self, now: u64) -> u64 {
-        now.max(self.last_knot) + (REACH / RETURN * f64::from(self.rate)).ceil() as u64
-    }
-
     fn break_off(&mut self, at: u64, anew: bool) {
-        if !self.paths.break_off(at, anew, self.back_by(at)) && !anew {
+        if !self.paths.break_off(at, anew) && !anew {
             return;
         }
         let full = self.breaks.len() >= MAX_BREAKS;
@@ -743,7 +738,7 @@ impl ObjectCurves {
             self.state(meta, start, self.rate, u64::MAX);
         }
         // All that is noted is cut there, and so are the breaks in it.
-        self.paths.break_off(start, false, self.back_by(start));
+        self.paths.break_off(start, false);
         self.breaks.retain(|b| b.anew);
         self.forget_objects();
     }
