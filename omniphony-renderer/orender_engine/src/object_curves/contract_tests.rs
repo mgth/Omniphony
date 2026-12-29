@@ -96,7 +96,7 @@ struct Stream {
     half_a_step: f32,
     /// Where audio comes after a frame without any. The renderer starts a
     /// movement there from the gains of another object, curves or not, and is
-    /// on its own ones [`STRIDE`] samples later: these are not compared.
+    /// on its own ones a stride of the ramps later: these are not compared.
     after_none: Vec<usize>,
 }
 
@@ -597,15 +597,25 @@ fn settings(seed: u64, packets: usize) -> Vec<(usize, Follow)> {
     at.into_iter().map(|at| (at, Follow::any(random))).collect()
 }
 
+/// How long what has been handed to the renderer may play on once the ramps are
+/// no longer followed: as far as a stream here dates ahead, and a block.
+const PLAYS_ON: usize = 5000 + 3000 + 1536;
+
 /// `stream` with the ramps of a block four times as long in one of two: a path
-/// goes through several points on the way.
+/// goes through several points on the way. (The gain of a fixed channel is then
+/// not stated for the channel of an object, against the contract: the renderer
+/// takes the length of that gain's ramp for that of the object's, curves or
+/// not, and holds it where its own started.)
 fn with_long_ramps(seed: u64, mut stream: Stream) -> Stream {
     if Random::new(!seed).one_in(2) {
         let frames = stream.packets.iter_mut().flat_map(|p| &mut p.frames);
-        let payloads = frames.flat_map(|frame| frame.metadata.iter_mut());
-        for event in payloads.flat_map(|payload| payload.events.iter_mut()) {
-            if event.ramp_duration == 1536 {
-                event.ramp_duration = 4 * 1536;
+        for payload in frames.flat_map(|frame| frame.metadata.iter_mut()) {
+            let gains = payload.channel_gains.iter().copied();
+            payload.channel_gains = gains.filter(|gain| gain.channel < FIXED).collect();
+            for event in payload.events.iter_mut() {
+                if event.ramp_duration == 1536 {
+                    event.ramp_duration = 4 * 1536;
+                }
             }
         }
     }
@@ -736,8 +746,29 @@ fn compared(
             ));
             continue;
         }
+        let strides = settings.iter().map(|(_, follow)| follow.stride);
+        let stride = strides.max().unwrap_or(STRIDE);
         for &at in &after_none {
-            on.levels[at..at + STRIDE].copy_from_slice(&off.levels[at..at + STRIDE]);
+            on.levels[at..at + stride].copy_from_slice(&off.levels[at..at + stride]);
+        }
+        // Where the ramps are not followed: from there on, once what the
+        // renderer has is played, all is as without.
+        let mut plays_on: Vec<Range<usize>> = Vec::new();
+        let mut followed = true;
+        for (i, &((from, _), follow)) in on.set.iter().enumerate() {
+            let until = on.set.get(i + 1).map_or(on.levels.len(), |next| next.0.0);
+            if follow.mode.follows_ramps() {
+                followed = true;
+                continue;
+            }
+            if followed {
+                plays_on.push(from..from + PLAYS_ON);
+            }
+            followed = false;
+            let same = plays_on.last().map_or(from, |last| last.end.max(from));
+            if same < until && on.levels[same..until] != off.levels[same..until] {
+                say(format!("not as without from {same} to {until}"));
+            }
         }
         // A knot every 32 ms, and what the stream states and the renderer can
         // hold in a frame.
@@ -779,7 +810,8 @@ fn compared(
                 (off[speaker] - on[speaker]).abs() > slack
             })
         };
-        let mut astray = (0..=last).filter(far);
+        let plays_on = |at: &usize| plays_on.iter().any(|range| range.contains(at));
+        let mut astray = (0..=last).filter(|at| !plays_on(at) && far(at));
         if let Some(at) = astray.next() {
             let what = (at, 1 + astray.count(), off.levels[at], on.levels[at]);
             say(format!("not on the path: {what:?}"));

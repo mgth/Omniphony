@@ -125,7 +125,9 @@ bit.
 - **Object ramp mode** (`ramp_mode`): the paths are smoothest with `sample`,
   the default, which follows a ramp sample by sample; `frame` follows it from
   block to block. `off` and `interp` go by where a ramp ends and not by how long
-  it is: nothing is redrawn in them, and nothing waits.
+  it is: nothing is redrawn in them, and nothing waits. Set to one of them while an
+  object is redrawn, it first plays what the renderer already has, as far ahead
+  as the stream dates its positions.
 - **Mute static objects**: a redrawn object starts a little before the first
   step the stream sends, by half the time of a step at most, and settles after
   the last once it is clear that no other follows: up to about three times the
