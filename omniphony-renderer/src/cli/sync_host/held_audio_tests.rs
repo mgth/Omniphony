@@ -241,6 +241,11 @@ impl Host {
         f(&mut self.engine, &mut self.epoch, &mut self.telemetry, &ctx)
     }
 
+    fn set_object_curves(&mut self, on: bool) {
+        let control = self.engine.renderer_control();
+        control.live.write().options.object_curves = on;
+    }
+
     fn chunk(&mut self, bytes: &[u8]) {
         self.with(|engine, epoch, telemetry, ctx| {
             let ep = epoch_of_stream(engine, epoch, telemetry, None);
@@ -337,22 +342,26 @@ fn with_a_gap(levels: impl Iterator<Item = u8>, before: usize) -> Vec<u8> {
     stream
 }
 
-/// What each output plays of `stream`, held back or not.
-fn both(stream: &[u8]) -> [Vec<Vec<f32>>; 2] {
-    [false, true].map(|object_curves| {
-        let mut host = Host::new(object_curves);
-        stream.chunks(5000).for_each(|bytes| host.chunk(bytes));
-        assert_eq!(host.engine.holds_back(), object_curves);
-        host.end();
-        host.played()
-    })
+/// What each output plays of `stream`, held back but from chunk `off` on.
+fn given(stream: &[u8], off: usize) -> Vec<Vec<f32>> {
+    let mut host = Host::new(off > 0);
+    for (n, bytes) in stream.chunks(PERIOD).enumerate() {
+        if n == off {
+            host.set_object_curves(false);
+        }
+        host.chunk(bytes);
+    }
+    assert!(host.engine.holds_back() || off < usize::MAX);
+    host.end();
+    host.played()
 }
 
 /// The silence of a gap plays after all that came before the gap, held back
 /// or not.
 #[test]
 fn a_gap_is_filled_after_what_is_held() {
-    let [straight, held] = both(&with_a_gap(1..=40, 25));
+    let stream = with_a_gap(1..=40, 25);
+    let (straight, held) = (given(&stream, 0), given(&stream, usize::MAX));
     assert_eq!(straight.len(), 1);
     assert_eq!(straight[0].len(), 42 * PACKET + LAST_CYCLE);
     let silent = |played: &[f32]| played.iter().all(|&sample| sample == 0.0);
@@ -364,20 +373,30 @@ fn a_gap_is_filled_after_what_is_held() {
 
 /// Another rate in what is held is another output, for which that of the rate
 /// before is closed: it plays what it was to play first, at the end of the
-/// stream and before a gap, and the gap is filled all the same.
+/// stream and before a gap, and the gap is filled all the same. So it is when
+/// the option is turned off with packets held.
 #[test]
 fn another_rate_in_what_is_held_takes_nothing_away() {
-    // The end, then a gap, come a few packets after the other rate.
-    let levels = || (1..=30).chain(OTHER_RATE..OTHER_RATE + 7);
-    for stream in [
-        with_a_gap(levels(), usize::MAX),
-        with_a_gap(levels().chain([OTHER_RATE + 7; 5]), 37),
-    ] {
-        let [straight, held] = both(&stream);
+    // The end, or a gap, comes `others` packets after the other rate.
+    let streams = |others| {
+        let levels = (1..=30).chain(OTHER_RATE..OTHER_RATE + others);
+        let on = levels.clone().chain([OTHER_RATE + 7; 5]);
+        let gap = 30 + usize::from(others);
+        [with_a_gap(levels, usize::MAX), with_a_gap(on, gap)]
+    };
+    let same = |a: &[Vec<f32>], b: &[Vec<f32>]| {
         let lengths = |played: &[Vec<f32>]| played.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(lengths(a), lengths(b));
+        assert!(a == b, "not the same samples in the same place");
+    };
+    for stream in streams(7) {
+        let straight = given(&stream, 0);
         assert_eq!(straight.len(), 2, "one output for each rate");
-        assert_eq!(lengths(&held), lengths(&straight));
-        assert!(held == straight, "not the same samples in the same place");
+        same(&given(&stream, usize::MAX), &straight);
+    }
+    // The packet at the other rate is the last one held.
+    for stream in streams(1) {
+        same(&given(&stream, 25), &given(&stream, usize::MAX));
     }
 }
 

@@ -195,6 +195,7 @@ pub(super) fn feed_chunk(
     bytes: &[u8],
     skipped: u64,
 ) {
+    ep.held_back = engine.holds_back();
     let pcm_transport = ep
         .feed
         .last_transport

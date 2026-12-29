@@ -184,6 +184,9 @@ pub(super) struct Epoch {
     /// Rendered blocks not in the ring yet, each with the frames of it
     /// already pushed.
     pub(super) pending: VecDeque<(RenderedAudio, usize)>,
+    /// What is rendered now was held back by the engine, whose look-ahead may
+    /// have been turned off since: what comes in is ahead of it.
+    pub(super) held_back: bool,
     /// The stream is over: the epoch closes once `pending` is empty and what
     /// is in the ring has played.
     pub(super) finishing: bool,
@@ -251,6 +254,7 @@ impl Epoch {
             pace_limit_frames: 0,
             reported_pace_limit: 0,
             pending: VecDeque::new(),
+            held_back: false,
             finishing: false,
             feed: Feed::new(),
             pushed_frames: 0,
@@ -583,6 +587,8 @@ pub(super) fn push_blocks(
     ctx: &PlayCtx<'_>,
     blocks: Vec<RenderedAudio>,
 ) {
+    // (Turned on since the chunk came in.)
+    ep.held_back |= engine.holds_back();
     let mut done = Vec::with_capacity(blocks.len());
     for block in blocks {
         let frames = block.n_frames as u64;
@@ -625,7 +631,7 @@ pub(super) fn push_blocks(
             continue;
         }
         if ep.device.as_ref().is_none_or(|d| d.format != format) && !ep.device_failed {
-            if engine.holds_back() {
+            if ep.held_back {
                 ep.play_out(engine);
             }
             ep.open_device(engine, ctx, format);
