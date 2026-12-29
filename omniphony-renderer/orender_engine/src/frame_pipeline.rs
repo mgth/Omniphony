@@ -158,9 +158,16 @@ impl FramePipeline {
             osc.send_loudness_state();
         }
 
+        // A frame that states no rate is at the renderer's, which follows the
+        // stream's.
+        let stated = frame.sampling_frequency;
+        let sample_rate = match renderer {
+            Some(renderer) if stated == 0 => renderer.sample_rate(),
+            _ => stated,
+        }
+        .max(1);
         // On every frame, so that it comes at the same one whatever is stated
         // between the long payloads.
-        let sample_rate = frame.sampling_frequency.max(1);
         let long_ago = 10 * u64::from(sample_rate.max(48_000));
         if sample_pos.abs_diff(self.long_payload_at) > long_ago {
             self.long_payload_at = sample_pos;

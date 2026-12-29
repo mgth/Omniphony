@@ -18,8 +18,8 @@ use audio_sync::{Accounting, DiscontinuityEvent, DiscontinuityReason, InFlightAu
 use orender_engine::engine::{Engine, RenderedAudio};
 
 use super::cycle_wait::{self, paced_level};
-use super::device::{Device, OpenOutput, OutputReport};
-use super::feed::{Coverage, Feed, transport};
+use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputReport};
+use super::feed::{Coverage, Feed, push_fill, push_last_cycle, transport};
 use super::reader;
 use super::telemetry::HostTelemetry;
 use super::{Controls, HostConfig, OutputKind, OutputSettings, Source};
@@ -33,6 +33,9 @@ const AUDIT_TOLERANCE_FRAMES: f64 = 8.0;
 /// a gap, the cycle that ends a stream): it has no place on the engine's
 /// timeline.
 pub(super) const FILL_POS: u64 = u64::MAX;
+
+/// What a device may still have to play of what it took from the ring (s).
+const DEVICE_HOLDS_S: f64 = 0.1;
 
 /// What an epoch plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,26 +463,44 @@ impl Epoch {
         }
     }
 
-    /// What waits for the ring goes to it before its output is closed for one
-    /// at another rate: the look-ahead comes out at once at a gap and at the
-    /// end, with the change in it. No longer than it lasts, and a second.
-    fn play_out(&mut self, engine: &mut Engine) {
+    /// What was rendered for an output is heard on it before it is closed for
+    /// one at another rate: the look-ahead comes out at once at a gap and at
+    /// the end, with the change in it. No longer than it lasts, and what an
+    /// output may take to start.
+    fn play_out(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) {
         let Some(rate) = self.device.as_ref().map(|d| d.format.rate) else {
             return;
         };
-        let frames = self.pending.iter().map(|(b, from)| b.n_frames - from);
-        let lasts = frames.sum::<usize>() as f64 / f64::from(rate.max(1)) + 1.0;
-        let until = Instant::now() + Duration::from_secs_f64(lasts);
-        while !self.pending.is_empty()
+        // Silence behind it: once that is being taken, what came before has
+        // left the ring, then the device.
+        let held = DEVICE_HOLDS_S * f64::from(rate);
+        let mut cycle = push_last_cycle(engine, self, ctx, held as usize);
+        let left = |ep: &Self| {
+            let playing = ep.device.as_ref().filter(|d| !d.output.invalidated())?;
+            let ring = playing.producer.capacity() - playing.producer.free();
+            let waiting = ep.pending.iter().map(|(b, from)| b.n_frames - from);
+            Some(ring + waiting.sum::<usize>())
+        };
+        // (Known once the device plays: with less, it takes nothing.)
+        let demand = |ep: &Self| ep.telemetry.paced_demand_frames().ceil() as usize;
+        let stopped = |ep: &Self| {
+            let device = ep.device.as_ref();
+            demand(ep) > 0 && device.is_some_and(|d| !d.output.is_streaming())
+        };
+        let lasts = left(self).unwrap_or(0) as f64 / f64::from(rate.max(1));
+        let until = Instant::now() + Duration::from_secs_f64(lasts) + OUTPUT_WAIT;
+        while left(self).is_some_and(|left| left > cycle)
+            && !stopped(self)
             && !self.output_lost()
-            && self
-                .device
-                .as_ref()
-                .is_some_and(|d| !d.output.invalidated())
             && !sys::ShutdownHandle::is_requested()
             && Instant::now() < until
         {
-            self.wait_for_room();
+            let demand = demand(self);
+            if demand > cycle {
+                push_fill(engine, self, ctx, demand - cycle);
+                cycle = demand;
+            }
+            std::thread::sleep(Duration::from_millis(2));
             self.pump_pending(engine);
         }
     }
@@ -495,7 +516,7 @@ impl Epoch {
             // What the ring holds, at the device's pace.
             Some(device) if self.paced => {
                 let level = device.producer.capacity() - device.producer.free();
-                level as f64 / device.format.rate as f64 + 0.1
+                level as f64 / device.format.rate as f64 + DEVICE_HOLDS_S
             }
             // What the latency holds.
             Some(_) => held_target_ms / 1e3 + 0.05,
@@ -632,7 +653,7 @@ pub(super) fn push_blocks(
         }
         if ep.device.as_ref().is_none_or(|d| d.format != format) && !ep.device_failed {
             if ep.held_back {
-                ep.play_out(engine);
+                ep.play_out(engine, ctx);
             }
             ep.open_device(engine, ctx, format);
         }

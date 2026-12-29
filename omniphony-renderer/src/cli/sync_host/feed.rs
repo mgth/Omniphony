@@ -101,12 +101,26 @@ pub(super) fn finish_stream(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'
             }
         }
     }
-    if let Some(format) = ep.device.as_ref().map(|d| d.format) {
-        let cycle =
-            u64::from(ctx.env.config.quantum) * u64::from(format.rate) / u64::from(QUANTUM_RATE);
-        push_fill(engine, ep, ctx, cycle as usize + 64);
-    }
+    push_last_cycle(engine, ep, ctx, 0);
     ep.finishing = true;
+}
+
+/// The cycle of silence that the last frames of an output are played with, and
+/// `more` frames of it. Returns those of the cycle.
+pub(super) fn push_last_cycle(
+    engine: &mut Engine,
+    ep: &mut Epoch,
+    ctx: &PlayCtx<'_>,
+    more: usize,
+) -> usize {
+    let Some(format) = ep.device.as_ref().map(|d| d.format) else {
+        return 0;
+    };
+    let cycle =
+        u64::from(ctx.env.config.quantum) * u64::from(format.rate) / u64::from(QUANTUM_RATE);
+    let cycle = cycle as usize + 64;
+    push_fill(engine, ep, ctx, cycle + more);
+    cycle
 }
 
 /// A chunk's transport position counted from an epoch's first chunk, as the
@@ -555,7 +569,7 @@ fn trim_overlap(ep: &mut Epoch, at: u64) {
 }
 
 /// Silence the host makes itself, in the format the device is open for.
-fn push_fill(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, frames: usize) {
+pub(super) fn push_fill(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, frames: usize) {
     let Some(format) = ep.device.as_ref().map(|d| d.format) else {
         return;
     };

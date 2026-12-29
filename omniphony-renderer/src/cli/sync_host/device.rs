@@ -36,7 +36,7 @@ pub(super) enum OutputReport {
 
 /// How long an output may take to start playing before the clients are told
 /// it is not (a device that is not there leaves the stream waiting for it).
-const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+pub(super) const OUTPUT_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the devices are listed while the output is not playing, to see
 /// the one asked for come back.

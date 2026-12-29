@@ -81,6 +81,12 @@ fn object_packet_at(frames: u16, step: i8, rate: u32) -> [u8; 6] {
     packet
 }
 
+/// A packet with the objects that states nothing of them, nor a rate.
+fn bare_packet(frames: u16) -> [u8; 6] {
+    let [lo, hi, ms] = packet(frames, 0);
+    [lo, hi, ms, 3, 11, 0]
+}
+
 struct ScriptedBridge {
     /// Packets of [`held_packet`], one given back per empty packet.
     held: std::collections::VecDeque<Vec<u8>>,
@@ -129,7 +135,7 @@ impl FormatBridge for ScriptedBridge {
         // them: object 0 hard left, object 1 hard right (ADM cartesian).
         let has_objects = self.labels.contains(&Object);
         let metadata = || -> RVec<RMetadataFrame> {
-            if !has_objects || data.get(4) == Some(&8) {
+            if !has_objects || matches!(data.get(4), Some(8 | 11)) {
                 return RVec::new();
             }
             let step = data.get(5).map(|&step| f64::from(step as i8));
@@ -160,7 +166,7 @@ impl FormatBridge for ScriptedBridge {
         let channels = self.labels.len() as u32;
         let frame = |is_new_segment| RDecodedFrame {
             sampling_frequency: match data.get(4) {
-                Some(9) => 0,
+                Some(9 | 11) => 0,
                 Some(10) => 96_000,
                 _ => 48_000,
             },
@@ -1624,6 +1630,54 @@ fn a_rate_left_out_counts_in_the_look_ahead() {
                 assert!(every.1 == some.1, "{case}");
             }
         }
+    }
+}
+
+/// The places drawn in frames that state neither a rate nor a place are told
+/// of with the time they are at.
+#[test]
+fn what_is_drawn_without_a_stated_rate_has_its_time() {
+    use runtime_control::osc_contract::TIMESTAMP;
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (mut engine, _, control) = engine_with_control();
+    engine
+        .enable_osc(orender_engine::OscOptions {
+            host: "127.0.0.1".into(),
+            port_out: socket.local_addr().unwrap().port(),
+            port_in: 0,
+            metering: false,
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            remote_control: None,
+        })
+        .unwrap();
+    engine.set_look_ahead_mode(LookAheadMode::Live);
+    control.live.write().options.object_curves = true;
+    let mut told = Vec::new();
+    for i in 0..60 {
+        let packet = match i % 4 {
+            0 => object_packet_at(1536, (i / 4) as i8, 96_000),
+            _ => bare_packet(1536),
+        };
+        let chunks = engine.process_raw(&packet).unwrap();
+        engine.recycle(chunks);
+        told.extend(osc_messages(&socket, Duration::from_millis(5)));
+    }
+    let times: Vec<_> = told
+        .iter()
+        .filter(|m| m.addr == TIMESTAMP)
+        .map(|m| match m.args[..] {
+            [rosc::OscType::Long(at), rosc::OscType::Double(seconds)] => (at, seconds),
+            _ => panic!("{m:?}"),
+        })
+        .collect();
+    // (The bridge counts from each payload of its own.)
+    assert!(times.iter().any(|&(at, _)| at > 0), "{times:?}");
+    for (at, seconds) in times {
+        assert!(
+            (seconds - at as f64 / 96_000.0).abs() < 1e-9,
+            "{at}, {seconds}"
+        );
     }
 }
 
