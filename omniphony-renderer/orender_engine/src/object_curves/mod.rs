@@ -23,7 +23,8 @@
 //! - positions that are not on the grid: nobody rounded them;
 //! - an object that does not move, or trembles between two codes, or jumps, or
 //!   goes from stop to stop;
-//! - every gain, and every size but for what it changes by in a millisecond;
+//! - every gain, and every size but for what it changes by in a millisecond,
+//!   and where an object goes back to its path: it may take as long;
 //! - what is on the other side of a jump, a silence, a segment or a reset.
 
 #[cfg(test)]
@@ -127,8 +128,11 @@ struct Curve {
     /// knot, and at the one before.
     off: [f64; 3],
     before: [f64; 3],
-    /// It is being taken along the path drawn.
+    /// It is being taken along the path drawn: from where it was at the last
+    /// knot, to where it is at the next.
     drawn: bool,
+    from: Place,
+    next: Place,
     /// What the update of this knot says, when there is one for it.
     update: Option<(Place, u32)>,
     /// Where the stream last sent it, when, and when it was to be there.
@@ -138,11 +142,29 @@ struct Curve {
 }
 
 impl Curve {
-    /// The update that gives the object back to the stream at `now`: the rest
-    /// of the ramp the stream has it on, or `least` samples if that is more.
-    fn let_go(&self, now: u64, least: u64) -> (Place, u32) {
-        let ramp = self.end.saturating_sub(now).max(least);
-        (self.to, u32::try_from(ramp).unwrap_or(u32::MAX))
+    /// The update that gives the object back to the stream at `now`, `part` of
+    /// the way from the last knot to the next: it goes where the stream sends
+    /// it, and what it is off its path is taken back to nothing on the way.
+    ///
+    /// One update has one ramp, for all the axes. That of the stream does it
+    /// without a change to the stream's own movement, but may have next to
+    /// nothing left. A longer one, up to what [`RETURN`] takes, holds that
+    /// movement back: only as long as no axis is further off for it than the
+    /// furthest is now. The object is then never faster than the stream moves
+    /// it and [`RETURN`] together. (Its size takes as long.)
+    fn let_go(&self, now: u64, part: f64, rate: u32) -> (Place, u32) {
+        let furthest = furthest(self.off_at(part));
+        let own = self.end.saturating_sub(now) as f64;
+        let mut ramp = (furthest / RETURN * f64::from(rate)).ceil();
+        let there = self.place_at(part);
+        for (axis, step) in GRID.iter().enumerate() {
+            let left = (self.to[axis] - there[axis]).abs() / step;
+            // (Where the stream has it there already, nothing is held back.)
+            if own > 0.0 && left > furthest {
+                ramp = ramp.min(own * left / (left - furthest));
+            }
+        }
+        (self.to, ramp.max(own) as u32)
     }
 
     /// The stream sends it to `to` at `at`. (Not always in the order of the
@@ -157,6 +179,12 @@ impl Curve {
             self.to = to;
             self.end = at + u64::from(ramp);
         }
+    }
+
+    /// Where it is, being drawn, `part` of the way from the last knot to the
+    /// next.
+    fn place_at(&self, part: f64) -> Place {
+        std::array::from_fn(|i| self.from[i] + (self.next[i] - self.from[i]) * part)
     }
 
     /// How far it is from the path stated, `part` of the way from the last
@@ -321,13 +349,9 @@ fn or_as_before(rate: u32, before: u32) -> u32 {
     if rate == 0 { before } else { rate }
 }
 
-/// How many samples an object that is `off` the path stated, in steps, takes
-/// to go back to it.
-fn way_back(off: [f64; 3], rate: u32) -> u64 {
-    let furthest = off
-        .into_iter()
-        .fold(0.0, |most: f64, off| most.max(off.abs()));
-    (furthest / RETURN * f64::from(rate)).ceil() as u64
+/// How far `off` is on the axis where it is the most.
+fn furthest(off: [f64; 3]) -> f64 {
+    off.into_iter().fold(0.0, |most, off| most.max(off.abs()))
 }
 
 /// The room on each axis. An object below the listener has gone through the
@@ -358,11 +382,14 @@ impl ObjectCurves {
             id,
             channel: channel(at),
         });
-        Self {
+        let mut joining = Self {
             joining: true,
             channels: channels.collect(),
             ..Self::new(rate)
-        }
+        };
+        // Any of them may be on a ramp of any length.
+        joining.paths.settled = u64::MAX;
+        joining
     }
 
     /// Forget everything: the next packet noted and released starts a stream.
@@ -539,8 +566,14 @@ impl ObjectCurves {
             .resize(self.paths.tracks.len(), Curve::default());
     }
 
+    /// When an object given back to the stream at `now` is on its path again,
+    /// at the latest.
+    fn back_by(&self, now: u64) -> u64 {
+        now.max(self.last_knot) + (REACH / RETURN * f64::from(self.rate)).ceil() as u64
+    }
+
     fn break_off(&mut self, at: u64, anew: bool) {
-        if !self.paths.break_off(at, anew) && !anew {
+        if !self.paths.break_off(at, anew, self.back_by(at)) && !anew {
             return;
         }
         let full = self.breaks.len() >= MAX_BREAKS;
@@ -710,7 +743,7 @@ impl ObjectCurves {
             self.state(meta, start, self.rate, u64::MAX);
         }
         // All that is noted is cut there, and so are the breaks in it.
-        self.paths.break_off(start, false);
+        self.paths.break_off(start, false, self.back_by(start));
         self.breaks.retain(|b| b.anew);
         self.forget_objects();
     }
@@ -1033,8 +1066,7 @@ impl ObjectCurves {
         let mut any = false;
         let part = self.part(now);
         for curve in &mut self.curves {
-            let back = way_back(curve.off_at(part), self.rate);
-            curve.update = curve.drawn.then(|| curve.let_go(now, back));
+            curve.update = curve.drawn.then(|| curve.let_go(now, part, self.rate));
             curve.drawn = false;
             any |= curve.update.is_some();
         }
@@ -1051,6 +1083,7 @@ impl ObjectCurves {
             // objects are only part of the way to this one.
             for curve in &mut self.curves {
                 curve.off = curve.off_at(part);
+                curve.next = curve.place_at(part);
             }
         }
         self.forget_before(now);
@@ -1170,7 +1203,7 @@ impl ObjectCurves {
         let update = if moving || there {
             // An object still on its way at a payload, less than a millisecond
             // from the end of its ramp, is taken to that end: what was left
-            // would last to the next knot.
+            // would last to the next knot. (Unless that is there.)
             let least = (LEAST_KNOT * seen.rate) as u64;
             let corner = self.paths.corners.partition_point(|&at| at < next);
             let end = (corner + 1..track.points.len())
@@ -1179,7 +1212,8 @@ impl ObjectCurves {
                         && !track.points[i - 1].barred
                         && self.paths.corners[i] <= next + least
                 })
-                .find(|&i| track.points[i].turn);
+                .find(|&i| track.points[i].turn)
+                .filter(|&i| self.next_knot(next) > self.paths.corners[i]);
             let mut place = match end {
                 Some(end) => track.points[end].place,
                 None => self.paths.place(track, next),
@@ -1194,19 +1228,24 @@ impl ObjectCurves {
             // Still off the path stated, it is told too late of what bars the
             // way: a jump is made as stated, a break lets it go back.
             let breaks = self.breaks.front().is_some_and(|b| b.at <= now + 1);
-            let back = if breaks {
-                way_back(curve.off, self.rate)
+            Some(if breaks {
+                curve.let_go(now, 1.0, self.rate)
             } else {
-                0
-            };
-            Some(curve.let_go(now, back))
+                (curve.to, curve.end.saturating_sub(now) as u32)
+            })
         } else {
             None
+        };
+        let from = match curve.drawn {
+            true => curve.next,
+            false => self.paths.place(track, now),
         };
         self.curves[index] = Curve {
             off,
             before: curve.off,
             drawn: moving || there,
+            from,
+            next: update.map_or(from, |(place, _)| place),
             update,
             ..curve
         };

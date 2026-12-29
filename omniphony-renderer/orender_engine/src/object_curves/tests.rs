@@ -204,6 +204,11 @@ const LOOK: u64 = 32;
 
 /// Where object `id` is, every [`LOOK`] samples, and its gain.
 fn heard(stream: &[DecodedPacket], id: u32) -> Vec<(Place, i8)> {
+    heard_every(LOOK, stream, id)
+}
+
+/// The same, every `look` samples.
+fn heard_every(look: u64, stream: &[DecodedPacket], id: u32) -> Vec<(Place, i8)> {
     let mut start = 0;
     let mut state: Option<Heard> = None;
     let mut out = Vec::new();
@@ -245,7 +250,7 @@ fn heard(stream: &[DecodedPacket], id: u32) -> Vec<(Place, i8)> {
                         }
                     }
                 }
-                if t % LOOK == 0
+                if t % look == 0
                     && let Some(state) = &state
                 {
                     out.push((state.at(t), state.gain));
@@ -2049,4 +2054,411 @@ fn a_stop_gives_the_objects_back_to_the_stream() {
         furthest = furthest.max((stated[stop].0[0] - drawn[stop].0[0]).abs() / GRID[0]);
     }
     assert!(furthest > 0.3, "it was never far off the stream's path");
+}
+
+/// How the drawing ends in [`a_drawing_that_ends_stays_by_the_path`].
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// The host stops it.
+    Stop,
+    /// A frame has too much in it to be redrawn.
+    Crowded,
+    /// The stream breaks off, which was not known of ahead.
+    Break,
+    /// It gives channels to others.
+    HandOver,
+}
+
+/// Wherever the drawing ends, in the middle of a ramp too, and whatever else
+/// the object does then, it goes back to its path without ever being further
+/// off than half a step, on any axis, at any sample; and without a jump. More
+/// streams, or one, with `CURVES_CONTRACT_SEEDS=<first>..<last>`.
+#[test]
+fn a_drawing_that_ends_stays_by_the_path() {
+    const BLOCKS: u64 = 64;
+    let asked = std::env::var("CURVES_CONTRACT_SEEDS").ok();
+    let asked = asked.and_then(|asked| {
+        let (first, last) = asked.split_once("..")?;
+        Some((first.parse::<u64>().ok()?..last.parse().ok()?).collect::<Vec<_>>())
+    });
+    let mut wrong = Vec::new();
+    let mut off_in_a_leap = 0;
+    let mut given_back = 0;
+    for case in asked.unwrap_or_else(|| (0..160).chain([16_246, 16_705]).collect()) {
+        let mut seed = (case + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (0..4).for_each(|_| _ = noise(&mut seed));
+        let mut below = |most: u64| (noise(&mut seed) * most as f64) as u64;
+        let end = [End::Stop, End::Crowded, End::Break, End::HandOver][(case % 4) as usize];
+        let frame = [40, 256, 480, 1536][below(4) as usize];
+        // It walks on one axis, and now and then goes some steps at once on
+        // another, in a ramp or in a few.
+        let speed = 0.05 + below(20) as f64 / 100.0;
+        let (walks, leaps) = [(0, 1), (0, 2), (1, 0), (1, 2)][below(4) as usize];
+        let mut side = 0.0;
+        let mut to_go = 0;
+        let sides: Vec<f64> = (0..=BLOCKS)
+            .map(|_| {
+                if to_go == 0 && below(3) == 0 {
+                    to_go = 1 + below(3);
+                }
+                if to_go > 0 {
+                    to_go -= 1;
+                    let by = (1 + below(6)) as f64;
+                    side += if side > 5.0 { -by } else { by };
+                }
+                side * GRID[leaps]
+            })
+            .collect();
+        let path = |t: f64| {
+            let mut place = [0.0; 3];
+            place[walks] = t * speed - 0.3;
+            place[leaps] = sides[((t * f64::from(RATE)) as u64 / BLOCK).min(BLOCKS) as usize];
+            place
+        };
+        let still = |_: f64| [0.5, 0.5, 0.0];
+        let mut payloads = encoded(BLOCKS, &[&path, &still]);
+        // It is sent elsewhere before it is there, in some.
+        if below(2) == 0 {
+            for index in (1..payloads.len()).rev() {
+                let mut later = payloads[index].clone();
+                let was = payloads[index - 1].events[0].pos[leaps];
+                if below(2) == 0 && later.events[0].pos[leaps] != was {
+                    payloads[index].events[0].pos[leaps] = was;
+                    later.at += 1 + below(BLOCK - 1);
+                    payloads.insert(index + 1, later);
+                }
+            }
+        }
+        let at = ((BLOCKS / 2 + below(BLOCKS / 3)) * BLOCK + below(BLOCK)) / frame;
+        // The host has taken all there was a little before, in some.
+        let drained = match below(3) {
+            0 => at - below(6000) / frame,
+            _ => u64::MAX,
+        };
+        let stream = || {
+            let mut stream = packets(&payloads, BLOCKS * BLOCK / frame * frame, frame);
+            let there = &mut stream[at as usize..];
+            let told = |events: Vec<REvent>| RMetadataFrame {
+                events: events.into(),
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: at * frame + 5_000,
+                ramp_duration: 0,
+            };
+            let first = &mut there[0].result.frames[0].metadata;
+            match end {
+                End::Stop => {}
+                End::Crowded => {
+                    for _ in 0..MADE {
+                        let mut again = event(1, rounded([0.5, 0.5, 0.0]));
+                        again.sample_pos = at * frame + 5_000;
+                        first.insert(0, told(vec![again]));
+                    }
+                }
+                End::Break => {
+                    for packet in there {
+                        packet.result.frames[0]
+                            .channel_labels
+                            .push(RChannelLabel::L);
+                    }
+                }
+                End::HandOver => {
+                    let mut others = told(Vec::new());
+                    others.object_channels = DECLARED[..MAX_OBJECTS - 1]
+                        .iter()
+                        .map(|&(id, channel)| RObjectChannel {
+                            id,
+                            channel: channel as u32,
+                        })
+                        .collect();
+                    first.insert(0, others);
+                }
+            }
+            stream
+        };
+        let stated = stream();
+        let mut drawn = stream();
+        let mut curves = ObjectCurves::new(RATE);
+        let mut noted = 0;
+        let mut knots = Vec::new();
+        let mut again = usize::MAX;
+        for index in 0..drawn.len() {
+            // Nothing from there on is known of before.
+            let known = (index as u64 + AHEAD / frame + 1).min(drawn.len() as u64);
+            let known = match end {
+                _ if index as u64 >= drained => index as u64 + 1,
+                End::Crowded => known,
+                _ if (index as u64) < at => known.min(at),
+                _ => known,
+            };
+            while noted < known as usize {
+                curves.note(&drawn[noted]);
+                noted += 1;
+            }
+            if matches!(end, End::Stop) && index as u64 == at {
+                assert!(curves.stop(&mut drawn[index], &DECLARED));
+                break;
+            }
+            let broken = curves
+                .breaks
+                .front()
+                .is_some_and(|b| b.at <= index as u64 * frame);
+            let was_drawn = curves.curves.first().is_some_and(|curve| curve.drawn);
+            release(&mut curves, &mut drawn[index]);
+            if let Some(curve) = curves.curves.first().filter(|curve| curve.drawn) {
+                knots.push((curves.last_knot as usize, curve.from));
+            }
+            // From the first sample of the frame, not at the next knot: what is
+            // stated in between holds.
+            let is_drawn = curves.curves.first().is_some_and(|curve| curve.drawn);
+            if index as u64 >= at && is_drawn && !was_drawn {
+                again = again.min(index * frame as usize);
+            }
+            if broken && was_drawn && !is_drawn {
+                let back = drawn[index].result.frames[0].metadata.first();
+                let back = back.map(|meta| meta.events[0].sample_pos - meta.sample_pos);
+                assert_eq!(back, Some(0), "{case}");
+                given_back += 1;
+            }
+        }
+        let (stated, drawn) = (heard_every(1, &stated, 0), heard_every(1, &drawn, 0));
+        // It is where it is taken to be, or next to it: sent where it is going
+        // already, it keeps its ramp, which may end a little sooner.
+        for &(knot, from) in knots.iter().filter(|knot| knot.0 < drawn.len()) {
+            let there = drawn[knot].0;
+            let same = (0..3).all(|axis| (from[axis] - there[axis]).abs() < 0.02 * GRID[axis]);
+            assert!(same, "{case} at {knot}: {from:?} for {there:?}");
+        }
+        // A corner may be passed over by a millisecond while it is drawn.
+        const MISSED: usize = (LEAST_KNOT * RATE as f64) as usize;
+        let steps = |place: &Place, axis: usize| place[axis] / GRID[axis];
+        // From one payload to another next to it, it is not run ahead to where
+        // the second takes over.
+        for two in knots.windows(2).filter(|two| two[1].0 < drawn.len()) {
+            let [from, to] = [two[0].0, two[1].0];
+            let gap = to.saturating_sub(from);
+            if (1..=MISSED).contains(&gap) {
+                for axis in 0..3 {
+                    let off = |at: usize| steps(&drawn[at].0, axis) - steps(&stated[at].0, axis);
+                    let by = (off(to) - off(from)).abs();
+                    assert!(by < 0.25, "{case} at {from}: {by} in {gap}");
+                }
+            }
+        }
+        let mut most = (0.0, 0, 0);
+        for index in MISSED..stated.len() - MISSED {
+            for axis in 0..3 {
+                let at = steps(&stated[index].0, axis);
+                let near = [index - MISSED, index + MISSED].map(|i| steps(&stated[i].0, axis));
+                let slack = near
+                    .iter()
+                    .map(|near| (near - at).abs())
+                    .fold(0.0, f64::max);
+                let mut off = (steps(&drawn[index].0, axis) - at).abs() - slack;
+                // At the end of what is known, it is taken to be about to
+                // arrive, and may be sent elsewhere instead.
+                if off > REACH && drained != u64::MAX {
+                    let since = &stated[index.saturating_sub(2 * BLOCK as usize)..=index];
+                    let moves = since
+                        .windows(2)
+                        .map(|two| (steps(&two[1].0, axis) - steps(&two[0].0, axis)).abs());
+                    off += slack - MISSED as f64 * moves.fold(0.0, f64::max);
+                }
+                if off > most.0 {
+                    most = (off, index, axis);
+                }
+            }
+        }
+        if most.0 > REACH + 1e-9 {
+            wrong.push(format!("{case} {end:?} at {}: {most:?}", at * frame));
+        }
+        // No faster than the stream moves it, or a step in a ramp, until it is
+        // drawn again.
+        let there = (at * frame) as usize;
+        let fastest = |heard: &[(Place, i8)]| {
+            let moves = heard.windows(2).flat_map(|two| {
+                (0..3).map(|axis| (steps(&two[1].0, axis) - steps(&two[0].0, axis)).abs())
+            });
+            moves.fold(0.0, f64::max)
+        };
+        let after = there + 1..(there + 14_000).min(stated.len()).min(again.max(there + 1));
+        let (own, moved) = (fastest(&stated[after.clone()]), fastest(&drawn[after]));
+        if moved > own + 1.0 / BLOCK as f64 {
+            wrong.push(format!(
+                "{case} {end:?} at {there}: moved by {moved} for {own}"
+            ));
+        }
+        let off = (steps(&drawn[there].0, walks) - steps(&stated[there].0, walks)).abs();
+        let leap = (steps(&stated[there + 1].0, leaps) - steps(&stated[there].0, leaps)).abs();
+        off_in_a_leap += u32::from(off > 0.1 && leap > 1.0 / BLOCK as f64);
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert!(
+        off_in_a_leap > 10 && given_back > 5,
+        "{off_in_a_leap}, {given_back}"
+    );
+}
+
+/// An object still on its way when the stream breaks off keeps the ramp it has
+/// when it is sent there again, however short the one stated then: nothing is
+/// drawn as if it had arrived.
+#[test]
+fn a_ramp_that_outlasts_a_break_is_not_drawn_on() {
+    let to = rounded([0.5, 0.0, 0.0]);
+    let there = |x: f64| event(0, [to[0] + x * GRID[0], 0.0, 0.0]);
+    let other = |x: f64| event(1, [x * GRID[0], 0.0, 0.0]);
+    let broken = 30 * BLOCK;
+    for (ramp, since) in [(96_000, 10 * BLOCK), (24_000, 2 * BLOCK)] {
+        let payload = |at: u64, ramp: u32, events: Vec<REvent>| Payload { at, ramp, events };
+        let block = BLOCK as u32;
+        let mut payloads = vec![
+            payload(0, block, vec![event(0, [0.0; 3]), other(0.0)]),
+            payload(broken - since, ramp, vec![there(0.0), other(0.0)]),
+            payload(broken, 128, vec![there(0.0), other(0.0)]),
+        ];
+        for step in 1..20 {
+            // Once a way back would be over.
+            let at = broken + (4 * step + 5) * BLOCK;
+            payloads.push(payload(at, block, vec![there(step as f64)]));
+            payloads.push(payload(at + 40, block, vec![other((step % 2) as f64)]));
+        }
+        let stream = || {
+            let mut stream = packets(&payloads, 120 * BLOCK, BLOCK);
+            for packet in &mut stream[30..] {
+                let labels = &mut packet.result.frames[0].channel_labels;
+                labels.push(RChannelLabel::L);
+            }
+            stream
+        };
+        let (stated, drawn) = (
+            heard_every(1, &stream(), 0),
+            heard_every(1, &curved(stream()), 0),
+        );
+        let off = stated.iter().zip(&drawn);
+        let off = off.map(|(a, b)| (a.0[0] - b.0[0]).abs() / GRID[0]);
+        let most = off.fold(0.0, f64::max);
+        assert!(most > 0.1, "it is drawn later on");
+        // (And what a corner passed over by a millisecond makes.)
+        assert!(most < REACH + 0.05, "{most} with a ramp of {ramp}");
+    }
+}
+
+/// So does one on its way when the option is turned on.
+#[test]
+fn a_ramp_under_way_when_it_joins_is_not_drawn_on() {
+    let to = rounded([0.5, 0.0, 0.0]);
+    let block = BLOCK as u32;
+    let other = |x: u64| event(1, [x as f64 * GRID[0], 0.0, 0.0]);
+    let payload = |at: u64, ramp: u32, events: Vec<REvent>| Payload { at, ramp, events };
+    let mut payloads = vec![
+        payload(0, block, vec![event(0, [0.0; 3]), other(0)]),
+        payload(18 * BLOCK, 240_000, vec![event(0, to), other(0)]),
+        payload(75 * BLOCK, block, vec![event(0, to), other(0)]),
+    ];
+    for step in 1..16 {
+        let at = (73 + 4 * step) * BLOCK;
+        let there = event(0, [to[0] + step as f64 * GRID[0], 0.0, 0.0]);
+        payloads.push(payload(at, block, vec![there]));
+        payloads.push(payload(at + 40, block, vec![other(step % 2)]));
+    }
+    let stream = || packets(&payloads, 150 * BLOCK, BLOCK);
+    let mut drawn = stream();
+    let after = drawn.split_off(20);
+    drawn.extend(curved_by(
+        &mut ObjectCurves::joining(RATE, &DECLARED),
+        after,
+    ));
+    let (stated, drawn) = (heard_every(1, &stream(), 0), heard_every(1, &drawn, 0));
+    let off = stated.iter().zip(&drawn);
+    let off = off.map(|(a, b)| (a.0[0] - b.0[0]).abs() / GRID[0]);
+    let most = off.fold(0.0, f64::max);
+    // (And what a corner passed over by a millisecond makes.)
+    assert!((0.1..REACH + 0.05).contains(&most), "{most}");
+}
+
+/// So does one on its way back to the stream's path, after a break not known of
+/// in time: nothing is drawn as if it were there, to be made up for at once.
+#[test]
+fn a_way_back_is_not_drawn_on() {
+    let block = BLOCK as u32;
+    let mut late = 0.0f64;
+    for at in 60..100usize {
+        let broken = at as u64 * BLOCK;
+        let mut payloads = encoded(200, &[&walk]);
+        // It is stated again there, and the other one next to every payload.
+        let index = payloads.partition_point(|payload| payload.at < broken);
+        if payloads
+            .get(index)
+            .is_none_or(|payload| payload.at != broken)
+        {
+            let mut again = payloads[index - 1].clone();
+            again.at = broken;
+            payloads.insert(index, again);
+        }
+        for index in (0..payloads.len()).rev() {
+            let at = payloads[index].at;
+            let events = vec![event(1, [(at / BLOCK % 2) as f64 * GRID[0], 0.0, 0.0])];
+            let next = Payload {
+                at: at + 40,
+                ramp: block,
+                events,
+            };
+            payloads.insert(index + 1, next);
+        }
+        let mut stream = packets(&payloads, 200 * BLOCK, BLOCK);
+        for packet in &mut stream[at..] {
+            let labels = &mut packet.result.frames[0].channel_labels;
+            labels.push(RChannelLabel::L);
+        }
+        let mut curves = ObjectCurves::new(RATE);
+        let mut noted = 0;
+        for index in 0..stream.len() {
+            let known = (index + 17).min(if index < at { at } else { stream.len() });
+            while noted < known {
+                curves.note(&stream[noted]);
+                noted += 1;
+            }
+            release(&mut curves, &mut stream[index]);
+        }
+        let drawn = heard_every(1, &stream, 0);
+        let after = &drawn[at * BLOCK as usize..][..14_000];
+        let moved = after
+            .windows(2)
+            .map(|two| (two[1].0[0] - two[0].0[0]).abs());
+        late = late.max(moved.fold(0.0, f64::max) / GRID[0]);
+    }
+    // The stream makes a step in a block.
+    assert!(late < 1.5 / BLOCK as f64, "{late}");
+}
+
+/// What takes an object back to the stream is as slow as it may be, and no
+/// slower than keeps it by its path.
+#[test]
+fn a_way_back_has_its_pace() {
+    let off_by = |off: f64, left: f64, own: u64| {
+        let place = |steps: f64| [steps * GRID[0], 0.0, 0.0, 0.0, 0.0, 0.0];
+        let curve = Curve {
+            off: [off, 0.0, 0.0],
+            next: place(off),
+            to: place(left),
+            end: 1000 + own,
+            ..Curve::default()
+        };
+        curve.let_go(1000, 1.0, RATE).1
+    };
+    let quarter = RATE / 4;
+    // Where it stands, two steps a second.
+    assert_eq!(off_by(0.5, 0.0, 0), quarter);
+    assert_eq!(off_by(-0.25, 0.0, 0), quarter / 2);
+    assert_eq!(off_by(0.5, 0.0, 1536), quarter);
+    // On its way, the ramp it has, longer for as long as it is no further off.
+    assert_eq!(off_by(-0.5, 4.5, 900), 1000);
+    assert_eq!(off_by(0.5, 5.5, 900), 1000);
+    assert_eq!(off_by(0.5, 5.5, 60_000), 60_000);
 }

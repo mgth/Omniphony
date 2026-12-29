@@ -40,7 +40,9 @@ streams carry. A stream of fixed channels plays as without it.
 It does not bring back the positions of the mix: those are lost, and the
 smooth path is a guess that fits what is left. The option **departs from the
 positions the stream states**, by up to half a step: 0.8 % of the room's
-width, 3.3 % of its height. For the stream as it is, leave it off.
+width, 3.3 % of its height. Where the stream changes an object's course, what
+the object moves by in a millisecond comes on top. For the stream as it is,
+leave it off.
 
 ## What was measured
 
@@ -79,7 +81,8 @@ It is followed from the next packet, in both directions. Turned on in the
 middle of a film, the engine first fills its half second, and redraws from a
 second later: until then the renderer may hold updates it was given before.
 Turned off, an object that was being redrawn goes back to the stream's
-position over a quarter of a second at most.
+position over a quarter of a second at most, without ever being further from
+it than it was. The same holds wherever else the redrawing ends.
 
 ## Where it works
 

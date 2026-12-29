@@ -37,10 +37,10 @@ const RATE: u64 = 48_000;
 const QUIET: u64 = 150_000;
 
 /// How much louder or softer in a speaker an object is for being drawn, at
-/// most, as a part of its level: that of half a step on each axis, on the
-/// floor, and up the room, where a step is twice as long.
+/// most, as a part of its level: that of half a step on one axis, and on two
+/// at once or up the room, where a step is twice as long.
 const HALF_A_STEP: f32 = 0.08;
-const HALF_A_STEP_UP: f32 = 0.14;
+const HALF_A_STEP_TWICE: f32 = 0.14;
 
 /// The same numbers each time (xorshift).
 struct Random(u64);
@@ -100,6 +100,9 @@ struct Stream {
     after_none: Vec<usize>,
 }
 
+/// The samples in a millisecond, at most.
+const MISSED: usize = RATE as usize / 1000;
+
 /// The samples the renderer looks an object's gains up once for.
 const STRIDE: usize = 8;
 
@@ -140,9 +143,20 @@ fn stream(seed: u64) -> Stream {
     }
     let speed: [f64; 2] = [0, 1].map(|_| 0.05 + random.below(20) as f64 / 100.0);
     let up = random.one_in(2);
+    // In some, the first one walks towards the listener and goes some steps at
+    // once to a side, now and then: that is what two speakers tell.
+    let crossing = random.one_in(2);
+    let every = 3000 + random.below(9000);
+    let sides: Vec<f64> = (0..=(length + 8192) / every)
+        .map(|_| match crossing {
+            true => random.below(9) as f64 / 31.0,
+            false => 0.0,
+        })
+        .collect();
     let walk = |id: u32, at: u64| {
         let way = at as f64 / RATE as f64 * speed[id as usize] - 0.3;
         match id {
+            0 if crossing => place([sides[(at / every) as usize] - 0.1, -way, 0.0]),
             0 => place([way, 1.0, 0.0]),
             _ => place([-way, -way, if up { (way + 0.3).min(1.0) } else { 0.0 }]),
         }
@@ -396,7 +410,11 @@ fn stream(seed: u64) -> Stream {
         packets,
         walked,
         samples: at,
-        half_a_step: if up { HALF_A_STEP_UP } else { HALF_A_STEP },
+        half_a_step: if walkers > 1 || crossing {
+            HALF_A_STEP_TWICE
+        } else {
+            HALF_A_STEP
+        },
         after_none,
     }
 }
@@ -638,7 +656,12 @@ fn compared(
             let at = both().position(|(off, on)| differs(off, on));
             at.map(|at| (at, count, off.levels[at], on.levels[at]))
         };
-        if let Some(what) = first(&|off, on| (*off == [0.0; SPEAKERS]) != (*on == [0.0; SPEAKERS]))
+        // (A fade to nothing may end a sample sooner, for a rounding.)
+        const NEXT_TO_NOTHING: f32 = 1e-4;
+        let silent = |levels: &[f32; SPEAKERS]| *levels == [0.0; SPEAKERS];
+        let heard = |levels: &[f32; SPEAKERS]| levels.iter().any(|&l| l > NEXT_TO_NOTHING);
+        if let Some(what) =
+            first(&|off, on| (silent(off) && heard(on)) || (silent(on) && heard(off)))
         {
             say(format!("silent in one and not in the other: {what:?}"));
         }
@@ -647,12 +670,24 @@ fn compared(
         {
             say(format!("not what stands there: {what:?}"));
         }
-        let far = |off: &[f32; SPEAKERS], on: &[f32; SPEAKERS]| {
+        // But for the millisecond a corner may be passed over by.
+        let last = off.levels.len() - 1;
+        let far = |at: &usize| {
+            let (off, on, all) = (&off.levels[*at], &on.levels[*at], &off.levels);
+            let near = [
+                &all[at.saturating_sub(MISSED)],
+                &all[(at + MISSED).min(last)],
+            ];
             let level = off.iter().map(|level| level * level).sum::<f32>().sqrt();
-            (0..SPEAKERS)
-                .any(|speaker| (off[speaker] - on[speaker]).abs() > half_a_step * level + 1e-4)
+            (0..SPEAKERS).any(|speaker| {
+                let missed = near.map(|near| (near[speaker] - off[speaker]).abs());
+                let slack = half_a_step * level + missed[0].max(missed[1]) + 1e-4;
+                (off[speaker] - on[speaker]).abs() > slack
+            })
         };
-        if let Some(what) = first(&far) {
+        let mut astray = (0..=last).filter(far);
+        if let Some(at) = astray.next() {
+            let what = (at, 1 + astray.count(), off.levels[at], on.levels[at]);
             say(format!("not on the path: {what:?}"));
         }
         if off.levels.last() != on.levels.last() {
@@ -834,7 +869,7 @@ fn a_stream_is_heard_as_without_whatever_it_states() {
     let asked: Option<Range<u64>> = asked;
     // (The last ones found what the first do not.)
     let seeds: Vec<u64> = asked.map_or_else(
-        || (0..8).chain([290, 596, 614]).collect(),
+        || (0..8).chain([9, 290, 596, 614, 2627]).collect(),
         Iterator::collect,
     );
     let (mut wrong, mut active, all) = (Vec::new(), 0, seeds.len());
@@ -851,5 +886,5 @@ fn a_stream_is_heard_as_without_whatever_it_states() {
         wrong.len(),
         wrong.join("\n")
     );
-    assert!(all < 11 || active * 3 > all, "{active} of {all} drawn");
+    assert!(all < 8 || active * 3 > all, "{active} of {all} drawn");
 }
