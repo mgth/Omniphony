@@ -34,6 +34,10 @@ const AUDIT_TOLERANCE_FRAMES: f64 = 8.0;
 /// timeline.
 pub(super) const FILL_POS: u64 = u64::MAX;
 
+/// What a device may still have to play once it says that all is heard (s): not
+/// every backend knows the whole of its delay.
+const DEVICE_HOLDS_S: f64 = 0.1;
+
 /// What an epoch plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EpochKind {
@@ -473,7 +477,8 @@ impl Epoch {
         };
         let waiting = self.pending.iter().map(|(b, from)| b.n_frames - from);
         let end = self.pushed_frames + waiting.sum::<usize>() as u64;
-        let lasts = (end - taken(self, device)) as f64 / f64::from(device.format.rate.max(1));
+        let rate = f64::from(device.format.rate.max(1));
+        let lasts = (end - taken(self, device)) as f64 / rate;
         let until = Instant::now() + Duration::from_secs_f64(lasts) + OUTPUT_WAIT;
         // What comes before `end` is yet to be taken, or heard. (An output that
         // has played and stopped is not waited for.)
@@ -481,7 +486,12 @@ impl Epoch {
             ep.device.as_ref().is_some_and(|d| {
                 let (gone, streams) = (d.output.invalidated(), d.output.is_streaming());
                 let heard = ep.telemetry.heard_frame(reference_now_s());
-                let late = |heard| taken(ep, d) < end || heard < end as f64;
+                // (Or a cycle more, for one of long cycles.)
+                let holds = ep
+                    .telemetry
+                    .paced_demand_frames()
+                    .max(DEVICE_HOLDS_S * rate);
+                let late = |heard| taken(ep, d) < end || heard < end as f64 + holds;
                 !gone && heard.is_none_or(|heard| streams && late(heard))
             })
         };
@@ -497,6 +507,10 @@ impl Epoch {
             std::thread::sleep(Duration::from_millis(2));
             self.pump_pending(engine);
         }
+        // What is left of that silence is not a loss.
+        if self.pushed_frames >= end {
+            self.pending.clear();
+        }
     }
 
     /// Once the stream is over and everything rendered is in the ring (or
@@ -510,7 +524,7 @@ impl Epoch {
             // What the ring holds, at the device's pace.
             Some(device) if self.paced => {
                 let level = device.producer.capacity() - device.producer.free();
-                level as f64 / device.format.rate as f64 + 0.1
+                level as f64 / device.format.rate as f64 + DEVICE_HOLDS_S
             }
             // What the latency holds.
             Some(_) => held_target_ms / 1e3 + 0.05,

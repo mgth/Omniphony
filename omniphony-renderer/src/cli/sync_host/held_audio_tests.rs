@@ -173,7 +173,9 @@ impl OutputStream for Playing {
 struct Callback {
     core: OutputCore,
     cycle: usize,
-    /// How much later a cycle is heard, in frames.
+    /// How much later it says a cycle is heard, and how much later it is, in
+    /// frames.
+    said: usize,
     delay: usize,
     /// When it starts, and stops for good.
     from: Instant,
@@ -199,7 +201,7 @@ impl Callback {
             let timing = DeviceTiming {
                 t_s: reference_now_s() - due.elapsed().as_secs_f64(),
                 position_frames: (self.cycles * self.cycle) as f64,
-                heard_delay_s: self.delay as f64 / 48_000.0,
+                heard_delay_s: self.said as f64 / 48_000.0,
             };
             self.core.process(timing, &mut out, SPEAKERS);
             self.out.extend(out.iter().step_by(SPEAKERS));
@@ -527,19 +529,20 @@ fn another_rate_waits_for_the_device_as_it_is() {
     let ms = Duration::from_millis;
     let ever = ms(60_000);
     // With the option or not: the packets at the first rate, the cycle, how
-    // much later it is heard, when it starts and stops.
-    for (on, packets, cycle, delay, starts, stops) in [
-        (true, 22, 1024, 1024, ms(0), ever),
-        (true, 22, 4096, 4096, ms(0), ever),
-        (true, 22, 8192, 8192, ms(0), ever),
-        (true, 1, 8192, 8192, ms(0), ever),
-        (true, 1, 4096, 4096, ms(0), ever),
-        (true, 1, 8192, 1024, ms(0), ever),
-        (true, 3, 1024, 1024, ms(1300), ever),
-        (true, 12, 1024, 1024, ms(0), ms(150)),
-        (false, 22, 1024, 1024, ms(0), ever),
-        (false, 22, 8192, 8192, ms(0), ever),
-        (false, 1, 8192, 8192, ms(0), ever),
+    // much later it says it is heard and is, when it starts and stops.
+    for (on, packets, cycle, [said, delay], starts, stops) in [
+        // (Not every output knows the whole of its delay.)
+        (true, 22, 1024, [1024, 4096], ms(0), ever),
+        (true, 22, 4096, [4096, 4096], ms(0), ever),
+        (true, 22, 8192, [8192, 16384], ms(0), ever),
+        (true, 1, 8192, [8192, 8192], ms(0), ever),
+        (true, 1, 4096, [4096, 4096], ms(0), ever),
+        (true, 1, 8192, [1024, 1024], ms(0), ever),
+        (true, 3, 1024, [1024, 1024], ms(1300), ever),
+        (true, 12, 1024, [1024, 1024], ms(0), ms(150)),
+        (false, 22, 1024, [1024, 4096], ms(0), ever),
+        (false, 22, 8192, [8192, 8192], ms(0), ever),
+        (false, 1, 8192, [8192, 16384], ms(0), ever),
     ] {
         let heard = Rc::<Cell<usize>>::default();
         let first = Cell::new(Some(Rc::clone(&heard)));
@@ -555,6 +558,7 @@ fn another_rate_waits_for_the_device_as_it_is() {
                     Box::new(Core(RefCell::new(Callback {
                         core: OutputCore::new(config, ring, tap.clone(), telemetry.clone()),
                         cycle,
+                        said,
                         delay,
                         from,
                         until: from + stops,
@@ -580,6 +584,7 @@ fn another_rate_waits_for_the_device_as_it_is() {
         assert_eq!(host.engine.holds_back(), on);
         let ended = Instant::now();
         host.end();
+        let dropped = host.epoch.as_ref().unwrap().dropped_frames;
         let (heard, all) = (heard.get(), usize::from(packets) * PACKET);
         if stops == ever {
             // (The first few are next to nothing each time it fades in, which
@@ -588,6 +593,7 @@ fn another_rate_waits_for_the_device_as_it_is() {
                 heard + CYCLE / 2 >= all,
                 "{on}, {packets}, {cycle}, {delay}: {heard} of {all}"
             );
+            assert_eq!(dropped, 0, "{on}, {packets}, {cycle}, {delay}");
         } else {
             assert!(heard < all);
             assert!(ended.elapsed() < OUTPUT_WAIT, "{:?}", ended.elapsed());
