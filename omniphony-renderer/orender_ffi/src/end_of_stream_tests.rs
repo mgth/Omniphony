@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 const LENGTHS: [u8; 9] = [0, 48, 0, 0, 48, 0, 48, 0, 0];
 
 /// A packet is `[length, held]`: a stereo frame of that many samples, given at
-/// once or, `held`, by an empty packet once the input ends.
+/// once or, `held`, by an empty packet once the input ends. `[length, 0, n]`
+/// gives `n` of them at once.
 #[derive(Default)]
 struct Scripted {
     held: VecDeque<u8>,
@@ -27,9 +28,14 @@ struct Scripted {
 
 impl FormatBridge for Scripted {
     fn push_packet(&mut self, data: RSlice<'_, u8>, _: RInputTransport, _: u8) -> RPushResult {
+        let mut frames = 1;
         let length = match data.as_slice() {
             [] => self.held.pop_front(),
             [length, 0] => Some(*length),
+            [length, 0, n] => {
+                frames = usize::from(*n);
+                Some(*length)
+            }
             [length, ..] => {
                 self.held.push_back(*length);
                 None
@@ -48,7 +54,7 @@ impl FormatBridge for Scripted {
             is_new_segment: false,
         };
         RPushResult {
-            frames: length.into_iter().map(frame).collect(),
+            frames: length.into_iter().cycle().take(frames).map(frame).collect(),
             error_message: RString::new(),
             did_reset: false,
         }
@@ -136,7 +142,7 @@ fn session(layout: SpeakerLayout) -> *mut OrenderRenderer {
 
 /// Frames that a packet, or a drain for `None`, gives.
 fn call(handle: *mut OrenderRenderer, packet: Option<&[u8]>) -> usize {
-    let mut out = [0f32; 4096];
+    let mut out = [0f32; 8192];
     let (mut frames, mut channels, mut pts) = (usize::MAX, 0, 0);
     let (o, room) = (out.as_mut_ptr(), out.len());
     // SAFETY: a live handle, and buffers of the lengths passed.
@@ -206,51 +212,61 @@ fn frames_without_samples_are_not_the_end_of_the_stream() {
 }
 
 /// Two packets are given back in one call while the look-ahead shrinks: not
-/// when the output changes width between them, a call having one width.
+/// when the output changes width, a call having one. What follows the change in
+/// its own packet is lost with the look-ahead or not.
 #[test]
 fn no_packet_is_lost_when_the_output_changes_width_as_the_look_ahead_ends() {
     let _lock = SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Longer than the fade between the two outputs, and in all than what the
-    // look-ahead holds.
-    const PACKET: [u8; 2] = [255, 0];
+    // In all, more than what the look-ahead holds.
     const PACKETS: usize = 150;
+    let lost = |ahead: &CStr, threaded: &CStr, to_headphones: bool, packet: [u8; 3]| {
+        let handle = session(SpeakerLayout::preset("5.1").unwrap());
+        orender_engine::overlay::session_started();
+        // SAFETY: a live handle and nul-terminated strings.
+        unsafe {
+            let set = |key: &CStr, value: &CStr| {
+                assert_eq!(orender_set_option(handle, key.as_ptr(), value.as_ptr()), 0);
+            };
+            set(c"decode_thread", threaded);
+            set(c"look_ahead", ahead);
+        }
+        let output = |headphones: bool, curves: bool| {
+            // SAFETY: a live handle.
+            let engine = unsafe { &*(handle as *const Engine) };
+            let control = engine.renderer_control();
+            let mut live = control.live.write();
+            live.options.object_curves = curves;
+            live.binaural.output_mode = if headphones {
+                OutputMode::Binaural
+            } else {
+                OutputMode::SpeakerArray
+            };
+        };
+        // SAFETY: a live handle.
+        let width = || unsafe { &*(handle as *const Engine) }.channel_count();
+        let give = || -> usize { (0..PACKETS).map(|_| call(handle, Some(&packet))).sum() };
+        let all = PACKETS * usize::from(packet[0]) * usize::from(packet[2]);
+        output(!to_headphones, true);
+        let before = give();
+        let first = width();
+        assert!(before > 0 && (ahead == c"off" || before < all - 20_000));
+        output(to_headphones, false);
+        let played = before + give() + drain(handle);
+        assert_ne!(width(), first);
+        // SAFETY: made by `session`, freed once.
+        unsafe { orender_destroy(handle) };
+        2 * all - played
+    };
     for threaded in [c"off", c"on"] {
         for to_headphones in [true, false] {
-            let handle = session(SpeakerLayout::preset("5.1").unwrap());
-            orender_engine::overlay::session_started();
-            let output = |headphones: bool, curves: bool| {
-                // SAFETY: a live handle.
-                let engine = unsafe { &*(handle as *const Engine) };
-                let control = engine.renderer_control();
-                let mut live = control.live.write();
-                live.options.object_curves = curves;
-                live.binaural.output_mode = if headphones {
-                    OutputMode::Binaural
-                } else {
-                    OutputMode::SpeakerArray
-                };
-            };
-            // SAFETY: a live handle and nul-terminated strings.
-            unsafe {
-                let set = |key: &CStr, value: &CStr| {
-                    assert_eq!(orender_set_option(handle, key.as_ptr(), value.as_ptr()), 0);
-                };
-                set(c"decode_thread", threaded);
-                set(c"look_ahead", c"live");
+            // The fade between the outputs lasts 240 samples: over in one
+            // frame, and in the sixth of twelve.
+            for (packet, own) in [([255, 0, 1], 0), ([40, 0, 12], 240)] {
+                for ahead in [c"off", c"live"] {
+                    let lost = lost(ahead, threaded, to_headphones, packet);
+                    assert_eq!(lost, own, "{ahead:?}, {threaded:?}, {to_headphones}");
+                }
             }
-            output(!to_headphones, true);
-            let give = |n: usize| (0..n).map(|_| call(handle, Some(&PACKET))).sum::<usize>();
-            let before = give(PACKETS);
-            assert!((1..PACKETS * 255).contains(&before), "some are held");
-            // SAFETY: a live handle.
-            let width = || unsafe { &*(handle as *const Engine) }.channel_count();
-            let first = width();
-            output(to_headphones, false);
-            let played = before + give(PACKETS) + drain(handle);
-            assert_ne!(width(), first);
-            assert_eq!(played, 2 * PACKETS * 255, "{threaded:?}, {to_headphones}");
-            // SAFETY: made by `session`, freed once.
-            unsafe { orender_destroy(handle) };
         }
     }
 }
