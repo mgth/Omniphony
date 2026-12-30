@@ -1447,7 +1447,11 @@ impl Engine {
             return Ok(Vec::new());
         };
         let mut out = self.render_held(due)?;
-        if !self.look_ahead.next_failed()
+        // A call gives audio of one width: when the output has just changed
+        // (headphones or speakers), the next packet is for the next call.
+        let width = self.channel_count();
+        if out.last().is_none_or(|block| block.n_channels == width)
+            && !self.look_ahead.next_failed()
             && let Some(extra) = self.look_ahead.pop_due()
         {
             out.extend(self.render_held(extra)?);

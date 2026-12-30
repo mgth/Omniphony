@@ -11,6 +11,7 @@ use orender_engine::bridge_loader::{BridgeLibs, LoadedBridge};
 use orender_engine::bridge_set::BridgeSet;
 use orender_engine::decode_step::LogLevelSync;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
+use renderer::live_params::OutputMode;
 use renderer::speaker_layout::SpeakerLayout;
 use std::collections::VecDeque;
 
@@ -106,11 +107,11 @@ extern "C" fn input_codecs() -> RVec<RString> {
 }
 
 /// A handle as `orender_create` gives, on [`Scripted`].
-fn session() -> *mut OrenderRenderer {
+fn session(layout: SpeakerLayout) -> *mut OrenderRenderer {
     let bridge = new_bridge(false);
     let renderer = build_spatial_renderer(
         &HostBuildOptions::default(),
-        SpeakerLayout::preset_stereo().unwrap(),
+        layout,
         48_000,
         bridge.vbap_cartesian_defaults(),
         bridge.preferred_vbap_table_mode(),
@@ -171,7 +172,7 @@ fn frames_without_samples_are_not_the_end_of_the_stream() {
     for threaded in [c"off", c"on"] {
         for ahead in [c"off", c"live"] {
             for held in [0, 1] {
-                let handle = session();
+                let handle = session(SpeakerLayout::preset_stereo().unwrap());
                 orender_engine::overlay::session_started();
                 // SAFETY: a live handle and nul-terminated strings.
                 unsafe {
@@ -200,6 +201,56 @@ fn frames_without_samples_are_not_the_end_of_the_stream() {
                 // SAFETY: made by `session`, freed once.
                 unsafe { orender_destroy(handle) };
             }
+        }
+    }
+}
+
+/// Two packets are given back in one call while the look-ahead shrinks: not
+/// when the output changes width between them, a call having one width.
+#[test]
+fn no_packet_is_lost_when_the_output_changes_width_as_the_look_ahead_ends() {
+    let _lock = SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Longer than the fade between the two outputs, and in all than what the
+    // look-ahead holds.
+    const PACKET: [u8; 2] = [255, 0];
+    const PACKETS: usize = 150;
+    for threaded in [c"off", c"on"] {
+        for to_headphones in [true, false] {
+            let handle = session(SpeakerLayout::preset("5.1").unwrap());
+            orender_engine::overlay::session_started();
+            let output = |headphones: bool, curves: bool| {
+                // SAFETY: a live handle.
+                let engine = unsafe { &*(handle as *const Engine) };
+                let control = engine.renderer_control();
+                let mut live = control.live.write();
+                live.options.object_curves = curves;
+                live.binaural.output_mode = if headphones {
+                    OutputMode::Binaural
+                } else {
+                    OutputMode::SpeakerArray
+                };
+            };
+            // SAFETY: a live handle and nul-terminated strings.
+            unsafe {
+                let set = |key: &CStr, value: &CStr| {
+                    assert_eq!(orender_set_option(handle, key.as_ptr(), value.as_ptr()), 0);
+                };
+                set(c"decode_thread", threaded);
+                set(c"look_ahead", c"live");
+            }
+            output(!to_headphones, true);
+            let give = |n: usize| (0..n).map(|_| call(handle, Some(&PACKET))).sum::<usize>();
+            let before = give(PACKETS);
+            assert!((1..PACKETS * 255).contains(&before), "some are held");
+            // SAFETY: a live handle.
+            let width = || unsafe { &*(handle as *const Engine) }.channel_count();
+            let first = width();
+            output(to_headphones, false);
+            let played = before + give(PACKETS) + drain(handle);
+            assert_ne!(width(), first);
+            assert_eq!(played, 2 * PACKETS * 255, "{threaded:?}, {to_headphones}");
+            // SAFETY: made by `session`, freed once.
+            unsafe { orender_destroy(handle) };
         }
     }
 }
