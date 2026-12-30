@@ -61,6 +61,7 @@ struct InputDomainState {
     drc_mode: Option<String>,
     drc_weight: Option<f32>,
     supported_drc_modes: Option<Vec<String>>,
+    object_curves: Option<crate::model::app_state::ObjectCurves>,
     channel_tags: Option<Vec<crate::model::app_state::ChannelTag>>,
     requested: Option<RequestedInputDomainState>,
     applied: Option<AppliedInputDomainState>,
@@ -523,6 +524,9 @@ pub fn apply_input_domain_state(s: &mut AppState, value: &str) -> bool {
     }
     if let Some(supported_drc_modes) = parsed.supported_drc_modes {
         s.supported_drc_modes = supported_drc_modes;
+    }
+    if let Some(object_curves) = parsed.object_curves {
+        s.object_curves = Some(object_curves);
     }
     if let Some(channel_tags) = parsed.channel_tags {
         s.channel_tags = channel_tags;
@@ -1363,6 +1367,31 @@ mod domain_state_tests {
         });
         assert!((speaker.x - 1.0).abs() < 1e-6, "x {}", speaker.x);
         assert!(speaker.y.abs() < 1e-6 && speaker.z.abs() < 1e-6);
+    }
+
+    /// What becomes of `object_curves` arrives with the input state, which is
+    /// also sent in parts: one without it changes nothing, and a state the
+    /// Studio does not know does not lose the rest of the message.
+    #[test]
+    fn what_becomes_of_the_object_curves_is_read() {
+        use crate::model::app_state::ObjectCurves;
+        let mut state = AppState::default();
+        assert_eq!(state.object_curves, None);
+        for (sent, read) in [
+            ("off", ObjectCurves::Off),
+            ("unsupported", ObjectCurves::Unsupported),
+            ("live_input", ObjectCurves::LiveInput),
+            ("idle", ObjectCurves::Idle),
+            ("active", ObjectCurves::Active),
+            ("of_a_later_renderer", ObjectCurves::Unknown),
+        ] {
+            let message = serde_json::json!({ "objectCurves": sent, "drcMode": sent });
+            assert!(apply_input_domain_state(&mut state, &message.to_string()));
+            assert_eq!(state.object_curves, Some(read), "{sent}");
+            assert_eq!(state.drc_mode.as_deref(), Some(sent));
+            apply_input_domain_state(&mut state, r#"{"drcWeight":0.5}"#);
+            assert_eq!(state.object_curves, Some(read), "{sent}, then nothing");
+        }
     }
 
     /// A speaker's correction filter arrives with the live layout, and how the

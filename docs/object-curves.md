@@ -73,6 +73,8 @@ Try it on a slow movement you know, and judge for yourself.
 
 ## Turning it on
 
+In Studio with the advanced settings on, "Smooth object paths" in the
+Renderer section, which also says what becomes of it; or
 `render.object_curves: true` in `config.yaml`, `--object-curves` on the
 command line, or `/omniphony/control/option object_curves 1` over OSC. Like
 every option that changes what is heard, it is kept only by a Save.

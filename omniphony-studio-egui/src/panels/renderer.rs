@@ -249,6 +249,7 @@ impl StudioSpike {
                 if path.speakers_render() {
                     app.crossover_group(ui);
                 }
+                super::object_curves::group(ui, &app.host);
             },
         );
     }
