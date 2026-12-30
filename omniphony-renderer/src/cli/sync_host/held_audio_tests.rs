@@ -541,6 +541,7 @@ fn another_rate_waits_for_the_device_as_it_is() {
         (true, 22, 64, [64, 64], ms(0), ever),
         (true, 3, 1024, [1024, 1024], ms(1300), ever),
         (true, 12, 1024, [1024, 1024], ms(0), ms(150)),
+        (true, 7, 1024, [1024, 1024], ms(1000), ms(10)),
         (false, 22, 1024, [1024, 4096], ms(0), ever),
         (false, 22, 64, [64, 64], ms(0), ever),
         (false, 22, 8192, [8192, 8192], ms(0), ever),
@@ -605,6 +606,8 @@ fn another_rate_waits_for_the_device_as_it_is() {
             assert!(starved < 5, "{on}, {packets}, {cycle}: {starved} times");
         } else {
             assert!(heard < all);
+            // What the ring had no room for, and none of the silence behind it.
+            assert!(dropped > 0 && dropped <= (all - ahead) as u64, "{dropped}");
             assert!(ended.elapsed() < OUTPUT_WAIT, "{:?}", ended.elapsed());
         }
     }

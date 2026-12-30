@@ -495,6 +495,7 @@ impl Epoch {
                 !gone && heard.is_none_or(|heard| streams && late(heard))
             })
         };
+        let mut fed = 0;
         while playing(self)
             && !self.output_lost()
             && !sys::ShutdownHandle::is_requested()
@@ -503,15 +504,15 @@ impl Epoch {
             // Silence behind it, always some to spare: the device goes on
             // taking whole cycles, however short, and is never left without.
             if self.pending.len() < 2 {
+                fed += 1;
                 push_fill(engine, self, ctx, (DEVICE_HOLDS_S * rate) as usize);
             }
             std::thread::sleep(Duration::from_millis(2));
             self.pump_pending(engine);
         }
-        // What is left of that silence is not a loss.
-        if self.pushed_frames >= end {
-            self.pending.clear();
-        }
+        // What is left of that silence, behind all the rest, is not a loss.
+        let left = self.pending.len().saturating_sub(fed);
+        self.pending.truncate(left);
     }
 
     /// Once the stream is over and everything rendered is in the ring (or
