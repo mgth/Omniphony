@@ -18,7 +18,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::backend_registry::{BackendRegistry, TopologyBuildPlan, prepare_topology_build_plan};
 use crate::gain_tables::file_config::FileConfig;
@@ -94,6 +94,34 @@ pub enum RampMode {
     Interp,
 }
 
+/// What becomes of the `object_curves` option where it plays, once it is on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ObjectCurvesState {
+    /// The player has not said that it can wait for the look-ahead.
+    #[default]
+    Unsupported,
+    /// What plays is live and cannot be read ahead of.
+    LiveInput,
+    /// There is no movement to redraw in what plays now.
+    Idle,
+    /// A movement is being redrawn.
+    Active,
+}
+
+impl ObjectCurvesState {
+    pub const ALL: [Self; 4] = [Self::Unsupported, Self::LiveInput, Self::Idle, Self::Active];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::LiveInput => "live_input",
+            Self::Idle => "idle",
+            Self::Active => "active",
+        }
+    }
+}
+
 /// The widest `LiveParams::sample_ramp_stride`: 0.67 ms at 48 kHz. Bounds the
 /// speaker stage's per-segment scratch, which lives on the stack.
 pub const MAX_SAMPLE_RAMP_STRIDE: usize = 32;
@@ -106,6 +134,12 @@ impl RampMode {
             Self::Sample => "sample",
             Self::Interp => "interp",
         }
+    }
+
+    /// Whether an object is taken along the stream's ramps, however long. In
+    /// the other modes only where they end counts.
+    pub const fn follows_ramps(self) -> bool {
+        matches!(self, Self::Frame | Self::Sample)
     }
 
     pub fn from_str(value: &str) -> Option<Self> {
@@ -2376,6 +2410,10 @@ pub struct RendererControl {
     /// dialogue level only while a stream tags dialogue.
     channel_tags: RwLock<String>,
 
+    /// What becomes of the `object_curves` option, an [`ObjectCurvesState`]:
+    /// supplied by the engine before each packet.
+    object_curves_state: AtomicU8,
+
     /// Current fixed-channel/synthesized-object applicability state supplied by
     /// the engine on declaration/topology/option changes (never per sample).
     fixed_channel_processing: RwLock<String>,
@@ -2549,6 +2587,7 @@ impl RendererControl {
             phantom_listing: RwLock::new(None),
             fixed_channel_catalog: RwLock::new("[]".to_string()),
             channel_tags: RwLock::new("[]".to_string()),
+            object_curves_state: AtomicU8::new(ObjectCurvesState::default() as u8),
             fixed_channel_processing: RwLock::new(
                 r#"{"stream":"idle","labels":[],"phantom":"no_stream","height":"no_stream"}"#
                     .to_string(),
@@ -2796,6 +2835,24 @@ impl RendererControl {
 
     pub fn channel_tags(&self) -> String {
         self.channel_tags.read().clone()
+    }
+
+    /// Publish what becomes of the `object_curves` option, only when it
+    /// changed: once per packet, a load otherwise.
+    pub fn set_object_curves_state(&self, state: ObjectCurvesState) {
+        if self.object_curves_state.load(Ordering::Relaxed) != state as u8 {
+            self.object_curves_state
+                .store(state as u8, Ordering::Relaxed);
+            self.bump_live_state();
+        }
+    }
+
+    pub fn object_curves_state(&self) -> ObjectCurvesState {
+        let state = self.object_curves_state.load(Ordering::Relaxed);
+        ObjectCurvesState::ALL
+            .into_iter()
+            .find(|candidate| *candidate as u8 == state)
+            .unwrap_or_default()
     }
 
     /// Publish a new applicability snapshot only when it actually changed.

@@ -29,6 +29,7 @@ use crate::channel_objects::{
 use crate::decode_step::{ChannelTag, Declaration};
 use crate::events::Configuration;
 use crate::object_gen::{PrepareCtx, layout_has_height};
+use crate::object_name::ObjectName;
 use crate::osc::{ObjectMeta, OscSender};
 use crate::virtual_bed::{
     BedChannelPlanner, BedPlanKind, FixedChannelPlanner, OutputWarp, OwnedPlacement,
@@ -246,7 +247,7 @@ pub struct StreamState {
     /// whether or not anyone is listening: a Studio attaching mid-stream would
     /// otherwise show unnamed objects until the next declaration, which for
     /// most content never comes.
-    pub object_names: HashMap<u32, String>,
+    pub object_names: HashMap<u32, ObjectName>,
     /// An object frame's events: the fixed prefix's plan events, then the
     /// metadata's. Filled by [`plan_object_frame`](Self::plan_object_frame);
     /// the host renders and clears it.
@@ -266,8 +267,13 @@ pub struct StreamState {
     /// rest, in order.
     shown_fixed: usize,
     shown_ids: Vec<u32>,
-    /// The ids of the payload being shown, in its order.
+    /// The plan the fixed prefix was made from
+    /// ([`FixedChannelPlanner::revision`]); `None` before the first.
+    shown_plan: Option<u64>,
+    /// The ids of the payload being shown, in its order, and its objects: kept
+    /// for their memory, so that a payload in every frame allocates nothing.
     payload_ids: Vec<u32>,
+    payload_objects: Vec<ObjectMeta>,
     /// The sample position and ramp of the payload last shown: what a
     /// refresh of its flags is sent with, so it carries the payload's own
     /// timing if it supersedes it before it is sent.
@@ -335,7 +341,9 @@ impl StreamState {
             shown_channels: Vec::new(),
             shown_fixed: 0,
             shown_ids: Vec::new(),
+            shown_plan: None,
             payload_ids: Vec::new(),
+            payload_objects: Vec::new(),
             shown_timing: (0, 0),
             declaration_changed: false,
             released_channels: Vec::new(),
@@ -431,6 +439,7 @@ impl StreamState {
         self.shown.clear();
         self.shown_channels.clear();
         self.shown_fixed = 0;
+        self.shown_plan = None;
         self.shown_ids.clear();
         self.declaration_changed = false;
         self.released_channels.clear();
@@ -483,25 +492,24 @@ impl StreamState {
             }
         }
         for update in meta.name_updates.iter() {
-            if self.object_names.get(&update.id).map(String::as_str) != Some(update.name.as_str()) {
-                self.object_names.insert(update.id, update.name.to_string());
+            if self.object_names.get(&update.id).map(ObjectName::as_str)
+                != Some(update.name.as_str())
+            {
+                self.object_names
+                    .insert(update.id, update.name.as_str().into());
                 self.names_changed = true;
             }
         }
     }
 
-    /// Plan one metadata frame of an object stream into
-    /// [`frame_events`](Self::frame_events): the fixed prefix through the
-    /// shared channel planner (virtualized by default, per-entry direct opt-in,
-    /// exactly as channel content; cached until an input changes), then the
-    /// objects and the stream's channel gains.
-    pub fn plan_object_frame(
-        &mut self,
-        labels: &[RChannelLabel],
-        meta: &RMetadataFrame,
-        conf: &Configuration,
-        renderer: &SpatialRenderer,
-    ) {
+    /// Plan the fixed prefix of an object stream into
+    /// [`frame_events`](Self::frame_events), through the shared channel planner
+    /// (virtualized by default, per-entry direct opt-in, exactly as channel
+    /// content; cached until an input changes). Before each payload of the
+    /// stream, and not before one that `object_curves` made: planned anew, the
+    /// channels are at the gains of the bed, until the stream's own payload
+    /// states theirs.
+    pub fn plan_fixed(&mut self, labels: &[RChannelLabel], renderer: &SpatialRenderer) {
         self.fixed_planner.plan_object_stream_fixed(
             labels,
             self.declaration.family,
@@ -509,6 +517,13 @@ impl StreamState {
             renderer,
             &mut self.frame_events,
         );
+    }
+
+    /// Plan one metadata frame of an object stream into
+    /// [`frame_events`](Self::frame_events), after its
+    /// [fixed prefix](Self::plan_fixed): the objects and the stream's channel
+    /// gains.
+    pub fn plan_object_frame(&mut self, meta: &RMetadataFrame, conf: &Configuration) {
         // A declaration hands channels to objects, whether or not this
         // payload places them: each declared channel is claimed by its
         // object first, so no object inherits another's motion.
@@ -566,31 +581,35 @@ impl StreamState {
         renderer: Option<&SpatialRenderer>,
         conf: &Configuration,
     ) -> &[ObjectMeta] {
-        self.shown.drain(..self.shown_fixed);
-        let payload = crate::spatial::build_object_metas(
+        crate::spatial::build_object_metas(
             conf,
             self.coordinate_format,
             &self.object_names,
             &mut self.payload_ids,
+            &mut self.payload_objects,
         );
-        if self.object_channels.is_empty() {
-            // Nothing declared to keep: the payload is the list.
-            self.shown.clear();
+        // Nothing declared to keep: the payload is the list, in its order.
+        let undeclared = self.object_channels.is_empty();
+        if undeclared {
             self.shown_ids.clear();
         }
-        for (&id, object) in self.payload_ids.iter().zip(payload) {
-            match self.shown_ids.iter().position(|&shown| shown == id) {
-                Some(slot) => self.shown[slot] = object,
-                None => {
-                    self.shown_ids.push(id);
-                    self.shown.push(object);
-                }
+        for (&id, object) in self.payload_ids.iter().zip(&self.payload_objects) {
+            let kept = self.shown_ids.iter().position(|&shown| shown == id);
+            let slot = kept.unwrap_or(self.shown_ids.len());
+            if kept.is_none() {
+                self.shown_ids.push(id);
             }
+            match self.shown.get_mut(self.shown_fixed + slot) {
+                Some(shown) => shown.clone_from(object),
+                None => self.shown.push(object.clone()),
+            }
+        }
+        if undeclared {
+            self.shown.truncate(self.shown_fixed + self.shown_ids.len());
         }
         // A name update reaches the objects the payload leaves out too.
         let names_changed = std::mem::take(&mut self.names_changed);
-        for (object, id) in self
-            .shown
+        for (object, id) in self.shown[self.shown_fixed..]
             .iter_mut()
             .zip(&self.shown_ids)
             .filter(|_| names_changed)
@@ -601,7 +620,7 @@ impl StreamState {
                 object.name.clone_from(name);
             }
         }
-        if !self.object_channels.is_empty() {
+        if !undeclared {
             let mut slot = 0;
             while slot < self.shown_ids.len() {
                 let id = self.shown_ids[slot];
@@ -613,26 +632,30 @@ impl StreamState {
                     slot += 1;
                 } else {
                     self.shown_ids.remove(slot);
-                    self.shown.remove(slot);
+                    self.shown.remove(self.shown_fixed + slot);
                 }
             }
+        }
+        let plan = renderer.map(|_| self.fixed_planner.revision());
+        if plan != self.shown_plan {
+            self.shown_plan = plan;
+            let fixed = renderer
+                .and_then(|renderer| {
+                    build_fixed_channel_objects(
+                        renderer,
+                        self.fixed_planner.fixed_labels(),
+                        self.declaration.family,
+                        &self.declaration.poses,
+                    )
+                })
+                .unwrap_or_default();
+            let before = std::mem::replace(&mut self.shown_fixed, fixed.len());
+            self.shown.splice(0..before, fixed);
         }
         // An object is the channel its declaration routes it to, whatever
         // its place in the payload.
         self.shown_channels.clear();
-        let fixed = renderer
-            .and_then(|renderer| {
-                build_fixed_channel_objects(
-                    renderer,
-                    self.fixed_planner.fixed_labels(),
-                    self.declaration.family,
-                    &self.declaration.poses,
-                )
-            })
-            .unwrap_or_default();
-        self.shown_fixed = fixed.len();
-        self.shown_channels.resize(fixed.len(), None);
-        self.shown.splice(0..0, fixed);
+        self.shown_channels.resize(self.shown_fixed, None);
         self.shown_channels.extend(self.shown_ids.iter().map(|id| {
             self.object_channels
                 .iter()
@@ -658,6 +681,26 @@ impl StreamState {
         changed
     }
 
+    /// Keep the memory of `objects` at most, or of those shown.
+    pub fn shrink_shown(&mut self, objects: usize) {
+        self.payload_ids.clear();
+        self.payload_ids.shrink_to(objects);
+        self.payload_objects.clear();
+        self.payload_objects.shrink_to(objects);
+        self.shown.shrink_to(objects);
+        self.shown_ids.shrink_to(objects);
+        self.shown_channels.shrink_to(objects);
+    }
+
+    /// The most objects any of these lists has the memory of.
+    #[cfg(test)]
+    pub(crate) fn shown_room(&self) -> usize {
+        let lists = [self.payload_objects.capacity(), self.shown.capacity()];
+        let ids = [self.payload_ids.capacity(), self.shown_ids.capacity()];
+        let all = lists.into_iter().chain(ids);
+        all.max().unwrap().max(self.shown_channels.capacity())
+    }
+
     /// Nobody is shown the objects: forget them, so a client that attaches
     /// before the next payload is shown is sent nothing stale.
     pub fn forget_shown(&mut self) {
@@ -665,6 +708,7 @@ impl StreamState {
         self.shown_channels.clear();
         self.shown_ids.clear();
         self.shown_fixed = 0;
+        self.shown_plan = None;
     }
 
     /// The objects an object frame last showed.

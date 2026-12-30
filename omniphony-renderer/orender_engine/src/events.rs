@@ -63,6 +63,7 @@ impl Event {
     }
 }
 
+#[derive(Default)]
 pub struct Configuration {
     pub events: Vec<Event>,
 }
@@ -93,6 +94,23 @@ impl From<bridge_api::REvent> for Event {
 
 impl From<&bridge_api::RMetadataFrame> for Configuration {
     fn from(frame: &bridge_api::RMetadataFrame) -> Self {
-        Self::new(frame.events.iter().cloned().map(Event::from).collect())
+        let mut conf = Self::default();
+        conf.refill(frame);
+        conf
+    }
+}
+
+/// The events whose memory is kept whatever the stream does: more than most
+/// payloads have. What longer ones take is given back once there has been none
+/// for a while (`FramePipeline::prepare`), not after each: a stream may state
+/// a few objects between two of them.
+pub(crate) const KEPT_EVENTS: usize = 256;
+
+impl Configuration {
+    /// What `frame` states in place of what was here, in the same memory.
+    pub fn refill(&mut self, frame: &bridge_api::RMetadataFrame) {
+        self.events.clear();
+        self.events
+            .extend(frame.events.iter().cloned().map(Event::from));
     }
 }

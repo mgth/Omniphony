@@ -92,6 +92,7 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `use_loudness` | bool | `false` | — | — | `/control/loudness` |
 | `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"sample"` | — | — | `/control/ramp_mode` |
 | `sample_ramp_stride` | int [1, 32] | `8` | — | — | — |
+| `object_curves` | bool | `false` | — | — | — |
 | `drc_mode` | string | `"Off"` | — | — | `/control/input/drc_mode` |
 | `drc_weight` | float [0, 1], step 0.01 | `1` | — | — | `/control/input/drc_weight` |
 | `output_correction` | bool | `true` | — | — | — |

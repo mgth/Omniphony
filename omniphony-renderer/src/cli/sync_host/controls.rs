@@ -310,13 +310,13 @@ impl Controls {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use orender_engine::{OscOverrides, OscSettings};
     use renderer::options::RawOptionValue;
     use renderer::test_support::fixture_control;
 
-    fn config() -> HostConfig {
+    pub(in crate::cli::sync_host) fn config() -> HostConfig {
         HostConfig {
             config_path: None,
             resolved_config: None,

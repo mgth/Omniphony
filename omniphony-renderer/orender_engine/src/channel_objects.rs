@@ -360,17 +360,17 @@ impl ChannelObjectStages {
     /// reads as the feature being broken.
     pub fn object_metas(&self) -> impl Iterator<Item = ObjectMeta> + '_ {
         self.specs().map(|spec| ObjectMeta {
-            name: spec.name.clone(),
+            name: spec.name.as_str().into(),
             x: spec.position[0] as f32,
             y: spec.position[1] as f32,
             z: spec.position[2] as f32,
-            coord_mode: "cartesian".to_string(),
+            coord_mode: "cartesian",
             direct_speaker_index: None,
             gain: f32::from(spec.gain_db),
             priority: 0.0,
             size: spec.size,
             fixed: false,
-            label: String::new(),
+            label: Default::default(),
             kind: spec.kind,
             still: false,
         })

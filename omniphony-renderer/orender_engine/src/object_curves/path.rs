@@ -14,10 +14,16 @@ pub(super) const ON_GRID: f64 = 0.02;
 
 /// Corners held at most. A payload makes two, and one comes every 32 ms at
 /// most in the streams this is for: 300 for the time looked at.
-const MAX_CORNERS: usize = 640;
+pub(super) const MAX_CORNERS: usize = 640;
 
 /// A position, then a size: what one ramp takes an object to.
 pub(super) type Place = [f64; 6];
+
+/// Whether `a` and `b` are one place to the renderer, which keeps a size in
+/// less than it is stated in.
+pub(super) fn same_place(a: &Place, b: &Place) -> bool {
+    a[..3] == b[..3] && (3..6).all(|i| a[i] as f32 == b[i] as f32)
+}
 
 /// The last ramp an object was given.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +72,12 @@ pub(super) struct Point {
 pub(super) struct Track {
     pub id: u32,
     ramp: Ramp,
+    /// When it is where it is stated to be, since the stream broke off: before
+    /// that, its path starts from a place that is not known, and nothing may be
+    /// drawn. (See [`Paths::settled`].)
+    settled: u64,
+    /// Its ramp is a move at once: nothing may be drawn on it.
+    at_once: bool,
     barred: bool,
     /// The stream broke off, or never stated it: its next position is where it
     /// starts, not where it goes.
@@ -86,10 +98,25 @@ pub(super) struct Paths {
     /// Those a payload starts at.
     pub starts: VecDeque<u64>,
     pub tracks: Vec<Track>,
+    /// The points of forgotten tracks, empty, for the memory: a stream that
+    /// breaks off again and again has its objects followed anew each time.
+    pub spare: Vec<VecDeque<Point>>,
     /// The start of the last payload.
     last: u64,
     /// Where the stream broke off, when nothing has been stated since.
     broken: Option<u64>,
+    /// When an object not stated yet is settled. That is where the renderer
+    /// starts anew. After anything else that is not known, never: it may be on
+    /// a ramp of any length, and sent again where it is going, it keeps that
+    /// one, whatever ramp is stated then. Once it is stated, being sent to
+    /// another place is what gives it a ramp that is known.
+    pub settled: u64,
+    /// Something has been stated since the renderer started anew: until then
+    /// there is no ramp to be on, whatever breaks off.
+    pub stated: bool,
+    /// How many points have been gone over to follow the stream, less what the
+    /// audio noted since covers.
+    pub work: u64,
 }
 
 impl Paths {
@@ -100,6 +127,9 @@ impl Paths {
         if self.corners.get(index) == Some(&t) {
             return index;
         }
+        // (Making room for a point is less work than working one out.)
+        let moved = (self.corners.len() - index) as u64 / 8;
+        self.work += self.tracks.len() as u64 * (1 + moved);
         for track in &mut self.tracks {
             let before = index.checked_sub(1).map(|at| (at, track.points[at]));
             let (place, arrived) = if t >= track.ramp.start {
@@ -130,12 +160,24 @@ impl Paths {
         index
     }
 
-    /// The stream breaks off at `t`: nothing is drawn from there until each
-    /// object is stated again. Another one starts there when `anew`, and
+    /// The stream breaks off at `t`: nothing is drawn of an object from there
+    /// until its place is known again. Another one starts there when `anew`, and
     /// payloads of this one that were to come later never do. Returns whether
     /// there was anything to break off since the last time.
     pub fn break_off(&mut self, t: u64, anew: bool) -> bool {
+        let settled = match (anew, self.stated) {
+            (true, _) => t,
+            (false, true) => u64::MAX,
+            (false, false) => self.settled,
+        };
+        if self.settled != settled {
+            self.settled = settled;
+            for track in &mut self.tracks {
+                track.settled = settled;
+            }
+        }
         if anew {
+            self.stated = false;
             self.last = t;
             self.starts
                 .truncate(self.starts.partition_point(|&at| at < t));
@@ -146,29 +188,52 @@ impl Paths {
         if self.tracks.is_empty() || self.broken.is_some_and(|at| at <= t) {
             return false;
         }
-        self.broken = Some(t);
+        let broken = self.broken.replace(t);
         // From the sample before: where an object starts again is the corner
         // at `t`, and it did not go there from where it was.
-        let index = self.corner(t.saturating_sub(1));
+        // (Without room for that corner, or work left for it, from the one
+        // before it.)
+        let index = if self.corners.len() < MAX_CORNERS && !self.spent() {
+            self.corner(t.saturating_sub(1))
+        } else {
+            let after = self.corners.partition_point(|&at| at < t);
+            after.saturating_sub(1)
+        };
+        // It is broken off already from a later corner on.
+        let until = broken.map_or(self.corners.len(), |at| {
+            self.corners.partition_point(|&corner| corner < at)
+        });
+        if broken.is_some() && index >= until {
+            return true;
+        }
+        self.work += self.tracks.len() as u64 * (until - index) as u64;
         for track in &mut self.tracks {
             track.fresh = true;
             track.barred = true;
-            for point in track.points.range_mut(index..) {
+            track.settled = self.settled;
+            for point in track.points.range_mut(index..until) {
                 point.barred = true;
             }
         }
         true
     }
 
+    /// Whether following the stream has cost all it may for now.
+    fn spent(&self) -> bool {
+        self.work >= super::WORK_IN_A_ROW
+    }
+
     /// A payload states objects, from sample `start` on, over `ramp` samples,
     /// too few to be a movement when `at_once`.
     /// Returns false when it cannot be followed, which the caller answers by
-    /// breaking off there: one from before the last, or too many of them.
+    /// breaking off there: one from before the last, or too many of them, or
+    /// too much work.
     pub fn state(&mut self, start: u64, ramp: u32, at_once: bool, events: &[REvent]) -> bool {
-        if start < self.last || self.corners.len() + 2 > MAX_CORNERS {
+        if start < self.last || self.corners.len() + 2 > MAX_CORNERS || self.spent() {
             return false;
         }
         self.last = start;
+        self.stated = true;
         self.broken = None;
         if self.starts.back() != Some(&start) {
             self.starts.push_back(start);
@@ -177,16 +242,31 @@ impl Paths {
         let end = start + u64::from(ramp.max(1));
         let first = self.corner(start);
         let last = self.corner(end);
+        self.work += events.len() as u64 * (self.corners.len() - first) as u64;
         for (slot, event) in events.iter().enumerate() {
             // A payload states the same objects in the same order as the one
             // before it.
             let index = match self.tracks.get(slot) {
                 Some(track) if track.id == event.id => Some(slot),
-                _ => self.tracks.iter().position(|track| track.id == event.id),
+                _ => {
+                    self.work += self.tracks.len() as u64 / 8;
+                    self.tracks.iter().position(|track| track.id == event.id)
+                }
             };
             let index = index.unwrap_or_else(|| {
-                self.tracks
-                    .push(Track::unknown(event.id, self.corners.len()));
+                // The one with the most room: a small one would grow again.
+                self.work += (self.spare.len() / 8 + self.corners.len()) as u64;
+                let spare = self.spare.iter().enumerate();
+                let roomiest = spare.max_by_key(|(_, points)| points.capacity());
+                let roomiest = roomiest.map(|(index, _)| index);
+                let points = roomiest.map_or_else(VecDeque::new, |i| self.spare.swap_remove(i));
+                let settled = self.settled;
+                self.tracks.push(Track::unknown(
+                    event.id,
+                    self.corners.len(),
+                    points,
+                    settled,
+                ));
                 self.tracks.len() - 1
             });
             self.tracks[index].state(&self.corners, first, last, at_once, event);
@@ -209,7 +289,18 @@ impl Paths {
 
     /// Forget the objects not stated since the stream last broke off.
     pub fn forget_unstated(&mut self) {
-        self.tracks.retain(|track| !track.fresh);
+        self.forget_tracks(|track| track.fresh);
+    }
+
+    fn forget_tracks(&mut self, gone: impl Fn(&Track) -> bool) {
+        self.tracks.retain_mut(|track| {
+            let gone = gone(track);
+            if gone {
+                track.points.clear();
+                self.spare.push(std::mem::take(&mut track.points));
+            }
+            !gone
+        });
     }
 
     /// Where `track` is at `t`: between two corners, or where it stands before
@@ -231,20 +322,25 @@ impl Paths {
     pub fn clear(&mut self) {
         self.corners.clear();
         self.starts.clear();
-        self.tracks.clear();
+        self.forget_tracks(|_| true);
         self.last = 0;
         self.broken = None;
+        self.settled = 0;
+        self.stated = false;
+        self.work = 0;
     }
 }
 
 impl Track {
-    fn unknown(id: u32, corners: usize) -> Self {
+    /// Its points are kept in `points`, which is empty.
+    fn unknown(id: u32, corners: usize, mut points: VecDeque<Point>, settled: u64) -> Self {
         let nowhere = Point {
             place: [0.0; 6],
             turn: false,
             arrived: true,
             barred: true,
         };
+        points.extend(std::iter::repeat_n(nowhere, corners));
         Self {
             id,
             ramp: Ramp {
@@ -253,9 +349,11 @@ impl Track {
                 from: nowhere.place,
                 to: nowhere.place,
             },
+            settled,
+            at_once: false,
             barred: true,
             fresh: true,
-            points: std::iter::repeat_n(nowhere, corners).collect(),
+            points,
             moved_until: 0,
             below: false,
         }
@@ -270,7 +368,6 @@ impl Track {
         at_once: bool,
         event: &REvent,
     ) {
-        let mut bar_ramp = false;
         if event.has_pos {
             let [x, y, z] = event.pos;
             let [w, d, h] = event.size;
@@ -284,10 +381,15 @@ impl Track {
             self.below |= z < 0.0;
             // Sent where it is going already, an object keeps its ramp
             // (`schedule::apply_move` in the renderer).
-            if self.fresh || to != self.ramp.to {
+            if self.fresh || !same_place(&to, &self.ramp.to) {
                 let (start, end) = (corners[first], corners[last]);
                 let from = if self.fresh { to } else { self.ramp.at(start) };
-                bar_ramp = self.fresh || at_once;
+                self.at_once = at_once;
+                if self.fresh {
+                    self.settled = self.settled.max(end);
+                } else if start < self.settled {
+                    self.settled = end;
+                }
                 if from[..3] != to[..3] {
                     self.moved_until = end;
                 }
@@ -306,8 +408,12 @@ impl Track {
             self.fresh = false;
         }
         let barred = self.barred || self.fresh || event.gain_db == i8::MIN;
-        for (index, point) in self.points.range_mut(first..).enumerate() {
-            point.barred = barred || (bar_ramp && first + index < last);
+        let until = match self.at_once {
+            true => self.settled.max(self.ramp.end),
+            false => self.settled,
+        };
+        for (point, &at) in self.points.range_mut(first..).zip(corners.range(first..)) {
+            point.barred = barred || at < until;
         }
     }
 }
@@ -350,8 +456,79 @@ mod tests {
         assert_eq!(x(&paths, 2000), 0.25);
     }
 
+    /// After a break, an object goes to where it is stated from a place that is
+    /// not known, and may take longer than stated: nothing is drawn until it
+    /// has been sent to another place, and is there. Not so where the renderer
+    /// starts anew: it is there when the first ramp ends.
+    #[test]
+    fn a_way_from_nowhere_is_barred_to_its_end() {
+        let open_from = |anew: bool, forgotten: bool, places: [f64; 5]| {
+            let mut paths = Paths::default();
+            state(&mut paths, 0, 100, 0.0);
+            state(&mut paths, 200, 5000, 3.0);
+            paths.break_off(500, false);
+            if anew {
+                paths.break_off(550, true);
+            }
+            if forgotten {
+                paths.forget_unstated();
+            }
+            for (index, place) in places.into_iter().enumerate() {
+                state(&mut paths, 600 + 1000 * index as u64, 1000, place);
+            }
+            let points = paths.tracks[0].points.iter().zip(&paths.corners);
+            let mut open = points.filter(|&(point, &at)| at >= 600 && !point.barred);
+            open.next().map(|(_, &at)| at)
+        };
+        for forgotten in [false, true] {
+            let open_from = |anew, places| open_from(anew, forgotten, places);
+            assert_eq!(open_from(false, [3.0; 5]), None);
+            assert_eq!(open_from(false, [3.0, 3.0, 4.0, 4.0, 5.0]), Some(3600));
+            assert_eq!(open_from(false, [3.0, 4.0, 5.0, 6.0, 7.0]), Some(2600));
+            assert_eq!(open_from(true, [3.0; 5]), Some(1600));
+        }
+        // Each time.
+        let mut paths = Paths::default();
+        state(&mut paths, 0, 100, 0.0);
+        for index in 0..2 {
+            let t = 5000 * index;
+            paths.break_off(t + 500, false);
+            state(&mut paths, t + 1000, 100, 3.0);
+            state(&mut paths, t + 2000, 100, 4.0);
+            state(&mut paths, t + 3000, 100, 4.0);
+            let points = paths.tracks[0].points.iter().zip(&paths.corners);
+            let mut open = points.filter(|&(point, &at)| at >= t + 500 && !point.barred);
+            assert_eq!(open.next().map(|(_, &at)| at), Some(t + 2100));
+        }
+        // After the renderer has started anew, or at the start, only what is
+        // stated, and not known, counts: before that there is no ramp to be on.
+        for (started, stated) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut paths = Paths::default();
+            if started {
+                state(&mut paths, 0, 100, 0.0);
+                paths.break_off(500, true);
+            }
+            paths.stated |= stated;
+            paths.break_off(600, false);
+            state(&mut paths, 700, 100, 3.0);
+            state(&mut paths, 2000, 100, 3.0);
+            let points = paths.tracks[0].points.iter().zip(&paths.corners);
+            let mut open = points.filter(|&(point, &at)| at >= 700 && !point.barred);
+            let open = open.next().map(|(_, &at)| at);
+            assert_eq!(open, (!stated).then_some(800));
+        }
+        // Sent elsewhere before it is there, it is there later.
+        let mut paths = Paths::default();
+        state(&mut paths, 0, 1000, 3.0);
+        state(&mut paths, 500, 1000, 4.0);
+        state(&mut paths, 3000, 100, 5.0);
+        let barred: Vec<bool> = paths.tracks[0].points.iter().map(|p| p.barred).collect();
+        assert_eq!(paths.corners, [0, 500, 1000, 1500, 3000, 3100]);
+        assert_eq!(barred, [true, true, true, false, false, false]);
+    }
+
     /// Across a break there is no line, and nothing may be drawn until the
-    /// object is stated again.
+    /// object has been sent to a second place.
     #[test]
     fn no_line_crosses_a_break() {
         let mut paths = Paths::default();
@@ -359,7 +536,8 @@ mod tests {
         assert!(paths.break_off(5000, false));
         assert!(!paths.break_off(6000, false), "it is broken off already");
         state(&mut paths, 8000, 100, 1.0);
-        state(&mut paths, 9000, 100, 1.0);
+        state(&mut paths, 9000, 100, 2.0);
+        state(&mut paths, 9500, 100, 2.0);
         assert_eq!(x(&paths, 4999), 0.0);
         assert_eq!(x(&paths, 8000), 1.0);
         let barred: Vec<_> = paths
@@ -369,7 +547,7 @@ mod tests {
             .filter(|(at, point)| **at >= 4999 && point.barred)
             .map(|(at, _)| *at)
             .collect();
-        assert_eq!(barred, [4999, 8000]);
+        assert_eq!(barred, [4999, 8000, 8100, 9000]);
     }
 
     /// A payload from before the last one cannot be followed.
@@ -425,7 +603,9 @@ mod tests {
         assert_eq!(x(&paths, 6500), 0.25);
         assert_eq!(x(&paths, 9500), 0.0);
         // One it does not state is forgotten.
-        paths.tracks.push(Track::unknown(8, paths.corners.len()));
+        paths
+            .tracks
+            .push(Track::unknown(8, paths.corners.len(), VecDeque::new(), 0));
         paths.forget_unstated();
         assert_eq!(paths.tracks.len(), 1);
     }

@@ -72,6 +72,20 @@ fn content_per_carrier_frame(
     }
 }
 
+/// Render what the engine still holds.
+fn drain(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>) {
+    loop {
+        match engine.drain() {
+            Ok(blocks) if blocks.is_empty() => break,
+            Ok(blocks) => push_blocks(engine, ep, ctx, blocks),
+            Err(e) => {
+                log::debug!("sync host: drain error: {e:#}");
+                break;
+            }
+        }
+    }
+}
+
 /// The stream is over: tell the decoder and render what it still holds, then,
 /// for a device, a cycle of silence, so that the last frames are not left in
 /// the ring for want of a whole cycle to play them with. The epoch closes once
@@ -87,12 +101,26 @@ pub(super) fn finish_stream(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'
             }
         }
     }
-    if let Some(format) = ep.device.as_ref().map(|d| d.format) {
-        let cycle =
-            u64::from(ctx.env.config.quantum) * u64::from(format.rate) / u64::from(QUANTUM_RATE);
-        push_fill(engine, ep, ctx, cycle as usize + 64);
-    }
+    push_last_cycle(engine, ep, ctx, 0);
     ep.finishing = true;
+}
+
+/// The cycle of silence that the last frames of an output are played with, and
+/// `more` frames of it. Returns those of the cycle.
+pub(super) fn push_last_cycle(
+    engine: &mut Engine,
+    ep: &mut Epoch,
+    ctx: &PlayCtx<'_>,
+    more: usize,
+) -> usize {
+    let Some(format) = ep.device.as_ref().map(|d| d.format) else {
+        return 0;
+    };
+    let cycle =
+        u64::from(ctx.env.config.quantum) * u64::from(format.rate) / u64::from(QUANTUM_RATE);
+    let cycle = cycle as usize + 64;
+    push_fill(engine, ep, ctx, cycle + more);
+    cycle
 }
 
 /// A chunk's transport position counted from an epoch's first chunk, as the
@@ -181,6 +209,7 @@ pub(super) fn feed_chunk(
     bytes: &[u8],
     skipped: u64,
 ) {
+    ep.held_back = engine.holds_back();
     let pcm_transport = ep
         .feed
         .last_transport
@@ -491,6 +520,11 @@ fn fill_gap(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, at: u64) {
     if gap == 0 {
         return;
     }
+    // What the look-ahead holds comes before the gap. (A file is written
+    // without one.)
+    if ctx.source.reads_ahead() && ep.file.is_none() {
+        drain(engine, ep, ctx);
+    }
     let frames = transport(ep)
         .and_then(|tr| transport_frames(gap, tr, ep.feed.data_type, ep.stream_rate))
         .filter(|_| ep.feed.transport_base.is_some());
@@ -535,7 +569,7 @@ fn trim_overlap(ep: &mut Epoch, at: u64) {
 }
 
 /// Silence the host makes itself, in the format the device is open for.
-fn push_fill(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, frames: usize) {
+pub(super) fn push_fill(engine: &mut Engine, ep: &mut Epoch, ctx: &PlayCtx<'_>, frames: usize) {
     let Some(format) = ep.device.as_ref().map(|d| d.format) else {
         return;
     };

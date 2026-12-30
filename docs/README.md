@@ -17,6 +17,7 @@ New pages are written in English.
 | [phantom-extraction-methods.md](phantom-extraction-methods.md) | The phantom-extraction pre-stage and its two methods |
 | [config-profiles.md](config-profiles.md) | Named configuration profiles |
 | [output-correction.md](output-correction.md) | Per-output FIR room-correction filters |
+| [object-curves.md](object-curves.md) | Playing slow object movements without the delivery grid's steps |
 | [option-surface-parity.md](option-surface-parity.md) | Which option can be set from the CLI, Studio and mpv |
 
 Building the engine from source: [`../omniphony-renderer/QUICKSTART.md`](../omniphony-renderer/QUICKSTART.md).

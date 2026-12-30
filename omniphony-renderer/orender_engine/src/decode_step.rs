@@ -159,6 +159,13 @@ impl DecodedPacket {
         self.decode_ms / self.result.frames.len().max(1) as f32
     }
 
+    /// Whether the packet decoded to any audio: a frame may be metadata alone,
+    /// so that there are frames does not say it.
+    pub fn has_samples(&self) -> bool {
+        let mut frames = self.result.frames.iter();
+        frames.any(|frame| frame.sample_count > 0)
+    }
+
     /// The audio the packet decoded to, in seconds.
     pub fn duration_secs(&self) -> f64 {
         self.result.frames.iter().map(frame_duration_secs).sum()

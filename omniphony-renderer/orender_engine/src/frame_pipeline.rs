@@ -31,7 +31,9 @@ use renderer::metering::{AudioMeter, DutyEma, MeterSnapshot};
 use renderer::spatial_renderer::SpatialRenderer;
 
 use crate::channel_objects::StageCounts;
-use crate::events::Configuration;
+use crate::events::{Configuration, KEPT_EVENTS};
+use crate::object_curves::Made;
+use crate::object_name::ObjectName;
 use crate::osc::{MeterTimings, ObjectMeta, OscSender};
 use crate::render_metering::{meter_render_input, meter_render_output};
 use crate::stream_state::StreamState;
@@ -86,6 +88,17 @@ pub struct FramePipeline {
     /// The evaluation grid last offered to the renderer's control: a
     /// stream's bridge hint is offered once, when it changes.
     offered_grid: Option<renderer::evaluation_grid::BridgeHint>,
+    /// The payload being planned, refilled for each: a payload in every frame
+    /// allocates nothing once warm.
+    payload: Configuration,
+    /// Where the last payload of more than [`KEPT_EVENTS`] was.
+    long_payload_at: u64,
+    /// The overlay was being drawn when the objects last moved: they are
+    /// handed to it again on the next frame.
+    overlay_behind: bool,
+    /// The payloads of the next frame that are not the stream's
+    /// ([`object_curves`](crate::object_curves)).
+    pub made: Made,
 }
 
 impl FramePipeline {
@@ -98,6 +111,10 @@ impl FramePipeline {
             meter_snapshot: MeterSnapshot::default(),
             overlay_levels: Vec::new(),
             offered_grid: None,
+            payload: Configuration::default(),
+            long_payload_at: 0,
+            overlay_behind: false,
+            made: Made::default(),
         }
     }
 
@@ -122,6 +139,7 @@ impl FramePipeline {
         mut renderer: Option<&mut SpatialRenderer>,
         mut osc: Option<&mut OscSender>,
     ) -> Result<()> {
+        let made = std::mem::take(&mut self.made);
         if let Some(osc) = osc.as_deref_mut() {
             osc.render_at(sample_pos);
         }
@@ -140,32 +158,59 @@ impl FramePipeline {
             osc.send_loudness_state();
         }
 
+        // A frame that states no rate is at the renderer's, which follows the
+        // stream's.
+        let stated = frame.sampling_frequency;
+        let sample_rate = match renderer {
+            Some(renderer) if stated == 0 => renderer.sample_rate(),
+            _ => stated,
+        }
+        .max(1);
+        // On every frame, so that it comes at the same one whatever is stated
+        // between the long payloads.
+        let long_ago = 10 * u64::from(sample_rate.max(48_000));
+        if sample_pos.abs_diff(self.long_payload_at) > long_ago {
+            self.long_payload_at = sample_pos;
+            self.payload.events.clear();
+            self.payload.events.shrink_to(KEPT_EVENTS);
+            self.stream.shrink_shown(KEPT_EVENTS);
+        }
         if frame.metadata.is_empty() {
+            if self.overlay_behind {
+                let shown = overlay_positions(self.stream.shown_objects());
+                self.overlay_behind = !overlay::try_update_positions(shown);
+            }
             return Ok(());
         }
         let overlay_active = overlay::is_active();
-        let sample_rate = frame.sampling_frequency.max(1);
-        for meta in frame.metadata.iter() {
+        for (index, meta) in frame.metadata.iter().enumerate() {
             // Cached whether or not anyone is listening: names are declared
             // sparsely, typically once at the start of a stream, so a Studio
             // attaching mid-playback would otherwise show an object list that
             // stays unnamed until the next declaration — which for most
             // content never comes.
             self.stream.note_object_metadata(meta);
-            let conf = Configuration::from(meta);
+            self.payload.refill(meta);
+            if meta.events.len() > KEPT_EVENTS {
+                self.long_payload_at = sample_pos;
+            }
+            let conf = &self.payload;
             if let Some(renderer) = renderer {
-                self.stream
-                    .plan_object_frame(&frame.channel_labels, meta, &conf, renderer);
+                if !made.contains(index) {
+                    self.stream.plan_fixed(&frame.channel_labels, renderer);
+                }
+                self.stream.plan_object_frame(meta, conf);
             }
             self.stream.shown_timing = (meta.sample_pos, meta.ramp_duration);
             if !(want_osc || overlay_active) {
                 // What was shown is stale from here: a client attaching
                 // before the next payload is sent nothing of it.
                 self.stream.forget_shown();
+                self.overlay_behind = false;
                 continue;
             }
             let coordinate_format = self.stream.osc_coordinate_format();
-            let objects = self.stream.object_frame_metas(renderer, &conf);
+            let objects = self.stream.object_frame_metas(renderer, conf);
             if want_osc && let Some(osc) = osc.as_deref_mut() {
                 // Object frames and timestamps carry the bridge's own sample
                 // position, unchanged.
@@ -179,7 +224,7 @@ impl FramePipeline {
                 osc.send_timestamp(meta.sample_pos, seconds);
             }
             if overlay_active {
-                overlay::update_positions(overlay_positions(objects));
+                self.overlay_behind = !overlay::try_update_positions(overlay_positions(objects));
             }
         }
         Ok(())
@@ -306,6 +351,7 @@ impl FramePipeline {
                         osc.send_object_frame(sample_pos, 0, 0, &shown);
                     }
                     if overlay_active {
+                        self.overlay_behind = false;
                         overlay::update_positions(overlay_positions(&shown));
                     }
                 }
@@ -445,19 +491,17 @@ impl FramePipeline {
 /// objects carry no front-view cartesian position, so they sit at the origin —
 /// identical to the previous Studio→Lua path, which zeroed non-cartesian
 /// positions before sending them to the overlay.
-fn overlay_positions(objects: &[ObjectMeta]) -> Vec<(u32, f64, f64, f64, String)> {
-    objects
-        .iter()
-        .enumerate()
-        .map(|(idx, o)| {
-            let (x, y, z) = if o.coord_mode.eq_ignore_ascii_case("cartesian") {
-                (o.x as f64, o.y as f64, o.z as f64)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            (idx as u32, x, y, z, o.name.clone())
-        })
-        .collect()
+fn overlay_positions(
+    objects: &[ObjectMeta],
+) -> impl Iterator<Item = (u32, f64, f64, f64, &ObjectName)> {
+    objects.iter().enumerate().map(|(idx, o)| {
+        let (x, y, z) = if o.coord_mode.eq_ignore_ascii_case("cartesian") {
+            (o.x as f64, o.y as f64, o.z as f64)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        (idx as u32, x, y, z, &o.name)
+    })
 }
 
 #[cfg(test)]
@@ -513,6 +557,39 @@ mod tests {
             dialogue_level: ROption::RNone,
             is_new_segment: false,
         }
+    }
+
+    /// What a payload of any number of objects took is kept while there are
+    /// others, whatever is stated between two of them, and given back once
+    /// there has been none for a while.
+    #[test]
+    fn long_payloads_keep_their_memory_until_there_are_no_more() {
+        let _drawn = overlay::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        overlay::build_ass(640, 360);
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let mut prepare = |second: u64, objects: u32| {
+            let ids: Vec<_> = (0..objects).map(|id| (id, id)).collect();
+            let places: Vec<_> = (0..objects).map(|id| (id, 0.5)).collect();
+            let frame = declared(&ids, &places);
+            pipeline
+                .prepare(&frame, second * 48_000, None, None)
+                .unwrap();
+            let room = pipeline.payload.events.capacity();
+            (room, pipeline.stream.shown_room())
+        };
+        for second in 0..40 {
+            let objects = if second % 5 == 0 { 1000 } else { 3 };
+            let (room, shown) = prepare(second, objects);
+            assert!(room >= 1000 && shown >= 1000, "{room}, {shown}, {second} s");
+        }
+        for second in 40..50 {
+            prepare(second, 3);
+        }
+        let (room, shown) = prepare(50, 3);
+        assert!(
+            room <= KEPT_EVENTS && shown <= KEPT_EVENTS,
+            "{room}, {shown}"
+        );
     }
 
     /// The grid a stream's bridge hints is offered to the renderer once per
@@ -862,6 +939,78 @@ mod tests {
         let shown = pipeline.stream.object_frame_metas(Some(&renderer), &conf);
         let names: Vec<&str> = shown.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Dialogue"], "20 no longer declared");
+    }
+
+    /// Objects that move while the overlay is being drawn reach it on the
+    /// next frame, one without a payload included.
+    #[test]
+    fn a_position_the_overlay_missed_is_given_again() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        overlay::set_enabled(true);
+        let both = [(20, 0), (21, 1)];
+        // Drawn, as a player does: the overlay is only fed while it is.
+        overlay::build_ass(640, 360);
+        let first = declared(&both, &[(20, 0.0), (21, -0.5)]);
+        pipeline
+            .prepare(&first, 0, Some(&mut renderer), None)
+            .expect("prepare");
+        assert_eq!(overlay::positions()[1].1, -0.5);
+        let moved = declared(&both, &[(21, 0.5)]);
+        overlay::while_drawing(|| {
+            pipeline
+                .prepare(&moved, 0, Some(&mut renderer), None)
+                .expect("prepare");
+        });
+        assert_eq!(overlay::positions()[1].1, -0.5, "missed, not waited for");
+        let mut empty = moved;
+        empty.metadata.clear();
+        pipeline
+            .prepare(&empty, 0, Some(&mut renderer), None)
+            .expect("prepare");
+        assert_eq!(overlay::positions()[1].1, 0.5);
+        overlay::clear();
+    }
+
+    /// The fixed channels shown with the objects are kept while their plan
+    /// is, and drawn again when it changes.
+    #[test]
+    fn fixed_channels_shown_follow_their_plan() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let mut object_frame = declared(&[(20, 4)], &[(20, 0.0)]);
+        let labels = [
+            RChannelLabel::L,
+            RChannelLabel::R,
+            RChannelLabel::Ls,
+            RChannelLabel::Rs,
+            RChannelLabel::Object,
+        ];
+        object_frame.channel_labels = labels.iter().copied().collect();
+        object_frame.channel_count = labels.len() as u32;
+        object_frame.pcm = vec![0; SAMPLES * labels.len()].into();
+        let conf = Configuration::from(&object_frame.metadata[0]);
+        let mut shown = |renderer: &mut SpatialRenderer| {
+            pipeline
+                .prepare(&object_frame, 0, Some(renderer), None)
+                .expect("prepare");
+            let shown = pipeline.stream.object_frame_metas(Some(renderer), &conf);
+            let names: Vec<_> = shown.iter().map(|o| o.name.clone()).collect();
+            assert_eq!(names.len(), 5, "{names:?}");
+            assert_eq!(names[4], "Obj_20");
+            [shown[2].x, shown[2].y, shown[2].z]
+        };
+        let side = shown(&mut renderer);
+        assert_eq!(shown(&mut renderer), side);
+        renderer
+            .renderer_control()
+            .live
+            .write()
+            .options
+            .surround_placement = renderer::live_params::SurroundPlacement::Back;
+        assert_ne!(shown(&mut renderer), side, "the surround moved back");
     }
 
     /// A channel a declaration drops keeps nothing of its object: one that

@@ -9,6 +9,7 @@
 //! entry. Shared by the `orender` CLI and the embedded engine for identical
 //! behaviour.
 
+use crate::object_name::ObjectName;
 use crate::osc::ObjectMeta;
 use bridge_api::{RChannelLabel, RChannelPose};
 use renderer::live_params::SurroundPlacement;
@@ -665,13 +666,13 @@ pub fn build_virtual_bed_objects(
         // Named by the canonical label whatever gave the pose (a layout
         // entry's own spelling, a corner's, a direction's), so a channel
         // keeps its name across the placement modes.
-        let name = bridge_api::labels::canonical_name(*label).to_string();
+        let name = ObjectName::from(bridge_api::labels::canonical_name(*label));
         objects.push(ObjectMeta {
             name: name.clone(),
             x,
             y,
             z,
-            coord_mode: "cartesian".to_string(),
+            coord_mode: "cartesian",
             direct_speaker_index,
             gain,
             priority: 0.0,
@@ -1210,6 +1211,8 @@ pub struct FixedChannelPlanner {
     /// per-metadata-frame event build ([`crate::spatial::build_spatial_channel_events`])
     /// indexes a slice instead of re-matching label aliases.
     trims: Vec<f32>,
+    /// How many times something was planned or forgotten.
+    revision: u64,
 }
 
 impl FixedChannelPlanner {
@@ -1221,6 +1224,13 @@ impl FixedChannelPlanner {
     pub fn reset(&mut self) {
         self.cache.reset();
         self.trims.clear();
+        self.revision += 1;
+    }
+
+    /// Changes when the plan does: what was drawn from it
+    /// ([`build_fixed_channel_objects`]) is still right while it is the same.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Fixed labels of the last planned prefix.
@@ -1277,6 +1287,8 @@ impl FixedChannelPlanner {
         ) else {
             return;
         };
+
+        self.revision += 1;
 
         // Trim per fixed channel, mirroring the gain the plan events carry, so
         // the hosts can fold it into the stream's recurring channel-gain events.

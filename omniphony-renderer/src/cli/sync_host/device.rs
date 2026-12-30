@@ -36,7 +36,7 @@ pub(super) enum OutputReport {
 
 /// How long an output may take to start playing before the clients are told
 /// it is not (a device that is not there leaves the stream waiting for it).
-const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+pub(super) const OUTPUT_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the devices are listed while the output is not playing, to see
 /// the one asked for come back.
@@ -102,13 +102,52 @@ impl OutputWatch {
     }
 }
 
+/// What an epoch asks of the stream it plays on.
+pub(super) trait OutputStream {
+    /// See [`SyncOutput::is_streaming`].
+    fn is_streaming(&self) -> bool;
+    /// See [`SyncOutput::refusal`].
+    fn refusal(&self) -> Option<String>;
+    /// See [`SyncOutput::holds_device`].
+    fn holds_device(&self) -> bool;
+    /// See [`SyncOutput::invalidated`].
+    fn invalidated(&self) -> bool;
+}
+
+impl OutputStream for SyncOutput {
+    fn is_streaming(&self) -> bool {
+        self.is_streaming()
+    }
+    fn refusal(&self) -> Option<String> {
+        self.refusal()
+    }
+    fn holds_device(&self) -> bool {
+        self.holds_device()
+    }
+    fn invalidated(&self) -> bool {
+        self.invalidated()
+    }
+}
+
+/// How the run opens an output for blocks of a format: [`start_device`], but
+/// for the tests, which have no device. Returns it with the level a paced
+/// source keeps ahead, when the device paces this one.
+pub(super) type OpenOutput = dyn Fn(
+    EpochKind,
+    &Engine,
+    &PlayCtx<'_>,
+    BlockFormat,
+    &Arc<SourceTap>,
+    &Arc<SyncTelemetry>,
+) -> Result<(Device, Option<usize>)>;
+
 /// The device side of an epoch: opened for the format of the first block
 /// rendered, and again when that format changes (another stream rate, the
 /// output switched between speakers and headphones) or when the channel
 /// mapping does.
 pub(super) struct Device {
     pub(super) producer: Producer,
-    pub(super) output: SyncOutput,
+    pub(super) output: Box<dyn OutputStream>,
     /// The host the device belongs to, where a platform has several.
     pub(super) host: Option<&'static str>,
     pub(super) format: BlockFormat,
@@ -142,6 +181,29 @@ fn invalidation_reopen_allowed(reopens: &mut Vec<Instant>, now: Instant) -> bool
     }
     reopens.push(now);
     true
+}
+
+#[cfg(test)]
+impl Device {
+    /// A device that is `output`, playing what comes in the ring `producer`
+    /// fills.
+    pub(super) fn playing(
+        output: Box<dyn OutputStream>,
+        producer: Producer,
+        format: BlockFormat,
+        mapping: OutputChannelMapping,
+    ) -> Self {
+        Self {
+            producer,
+            output,
+            host: None,
+            format,
+            mapping,
+            device_rate: format.rate,
+            lookahead: 0.0,
+            invalidation_deferred: false,
+        }
+    }
 }
 
 impl Epoch {
@@ -204,15 +266,17 @@ impl Epoch {
         }
         self.close_device();
         let after_invalidation = std::mem::take(&mut self.reopening_after_invalidation);
-        if self.stream_rate.is_some_and(|rate| rate != format.rate) {
+        if self.stream_rate.is_some_and(|rate| rate != format.rate) && !self.held_back {
             // Another rate with no new stream announced: what was counted
             // was in the old rate's frames. The count starts over at the
-            // next burst.
+            // next burst. (With a look-ahead the bursts at that rate are
+            // counted already. It is only for a file, whose count tells the
+            // gaps and nothing else.)
             self.restart_transport();
         }
         self.stream_rate = Some(format.rate);
         self.device_opened = Instant::now();
-        match start_device(self.kind, engine, ctx, format, &self.tap, &self.telemetry) {
+        match (ctx.env.open_output)(self.kind, engine, ctx, format, &self.tap, &self.telemetry) {
             Ok((device, pace_limit)) => {
                 self.paced = pace_limit.is_some();
                 self.pace_limit_frames = pace_limit.unwrap_or(0);
@@ -382,9 +446,8 @@ impl Epoch {
 }
 
 /// Open the device for blocks of `format`: the ring, the output core with
-/// its servo, and the PipeWire stream. Returns it with the level a paced
-/// source keeps ahead, when the device paces this one.
-fn start_device(
+/// its servo, and the PipeWire stream. See [`OpenOutput`].
+pub(super) fn start_device(
     kind: EpochKind,
     engine: &Engine,
     ctx: &PlayCtx<'_>,
@@ -482,7 +545,7 @@ fn start_device(
     Ok((
         Device {
             producer,
-            output,
+            output: Box::new(output),
             host,
             format,
             mapping,

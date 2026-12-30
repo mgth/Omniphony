@@ -18,8 +18,8 @@ use audio_sync::{Accounting, DiscontinuityEvent, DiscontinuityReason, InFlightAu
 use orender_engine::engine::{Engine, RenderedAudio};
 
 use super::cycle_wait::{self, paced_level};
-use super::device::{Device, OutputReport};
-use super::feed::{Coverage, Feed, transport};
+use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputReport};
+use super::feed::{Coverage, Feed, push_fill, push_last_cycle, transport};
 use super::reader;
 use super::telemetry::HostTelemetry;
 use super::{Controls, HostConfig, OutputKind, OutputSettings, Source};
@@ -33,6 +33,9 @@ const AUDIT_TOLERANCE_FRAMES: f64 = 8.0;
 /// a gap, the cycle that ends a stream): it has no place on the engine's
 /// timeline.
 pub(super) const FILL_POS: u64 = u64::MAX;
+
+/// What a device may still have to play of what it took from the ring (s).
+const DEVICE_HOLDS_S: f64 = 0.1;
 
 /// What an epoch plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +59,7 @@ pub(super) struct BlockFormat {
 /// The file the run writes. One for the run, shared by its epochs: a capture
 /// holds every stream of the run, and a regular file opened again would
 /// start over.
-type FileOut = Rc<RefCell<FileState>>;
+pub(super) type FileOut = Rc<RefCell<FileState>>;
 
 /// See [`FileOut`]. The writer is opened for the first block's format. A
 /// block in another format (a stream at another rate, another output width)
@@ -184,6 +187,9 @@ pub(super) struct Epoch {
     /// Rendered blocks not in the ring yet, each with the frames of it
     /// already pushed.
     pub(super) pending: VecDeque<(RenderedAudio, usize)>,
+    /// What is rendered now was held back by the engine, whose look-ahead may
+    /// have been turned off since: what comes in is ahead of it.
+    pub(super) held_back: bool,
     /// The stream is over: the epoch closes once `pending` is empty and what
     /// is in the ring has played.
     pub(super) finishing: bool,
@@ -251,6 +257,7 @@ impl Epoch {
             pace_limit_frames: 0,
             reported_pace_limit: 0,
             pending: VecDeque::new(),
+            held_back: false,
             finishing: false,
             feed: Feed::new(),
             pushed_frames: 0,
@@ -456,6 +463,48 @@ impl Epoch {
         }
     }
 
+    /// What was rendered for an output is heard on it before it is closed for
+    /// one at another rate: the look-ahead comes out at once at a gap and at
+    /// the end, with the change in it. No longer than it lasts, and what an
+    /// output may take to start.
+    fn play_out(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) {
+        let Some(rate) = self.device.as_ref().map(|d| d.format.rate) else {
+            return;
+        };
+        // Silence behind it: once that is being taken, what came before has
+        // left the ring, then the device.
+        let held = DEVICE_HOLDS_S * f64::from(rate);
+        let mut cycle = push_last_cycle(engine, self, ctx, held as usize);
+        let left = |ep: &Self| {
+            let playing = ep.device.as_ref().filter(|d| !d.output.invalidated())?;
+            let ring = playing.producer.capacity() - playing.producer.free();
+            let waiting = ep.pending.iter().map(|(b, from)| b.n_frames - from);
+            Some(ring + waiting.sum::<usize>())
+        };
+        // (Known once the device plays: with less, it takes nothing.)
+        let demand = |ep: &Self| ep.telemetry.paced_demand_frames().ceil() as usize;
+        let stopped = |ep: &Self| {
+            let device = ep.device.as_ref();
+            demand(ep) > 0 && device.is_some_and(|d| !d.output.is_streaming())
+        };
+        let lasts = left(self).unwrap_or(0) as f64 / f64::from(rate.max(1));
+        let until = Instant::now() + Duration::from_secs_f64(lasts) + OUTPUT_WAIT;
+        while left(self).is_some_and(|left| left > cycle)
+            && !stopped(self)
+            && !self.output_lost()
+            && !sys::ShutdownHandle::is_requested()
+            && Instant::now() < until
+        {
+            let demand = demand(self);
+            if demand > cycle {
+                push_fill(engine, self, ctx, demand - cycle);
+                cycle = demand;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            self.pump_pending(engine);
+        }
+    }
+
     /// Once the stream is over and everything rendered is in the ring (or
     /// the file): set when the epoch closes, after what is queued has played.
     pub(super) fn finish_when_played(&mut self, held_target_ms: f64) {
@@ -467,7 +516,7 @@ impl Epoch {
             // What the ring holds, at the device's pace.
             Some(device) if self.paced => {
                 let level = device.producer.capacity() - device.producer.free();
-                level as f64 / device.format.rate as f64 + 0.1
+                level as f64 / device.format.rate as f64 + DEVICE_HOLDS_S
             }
             // What the latency holds.
             Some(_) => held_target_ms / 1e3 + 0.05,
@@ -480,6 +529,7 @@ impl Epoch {
 pub(super) struct EpochEnv<'a> {
     pub(super) config: &'a HostConfig,
     pub(super) controls: &'a Controls,
+    pub(super) open_output: &'a OpenOutput,
 }
 
 /// What playing a block may need: the run's environment, and the settings
@@ -558,6 +608,8 @@ pub(super) fn push_blocks(
     ctx: &PlayCtx<'_>,
     blocks: Vec<RenderedAudio>,
 ) {
+    // (Turned on since the chunk came in.)
+    ep.held_back |= engine.holds_back();
     let mut done = Vec::with_capacity(blocks.len());
     for block in blocks {
         let frames = block.n_frames as u64;
@@ -600,6 +652,9 @@ pub(super) fn push_blocks(
             continue;
         }
         if ep.device.as_ref().is_none_or(|d| d.format != format) && !ep.device_failed {
+            if ep.held_back {
+                ep.play_out(engine, ctx);
+            }
             ep.open_device(engine, ctx, format);
         }
         let playable = ep.device.as_ref().is_some_and(|d| d.format == format);

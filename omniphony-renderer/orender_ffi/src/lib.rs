@@ -14,7 +14,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use orender_engine::{
-    DecodeThreadMode, Engine, NoBridgeRuntime, NoBridgeSetup, OscOptions, OscOverrides, OscSettings,
+    DecodeThreadMode, Engine, LookAheadMode, NoBridgeRuntime, NoBridgeSetup, OscOptions,
+    OscOverrides, OscSettings,
 };
 
 use anyhow::Result;
@@ -230,7 +231,9 @@ pub const ORENDER_ABI_MAJOR: u32 = 0;
 //     the last call returned); orender_process now reads its pts_us argument.
 // 12: added the `heard_us` key of orender_set_option (where the listener is,
 //     relayed to OSC clients as /omniphony/playout/heard).
-pub const ORENDER_ABI_MINOR: u32 = 12;
+// 13: added the `look_ahead` key of orender_set_option (let the engine hold
+//     half a second of decoded packets back while an option needs it).
+pub const ORENDER_ABI_MINOR: u32 = 13;
 
 /// Speaker-position labels written by `orender_channel_layout` and
 /// `orender_bed_layout` (one byte per channel). Mirrors the engine's
@@ -802,7 +805,11 @@ pub unsafe extern "C" fn orender_reset(r: *mut OrenderRenderer) {
 /// queue shrinks, so size `out` for two packets' audio (a smaller buffer gets
 /// the >0 return above and a retry) - or from `orender_drain`: take the
 /// timestamps from one of those two, not from the packet just passed in, and
-/// drain at end of stream.
+/// drain at end of stream. The same goes, inline too, for a host that lets the
+/// engine read ahead (`look_ahead` = `live`): while the user's
+/// `render.object_curves` option has it hold packets back, a packet's audio
+/// comes back half a second of audio later (when it does: see `look_ahead`
+/// under `orender_set_option`).
 ///
 /// An empty packet (`pkt_len` 0, `pkt` still not NULL) tells the decoder that
 /// the input ends, so that it gives what it was holding back: see
@@ -862,16 +869,19 @@ pub unsafe extern "C" fn orender_process(
 }
 
 /// Render what the engine still holds, because the stream is over: with the
-/// `decode_thread` option on, the packets it has been handed and not returned
-/// yet. One packet's audio per call, as `orender_process` returns it, so a
-/// buffer that fits one packet's audio fits a drain too: after the last packet,
-/// call it until it returns 0 frames, and play what each call returns.
+/// `decode_thread` option on, or `look_ahead` in use, the packets it has been
+/// handed and not returned yet. One packet's audio per call, as
+/// `orender_process` returns it, so a buffer that fits one packet's audio fits
+/// a drain too: after the last packet, call it until it returns 0 frames, and
+/// play what each call returns.
 ///
 /// Not a reset: the renderer keeps its state, because this audio continues
 /// what came before. Once it has returned 0 frames it keeps returning 0 until
 /// new input. `out` and the out-parameters are as for `orender_process`.
 ///
-/// It tells the decoder nothing, so a host may call it between two packets.
+/// It tells the decoder nothing, so a host may call it between two packets
+/// (after an empty one, which says that the input ends, it asks a decoder that
+/// answered with metadata alone again).
 /// Audio that the decoder holds back until it knows what follows comes after an
 /// empty packet: at the end of the input, drain until 0 frames, pass one empty
 /// packet to `orender_process`, drain again, and repeat from the empty packet
@@ -992,8 +1002,11 @@ unsafe fn emit_chunks(
 /// The `pts_us` the host passed to `orender_process` with the packet whose
 /// audio the last `orender_process` or `orender_drain` call returned.
 ///
-/// Inline, that is the packet the call was given. With the `decode_thread`
-/// option on, a packet's audio comes back a few calls later, and this says
+/// Inline and with nothing held back, that is the packet the call was given.
+/// It is an earlier one with the `decode_thread` option on, a few calls
+/// earlier, and while the engine holds packets back (when it does: see
+/// `look_ahead` under `orender_set_option`), half a second of audio earlier,
+/// inline too. This says
 /// which packet it was, so a host that stamps its output with its input
 /// timestamps stamps it right. When a call returns two packets' audio, it is
 /// the first one's.
@@ -1526,6 +1539,19 @@ pub extern "C" fn orender_build_id() -> *const c_char {
 ///   `/omniphony/playout/heard`, so a client such as Studio can show each block
 ///   when it is heard rather than when it was rendered. The engine holds
 ///   nothing back. A host that never sets it changes nothing.
+/// - `look_ahead` = `off` | `live` (ABI 0.13; default `off`): with `live`, the
+///   engine may hold half a second of decoded packets back while the user's
+///   `render.object_curves` option (config.yaml, Studio, OSC) is on and the
+///   bridge does not give positions as angles, which the option leaves alone, as
+///   it does everything while the ramp mode is `off` or `interp`. A
+///   packet's audio then comes back that much later, as with `decode_thread`
+///   and on the same conditions: from a later `orender_process` call (one
+///   packet's per call, two at most while what is held goes down) or from
+///   `orender_drain`. `off` says that what plays cannot be read ahead of, a
+///   live input: it plays as it comes. `/omniphony/state/input` says why the
+///   option does nothing: `live_input` then, `unsupported` for a host that
+///   never sets this key, which holds nothing back either. It can be set at
+///   any time; what is held then comes back over the next calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn orender_set_option(
     r: *mut OrenderRenderer,
@@ -1558,6 +1584,14 @@ pub unsafe extern "C" fn orender_set_option(
                     }
                 }
             }
+            "look_ahead" => {
+                engine.set_look_ahead_mode(match value {
+                    "off" => LookAheadMode::Off,
+                    "live" => LookAheadMode::Live,
+                    _ => return -2,
+                });
+                0
+            }
             "heard_us" => match value.trim().parse::<i64>() {
                 Ok(us) => {
                     engine.set_heard_us(us);
@@ -1579,6 +1613,9 @@ static SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod live_handle_tests;
+
+#[cfg(test)]
+mod end_of_stream_tests;
 
 #[cfg(test)]
 mod source_label_tests {

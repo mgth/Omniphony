@@ -1825,6 +1825,7 @@ dependencies = [
 name = "orender_ffi"
 version = "0.8.0"
 dependencies = [
+ "abi_stable",
  "anyhow",
  "bridge_api",
  "cbindgen",
@@ -1832,6 +1833,7 @@ dependencies = [
  "log",
  "orender_engine",
  "reference_bridge",
+ "renderer",
  "runtime_control",
 ]
 

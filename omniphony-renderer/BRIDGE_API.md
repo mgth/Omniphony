@@ -295,7 +295,9 @@ It is not a reset: the bridge keeps its state, and more input may follow.
 
 The engine sends it for `orender` (`Engine::finish`). `orender_drain` does not:
 a host of the C library may drain between two packets, and pushes the empty
-packets itself, draining after each one ([ABI.md](ABI.md#end-of-stream)). Bursts have no such packet: the end of
+packets itself, draining after each one ([ABI.md](ABI.md#end-of-stream)). A
+result whose frames have no sample is not the end: the engine pushes another
+empty packet, up to 1024 in a row. Bursts have no such packet: the end of
 an IEC 61937 input is not told.
 
 ### Bursts no bridge claims

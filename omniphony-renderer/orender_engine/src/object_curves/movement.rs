@@ -5,7 +5,7 @@
 //! rendered and half a second ahead of it, so it can also find a movement
 //! whose end is not known yet.
 
-use super::path::{GRID, ON_GRID, Paths, Point, Track};
+use super::path::{GRID, MAX_CORNERS, ON_GRID, Paths, Point, Track};
 
 /// A hold this many times longer than the pace around it is a stop, when the
 /// movement carries on the same way after it…
@@ -54,13 +54,24 @@ pub(super) struct Movement {
     pub end: Option<u64>,
 }
 
-/// Finds the movements, with working memory kept from one search to the next.
-#[derive(Debug, Default)]
+/// Finds the movements, with working memory for as long a path as is kept: it
+/// is looked for as the sound is rendered.
+#[derive(Debug)]
 pub(super) struct Finder {
     moves: Vec<Move>,
     paces: Vec<f64>,
     /// The jumps of the track last looked at: when each starts and ends.
     pub leaps: Vec<(u64, u64)>,
+}
+
+impl Default for Finder {
+    fn default() -> Self {
+        Self {
+            moves: Vec::with_capacity(MAX_CORNERS),
+            paces: Vec::with_capacity(MAX_CORNERS),
+            leaps: Vec::with_capacity(MAX_CORNERS),
+        }
+    }
 }
 
 /// What is known around the block being rendered.
@@ -215,6 +226,8 @@ impl Finder {
         // The last move had not got where it was sent when something else took
         // over: what follows the same way carries it on.
         let mut under_way = false;
+        // (The leaps come in order, like the corners.)
+        let mut leap = 0;
         for (index, (a, b)) in track
             .points
             .iter()
@@ -231,7 +244,10 @@ impl Finder {
                 continue;
             }
             let by = (b.place[axis] - a.place[axis]) / GRID[axis];
-            let leaps = self.leaps.iter().any(|l| l.0 < end && l.1 > start);
+            while self.leaps.get(leap).is_some_and(|l| l.1 <= start) {
+                leap += 1;
+            }
+            let leaps = self.leaps.get(leap).is_some_and(|l| l.0 < end);
             let cut = barred || leaps;
             match self.moves.last_mut() {
                 Some(last) if under_way && !cut && last.by * by > 0.0 => {

@@ -1227,6 +1227,22 @@ mod host_scope {
         assert_eq!(host_options["pending"]["stub"], true);
     }
 
+    /// What becomes of `object_curves` is told while it is on, and "off" while
+    /// it is not, whatever the engine last said.
+    #[test]
+    fn the_state_of_the_object_curves_is_told_while_they_are_on() {
+        use renderer::live_params::ObjectCurvesState;
+        let control = fixture_control();
+        for state in ObjectCurvesState::ALL {
+            control.set_object_curves_state(state);
+            for (on, told) in [(false, "off"), (true, state.as_str())] {
+                control.live.write().options.object_curves = on;
+                let input = &published(&control, None)[osc_contract::STATE_INPUT];
+                assert_eq!(input["objectCurves"], told);
+            }
+        }
+    }
+
     /// The two hosts share the config, so a save by either writes the
     /// embedded engine's `decode_thread` as it stands live: set from the
     /// standalone renderer, it is there for the player's next start.
