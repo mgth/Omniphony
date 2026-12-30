@@ -86,13 +86,7 @@ impl SyncTelemetry {
     /// Kept as one number, the ring frame heard at time 0 of the reference
     /// clock, so that a reader never pairs one cycle's time with another's
     /// position.
-    pub(crate) fn publish_heard(
-        &self,
-        t_s: f64,
-        play_position: f64,
-        heard_delay_s: f64,
-        rate: f64,
-    ) {
+    pub fn publish_heard(&self, t_s: f64, play_position: f64, heard_delay_s: f64, rate: f64) {
         put(&self.heard_rate, rate);
         put(
             &self.heard_origin,

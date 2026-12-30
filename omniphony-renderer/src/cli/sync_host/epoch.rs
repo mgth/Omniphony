@@ -19,7 +19,7 @@ use orender_engine::engine::{Engine, RenderedAudio};
 
 use super::cycle_wait::{self, paced_level};
 use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputReport};
-use super::feed::{Coverage, Feed, push_fill, push_last_cycle, transport};
+use super::feed::{Coverage, Feed, push_last_cycle, transport};
 use super::reader;
 use super::telemetry::HostTelemetry;
 use super::{Controls, HostConfig, OutputKind, OutputSettings, Source};
@@ -33,9 +33,6 @@ const AUDIT_TOLERANCE_FRAMES: f64 = 8.0;
 /// a gap, the cycle that ends a stream): it has no place on the engine's
 /// timeline.
 pub(super) const FILL_POS: u64 = u64::MAX;
-
-/// What a device may still have to play of what it took from the ring (s).
-const DEVICE_HOLDS_S: f64 = 0.1;
 
 /// What an epoch plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,42 +460,39 @@ impl Epoch {
         }
     }
 
-    /// What was rendered for an output is heard on it before it is closed for
-    /// one at another rate: the look-ahead comes out at once at a gap and at
-    /// the end, with the change in it. No longer than it lasts, and what an
-    /// output may take to start.
+    /// What was rendered for a paced output is heard on it before it is closed
+    /// for one at another rate. No longer than it lasts, and what an output may
+    /// take to start.
     fn play_out(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) {
-        let Some(rate) = self.device.as_ref().map(|d| d.format.rate) else {
+        let Some(device) = self.device.as_ref().filter(|_| self.paced) else {
             return;
         };
-        // Silence behind it: once that is being taken, what came before has
-        // left the ring, then the device.
-        let held = DEVICE_HOLDS_S * f64::from(rate);
-        let mut cycle = push_last_cycle(engine, self, ctx, held as usize);
-        let left = |ep: &Self| {
-            let playing = ep.device.as_ref().filter(|d| !d.output.invalidated())?;
-            let ring = playing.producer.capacity() - playing.producer.free();
-            let waiting = ep.pending.iter().map(|(b, from)| b.n_frames - from);
-            Some(ring + waiting.sum::<usize>())
+        let taken = |ep: &Self, d: &Device| {
+            let ring = d.producer.capacity() - d.producer.free();
+            ep.pushed_frames.saturating_sub(ring as u64)
         };
-        // (Known once the device plays: with less, it takes nothing.)
-        let demand = |ep: &Self| ep.telemetry.paced_demand_frames().ceil() as usize;
-        let stopped = |ep: &Self| {
-            let device = ep.device.as_ref();
-            demand(ep) > 0 && device.is_some_and(|d| !d.output.is_streaming())
-        };
-        let lasts = left(self).unwrap_or(0) as f64 / f64::from(rate.max(1));
+        let waiting = self.pending.iter().map(|(b, from)| b.n_frames - from);
+        let end = self.pushed_frames + waiting.sum::<usize>() as u64;
+        let lasts = (end - taken(self, device)) as f64 / f64::from(device.format.rate.max(1));
         let until = Instant::now() + Duration::from_secs_f64(lasts) + OUTPUT_WAIT;
-        while left(self).is_some_and(|left| left > cycle)
-            && !stopped(self)
+        // What comes before `end` is yet to be taken, or heard. (An output that
+        // has played and stopped is not waited for.)
+        let playing = |ep: &Self| {
+            ep.device.as_ref().is_some_and(|d| {
+                let (gone, streams) = (d.output.invalidated(), d.output.is_streaming());
+                let heard = ep.telemetry.heard_frame(reference_now_s());
+                let late = |heard| taken(ep, d) < end || heard < end as f64;
+                !gone && heard.is_none_or(|heard| streams && late(heard))
+            })
+        };
+        while playing(self)
             && !self.output_lost()
             && !sys::ShutdownHandle::is_requested()
             && Instant::now() < until
         {
-            let demand = demand(self);
-            if demand > cycle {
-                push_fill(engine, self, ctx, demand - cycle);
-                cycle = demand;
+            // Silence behind it, for the device to go on taking whole cycles.
+            if self.pending.is_empty() {
+                push_last_cycle(engine, self, ctx);
             }
             std::thread::sleep(Duration::from_millis(2));
             self.pump_pending(engine);
@@ -516,7 +510,7 @@ impl Epoch {
             // What the ring holds, at the device's pace.
             Some(device) if self.paced => {
                 let level = device.producer.capacity() - device.producer.free();
-                level as f64 / device.format.rate as f64 + DEVICE_HOLDS_S
+                level as f64 / device.format.rate as f64 + 0.1
             }
             // What the latency holds.
             Some(_) => held_target_ms / 1e3 + 0.05,
@@ -652,7 +646,8 @@ pub(super) fn push_blocks(
             continue;
         }
         if ep.device.as_ref().is_none_or(|d| d.format != format) && !ep.device_failed {
-            if ep.held_back {
+            let rate = ep.device.as_ref().map(|d| d.format.rate);
+            if ep.held_back || rate.is_some_and(|rate| rate != format.rate) {
                 ep.play_out(engine, ctx);
             }
             ep.open_device(engine, ctx, format);
