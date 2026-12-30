@@ -233,3 +233,38 @@ fn vbap_conserves_energy_over_the_sphere_wide() {
         }
     }
 }
+
+#[test]
+fn antipodal_surrounds_cover_the_rear_without_moving_the_sides() {
+    // The five spatial speakers of a flat 5.1. Rotate and shuffle the ring
+    // to exercise the azimuth seam and keep the fold independent of channel order.
+    for offset in [0.0, 133.0] {
+        let dirs = [-90.0, 45.0, 90.0, 0.0, -45.0]
+            .map(|az: f32| [(az + offset + 180.0).rem_euclid(360.0) - 180.0, 0.0]);
+        let p = NativeVbapLayout::from_speaker_dirs(&dirs, Default::default()).unwrap();
+        let gains = |az: f32| p.vbap_gains(az + offset, 0.0, 0.0).unwrap();
+        let rear = gains(180.0);
+        for i in [0, 2] {
+            assert!(
+                (rear[i] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5,
+                "{rear:?}"
+            );
+        }
+        assert!(gains(-135.0)[0] > gains(-135.0)[2]);
+        assert!(gains(135.0)[2] > gains(135.0)[0]);
+        for (i, [az, el]) in dirs.into_iter().enumerate() {
+            assert!(p.vbap_gains(az, el, 0.0).unwrap()[i] > 0.99999);
+        }
+        for el in [-45.0, 0.0, 45.0] {
+            for az in -180..180 {
+                assert!(
+                    energy_db(&p, az as f32, el).abs() < ENERGY_TOLERANCE_DB,
+                    "{az} {el}"
+                );
+            }
+            for seam in [-90.0, 90.0, 180.0] {
+                assert!(residual_jump(&p, seam + offset - 0.5, el).0 < MAX_SEAM_JUMP);
+            }
+        }
+    }
+}

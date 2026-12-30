@@ -747,3 +747,24 @@ positions). The precomputed evaluations do not see them. The
 volumetric backend measures depth against the loudspeakers as placed, whatever
 the mode: the mode moves where the panner believes the listener layer is, not
 where the loudspeakers stand.
+
+## Flat layouts with opposite surrounds
+
+At ear height, a 5.1 ring with surrounds at ±90° has a 180° empty arc.
+A triangle through those two speakers and either virtual pole has zero
+volume. In this layout every usable triangle touches a pole, so the
+boundary fold that skips pole faces has no candidate behind the listener.
+
+The default virtual-poles mode now splits that empty arc at its midpoint
+before triangulation. The existing listener fold routes the midpoint to
+both endpoints at equal power. This leaves the physical directions, the
+number of outputs and the LFE routing intact. It adds no lookup to the
+Cartesian playback path. The correction is specific to flat rings with
+an antipodal gap. A 7.1 ring with rear speakers or a 5.1 ring with ±110°
+surrounds already covers the rear.
+
+`antipodal_surrounds_cover_the_rear_without_moving_the_sides` checks
+unit power, direction and continuity on the original and rotated rings.
+`flat_surround_table_preserves_rear_objects` checks rendered six-channel
+PCM across the rear half of a circle at two heights, including the LFE
+slot, with the precomputed Cartesian evaluator.
