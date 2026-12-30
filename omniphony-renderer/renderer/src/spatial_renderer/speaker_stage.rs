@@ -1056,8 +1056,9 @@ fn mix_sample_ramp<S: RampStrategy + ?Sized>(
     bus.add_constant(bands, band_gains, run_start..sample_length);
 
     // The block ended mid-movement: its last gains are where the next block's
-    // first segment starts from.
-    if moving_until.wrapping_add(1) == sample_length {
+    // first segment starts from. (One without a sample hands on the gains it was
+    // left, if any.)
+    if have_gains && moving_until.wrapping_add(1) == sample_length {
         carry.gains.copy_from(band_gains);
         carry.pass = pass;
     }

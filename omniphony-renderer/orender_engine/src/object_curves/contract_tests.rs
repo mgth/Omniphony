@@ -94,17 +94,10 @@ struct Stream {
     walked: Vec<bool>,
     samples: u64,
     half_a_step: f32,
-    /// Where audio comes after a frame without any. The renderer starts a
-    /// movement there from the gains of another object, curves or not, and is
-    /// on its own ones a stride of the ramps later: these are not compared.
-    after_none: Vec<usize>,
 }
 
 /// The samples in a millisecond, at most.
 const MISSED: usize = RATE as usize / 1000;
-
-/// The samples the renderer looks an object's gains up once for.
-const STRIDE: usize = 8;
 
 fn place(place: [f64; 3]) -> [f64; 3] {
     let step = |v: f64, codes: f64| (v * codes).round() / codes;
@@ -162,7 +155,6 @@ fn stream(seed: u64) -> Stream {
         }
     };
     let mut packets: Vec<Packet> = Vec::new();
-    let mut after_none = Vec::new();
     let mut at = 0;
     let mut all_again = true;
     let mut no_rate_until = 0;
@@ -289,7 +281,6 @@ fn stream(seed: u64) -> Stream {
                 }
             }
             if random.one_in(3) {
-                after_none.push(at as usize);
                 packet.frames.push(frame(0, rate, vec![told]));
             } else {
                 payloads.push(told);
@@ -352,9 +343,6 @@ fn stream(seed: u64) -> Stream {
                 });
             }
             let way = random.below(4);
-            if way < 2 {
-                after_none.push(at as usize);
-            }
             match way {
                 // In a frame without audio, or a packet of its own.
                 0 => packet.frames.push(frame(0, rate, vec![aside])),
@@ -415,7 +403,6 @@ fn stream(seed: u64) -> Stream {
         } else {
             HALF_A_STEP
         },
-        after_none,
     }
 }
 
@@ -725,14 +712,13 @@ fn compared(
         walked,
         samples,
         half_a_step,
-        after_none,
         ..
     } = stream();
     let mut wrong = Vec::new();
     let mut active = false;
     for channel in channels {
         let given: Vec<_> = settings.iter().map(|&(at, set)| ((at, 0), set)).collect();
-        let mut on = play(stream(), channel, true, threaded, &given);
+        let on = play(stream(), channel, true, threaded, &given);
         let off = play(stream(), channel, false, false, &on.set);
         active |= on.active;
         let mut say = |what: String| wrong.push(format!("{name}, channel {channel}: {what}"));
@@ -745,11 +731,6 @@ fn compared(
                 off.levels.len()
             ));
             continue;
-        }
-        let strides = settings.iter().map(|(_, follow)| follow.stride);
-        let stride = strides.max().unwrap_or(STRIDE);
-        for &at in &after_none {
-            on.levels[at..at + stride].copy_from_slice(&off.levels[at..at + stride]);
         }
         // Where the ramps are not followed: from there on, once what the
         // renderer has is played, all is as without.
@@ -922,7 +903,6 @@ fn cut(until: u64, host: Host, how: How, what: &RMetadataFrame) -> Stream {
         packets,
         // Either channel is where the walk was left.
         walked: (0..CHANNELS).map(|channel| channel == 1).collect(),
-        after_none: vec![until as usize],
     }
 }
 
