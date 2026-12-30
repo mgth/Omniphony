@@ -538,15 +538,20 @@ fn another_rate_waits_for_the_device_as_it_is() {
         (true, 1, 8192, [8192, 8192], ms(0), ever),
         (true, 1, 4096, [4096, 4096], ms(0), ever),
         (true, 1, 8192, [1024, 1024], ms(0), ever),
+        (true, 22, 64, [64, 64], ms(0), ever),
         (true, 3, 1024, [1024, 1024], ms(1300), ever),
         (true, 12, 1024, [1024, 1024], ms(0), ms(150)),
         (false, 22, 1024, [1024, 4096], ms(0), ever),
+        (false, 22, 64, [64, 64], ms(0), ever),
         (false, 22, 8192, [8192, 8192], ms(0), ever),
         (false, 1, 8192, [8192, 16384], ms(0), ever),
     ] {
         let heard = Rc::<Cell<usize>>::default();
         let first = Cell::new(Some(Rc::clone(&heard)));
         let mut host = Host::new(on);
+        // (Short cycles come with little ahead of them, and short blocks.)
+        let ahead = if cycle < CYCLE { 480 } else { AHEAD };
+        host.config.quantum = cycle.min(CYCLE) as u32 / 4;
         host.open_output = Box::new(move |_, engine, _, format, tap, telemetry| {
             let (producer, ring) = frame_ring(format.channels, 48_000);
             let output: Box<dyn OutputStream> = match first.take() {
@@ -577,14 +582,15 @@ fn another_rate_waits_for_the_device_as_it_is() {
             };
             let mapping = engine.output_channel_mapping();
             let device = Device::playing(output, producer, format, mapping);
-            Ok((device, Some(AHEAD)))
+            Ok((device, Some(ahead)))
         });
         host.packets(1..=packets);
         host.packets(OTHER_RATE..=OTHER_RATE + 1);
         assert_eq!(host.engine.holds_back(), on);
         let ended = Instant::now();
         host.end();
-        let dropped = host.epoch.as_ref().unwrap().dropped_frames;
+        let ep = host.epoch.as_ref().unwrap();
+        let (dropped, starved) = (ep.dropped_frames, ep.closed[0].underruns);
         let (heard, all) = (heard.get(), usize::from(packets) * PACKET);
         if stops == ever {
             // (The first few are next to nothing each time it fades in, which
@@ -594,6 +600,9 @@ fn another_rate_waits_for_the_device_as_it_is() {
                 "{on}, {packets}, {cycle}, {delay}: {heard} of {all}"
             );
             assert_eq!(dropped, 0, "{on}, {packets}, {cycle}, {delay}");
+            // (Once before the wait, while the first packet at the other rate
+            // is rendered, and a few times on a slow machine.)
+            assert!(starved < 5, "{on}, {packets}, {cycle}: {starved} times");
         } else {
             assert!(heard < all);
             assert!(ended.elapsed() < OUTPUT_WAIT, "{:?}", ended.elapsed());

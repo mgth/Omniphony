@@ -19,7 +19,7 @@ use orender_engine::engine::{Engine, RenderedAudio};
 
 use super::cycle_wait::{self, paced_level};
 use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputReport};
-use super::feed::{Coverage, Feed, push_last_cycle, transport};
+use super::feed::{Coverage, Feed, push_fill, transport};
 use super::reader;
 use super::telemetry::HostTelemetry;
 use super::{Controls, HostConfig, OutputKind, OutputSettings, Source};
@@ -500,9 +500,10 @@ impl Epoch {
             && !sys::ShutdownHandle::is_requested()
             && Instant::now() < until
         {
-            // Silence behind it, for the device to go on taking whole cycles.
-            if self.pending.is_empty() {
-                push_last_cycle(engine, self, ctx);
+            // Silence behind it, always some to spare: the device goes on
+            // taking whole cycles, however short, and is never left without.
+            if self.pending.len() < 2 {
+                push_fill(engine, self, ctx, (DEVICE_HOLDS_S * rate) as usize);
             }
             std::thread::sleep(Duration::from_millis(2));
             self.pump_pending(engine);
