@@ -361,6 +361,9 @@ pub fn send_distance_metric(state: &SharedState, address: &str, value: String) -
 }
 
 #[cfg(test)]
+mod sent_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 

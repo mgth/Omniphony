@@ -1491,6 +1491,33 @@ mod tests {
         assert_eq!(renderer_mismatch(true, replaced, ours), None);
     }
 
+    fn is_quit(control: &crate::osc::Control) -> bool {
+        matches!(control, crate::osc::Control::Send { address, args }
+            if address == osc_contract::CONTROL_QUIT && args.is_empty())
+    }
+
+    /// A renderer that is not the service is told to quit, and waited for;
+    /// with none connected there is nobody to tell.
+    #[test]
+    fn a_renderer_that_is_not_the_service_is_told_to_quit() {
+        use std::sync::atomic::Ordering;
+        let (state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        stop_non_service_orender_if_running(&state).unwrap();
+        assert!(outbox.try_recv().is_err());
+        state.stats.registered.store(true, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| stop_non_service_orender_if_running(&state));
+            let quit = outbox.recv_timeout(std::time::Duration::from_secs(5));
+            // It goes, whatever it was told: the wait must end.
+            state.stats.registered.store(false, Ordering::Relaxed);
+            stopping.join().unwrap().unwrap();
+            let quit = quit.unwrap();
+            assert!(is_quit(&quit), "{quit:?}");
+        });
+        assert!(outbox.try_recv().is_err(), "once");
+    }
+
     /// The restart banner's question, asked every frame, must come back at
     /// once while the worker is quitting the renderer: a renderer that does
     /// not answer the quit keeps the worker in its grace loop for two seconds,
@@ -1519,9 +1546,10 @@ mod tests {
         };
         // The quit message goes out before the grace loop starts: once it is
         // here, the worker is in the loop.
-        outbox
+        let quit = outbox
             .recv_timeout(Duration::from_secs(1))
             .expect("the quit is sent before the grace loop");
+        assert!(is_quit(&quit), "{quit:?}");
 
         let asked = Instant::now();
         let action = Operations::default().restart_action(&state);
