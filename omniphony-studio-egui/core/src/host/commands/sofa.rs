@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rosc::OscType;
 
-use super::{OscControlMsg, SharedState, send_control};
+use super::SharedState;
+use crate::osc::Control;
 use crate::osc_contract;
 
 /// Fixed browse root. `path` arguments are relative to this and sanitised —
@@ -639,17 +640,14 @@ pub fn upload_to_renderer(
             return Err(SUPERSEDED.to_string());
         };
         let queued = std::cell::Cell::new(0u32);
-        let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
-            send_control(
-                tx,
-                OscControlMsg::SendUpload {
-                    transfer,
-                    first,
-                    address: address.to_string(),
-                    args,
-                    bytes,
-                },
-            );
+        let queue = |first: bool, address: &'static str, args: Vec<OscType>, bytes: usize| {
+            let _ = tx.send(Control::SendUpload {
+                transfer,
+                first,
+                address,
+                args,
+                bytes,
+            });
             queued.set(queued.get() + 1);
         };
         queue(

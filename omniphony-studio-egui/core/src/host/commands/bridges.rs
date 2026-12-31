@@ -372,7 +372,7 @@ mod tests {
         rx.try_iter()
             .filter_map(|control| match control {
                 crate::osc::Control::Send { address, args } => Some((
-                    address,
+                    address.into_owned(),
                     args.into_iter()
                         .map(|arg| match arg {
                             OscType::String(s) => s,
