@@ -97,7 +97,9 @@ impl FileState {
         speakers: impl FnOnce() -> Option<Vec<[f32; 3]>>,
     ) -> Result<()> {
         if self.destination.is_empty() {
-            anyhow::bail!("the output is a file and none is named (`output_file`)");
+            anyhow::bail!(
+                "the output is a file and none is named (`output_file`; `-` is standard output)"
+            );
         }
         if self.open.as_ref().is_none_or(|(_, open)| *open != format) {
             if let Some((mut writer, was)) = self.open.take() {

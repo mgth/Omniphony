@@ -1032,8 +1032,8 @@ mod tests {
 
     /// The output's backend, file and format reach the file once asked for
     /// live, and leave it once that is taken back; one nobody edited stays as
-    /// the file has it, a null it never needed included. A file taken back
-    /// from a `file` backend leaves an empty name: none, and not stdout.
+    /// the file has it, a null it never needed included. Standard output is a
+    /// file asked for like another.
     #[test]
     fn a_save_drops_a_cleared_output_request_and_keeps_an_unedited_one() {
         use renderer::config::RenderConfig;
@@ -1051,14 +1051,15 @@ mod tests {
             ..Default::default()
         };
         let fields = [
-            ("outputBackend", "asio", None),
-            ("outputFile", "out.w64", Some(String::new())),
-            ("outputFileFormat", "w64", None),
+            (0, "outputBackend", "asio"),
+            (1, "outputFile", "out.w64"),
+            (1, "outputFile", "-"),
+            (2, "outputFileFormat", "w64"),
         ];
-        for (edited, (field, value, cleared)) in fields.iter().enumerate() {
+        for (edited, field, value) in fields {
             let host = host();
             let send = |value: serde_json::Value| {
-                let patch = json!({ *field: value }).to_string();
+                let patch = json!({ field: value }).to_string();
                 host.handle(
                     osc_contract::CONTROL_CONFIG_AUDIO,
                     &msg("", vec![s(&patch)]),
@@ -1080,7 +1081,7 @@ mod tests {
             assert!(send(json!(null)).mark_dirty, "{field}: taken back");
             // Sent again, it is still taken back.
             send(json!(null));
-            expected[edited] = cleared.clone();
+            expected[edited] = None;
             // The Save, and the next one.
             for _ in 0..2 {
                 host.amend_saved_config(&mut render);
@@ -1092,18 +1093,6 @@ mod tests {
             expected[edited] = Some(value.to_string());
             assert_eq!(stored(&render), expected, "{field}: asked for again");
         }
-
-        // No `file` backend: no name is needed to say that nothing is written.
-        let host = host();
-        for value in [RawOptionValue::Str("out.w64"), RawOptionValue::Null] {
-            host.apply_options(&[("output_file", value)]);
-        }
-        let mut render = RenderConfig {
-            output_file: Some("launch.caf".into()),
-            ..Default::default()
-        };
-        host.amend_saved_config(&mut render);
-        assert_eq!(render.output_file, None);
     }
 
     /// A carrier sink is asked for by its channels, staged like the rest of
