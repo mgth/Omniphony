@@ -265,7 +265,7 @@ fn controls_queued_before_forget_are_not_sent_in_the_clear() {
         },
     )
     .unwrap();
-    let send = |address: &str| Control::Send {
+    let send = |address: &'static str| Control::Send {
         address: address.into(),
         args: Vec::new(),
     };
@@ -351,10 +351,10 @@ fn a_superseded_legacy_transfer_sends_nothing_more() {
     .unwrap();
     let ticket = stats.upload_link.ticket(Setting::Hrir);
     let transfer = stats.upload_link.begin_as(ticket).unwrap();
-    let upload = |first: bool, address: &str, args: Vec<OscType>| Control::SendUpload {
+    let upload = |first: bool, address: &'static str, args: Vec<OscType>| Control::SendUpload {
         transfer,
         first,
-        address: address.into(),
+        address,
         args,
         bytes: 0,
     };
