@@ -11,7 +11,7 @@ use glam::{Quat, Vec3};
 use crate::Args;
 use crate::model::app_state::AppState;
 use crate::model::layouts::load_layouts;
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 use crate::osc::{self, OscStats, SharedLive};
 use crate::prefs::Prefs;
 use crate::render::SceneRenderer;

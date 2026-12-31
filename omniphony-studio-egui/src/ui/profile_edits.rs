@@ -115,7 +115,7 @@ pub(crate) mod test_host {
     use crate::osc::{Control, SharedLive, dispatch};
 
     pub fn new() -> (SharedState, SharedLive, crate::osc::Outbox) {
-        let live: SharedLive = Arc::new(Mutex::new(dispatch::Live::new(
+        let live: SharedLive = Arc::new(Mutex::new(crate::model::live::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
         let (tx, rx) = crate::osc::control_queue(&live.lock().unwrap());

@@ -629,7 +629,7 @@ mod unsaved_tests {
 mod staged_group_tests {
     use super::*;
     use crate::host::commands::tests::{sent_addresses, state_with_outbox};
-    use crate::osc::dispatch::StagedGroup;
+    use crate::model::live::StagedGroup;
 
     /// A schema with one staged group (`live_input`) and one live one.
     fn schema() -> serde_json::Value {

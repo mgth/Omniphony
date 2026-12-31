@@ -946,7 +946,7 @@ pub(super) mod tests {
 
         let stats = crate::osc::OscStats::new();
         stats.remote.insert(target, pairing);
-        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+        let live = Arc::new(Mutex::new(crate::model::live::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
         let (_port, _tx, mut worker) = crate::osc::spawn_listener(

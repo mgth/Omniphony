@@ -7,7 +7,7 @@
 use super::OscControlMsg;
 use super::{SharedState, send_control, send_json_control};
 use crate::host::services::test_stops::{self, Test};
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 use crate::osc_contract;
 use std::sync::atomic::Ordering;
 

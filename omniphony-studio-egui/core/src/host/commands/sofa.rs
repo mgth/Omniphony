@@ -905,7 +905,7 @@ mod tests {
         let size = 8 << 20;
         std::fs::write(&file, vec![7u8; size]).unwrap();
         let mut live =
-            crate::osc::dispatch::Live::new(crate::model::app_state::AppState::new(Vec::new()));
+            crate::model::live::Live::new(crate::model::app_state::AppState::new(Vec::new()));
         live.said.capabilities(Some(0));
         let (tx, rx) = crate::osc::control_queue(&live);
         let stats = crate::osc::OscStats::new();
@@ -1190,7 +1190,7 @@ mod tests {
             std::fs::write(&file, &data).unwrap();
             let stats = crate::osc::OscStats::new();
             let mut live =
-                crate::osc::dispatch::Live::new(crate::model::app_state::AppState::new(Vec::new()));
+                crate::model::live::Live::new(crate::model::app_state::AppState::new(Vec::new()));
             // As it said when Studio registered.
             live.said.capabilities(Some(0));
             let live = Arc::new(Mutex::new(live));
@@ -1477,7 +1477,7 @@ mod tests {
         let file = dir.path().join("set.sofa");
         std::fs::write(&file, vec![7u8; 100]).unwrap();
         let stats = crate::osc::OscStats::new();
-        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+        let live = Arc::new(Mutex::new(crate::model::live::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
         let (_, tx, mut listener) = crate::osc::spawn_listener(

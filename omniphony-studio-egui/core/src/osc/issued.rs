@@ -32,7 +32,7 @@ use std::time::Duration;
 use rosc::{OscMessage, OscPacket, OscType, encoder};
 
 use super::Control;
-use super::dispatch::Live;
+use crate::model::live::Live;
 use crate::osc_contract;
 
 /// What a guard names: the pair of one `/state/profiles`.

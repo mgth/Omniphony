@@ -28,6 +28,10 @@ recorded in [`docs/archive/studio-egui-boundary-plan.md`](../docs/archive/studio
 | **Scene** | `scene/`, the crate `omniphony-studio-scene`: `view/`, `render/` | what the 3D scene shows, and the wgpu that draws it | depend on a UI toolkit |
 | **UI** | this crate: `app.rs`, `main.rs`, `panels/`, `prefs/`, `ui/` | drawing, input, view state (camera, selection, tabs, text being typed), native dialogs | spell an OSC address, send raw control messages, write the model, do I/O, run periodic behaviour |
 
+The live model is `Live`, in `core/src/model/live.rs`: the reused `AppState` and
+what the Studio keeps beside it. `core/src/osc/dispatch.rs` applies the
+renderer's events to it, and says what each one changed.
+
 The UI depends on the core and the scene, never the reverse; the scene depends
 on the core. The app binds both at its root (`use omniphony_studio_core::{model,
 osc, …}` and `use omniphony_studio_scene::{render, view};` in `main.rs`), so UI

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::Tick;
 use crate::host::commands::{SharedState, profiles};
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 
 /// How long the renderer has to say it runs the other profile before a delete
 /// is given up: a lost announcement is noticed at the next heartbeat, 5 s

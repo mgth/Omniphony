@@ -22,7 +22,7 @@ use rosc::OscType;
 use super::Tick;
 use crate::host::commands::gain::TestAsk;
 use crate::host::commands::{OscControlMsg, SharedState, send_control};
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 use crate::osc::issued::Mark;
 use crate::osc_contract;
 
