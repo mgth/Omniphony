@@ -195,7 +195,7 @@ pub fn take_backend_file(
     state: &SharedState,
     backend: &str,
     key: &str,
-) -> Option<crate::osc::dispatch::BackendFile> {
+) -> Option<crate::model::engine_files::BackendFile> {
     let mut live = state.inner.lock().unwrap();
     match &live.backend_file_content {
         Some(f) if f.backend == backend && f.key == key => live.backend_file_content.take(),
@@ -208,7 +208,7 @@ pub fn take_backend_file_error(
     state: &SharedState,
     backend: &str,
     key: &str,
-) -> Option<crate::osc::dispatch::BackendFileFailure> {
+) -> Option<crate::model::engine_files::BackendFileFailure> {
     let mut live = state.inner.lock().unwrap();
     match &live.backend_file_error {
         Some(error) if error.backend == backend && error.key == key => {

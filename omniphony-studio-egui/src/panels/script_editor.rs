@@ -159,7 +159,7 @@ impl ScriptEditor {
         }
     }
 
-    fn accept_content(&mut self, file: crate::osc::dispatch::BackendFile) {
+    fn accept_content(&mut self, file: crate::model::engine_files::BackendFile) {
         match self.pending.take() {
             Some(Pending::Load { text, owner, .. }) if text == self.text => {
                 self.owner = owner;
@@ -756,7 +756,7 @@ impl StudioSpike {
         {
             if let Some(editor) = &mut self.script_editor {
                 editor.pending = None;
-                use crate::osc::dispatch::BackendFileFailure;
+                use crate::model::engine_files::BackendFileFailure;
                 let message = match message {
                     BackendFileFailure::Renderer(message) => message,
                     BackendFileFailure::TimedOut => t("backend.file.editor.timedOut").to_owned(),
@@ -813,8 +813,8 @@ mod tests {
         assert!(!reopened.accepts_navigation(&pending));
     }
 
-    fn reply() -> crate::osc::dispatch::BackendFile {
-        crate::osc::dispatch::BackendFile {
+    fn reply() -> crate::model::engine_files::BackendFile {
+        crate::model::engine_files::BackendFile {
             backend: "script".into(),
             key: "file".into(),
             name: "saved.lua".into(),

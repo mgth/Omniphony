@@ -762,7 +762,6 @@ fn reconnect_keeps_diagnostic_selection_without_a_ui_frame() {
 #[test]
 fn file_request_outcomes_survive_repeated_resets_until_consumed() {
     use crate::host::{commands::app, services::backend_files};
-    use dispatch::BackendFileFailure;
     for complete in 0..3 {
         let state = crate::host::commands::tests::state();
         backend_files::begin(&state, "script", "file");

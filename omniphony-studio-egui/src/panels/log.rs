@@ -6,7 +6,7 @@ use egui::{Align2, Color32, Id, RichText, Ui};
 
 use crate::app::StudioSpike;
 use crate::i18n::t;
-use crate::osc::dispatch::{LogLevel, LogLine};
+use crate::model::log_lines::{LogLevel, LogLine};
 use crate::ui::{layout::OverlayLayout, theme};
 
 /// `top: 0.9rem`.
