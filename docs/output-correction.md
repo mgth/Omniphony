@@ -81,13 +81,19 @@ and names it in the speaker's `correction_filter`. Such a file is never
 rewritten: a new filter gets a new file, and every configuration naming an
 older one keeps it. A profile created from the current state gets files of
 its own for these filters. Layout edits carry an unsaved filter with its
-speaker as they carry a file; choosing a file for the speaker replaces it; a
-Reload, a profile switch or an engine handoff drops it unsaved.
+speaker as they carry a file; choosing a file for the speaker, or removing
+its filter, replaces it, when the client shows it (below); a Reload, a
+profile switch or an engine handoff drops it unsaved.
 
 ## Control and state
 
 - `/omniphony/control/config/speakers s {"speakerEdits":[{"id":0,"correctionFilter":"/path/FL.wav"}]}`
   sets a speaker's filter, live; `"correctionFilter": null` removes it.
+  Over an unsaved measured filter (`"origin": "live"` below), either is
+  applied only with `"replacesMeasured"` set to that filter's `hash`: a
+  client that shows another state would erase it unknowingly. Without it the
+  filter is kept, the sender gets a `control_error` (`not_applied`), and the
+  state is published again (contract revision 20).
   Layout edits that add, remove, move or replace speakers carry the filters
   with their speakers.
 - `/omniphony/control/option output_correction <0|1>` switches the correction.

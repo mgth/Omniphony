@@ -377,7 +377,7 @@ impl StudioSpike {
             let key = index.to_string();
             (
                 live.app.speaker_corrections.get(&key).cloned(),
-                live.app.speaker_live_corrections.contains(&key),
+                live.app.speaker_live_corrections.contains_key(&key),
                 live.app.correction_bypassed,
                 live.option_bool("output_correction").unwrap_or(true),
             )

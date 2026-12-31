@@ -258,7 +258,7 @@ fn a_correction_filter_follows_its_speaker() {
 /// filters from the layout, and must carry it with its speaker through
 /// a move, a removal of another speaker and a whole-layout replacement,
 /// never silently fall back to the file. Choosing a file for that
-/// speaker replaces it.
+/// speaker, or none, replaces it, but only for a client that shows it.
 #[test]
 fn an_inline_filter_follows_its_speaker_through_layout_edits() {
     use renderer::output_correction::{FilterSamples, FilterSource};
@@ -322,13 +322,37 @@ fn an_inline_filter_follows_its_speaker_through_layout_edits() {
     send(osc_contract::CONTROL_CONFIG_LAYOUT, &replaced);
     assert_eq!((at(0), at(1)), (None, inline.clone()));
 
+    // A client that shows the file, or an earlier measurement, does not know
+    // what it would erase: refused, and told the state again.
+    for stale in [
+        r#"{"speakerEdits":[{"id":1,"correctionFilter":null}]}"#,
+        r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/new.wav"}]}"#,
+        r#"{"speakerEdits":[{"id":1,"correctionFilter":null,"replacesMeasured":"0123456789abcdef"}]}"#,
+    ] {
+        let effects = send(osc_contract::CONTROL_CONFIG_SPEAKERS, stale);
+        let reason = effects.not_applied.expect("refused");
+        assert!(reason.contains("not saved"), "{reason}");
+        assert!(effects.publish_only && !effects.mark_dirty, "{stale}");
+        assert_eq!(at(1), inline, "{stale}");
+        assert_eq!(
+            ctx.renderer.editable_layout().speakers[1]
+                .correction_filter
+                .as_deref(),
+            Some("/f/two.wav"),
+            "{stale}"
+        );
+    }
+
     // A file chosen for the speaker (even the one it already names)
-    // replaces the unsaved inline filter.
+    // replaces the unsaved inline filter it was chosen over.
     let effects = send(
         osc_contract::CONTROL_CONFIG_SPEAKERS,
-        r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/two.wav"}]}"#,
+        &format!(
+            r#"{{"speakerEdits":[{{"id":1,"correctionFilter":"/f/two.wav","replacesMeasured":"{:016x}"}}]}}"#,
+            samples.hash
+        ),
     );
-    assert!(effects.mark_dirty);
+    assert!(effects.mark_dirty && effects.not_applied.is_none());
     assert_eq!(at(1), Some(FilterSource::File("/f/two.wav".into())));
     assert!(ctx.renderer.live.read().inline_filters.is_empty());
 }

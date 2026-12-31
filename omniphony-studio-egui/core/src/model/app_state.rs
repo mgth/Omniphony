@@ -814,9 +814,9 @@ pub struct AppState {
     pub speaker_corrections: HashMap<String, SpeakerCorrection>,
     /// The speakers (keyed like [`Self::speaker_corrections`]) whose filter
     /// is a measured one a measurement client set, live and not saved yet
-    /// (`origin: "live"`): the Save writes it to a file.
+    /// (`origin: "live"`), and its hash: the Save writes it to a file.
     #[serde(rename = "speakerLiveCorrections", default)]
-    pub speaker_live_corrections: std::collections::HashSet<String>,
+    pub speaker_live_corrections: HashMap<String, String>,
     /// A measurement session holds every correction filter off
     /// (`correctionBypassed` in `/state/speakers`).
     #[serde(rename = "correctionBypassed", default)]

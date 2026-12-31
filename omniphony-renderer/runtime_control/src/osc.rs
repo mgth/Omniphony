@@ -275,6 +275,9 @@ struct SpeakersRuntimePatch {
     /// Room correction filter file; `null` or an empty path removes it.
     #[serde(default, deserialize_with = "double_option")]
     correction_filter: Option<Option<String>>,
+    /// The unsaved measured filter `correction_filter` replaces, by the
+    /// `hash` `/state/speakers` gives it.
+    replaces_measured: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1150,6 +1153,16 @@ pub fn refresh_output_filters(control: &renderer::live_params::RendererControl) 
     }
 }
 
+/// The name of speaker `id` and the hash of its unsaved measured filter, as
+/// `/state/speakers` publishes it; `None` when it has no such filter.
+fn unsaved_filter(ctx: &RuntimeControlContext, id: usize) -> Option<(String, String)> {
+    let layout = ctx.renderer.editable_layout();
+    let name = &layout.speakers.get(id)?.name;
+    let live = ctx.renderer.live.read();
+    let samples = live.inline_filters.get(name)?;
+    Some((name.clone(), format!("{:016x}", samples.hash)))
+}
+
 fn config_layout_apply(_msg: &OscMessage, _ctx: &RuntimeControlContext) -> Option<ControlEffects> {
     Some(ControlEffects {
         mark_dirty: true,
@@ -1199,7 +1212,22 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     ctx.renderer.mark_speaker_params_dirty();
                     changed = true;
                 }
-                if let Some(filter) = speaker_patch.correction_filter.clone() {
+                // An unsaved measured filter exists nowhere else: an edit
+                // that does not name it comes from a client that does not
+                // show it, and is refused. The state goes out again, for
+                // that client to catch up.
+                let unnamed = speaker_patch
+                    .correction_filter
+                    .as_ref()
+                    .and_then(|_| unsaved_filter(ctx, speaker_patch.id))
+                    .filter(|(_, hash)| speaker_patch.replaces_measured.as_ref() != Some(hash));
+                if let Some((name, _)) = unnamed {
+                    effects.not_applied = Some(format!(
+                        "the measured correction of speaker {name} was kept: it is not saved \
+                         yet, and the change came from an out-of-date view"
+                    ));
+                    effects.publish_only = true;
+                } else if let Some(filter) = speaker_patch.correction_filter.clone() {
                     let filter = filter.filter(|path| !path.trim().is_empty());
                     let (edited, name) = ctx.renderer.with_editable_layout(|layout| {
                         match layout.speakers.get_mut(speaker_patch.id) {

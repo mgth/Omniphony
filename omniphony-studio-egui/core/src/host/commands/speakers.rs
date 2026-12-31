@@ -228,12 +228,13 @@ pub(crate) fn locate_speaker(
 
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
-/// then the speaker reads as pending.
+/// then the speaker reads as pending. An unsaved measured filter it replaces
+/// is named: the renderer keeps one that was not shown here.
 pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Option<String>) {
     use crate::model::app_state::SpeakerCorrection;
     let id = id.max(0);
     let path = path.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
-    {
+    let replaced = {
         let mut live = state.inner.lock().unwrap();
         if let Some(speaker) = live
             .app
@@ -244,9 +245,12 @@ pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Opt
         {
             speaker.correction_filter = path.clone();
         }
+        // The renderer may refuse this: the layout it then sends again is the
+        // one it last sent, and has to be read all the same.
+        live.app.last_layout_state_hash = None;
         let key = id.to_string();
         // A file (or none) replaces a measured filter that was not saved.
-        live.app.speaker_live_corrections.remove(&key);
+        let replaced = live.app.speaker_live_corrections.remove(&key);
         if path.is_some() {
             live.app
                 .speaker_corrections
@@ -254,11 +258,16 @@ pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Opt
         } else {
             live.app.speaker_corrections.remove(&key);
         }
-    }
+        replaced
+    };
     send_json_control(
         &state.osc_tx,
         osc_contract::CONTROL_CONFIG_SPEAKERS,
-        serde_json::json!({ "speakerEdits": [{ "id": id, "correctionFilter": path }] }),
+        serde_json::json!({ "speakerEdits": [{
+            "id": id,
+            "correctionFilter": path,
+            "replacesMeasured": replaced,
+        }] }),
     );
 }
 
@@ -375,4 +384,42 @@ pub fn clear_speaker_correction_filter(state: &SharedState, index: i32) {
     super::engine_files::choose(state, crate::osc::Setting::CorrectionFilter(index), |_| {
         control_speaker_correction_filter(state, index, None)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osc::apply::{apply_layout_domain_state, apply_speakers_domain_state};
+
+    /// Removing a measured filter names the one shown, which the renderer
+    /// asks before it erases it. When it refuses, the state it sends again
+    /// brings back what the edit had taken off the screen.
+    #[test]
+    fn removing_a_measured_filter_names_the_one_shown() {
+        const LAYOUT: &str = r#"{"speakers":[{"name":"L","azimuth":-30,"elevation":0,"distance":1,
+            "correctionFilter":"/f/L.wav"}]}"#;
+        const FILE: &str = r#"{"speakers":[{"id":0,"correction":{"origin":"file","file":"/f/L.wav","state":"pending"}}]}"#;
+        const MEASURED: &str = r#"{"speakers":[{"id":0,"correction":{"origin":"live","state":"pending",
+            "hash":"0123456789abcdef"}}]}"#;
+        let (state, rx) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        let show = |speakers: &str| {
+            let mut live = state.inner.lock().unwrap();
+            apply_layout_domain_state(&mut live.app, LAYOUT);
+            assert!(apply_speakers_domain_state(&mut live.app, speakers));
+            live.app.layouts[0].speakers[0].correction_filter.clone()
+        };
+        let sent = || format!("{:?}", rx.try_iter().last().expect("an edit"));
+
+        show(FILE);
+        control_speaker_correction_filter(&state, 0, None);
+        assert!(!sent().contains("0123456789abcdef"));
+
+        // Refused: the same layout again, with the filter it did not know of.
+        assert_eq!(show(MEASURED).as_deref(), Some("/f/L.wav"));
+        control_speaker_correction_filter(&state, 0, None);
+        let sent = sent();
+        assert!(sent.contains("replacesMeasured"), "{sent}");
+        assert!(sent.contains("0123456789abcdef"), "{sent}");
+    }
 }

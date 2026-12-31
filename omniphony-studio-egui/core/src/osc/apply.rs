@@ -218,6 +218,8 @@ struct SpeakerCorrectionState {
     #[serde(default)]
     source_rate: u64,
     #[serde(default)]
+    hash: String,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -433,7 +435,8 @@ pub fn apply_speakers_domain_state(s: &mut AppState, value: &str) -> bool {
             }
             if let Some(correction) = speaker.correction {
                 if correction.origin == "live" {
-                    s.speaker_live_corrections.insert(key.clone());
+                    s.speaker_live_corrections
+                        .insert(key.clone(), correction.hash.clone());
                 }
                 s.speaker_corrections.insert(key, correction.into_model());
             }
@@ -1456,7 +1459,10 @@ mod domain_state_tests {
                 "sourceRate":48000,"sourceTaps":8192,"hash":"0123456789abcdef"}}],
                 "correctionBypassed":true}"#,
         ));
-        assert!(state.speaker_live_corrections.contains("1"));
+        assert_eq!(
+            state.speaker_live_corrections.get("1").map(String::as_str),
+            Some("0123456789abcdef")
+        );
         assert!(state.correction_bypassed);
         assert_eq!(
             state.speaker_corrections.get("1"),
