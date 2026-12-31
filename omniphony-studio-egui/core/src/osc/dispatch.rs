@@ -15,11 +15,11 @@ use crate::host::timing_stats::{TimeWindow, WindowStats};
 use crate::model::app_state::{AppState, Meter};
 use crate::model::layouts::Speaker;
 use crate::osc::apply::{
-    GainTable, apply_audio_domain_state, apply_input_domain_state, apply_layout_domain_state,
+    apply_audio_domain_state, apply_input_domain_state, apply_layout_domain_state,
     apply_loudness_domain_state, apply_monitoring_domain_state, apply_profiles_domain_state,
-    apply_renderer_domain_state, apply_speakers_domain_state, gaintable_on_chunk,
-    gaintable_on_meta,
+    apply_renderer_domain_state, apply_speakers_domain_state,
 };
+use crate::osc::gain_table::{GainTable, GainTableTransfers};
 use crate::osc::parser::OscEvent;
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +106,8 @@ pub struct Live {
     /// all-speaker energy field.
     pub gain_tables: HashMap<i64, std::sync::Arc<GainTable>>,
     pub gaintable_unavailable: Option<serde_json::Value>,
+    /// The gain tables being received. They outlive a change of renderer.
+    pub(crate) gain_table_transfers: GainTableTransfers,
     pub overlay: Option<serde_json::Value>,
     pub object_test_position: Option<ObjectTestPosition>,
     pub options_schema: Option<serde_json::Value>,
@@ -657,6 +659,7 @@ impl Live {
             object_band_rms: HashMap::new(),
             gain_tables: HashMap::new(),
             gaintable_unavailable: None,
+            gain_table_transfers: Default::default(),
             overlay: None,
             object_test_position: None,
             last_spatial_frame_at: None,
@@ -1206,18 +1209,20 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(applied)
         }
         OscEvent::StateDebugSpeakerGaintableMeta { value } => {
-            gaintable_on_meta(&value);
+            live.gain_table_transfers.on_meta(&value);
             Change::None
         }
-        OscEvent::StateDebugSpeakerGaintableChunk { bytes } => match gaintable_on_chunk(&bytes) {
-            Some(table) => {
-                live.gaintable_unavailable = None;
-                live.gain_tables
-                    .insert(table.speaker_index(), std::sync::Arc::new(table));
-                Change::Scene
+        OscEvent::StateDebugSpeakerGaintableChunk { bytes } => {
+            match live.gain_table_transfers.on_chunk(&bytes) {
+                Some(table) => {
+                    live.gaintable_unavailable = None;
+                    live.gain_tables
+                        .insert(table.speaker_index(), std::sync::Arc::new(table));
+                    Change::Scene
+                }
+                None => Change::None,
             }
-            None => Change::None,
-        },
+        }
         OscEvent::StateDebugSpeakerGaintableUnavailable { value } => {
             live.gaintable_unavailable = serde_json::from_str(&value).ok();
             Change::Scene
