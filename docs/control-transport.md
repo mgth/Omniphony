@@ -15,7 +15,7 @@ reliability layer of its own on top of datagrams, one feature at a time
 | Registration, heartbeat, epoch, client timeout | `orender_engine/src/osc.rs`, `osc/client_registry.rs` | `core/src/osc/mod.rs` | 350 lines |
 | State generation and `/control/state/refresh` | `osc/client_registry.rs`, `osc/transport.rs` | `core/src/osc/state_sync.rs` | 260 lines |
 | Snapshot split into datagram-sized parts | `osc/export.rs` (`MAX_STATE_DATAGRAM`) | `snapshot_complete` | 150 lines |
-| Gain table in 1 KB chunks, NACK and resend | `runtime_control/src/osc.rs`, `osc/dispatch.rs` | `core/src/osc/apply.rs` | 320 lines |
+| Gain table in 1 KB chunks, NACK and resend | `runtime_control/src/osc.rs`, `osc/dispatch.rs` | `core/src/osc/gain_table.rs` | 320 lines |
 | `SO_SNDBUF` raised for large datagrams | `osc/transport.rs` | `core/src/osc/mod.rs` | 60 lines |
 | Nesting bound before decode | `osc/decode.rs` | `core/src/osc/mod.rs` | `osc-contract/src/nesting.rs` |
 
