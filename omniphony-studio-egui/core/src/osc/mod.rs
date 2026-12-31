@@ -1896,6 +1896,8 @@ mod nesting_tests;
 #[cfg(test)]
 mod send_size_tests;
 #[cfg(test)]
+mod state_leaf_tests;
+#[cfg(test)]
 mod stream_link_tests;
 #[cfg(test)]
 pub(crate) mod test_ports;
