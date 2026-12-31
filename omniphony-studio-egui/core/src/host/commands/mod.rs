@@ -35,35 +35,6 @@ use rosc::OscType;
 
 use crate::osc::{Control, ControlTx, SharedLive};
 
-/// The host's `OscControlMsg`, for the command files not on [`send`] yet.
-pub enum OscControlMsg {
-    SendFloat {
-        address: String,
-        value: f32,
-    },
-    SendInt {
-        address: String,
-        value: i32,
-    },
-    SendNoArgs {
-        address: String,
-    },
-    SendString {
-        address: String,
-        value: String,
-    },
-    SendFloats3 {
-        address: String,
-        a: f32,
-        b: f32,
-        c: f32,
-    },
-    SendArgs {
-        address: String,
-        args: Vec<OscType>,
-    },
-}
-
 /// Paths the Tauri host resolved through `AppHandle::path()`.
 #[derive(Clone, Debug, Default)]
 pub struct HostPaths {
@@ -275,48 +246,18 @@ pub(crate) fn send_json(state: &SharedState, address: &'static str, payload: ser
     send(state, address, [OscType::String(document)]);
 }
 
-pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
-    let (address, args) = match msg {
-        OscControlMsg::SendFloat { address, value } => (address, vec![OscType::Float(value)]),
-        OscControlMsg::SendInt { address, value } => (address, vec![OscType::Int(value)]),
-        OscControlMsg::SendNoArgs { address } => (address, Vec::new()),
-        OscControlMsg::SendString { address, value } => (address, vec![OscType::String(value)]),
-        OscControlMsg::SendFloats3 { address, a, b, c } => {
-            (address, [a, b, c].map(OscType::Float).to_vec())
-        }
-        OscControlMsg::SendArgs { address, args } => (address, args),
-    };
-    let address = address.into();
-    let _ = tx.send(Control::Send { address, args });
-}
-
-pub fn send_json_control(tx: &ControlTx, address: &str, payload: serde_json::Value) {
-    let Ok(value) = serde_json::to_string(&payload) else {
-        return;
-    };
-    send_control(
-        tx,
-        OscControlMsg::SendString {
-            address: address.to_string(),
-            value,
-        },
-    );
-}
-
 /// Returns what went out, so the caller can show it: the two distance metrics
 /// are the same grammar under two addresses.
-pub fn send_distance_metric(state: &SharedState, address: &str, value: String) -> Option<String> {
+pub(crate) fn send_distance_metric(
+    state: &SharedState,
+    address: impl Into<Cow<'static, str>>,
+    value: String,
+) -> Option<String> {
     let normalized = value.trim().to_ascii_lowercase();
     if !matches!(normalized.as_str(), "spherical" | "chebyshev") {
         return None;
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: address.to_string(),
-            value: normalized.clone(),
-        },
-    );
+    send(state, address, [OscType::String(normalized.clone())]);
     Some(normalized)
 }
 
