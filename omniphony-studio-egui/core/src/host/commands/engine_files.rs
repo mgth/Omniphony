@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use rosc::OscType;
 
-use super::{OscControlMsg, SharedState, send_control};
+use super::{SharedState, send};
 use crate::osc::issued::Mark;
-use crate::osc::{Setting, Ticket, UploadFate};
+use crate::osc::{Control, Setting, Ticket, UploadFate};
 use crate::osc_contract;
 
 /// One of the engine's stores, by its name on the wire.
@@ -603,17 +603,14 @@ pub fn upload(
         // every outcome, and another may upload the same name meanwhile.
         let id = upload_id(ticket.number(), attempt);
         let queued = std::cell::Cell::new(0u32);
-        let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
-            send_control(
-                tx,
-                OscControlMsg::SendUpload {
-                    transfer,
-                    first,
-                    address: address.to_string(),
-                    args,
-                    bytes,
-                },
-            );
+        let queue = |first: bool, address: &'static str, args: Vec<OscType>, bytes: usize| {
+            let _ = tx.send(Control::SendUpload {
+                transfer,
+                first,
+                address,
+                args,
+                bytes,
+            });
             queued.set(queued.get() + 1);
         };
         // The engine's outcomes so far: its answer to this attempt comes
@@ -1038,12 +1035,10 @@ fn send_chunks(
 
 /// Ask the engine for the files of `store` (`/state/file/list`).
 pub fn request_list(state: &SharedState, store: &str) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_FILE_LIST.to_string(),
-            value: store.to_owned(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_FILE_LIST,
+        [OscType::String(store.to_owned())],
     );
 }
 

@@ -294,7 +294,9 @@ mod apply_tests {
         let sent = || {
             rx.try_iter()
                 .filter_map(|control| match control {
-                    crate::osc::Control::Send { address, args } => Some((address, args)),
+                    crate::osc::Control::Send { address, args } => {
+                        Some((address.into_owned(), args))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
