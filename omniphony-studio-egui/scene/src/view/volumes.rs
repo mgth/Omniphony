@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::model::app_state::RoomRatio;
-use crate::osc::apply::GainTable;
 use crate::osc::dispatch::Live;
+use crate::osc::gain_table::GainTable;
 use crate::render::volume::{VolumeData, VolumeDraw, VolumeUniforms, f16_bits, model_matrix};
 
 use super::RoomBounds;
