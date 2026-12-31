@@ -22,6 +22,7 @@ pub(crate) use link::LOST_PAIRING;
 pub mod parser;
 mod playout;
 pub mod secure;
+mod state_leaf;
 pub mod state_sync;
 
 use std::net::{SocketAddr, UdpSocket};

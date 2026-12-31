@@ -21,6 +21,7 @@ use crate::osc::apply::{
     apply_renderer_domain_state, apply_speakers_domain_state,
 };
 use crate::osc::parser::OscEvent;
+use crate::osc::state_leaf::non_empty;
 
 /// What an event changed, so the UI thread can decide whether to repaint and
 /// whether derived caches (speaker geometry, room box) must be rebuilt.
@@ -36,14 +37,6 @@ pub enum Change {
 /// How long the same control refusal stays one log line.
 const CONTROL_ERROR_REPEAT: Duration = Duration::from_secs(10);
 
-fn non_empty(value: String) -> Option<String> {
-    if value.trim().is_empty() {
-        None
-    } else {
-        Some(value)
-    }
-}
-
 /// Apply one event and report what changed.
 pub fn apply_event(live: &mut Live, ev: OscEvent) -> Change {
     let change = apply_event_inner(live, ev);
@@ -55,6 +48,8 @@ pub fn apply_event(live: &mut Live, ev: OscEvent) -> Change {
 
 fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
     match ev {
+        // The values that are only stored: the parser's table says where.
+        OscEvent::StateLeaf(leaf) => leaf.apply(live),
         OscEvent::SpatialFrame {
             sample_pos,
             generation,
@@ -311,10 +306,6 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             }
             Change::Scene
         }
-        OscEvent::StateOscMetering { enabled } => {
-            live.app.osc_metering_enabled = Some(u8::from(enabled));
-            Change::None
-        }
         // The diag plot re-sends its subscription while it is open, so the
         // engine's echo of it has nothing to correct.
         OscEvent::StateOscDiag { .. } => Change::None,
@@ -542,10 +533,6 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             );
             Change::Snapshot
         }
-        OscEvent::StateLatency { value } => {
-            live.app.set_latency_value(value);
-            Change::None
-        }
         OscEvent::StateLatencyInstant { value } => {
             live.app.set_latency_instant_value(value);
             live.record_latency(value);
@@ -571,10 +558,6 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             live.app.set_latency_requested_value(value);
             Change::None
         }
-        OscEvent::StateDiagSchema { value } => {
-            live.app.latency.diag_schema = serde_json::from_str(&value).ok();
-            Change::Scene
-        }
         OscEvent::StateDiagValues { value } => {
             let Ok(values) = serde_json::from_str::<serde_json::Value>(&value) else {
                 return Change::None;
@@ -582,22 +565,6 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             live.diagnostics.record(&values, Instant::now());
             live.app.latency.diag_values = Some(values);
             Change::Scene
-        }
-        OscEvent::StateObjectGenerators { value } => {
-            live.object_generator_listings = serde_json::from_str(&value).ok();
-            Change::None
-        }
-        OscEvent::StatePhantom { value } => {
-            live.phantom_listing = serde_json::from_str(&value).ok();
-            Change::None
-        }
-        OscEvent::StateOptionsSchema { value } => {
-            live.options_schema = serde_json::from_str(&value).ok();
-            Change::None
-        }
-        OscEvent::StateHostOptions { value } => {
-            live.host_options = serde_json::from_str(&value).ok();
-            Change::Snapshot
         }
         OscEvent::StateObjectTestPosition {
             x,
@@ -635,10 +602,6 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             live.record_stage(Stage::Write, value);
             Change::None
         }
-        OscEvent::StateFrameDurationMs { value } => {
-            live.app.frame_duration_ms = Some(value);
-            Change::None
-        }
         OscEvent::StateResampleRatio { value } => {
             live.app.resample_ratio = Some(value);
             live.resampling
@@ -649,92 +612,12 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
                 Change::None
             }
         }
-        OscEvent::StateRenderBridgePath { value } => {
-            live.app.render_bridge_path = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderConfigPath { value } => {
-            live.app.render_config_path = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderConfigStatus { value } => {
-            live.app.render_config_status = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderVersion { value } => {
-            live.app.render_version = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderExecutable { value } => {
-            live.app.render_executable = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderAbi { value } => {
-            live.app.render_abi = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderBridgeApi { value } => {
-            live.app.render_bridge_api = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderBridgeError { value } => {
-            live.app.render_bridge_error = non_empty(value);
-            Change::None
-        }
-        OscEvent::StateRenderBridges { value } => {
-            live.app.render_bridges = serde_json::from_str(&value).ok();
-            // The Input panel draws the list: a change another client made,
-            // or the restart's new status, must show without other traffic.
-            Change::Snapshot
-        }
 
         // ── panels: renderer evaluation grid ──────────────────────────────
-        // `0` means "not set" for every size but `z_neg_size`, where the
-        // renderer's zero is a real value (`tauri-bridge.js`).
-        OscEvent::StateRenderEvaluationCartesianXSize { value } => {
-            live.app.vbap_cartesian.x_size = positive(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationCartesianYSize { value } => {
-            live.app.vbap_cartesian.y_size = positive(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationCartesianZSize { value } => {
-            live.app.vbap_cartesian.z_size = positive(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationCartesianZNegSize { value } => {
-            live.app.vbap_cartesian.z_neg_size = Some(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationPolarAzimuthResolution { value } => {
-            live.app.vbap_polar.azimuth_resolution = positive(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationPolarElevationResolution { value } => {
-            live.app.vbap_polar.elevation_resolution = positive(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationPolarDistanceRes { value } => {
-            live.app.vbap_polar.distance_res = positive(value);
-            Change::Snapshot
-        }
-        OscEvent::StateRenderEvaluationPolarDistanceMax { value } => {
-            live.app.vbap_polar.distance_max = (value > 0.0).then_some(value);
-            Change::Snapshot
-        }
         OscEvent::StateRenderEvaluationObjectSizeIntervals { value } => {
             let changed = live.app.object_size_intervals != value;
             live.app.object_size_intervals = value;
             snapshot_if(changed)
-        }
-        OscEvent::StateRenderEvaluationPositionInterpolation { enabled } => {
-            live.app.vbap_polar.position_interpolation = Some(enabled);
-            Change::Snapshot
-        }
-        OscEvent::StateVbapAllowNegativeZ { enabled } => {
-            live.app.vbap_allow_negative_z = Some(enabled);
-            Change::Snapshot
         }
         OscEvent::StateSpeakersRecomputing { enabled } => {
             live.app.vbap_recomputing = Some(enabled);
@@ -771,15 +654,7 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             Change::Snapshot
         }
 
-        // ── panels: object test, log ─────────────────────────────────────
-        OscEvent::StateObjectTestClip { value } => {
-            live.object_test_clip = serde_json::from_str(&value).ok();
-            Change::Snapshot
-        }
-        OscEvent::StateLogLevel { value } => {
-            live.app.log_level = non_empty(value);
-            Change::Snapshot
-        }
+        // ── panels: log ──────────────────────────────────────────────────
         OscEvent::Log { entry } => {
             live.push_log(&entry.level, &entry.target, entry.message);
             Change::Snapshot
@@ -868,11 +743,6 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
         // Events the viewport does not draw and no panel reads yet.
         _ => Change::None,
     }
-}
-
-/// `0` means "unset" for the evaluation-grid sizes (`tauri-bridge.js`).
-fn positive(value: u32) -> Option<u32> {
-    (value > 0).then_some(value)
 }
 
 fn snapshot_if(changed: bool) -> Change {

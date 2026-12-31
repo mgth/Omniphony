@@ -7,7 +7,7 @@ use rosc::OscType;
 use serde_json::{Value, json};
 
 use super::dispatch::{Change, apply_event};
-use super::parser::{CoordinateFormat, parse_osc_message};
+use super::parser::{CoordinateFormat, OscEvent, parse_osc_message};
 use crate::model::app_state::AppState;
 use crate::model::live::Live;
 use crate::osc_contract::*;
@@ -213,6 +213,23 @@ fn a_plain_state_value_writes_its_field_and_nothing_else() {
             }
         }
     }
+}
+
+/// A row added to the parser's table without one here fails.
+#[test]
+fn every_plain_state_value_is_covered() {
+    let mut covered = 0;
+    for (address, _) in shapes::STATE {
+        let sent = [OscType::Int(1), OscType::String("{}".into())];
+        let leaf = sent.into_iter().any(|arg| {
+            let event = parse_osc_message(address, &[arg], CoordinateFormat::Cartesian);
+            matches!(event, Some(OscEvent::StateLeaf(_)))
+        });
+        let row = leaves().iter().any(|row| row.0 == *address);
+        assert_eq!(leaf, row, "{address}");
+        covered += usize::from(row);
+    }
+    assert_eq!(covered, leaves().len());
 }
 
 /// Fails on the first field that differs, by its name.
