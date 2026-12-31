@@ -1,7 +1,6 @@
 //! The speaker gain tables the renderer sends in chunks: their reassembly, the
 //! requests for the chunks that are missing, and the decoding of both formats.
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rosc::OscType;
@@ -11,8 +10,9 @@ use rosc::OscType;
 // reassemble per version, then inflate + decode the evaluation-artifact byte
 // format (mirror of renderer's evaluation_artifact: MAGIC "OEVL" + version +
 // metadata_len + payload_len + metadata JSON + zlib payload of f32 positions and
-// gains) and emit the whole table to JS once. Kept in a module static — the OSC
-// receive path is the only writer — to avoid threading a buffer through AppState.
+// gains) into one [`GainTable`]. The model holds the transfers
+// (`Live::gain_table_transfers`): events feed them, and the listener asks for
+// what they miss.
 /// One in-flight chunked transfer.
 struct GainTableAsm {
     chunk_count: usize,
@@ -28,14 +28,17 @@ struct GainTableAsm {
 
 /// In-flight transfers, keyed by payload version.
 ///
+/// They are not tied to one renderer: a reconnection keeps them, and what they
+/// miss is asked of whichever renderer answers.
+///
 /// A **map**, not a single slot: the renderer pushes one field per subscribed
 /// target, and rapid topology changes queue several transfers back to back. A
 /// single slot meant an arriving transfer wiped the one still streaming, whose
 /// remaining chunks were then dropped as foreign — the client never completed
 /// it and never asked again, so a display could sit on a stale field
 /// indefinitely. Keyed by version, concurrent transfers simply coexist.
-static GAINTABLE: Mutex<std::collections::BTreeMap<u32, GainTableAsm>> =
-    Mutex::new(std::collections::BTreeMap::new());
+#[derive(Default)]
+pub(crate) struct GainTableTransfers(std::collections::BTreeMap<u32, GainTableAsm>);
 
 /// Most transfers reassembled at once. Beyond this the oldest is dropped: it is
 /// either finished or hopeless, and an unbounded map is a memory leak on a
@@ -61,19 +64,25 @@ const GAINTABLE_MAX_NACK_ROUNDS: u8 = 12;
 // Cap indices per NACK datagram to stay under a typical MTU.
 const GAINTABLE_NACK_MAX_INDICES: usize = 256;
 
-pub fn gaintable_on_meta(json: &str) {
-    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-    let chunk_count = v.get("chunk_count").and_then(|x| x.as_u64()).unwrap_or(0);
-    if chunk_count == 0 || chunk_count > GAINTABLE_MAX_CHUNKS as u64 {
-        if chunk_count != 0 {
-            log::warn!("[osc] gaintable: refusing a transfer of {chunk_count} chunks");
-        }
-        return;
+impl GainTableTransfers {
+    /// Whether none is in flight, and so nothing can be missing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
-    let chunk_count = chunk_count as usize;
-    let now = Instant::now();
-    if let Ok(mut map) = GAINTABLE.lock() {
+
+    pub(crate) fn on_meta(&mut self, json: &str) {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let chunk_count = v.get("chunk_count").and_then(|x| x.as_u64()).unwrap_or(0);
+        if chunk_count == 0 || chunk_count > GAINTABLE_MAX_CHUNKS as u64 {
+            if chunk_count != 0 {
+                log::warn!("[osc] gaintable: refusing a transfer of {chunk_count} chunks");
+            }
+            return;
+        }
+        let chunk_count = chunk_count as usize;
+        let now = Instant::now();
+        let map = &mut self.0;
         // A repeated meta for a version already in flight restarts *that*
         // transfer only, leaving the others untouched.
         map.insert(
@@ -100,57 +109,93 @@ pub fn gaintable_on_meta(json: &str) {
             }
         }
     }
-}
 
-/// Every stalled transfer's `(version, missing_indices)` to re-request (arming
-/// their next round); a transfer is abandoned after `GAINTABLE_MAX_NACK_ROUNDS`.
-///
-/// All of them, not just one: with several transfers in flight, recovering only
-/// the first would leave the others to rot — the silent-staleness failure this
-/// map exists to prevent.
-pub fn gaintable_check_nack(now: Instant) -> Vec<(u32, Vec<u32>)> {
-    let Ok(mut map) = GAINTABLE.lock() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut abandoned = Vec::new();
-    for (version, asm) in map.iter_mut() {
-        let Some(last) = asm.last_activity else {
-            continue;
+    /// Take one chunk: the table, once it was the last one missing.
+    pub(crate) fn on_chunk(&mut self, bytes: &[u8]) -> Option<GainTable> {
+        if bytes.len() < 8 {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        let index = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let artifact = {
+            let map = &mut self.0;
+            // Route the chunk to ITS transfer: another one being in flight is no
+            // longer a reason to drop it.
+            let asm = map.get_mut(&version)?;
+            // An index the meta did not announce is not part of the transfer.
+            if index as usize >= asm.chunk_count {
+                return None;
+            }
+            let payload = &bytes[8..];
+            let previous = asm.chunks.get(&index).map_or(0, Vec::len);
+            asm.received = asm.received - previous + payload.len();
+            if asm.received > GAINTABLE_MAX_BYTES {
+                log::warn!("[osc] gaintable transfer {version} exceeds its budget; dropped");
+                map.remove(&version);
+                return None;
+            }
+            asm.chunks.insert(index, payload.to_vec());
+            asm.last_activity = Some(Instant::now());
+            if asm.chunks.len() != asm.chunk_count {
+                return None;
+            }
+            let mut artifact = Vec::new();
+            for c in asm.chunks.values() {
+                artifact.extend_from_slice(c);
+            }
+            map.remove(&version);
+            artifact
         };
-        if now.duration_since(last) < GAINTABLE_NACK_TIMEOUT {
-            continue;
-        }
-        if asm.nack_rounds >= GAINTABLE_MAX_NACK_ROUNDS {
-            log::warn!(
-                "[osc] gaintable transfer {version} abandoned: {}/{} chunks after {} NACK rounds",
-                asm.chunks.len(),
-                asm.chunk_count,
-                asm.nack_rounds
-            );
-            abandoned.push(*version);
-            continue;
-        }
-        let missing: Vec<u32> = (0..asm.chunk_count as u32)
-            .filter(|i| !asm.chunks.contains_key(i))
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        asm.nack_rounds += 1;
-        asm.last_activity = Some(now);
-        out.push((*version, missing));
+        decode_evaluation_artifact(&artifact, version)
     }
-    for version in abandoned {
-        map.remove(&version);
+
+    /// Every stalled transfer's `(version, missing_indices)` to re-request (arming
+    /// their next round); a transfer is abandoned after `GAINTABLE_MAX_NACK_ROUNDS`.
+    ///
+    /// All of them, not just one: with several transfers in flight, recovering only
+    /// the first would leave the others to rot — the silent-staleness failure this
+    /// map exists to prevent.
+    pub(crate) fn check_nack(&mut self, now: Instant) -> Vec<(u32, Vec<u32>)> {
+        let mut out = Vec::new();
+        let mut abandoned = Vec::new();
+        for (version, asm) in self.0.iter_mut() {
+            let Some(last) = asm.last_activity else {
+                continue;
+            };
+            if now.duration_since(last) < GAINTABLE_NACK_TIMEOUT {
+                continue;
+            }
+            if asm.nack_rounds >= GAINTABLE_MAX_NACK_ROUNDS {
+                log::warn!(
+                    "[osc] gaintable transfer {version} abandoned: {}/{} chunks after {} NACK rounds",
+                    asm.chunks.len(),
+                    asm.chunk_count,
+                    asm.nack_rounds
+                );
+                abandoned.push(*version);
+                continue;
+            }
+            let missing: Vec<u32> = (0..asm.chunk_count as u32)
+                .filter(|i| !asm.chunks.contains_key(i))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            asm.nack_rounds += 1;
+            asm.last_activity = Some(now);
+            out.push((*version, missing));
+        }
+        for version in abandoned {
+            self.0.remove(&version);
+        }
+        out
     }
-    out
 }
 
 /// The NACK messages asking the renderer again for gain-table `version`'s
 /// `missing` chunks, a bounded number of indices each. The listener sends
 /// them on its link to the renderer.
-pub fn gaintable_nack_messages(version: u32, missing: &[u32]) -> Vec<Vec<OscType>> {
+pub(crate) fn gaintable_nack_messages(version: u32, missing: &[u32]) -> Vec<Vec<OscType>> {
     missing
         .chunks(GAINTABLE_NACK_MAX_INDICES)
         .map(|group| {
@@ -224,44 +269,6 @@ impl GainTable {
             | GainTable::Polar { version, .. } => *version,
         }
     }
-}
-
-pub fn gaintable_on_chunk(bytes: &[u8]) -> Option<GainTable> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    let version = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let index = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let artifact = {
-        let mut map = GAINTABLE.lock().ok()?;
-        // Route the chunk to ITS transfer: another one being in flight is no
-        // longer a reason to drop it.
-        let asm = map.get_mut(&version)?;
-        // An index the meta did not announce is not part of the transfer.
-        if index as usize >= asm.chunk_count {
-            return None;
-        }
-        let payload = &bytes[8..];
-        let previous = asm.chunks.get(&index).map_or(0, Vec::len);
-        asm.received = asm.received - previous + payload.len();
-        if asm.received > GAINTABLE_MAX_BYTES {
-            log::warn!("[osc] gaintable transfer {version} exceeds its budget; dropped");
-            map.remove(&version);
-            return None;
-        }
-        asm.chunks.insert(index, payload.to_vec());
-        asm.last_activity = Some(Instant::now());
-        if asm.chunks.len() != asm.chunk_count {
-            return None;
-        }
-        let mut artifact = Vec::new();
-        for c in asm.chunks.values() {
-            artifact.extend_from_slice(c);
-        }
-        map.remove(&version);
-        artifact
-    };
-    decode_evaluation_artifact(&artifact, version)
 }
 
 fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -446,7 +453,7 @@ mod gaintable_untrusted_tests {
 
     /// An artifact: magic, version, metadata length, payload length, then
     /// the metadata JSON and the zlib payload.
-    fn artifact(magic: &[u8; 4], metadata: &serde_json::Value, raw: &[u8]) -> Vec<u8> {
+    pub(super) fn artifact(magic: &[u8; 4], metadata: &serde_json::Value, raw: &[u8]) -> Vec<u8> {
         let meta = serde_json::to_vec(metadata).unwrap();
         let payload = zlib(raw);
         let mut out = magic.to_vec();
@@ -458,11 +465,11 @@ mod gaintable_untrusted_tests {
         out
     }
 
-    fn floats(values: &[f32]) -> Vec<u8> {
+    pub(super) fn floats(values: &[f32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    fn cartesian(x: u64, y: u64, z: u64, speakers: u64) -> serde_json::Value {
+    pub(super) fn cartesian(x: u64, y: u64, z: u64, speakers: u64) -> serde_json::Value {
         serde_json::json!({ "domain": {
             "kind": "cartesian", "x_count": x, "y_count": y, "z_count": z,
             "speaker_count": speakers
@@ -602,14 +609,11 @@ mod gaintable_untrusted_tests {
         assert!(GAINTABLE_MAX_BYTES <= 256 << 20, "the decoder's limit");
     }
 
-    /// The transfers in flight are process-global: these tests take turns.
-    static TRANSFERS: Mutex<()> = Mutex::new(());
-
-    fn meta(version: u32, chunk_count: u64) -> String {
+    pub(super) fn meta(version: u32, chunk_count: u64) -> String {
         serde_json::json!({ "version": version, "chunk_count": chunk_count }).to_string()
     }
 
-    fn chunk(version: u32, index: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn chunk(version: u32, index: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = version.to_le_bytes().to_vec();
         out.extend_from_slice(&index.to_le_bytes());
         out.extend_from_slice(payload);
@@ -618,31 +622,109 @@ mod gaintable_untrusted_tests {
 
     #[test]
     fn a_transfer_announcing_billions_of_chunks_is_refused() {
-        let _turn = TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut transfers = GainTableTransfers::default();
         let version = 0x5eed_0001;
-        gaintable_on_meta(&meta(version, 4_000_000_000));
-        assert!(gaintable_on_chunk(&chunk(version, 0, &[1, 2, 3])).is_none());
+        transfers.on_meta(&meta(version, 4_000_000_000));
+        assert!(transfers.on_chunk(&chunk(version, 0, &[1, 2, 3])).is_none());
         // Nothing was registered: no NACK lists billions of indices.
         let later = Instant::now() + Duration::from_secs(5);
-        assert!(
-            gaintable_check_nack(later)
-                .iter()
-                .all(|(v, _)| *v != version)
-        );
+        assert_eq!(transfers.check_nack(later), []);
     }
 
     #[test]
     fn a_chunk_the_meta_did_not_announce_is_ignored() {
-        let _turn = TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut transfers = GainTableTransfers::default();
         let version = 0x5eed_0002;
         let whole = artifact(b"OEVL", &cartesian(2, 1, 1, 2), &floats(&[0.5; 8]));
         let (first, second) = whole.split_at(whole.len() / 2);
-        gaintable_on_meta(&meta(version, 2));
-        assert!(gaintable_on_chunk(&chunk(version, 0, first)).is_none());
+        transfers.on_meta(&meta(version, 2));
+        assert!(transfers.on_chunk(&chunk(version, 0, first)).is_none());
         // Out of range: neither stored nor counted towards completion.
-        assert!(gaintable_on_chunk(&chunk(version, 7, b"junk")).is_none());
-        assert!(gaintable_on_chunk(&chunk(version, u32::MAX, b"junk")).is_none());
-        let table = gaintable_on_chunk(&chunk(version, 1, second)).expect("completes");
+        assert!(transfers.on_chunk(&chunk(version, 7, b"junk")).is_none());
+        assert!(
+            transfers
+                .on_chunk(&chunk(version, u32::MAX, b"junk"))
+                .is_none()
+        );
+        let table = transfers
+            .on_chunk(&chunk(version, 1, second))
+            .expect("completes");
         assert_eq!(table.version(), version);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod transfer_tests {
+    use super::gaintable_untrusted_tests::{artifact, cartesian, chunk, floats, meta};
+    use super::*;
+
+    /// The meta of a small table and its two chunks.
+    pub(in crate::osc) fn in_two_chunks(version: u32) -> (String, [Vec<u8>; 2]) {
+        let whole = artifact(b"OEVL", &cartesian(2, 1, 1, 2), &floats(&[0.5; 8]));
+        let (first, second) = whole.split_at(whole.len() / 2);
+        let chunks = [chunk(version, 0, first), chunk(version, 1, second)];
+        (meta(version, 2), chunks)
+    }
+
+    #[test]
+    fn a_stalled_transfer_asks_for_what_is_missing_then_is_given_up() {
+        let mut transfers = GainTableTransfers::default();
+        let version = 0x5eed_0010;
+        let before = Instant::now();
+        transfers.on_meta(&meta(version, 4));
+        assert!(transfers.on_chunk(&chunk(version, 2, b"some")).is_none());
+        let early = before + GAINTABLE_NACK_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(transfers.check_nack(early), []);
+
+        let mut at = Instant::now();
+        for round in 1..=GAINTABLE_MAX_NACK_ROUNDS {
+            at += GAINTABLE_NACK_TIMEOUT;
+            let missing = vec![(version, vec![0, 1, 3])];
+            assert_eq!(transfers.check_nack(at), missing, "round {round}");
+            assert_eq!(transfers.check_nack(at), [], "once a round");
+        }
+        at += GAINTABLE_NACK_TIMEOUT;
+        assert_eq!(transfers.check_nack(at), [], "no more");
+        assert!(transfers.is_empty(), "given up");
+    }
+
+    #[test]
+    fn past_the_limit_the_oldest_transfer_is_dropped() {
+        let mut transfers = GainTableTransfers::default();
+        let first = 0x5eed_0020;
+        let mine = first..first + GAINTABLE_MAX_INFLIGHT as u32 + 1;
+        for version in mine.clone() {
+            transfers.on_meta(&meta(version, 1));
+        }
+        let at = Instant::now() + GAINTABLE_NACK_TIMEOUT;
+        let left: Vec<u32> = transfers.check_nack(at).iter().map(|(v, _)| *v).collect();
+        assert_eq!(left, mine.skip(1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_meta_said_again_restarts_its_own_transfer_only() {
+        let mut transfers = GainTableTransfers::default();
+        let (one, other) = (0x5eed_0030, 0x5eed_0031);
+        let (one_meta, [one_first, one_second]) = in_two_chunks(one);
+        let (other_meta, [other_first, other_second]) = in_two_chunks(other);
+        transfers.on_meta(&one_meta);
+        transfers.on_meta(&other_meta);
+        assert!(transfers.on_chunk(&one_first).is_none());
+        assert!(transfers.on_chunk(&other_first).is_none());
+        transfers.on_meta(&one_meta);
+        assert!(transfers.on_chunk(&one_second).is_none(), "from the start");
+        assert!(transfers.on_chunk(&other_second).is_some(), "untouched");
+        assert!(transfers.on_chunk(&one_first).is_some());
+    }
+
+    #[test]
+    fn a_request_names_a_bounded_number_of_chunks() {
+        let missing: Vec<u32> = (0..GAINTABLE_NACK_MAX_INDICES as u32 + 1).collect();
+        let messages = gaintable_nack_messages(7, &missing);
+        assert_eq!(
+            messages.iter().map(Vec::len).collect::<Vec<_>>(),
+            [GAINTABLE_NACK_MAX_INDICES + 1, 2]
+        );
+        assert_eq!(messages[1], [OscType::Int(7), OscType::Int(256)]);
     }
 }
