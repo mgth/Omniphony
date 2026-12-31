@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rosc::OscType;
 
+use crate::host::commands::input::normalize_input_mode;
 use crate::model::app_state::*;
 use crate::model::layouts::{Layout, Speaker};
 use omniphony_geometry::f64 as geometry;
@@ -831,15 +832,6 @@ pub fn gaintable_nack_messages(version: u32, missing: &[u32]) -> Vec<Vec<OscType
             args
         })
         .collect()
-}
-
-/// Copied from the host's `commands/input.rs`.
-pub fn normalize_input_mode(value: &str) -> Option<&'static str> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "bridge" | "pipe_bridge" => Some("pipe_bridge"),
-        "live" | "pipewire" | "pipewire_bridge" => Some("pipewire"),
-        _ => None,
-    }
 }
 
 /// One crossover band of a band-aware gain table.
