@@ -228,6 +228,49 @@ const DATED_A: [f64; 3] = [-0.8, 0.6, 0.0];
 const DATED_B: [f64; 3] = [0.8, -0.6, 0.4];
 const DATED_C: [f64; 3] = [0.1, 0.9, 0.7];
 
+/// A block without a sample changes nothing of what is rendered after it: not
+/// a move that starts on the next sample, whose object has gains of its own to
+/// start from and not those of the one rendered before it, nor a move under
+/// way.
+#[test]
+fn an_empty_block_changes_no_move() {
+    const BLOCK: usize = 64;
+    const MOVES_AT: usize = 20; // past the gain slew's fade-in
+    let on = |channel_idx, event| SpatialChannelEvent {
+        channel_idx,
+        ..event
+    };
+    let render = |empty_before: Option<usize>| {
+        let mut r = dated_events_renderer(RampMode::Sample, false);
+        let mut out = Vec::new();
+        for block in 0..MOVES_AT + 6 {
+            if empty_before == Some(block) {
+                r.render_frame(&[], 2, &[], Vec::new(), false).unwrap();
+            }
+            let events = match block {
+                0 => vec![
+                    on(0, dated_move(DATED_A, 0, 0)),
+                    on(1, dated_move(DATED_C, 0, 0)),
+                ],
+                MOVES_AT => vec![on(1, dated_move(DATED_B, 200, 0))],
+                _ => Vec::new(),
+            };
+            let pcm = [0.25; 2 * BLOCK];
+            let frame = r.render_frame(&pcm, 2, &events, Vec::new(), false).unwrap();
+            out.extend(frame.samples);
+        }
+        out
+    };
+    let straight = render(None);
+    for before in [MOVES_AT, MOVES_AT + 1, MOVES_AT + 2] {
+        let differ = render(Some(before))
+            .iter()
+            .zip(&straight)
+            .position(|(a, b)| a != b);
+        assert_eq!(differ, None, "an empty block before block {before}");
+    }
+}
+
 /// An object event dated inside its block starts the object's ramp on its own
 /// sample, not on the block's first: by the end of the block the ramp has run
 /// the samples from there on. And a move that interrupts a ramp starts from
