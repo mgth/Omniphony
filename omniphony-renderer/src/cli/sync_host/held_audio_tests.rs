@@ -20,7 +20,7 @@ use orender_engine::decode_step::LogLevelSync;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use renderer::speaker_layout::SpeakerLayout;
 
-use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputStream};
+use super::device::{Device, OpenOutput, OutputStream};
 use super::*;
 
 /// The samples of a packet, and the bytes of its burst's period.
@@ -186,6 +186,8 @@ struct Callback {
     /// The frames of the first output that are not silence, of those played
     /// when it was closed.
     heard: Rc<Cell<usize>>,
+    /// How many times it was asked for something once it had stopped.
+    asked: Rc<Cell<usize>>,
 }
 
 impl Callback {
@@ -196,9 +198,13 @@ impl Callback {
     }
 
     /// Run it as often as it was due. (When the machine holds the host up, it
-    /// holds this up too: only what the host leaves it without is counted.)
+    /// holds this up too: whatever the clock says, it takes 8 ms at most each
+    /// time, or a cycle, and only the host can leave it without.)
     fn run(&mut self) {
         let now = Instant::now();
+        if now >= self.until {
+            self.asked.set(self.asked.get() + 1);
+        }
         let late = now.min(self.until).saturating_duration_since(self.due());
         let held_up = late.saturating_sub(Duration::from_millis(8));
         self.from += held_up;
@@ -549,25 +555,26 @@ fn another_rate_waits_for_the_device_as_it_is() {
         (true, 1, 8192, [8192, 8192], ms(0), ever),
         (true, 1, 4096, [4096, 4096], ms(0), ever),
         (true, 1, 8192, [1024, 1024], ms(0), ever),
-        (true, 22, 64, [64, 64], ms(0), ever),
+        (true, 12, 64, [64, 64], ms(0), ever),
         (true, 3, 1024, [1024, 1024], ms(1300), ever),
         (true, 12, 1024, [1024, 1024], ms(0), ms(150)),
         (true, 7, 1024, [1024, 1024], ms(1000), ms(10)),
         (false, 22, 1024, [1024, 4096], ms(0), ever),
-        (false, 22, 64, [64, 64], ms(0), ever),
+        (false, 12, 64, [64, 64], ms(0), ever),
         (false, 22, 8192, [8192, 8192], ms(0), ever),
         (false, 1, 8192, [8192, 16384], ms(0), ever),
     ] {
-        let heard = Rc::<Cell<usize>>::default();
-        let first = Cell::new(Some(Rc::clone(&heard)));
+        let [heard, asked] = [(); 2].map(|()| Rc::<Cell<usize>>::default());
+        let first = Cell::new(Some([&heard, &asked].map(Rc::clone)));
         let mut host = Host::new(on);
-        // (Short cycles come with little ahead of them, and short blocks.)
-        let ahead = if cycle < CYCLE { 480 } else { AHEAD };
+        // (Short cycles come with little ahead of them, and short blocks. It is
+        // still more than they take in a turn of the wait, which asks twice.)
+        let ahead = if cycle < CYCLE { 960 } else { AHEAD };
         host.config.quantum = cycle.min(CYCLE) as u32 / 4;
         host.open_output = Box::new(move |_, engine, _, format, tap, telemetry| {
             let (producer, ring) = frame_ring(format.channels, 48_000);
             let output: Box<dyn OutputStream> = match first.take() {
-                Some(heard) => {
+                Some([heard, asked]) => {
                     let (channels, rate) = (format.channels, format.rate);
                     let mut config = OutputCoreConfig::new(channels, rate, rate, cycle);
                     config.servo.pacing = audio_sync::Pacing::Device;
@@ -582,6 +589,7 @@ fn another_rate_waits_for_the_device_as_it_is() {
                         cycles: 0,
                         out: Vec::new(),
                         heard,
+                        asked,
                     })))
                 }
                 None => Box::new(Playing(Rc::new(RefCell::new(Given {
@@ -599,7 +607,6 @@ fn another_rate_waits_for_the_device_as_it_is() {
         host.packets(1..=packets);
         host.packets(OTHER_RATE..=OTHER_RATE + 1);
         assert_eq!(host.engine.holds_back(), on);
-        let ended = Instant::now();
         host.end();
         let ep = host.epoch.as_ref().unwrap();
         let (dropped, starved) = (ep.dropped_frames, ep.closed[0].underruns);
@@ -612,13 +619,15 @@ fn another_rate_waits_for_the_device_as_it_is() {
                 "{on}, {packets}, {cycle}, {delay}: {heard} of {all}"
             );
             assert_eq!(dropped, 0, "{on}, {packets}, {cycle}, {delay}");
-            // (Never, but for a machine that is slow at the wrong moment.)
+            // (Never, but for a machine that is slow just as the wait starts or
+            // ends.)
             assert!(starved < 5, "{on}, {packets}, {cycle}: {starved} times");
         } else {
             assert!(heard < all);
             // What the ring had no room for, and none of the silence behind it.
             assert!(dropped > 0 && dropped <= (all - ahead) as u64, "{dropped}");
-            assert!(ended.elapsed() < OUTPUT_WAIT, "{:?}", ended.elapsed());
+            // (It is asked twice before each sleep of the wait.)
+            assert!(asked.get() < 10, "{} times", asked.get());
         }
     }
 }
