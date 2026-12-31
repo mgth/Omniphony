@@ -13,6 +13,7 @@
 
 pub mod apply;
 pub mod dispatch;
+pub mod gain_table;
 pub(crate) mod issued;
 mod link;
 pub mod pairing_desk;
@@ -1297,12 +1298,12 @@ fn listener_loop(
                 }
             }
             // Recover lost gain-table chunks (remote renderer case).
-            for (version, missing) in apply::gaintable_check_nack(now) {
+            for (version, missing) in gain_table::gaintable_check_nack(now) {
                 log::debug!(
                     "[osc] gaintable {version}: re-requesting {} chunks",
                     missing.len()
                 );
-                for args in apply::gaintable_nack_messages(version, &missing) {
+                for args in gain_table::gaintable_nack_messages(version, &missing) {
                     send_args(
                         &mut link,
                         &socket,

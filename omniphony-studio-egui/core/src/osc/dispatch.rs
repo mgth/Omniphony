@@ -15,11 +15,11 @@ use crate::host::timing_stats::{TimeWindow, WindowStats};
 use crate::model::app_state::{AppState, Meter};
 use crate::model::layouts::Speaker;
 use crate::osc::apply::{
-    GainTable, apply_audio_domain_state, apply_input_domain_state, apply_layout_domain_state,
+    apply_audio_domain_state, apply_input_domain_state, apply_layout_domain_state,
     apply_loudness_domain_state, apply_monitoring_domain_state, apply_profiles_domain_state,
-    apply_renderer_domain_state, apply_speakers_domain_state, gaintable_on_chunk,
-    gaintable_on_meta,
+    apply_renderer_domain_state, apply_speakers_domain_state,
 };
+use crate::osc::gain_table::{GainTable, gaintable_on_chunk, gaintable_on_meta};
 use crate::osc::parser::OscEvent;
 
 #[derive(Debug, Clone, Copy)]
