@@ -1482,10 +1482,6 @@ impl Engine {
             }
             None => (self.carried_declaration.take(), 0),
         };
-        if !result.error_message.is_empty() {
-            self.carried_declaration = declaration;
-            bail!("bridge decode error: {}", result.error_message);
-        }
         if result.did_reset {
             // Sync-loss recovery / seek inside the bridge: drop stale spatial
             // state but keep live params and the absolute sample clock. Also bump
@@ -1494,6 +1490,11 @@ impl Engine {
             // instead of leaving them behind as stale duplicates.
             self.renderer.reset_runtime_state();
             self.begin_segment();
+        }
+        // (After it: a bridge may fail on the packet it starts over on.)
+        if !result.error_message.is_empty() {
+            self.carried_declaration = declaration;
+            bail!("bridge decode error: {}", result.error_message);
         }
 
         let mut out = Vec::with_capacity(result.frames.len());

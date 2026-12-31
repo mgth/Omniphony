@@ -52,6 +52,11 @@ fn resync_packet_in(frames: u16, layout: u8) -> [u8; 5] {
     [lo, hi, ms, layout, 4]
 }
 
+/// A packet that the bridge fails on and starts over after.
+fn lost_packet() -> [u8; 5] {
+    [0, 0, 0, 3, 12]
+}
+
 /// A packet whose frame has metadata and no sample.
 fn sampleless_packet(layout: u8) -> [u8; 5] {
     [0, 0, 0, layout, 5]
@@ -226,12 +231,12 @@ impl FormatBridge for ScriptedBridge {
         }
         RPushResult {
             frames: RVec::from(out),
-            error_message: RString::from(if data.get(4) == Some(&2) {
+            error_message: RString::from(if matches!(data.get(4), Some(2 | 12)) {
                 "scripted error"
             } else {
                 ""
             }),
-            did_reset: data.get(4) == Some(&4),
+            did_reset: matches!(data.get(4), Some(4 | 12)),
         }
     }
     fn reset(&mut self) {}
@@ -632,6 +637,33 @@ fn a_failed_packets_declaration_is_not_lost() {
             "3 channels",
             "threaded={threaded}: declared with the failed packet"
         );
+    }
+}
+
+/// A bridge that fails on a packet and starts over has lost its objects as one
+/// that starts over alone: none stays where it was, nor goes on along a
+/// movement being redrawn.
+#[test]
+fn a_failed_packet_that_starts_over_lets_the_objects_go() {
+    let after = |lost: Option<Vec<u8>>, curves: bool, threaded: bool| {
+        let (mut engine, _, control) = engine_with_control();
+        engine.set_decode_thread(threaded).unwrap();
+        engine.set_look_ahead_mode(LookAheadMode::Live);
+        control.live.write().options.object_curves = curves;
+        let mut packets = walk()[..200].to_vec();
+        packets.extend(lost);
+        packets.extend(vec![unstated_packet(1536, 0).to_vec(); 60]);
+        let blocks = play(&mut engine, &packets);
+        let samples: Vec<_> = blocks.into_iter().map(|(at, _, out)| (at, out)).collect();
+        assert_eq!(samples.len(), 260);
+        samples
+    };
+    for (curves, threaded) in [(false, false), (false, true), (true, false), (true, true)] {
+        let started_over = after(Some(resync_packet_in(0, 3).to_vec()), curves, threaded);
+        assert!(started_over != after(None, curves, threaded));
+        let failed = after(Some(lost_packet().to_vec()), curves, threaded);
+        let differ = failed.iter().zip(&started_over).position(|(a, b)| a != b);
+        assert_eq!(differ, None, "curves={curves}, threaded={threaded}");
     }
 }
 

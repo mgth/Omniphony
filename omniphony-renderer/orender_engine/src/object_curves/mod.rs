@@ -482,14 +482,14 @@ impl ObjectCurves {
 
     /// Take in what a packet that has just been decoded states.
     pub fn note(&mut self, packet: &DecodedPacket) {
-        // Its frames are not rendered.
-        if !packet.result.error_message.is_empty() {
-            return;
-        }
         if packet.result.did_reset {
             self.break_off(self.noted, true);
             // It declares the objects again, if only as they were.
             self.channels.clear();
+        }
+        // Its frames are not rendered.
+        if !packet.result.error_message.is_empty() {
+            return;
         }
         for frame in packet.result.frames.iter() {
             self.note_frame(frame);
