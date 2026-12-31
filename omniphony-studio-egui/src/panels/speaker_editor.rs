@@ -377,7 +377,7 @@ impl StudioSpike {
             let key = index.to_string();
             (
                 live.app.speaker_corrections.get(&key).cloned(),
-                live.app.speaker_live_corrections.contains_key(&key),
+                live.app.speaker_live_corrections.get(&key).cloned(),
                 live.app.correction_bypassed,
                 live.option_bool("output_correction").unwrap_or(true),
             )
@@ -385,7 +385,7 @@ impl StudioSpike {
         let file = speaker.correction_filter.as_deref();
         // The file's name only: a full path would push the buttons out of a
         // narrow panel, and the name is what tells two filters apart.
-        let name = if measured {
+        let name = if measured.is_some() {
             Some(t("speaker.correction.live").to_owned())
         } else {
             file.map(|path| {
@@ -394,7 +394,7 @@ impl StudioSpike {
                     .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
             })
         };
-        let has_filter = measured || file.is_some();
+        let has_filter = measured.is_some() || file.is_some();
         let shown_enabled = enabled;
         let mut toggled = false;
         let mut action = None;
@@ -465,6 +465,7 @@ impl StudioSpike {
                         crate::ui::file_dialogs::Purpose::CorrectionFilter {
                             speaker: index,
                             rows,
+                            replaces: measured,
                         },
                         &["wav".to_owned()],
                     );
@@ -473,6 +474,7 @@ impl StudioSpike {
             Some(1) => crate::host::commands::speakers::clear_speaker_correction_filter(
                 &self.host,
                 index as i32,
+                measured,
             ),
             _ => {}
         }

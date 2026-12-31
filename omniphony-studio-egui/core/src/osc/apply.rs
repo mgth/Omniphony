@@ -435,8 +435,13 @@ pub fn apply_speakers_domain_state(s: &mut AppState, value: &str) -> bool {
             }
             if let Some(correction) = speaker.correction {
                 if correction.origin == "live" {
-                    s.speaker_live_corrections
-                        .insert(key.clone(), correction.hash.clone());
+                    s.speaker_live_corrections.insert(
+                        key.clone(),
+                        crate::model::app_state::MeasuredFilterId {
+                            hash: correction.hash.clone(),
+                            source_rate: correction.source_rate,
+                        },
+                    );
                 }
                 s.speaker_corrections.insert(key, correction.into_model());
             }
@@ -1460,8 +1465,11 @@ mod domain_state_tests {
                 "correctionBypassed":true}"#,
         ));
         assert_eq!(
-            state.speaker_live_corrections.get("1").map(String::as_str),
-            Some("0123456789abcdef")
+            state
+                .speaker_live_corrections
+                .get("1")
+                .map(|shown| (shown.hash.as_str(), shown.source_rate)),
+            Some(("0123456789abcdef", 48_000))
         );
         assert!(state.correction_bypassed);
         assert_eq!(

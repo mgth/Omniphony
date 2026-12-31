@@ -322,14 +322,21 @@ fn an_inline_filter_follows_its_speaker_through_layout_edits() {
     send(osc_contract::CONTROL_CONFIG_LAYOUT, &replaced);
     assert_eq!((at(0), at(1)), (None, inline.clone()));
 
-    // A client that shows the file, or an earlier measurement, does not know
-    // what it would erase: refused, and told the state again.
+    // A client that shows the file, or an earlier measurement (the same taps
+    // at another rate too), does not know what it would erase: refused, and
+    // told the state again.
+    let edit = |file: &str, hash: u64, rate: u32| {
+        format!(
+            r#"{{"speakerEdits":[{{"id":1,"correctionFilter":{file},"replacesMeasured":{{"hash":"{hash:016x}","sourceRate":{rate}}}}}]}}"#
+        )
+    };
     for stale in [
-        r#"{"speakerEdits":[{"id":1,"correctionFilter":null}]}"#,
-        r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/new.wav"}]}"#,
-        r#"{"speakerEdits":[{"id":1,"correctionFilter":null,"replacesMeasured":"0123456789abcdef"}]}"#,
+        r#"{"speakerEdits":[{"id":1,"correctionFilter":null}]}"#.to_owned(),
+        r#"{"speakerEdits":[{"id":1,"correctionFilter":"/f/new.wav"}]}"#.to_owned(),
+        edit("null", samples.hash ^ 1, 48_000),
+        edit("null", samples.hash, 44_100),
     ] {
-        let effects = send(osc_contract::CONTROL_CONFIG_SPEAKERS, stale);
+        let effects = send(osc_contract::CONTROL_CONFIG_SPEAKERS, &stale);
         let reason = effects.not_applied.expect("refused");
         assert!(reason.contains("not saved"), "{reason}");
         assert!(effects.publish_only && !effects.mark_dirty, "{stale}");
@@ -347,10 +354,7 @@ fn an_inline_filter_follows_its_speaker_through_layout_edits() {
     // replaces the unsaved inline filter it was chosen over.
     let effects = send(
         osc_contract::CONTROL_CONFIG_SPEAKERS,
-        &format!(
-            r#"{{"speakerEdits":[{{"id":1,"correctionFilter":"/f/two.wav","replacesMeasured":"{:016x}"}}]}}"#,
-            samples.hash
-        ),
+        &edit(r#""/f/two.wav""#, samples.hash, 48_000),
     );
     assert!(effects.mark_dirty && effects.not_applied.is_none());
     assert_eq!(at(1), Some(FilterSource::File("/f/two.wav".into())));

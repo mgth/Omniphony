@@ -275,9 +275,17 @@ struct SpeakersRuntimePatch {
     /// Room correction filter file; `null` or an empty path removes it.
     #[serde(default, deserialize_with = "double_option")]
     correction_filter: Option<Option<String>>,
-    /// The unsaved measured filter `correction_filter` replaces, by the
-    /// `hash` `/state/speakers` gives it.
-    replaces_measured: Option<String>,
+    /// The unsaved measured filter `correction_filter` replaces.
+    replaces_measured: Option<MeasuredFilterId>,
+}
+
+/// Which measured filter, as `/state/speakers` tells it: the hash covers the
+/// taps alone, and the same taps at another rate are another filter.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct MeasuredFilterId {
+    hash: String,
+    source_rate: u32,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1153,14 +1161,18 @@ pub fn refresh_output_filters(control: &renderer::live_params::RendererControl) 
     }
 }
 
-/// The name of speaker `id` and the hash of its unsaved measured filter, as
-/// `/state/speakers` publishes it; `None` when it has no such filter.
-fn unsaved_filter(ctx: &RuntimeControlContext, id: usize) -> Option<(String, String)> {
+/// The name of speaker `id` and its unsaved measured filter; `None` when it
+/// has no such filter.
+fn unsaved_filter(ctx: &RuntimeControlContext, id: usize) -> Option<(String, MeasuredFilterId)> {
     let layout = ctx.renderer.editable_layout();
     let name = &layout.speakers.get(id)?.name;
     let live = ctx.renderer.live.read();
     let samples = live.inline_filters.get(name)?;
-    Some((name.clone(), format!("{:016x}", samples.hash)))
+    let id = MeasuredFilterId {
+        hash: format!("{:016x}", samples.hash),
+        source_rate: samples.sample_rate,
+    };
+    Some((name.clone(), id))
 }
 
 fn config_layout_apply(_msg: &OscMessage, _ctx: &RuntimeControlContext) -> Option<ControlEffects> {
@@ -1220,7 +1232,7 @@ fn config_speakers(msg: &OscMessage, ctx: &RuntimeControlContext) -> Option<Cont
                     .correction_filter
                     .as_ref()
                     .and_then(|_| unsaved_filter(ctx, speaker_patch.id))
-                    .filter(|(_, hash)| speaker_patch.replaces_measured.as_ref() != Some(hash));
+                    .filter(|(_, shown)| speaker_patch.replaces_measured.as_ref() != Some(shown));
                 if let Some((name, _)) = unnamed {
                     effects.not_applied = Some(format!(
                         "the measured correction of speaker {name} was kept: it is not saved \

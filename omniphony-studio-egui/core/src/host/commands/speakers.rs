@@ -6,7 +6,7 @@
 
 use super::OscControlMsg;
 use super::{SharedState, send_control, send_json_control};
-use crate::model::app_state::RoomRatio;
+use crate::model::app_state::{MeasuredFilterId, RoomRatio};
 use crate::osc_contract;
 
 /// `applyRoomGeometryNow`: the five messages the web sends, in its order — the
@@ -228,13 +228,18 @@ pub(crate) fn locate_speaker(
 
 /// Name speaker `id`'s room correction filter file, or remove it with
 /// `None`. The renderer loads it and reports how on `/state/speakers`; until
-/// then the speaker reads as pending. An unsaved measured filter it replaces
-/// is named: the renderer keeps one that was not shown here.
-pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Option<String>) {
+/// then the speaker reads as pending. `replaces` is the unsaved measured
+/// filter shown when the user chose: the renderer keeps any other.
+pub fn control_speaker_correction_filter(
+    state: &SharedState,
+    id: i32,
+    path: Option<String>,
+    replaces: Option<MeasuredFilterId>,
+) {
     use crate::model::app_state::SpeakerCorrection;
     let id = id.max(0);
     let path = path.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
-    let replaced = {
+    {
         let mut live = state.inner.lock().unwrap();
         if let Some(speaker) = live
             .app
@@ -250,7 +255,7 @@ pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Opt
         live.app.last_layout_state_hash = None;
         let key = id.to_string();
         // A file (or none) replaces a measured filter that was not saved.
-        let replaced = live.app.speaker_live_corrections.remove(&key);
+        live.app.speaker_live_corrections.remove(&key);
         if path.is_some() {
             live.app
                 .speaker_corrections
@@ -258,15 +263,14 @@ pub fn control_speaker_correction_filter(state: &SharedState, id: i32, path: Opt
         } else {
             live.app.speaker_corrections.remove(&key);
         }
-        replaced
-    };
+    }
     send_json_control(
         &state.osc_tx,
         osc_contract::CONTROL_CONFIG_SPEAKERS,
         serde_json::json!({ "speakerEdits": [{
             "id": id,
             "correctionFilter": path,
-            "replacesMeasured": replaced,
+            "replacesMeasured": replaces,
         }] }),
     );
 }
@@ -378,11 +382,16 @@ pub fn control_speakers_move(state: &SharedState, from: i32, to: i32) {
     control_speakers_apply(state);
 }
 
-/// The user cleared speaker `index`'s correction filter: a choice, so a
-/// filter upload still under way loses to it.
-pub fn clear_speaker_correction_filter(state: &SharedState, index: i32) {
+/// The user cleared speaker `index`'s correction filter, `shown` when it was
+/// an unsaved measured one: a choice, so a filter upload still under way
+/// loses to it.
+pub fn clear_speaker_correction_filter(
+    state: &SharedState,
+    index: i32,
+    shown: Option<MeasuredFilterId>,
+) {
     super::engine_files::choose(state, crate::osc::Setting::CorrectionFilter(index), |_| {
-        control_speaker_correction_filter(state, index, None)
+        control_speaker_correction_filter(state, index, None, shown)
     });
 }
 
@@ -391,35 +400,45 @@ mod tests {
     use super::*;
     use crate::osc::apply::{apply_layout_domain_state, apply_speakers_domain_state};
 
-    /// Removing a measured filter names the one shown, which the renderer
-    /// asks before it erases it. When it refuses, the state it sends again
-    /// brings back what the edit had taken off the screen.
+    /// Removing a measured filter names the one it was removed from on the
+    /// screen, which the renderer asks before it erases it, whatever came
+    /// since. When it refuses, the state it sends again brings back what the
+    /// edit had taken off the screen.
     #[test]
     fn removing_a_measured_filter_names_the_one_shown() {
         const LAYOUT: &str = r#"{"speakers":[{"name":"L","azimuth":-30,"elevation":0,"distance":1,
             "correctionFilter":"/f/L.wav"}]}"#;
         const FILE: &str = r#"{"speakers":[{"id":0,"correction":{"origin":"file","file":"/f/L.wav","state":"pending"}}]}"#;
         const MEASURED: &str = r#"{"speakers":[{"id":0,"correction":{"origin":"live","state":"pending",
-            "hash":"0123456789abcdef"}}]}"#;
+            "hash":"0123456789abcdef","sourceRate":44100}}]}"#;
         let (state, rx) =
             crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
-        let show = |speakers: &str| {
+        let receive = |speakers: &str| {
             let mut live = state.inner.lock().unwrap();
             apply_layout_domain_state(&mut live.app, LAYOUT);
             assert!(apply_speakers_domain_state(&mut live.app, speakers));
-            live.app.layouts[0].speakers[0].correction_filter.clone()
+            (
+                live.app.layouts[0].speakers[0].correction_filter.clone(),
+                live.app.speaker_live_corrections.get("0").cloned(),
+            )
         };
         let sent = || format!("{:?}", rx.try_iter().last().expect("an edit"));
 
-        show(FILE);
-        control_speaker_correction_filter(&state, 0, None);
-        assert!(!sent().contains("0123456789abcdef"));
+        // Shown the file, then a measurement comes in before the edit.
+        let (_, shown) = receive(FILE);
+        receive(MEASURED);
+        clear_speaker_correction_filter(&state, 0, shown);
+        let edit = sent();
+        assert!(!edit.contains("0123456789abcdef"), "{edit}");
 
-        // Refused: the same layout again, with the filter it did not know of.
-        assert_eq!(show(MEASURED).as_deref(), Some("/f/L.wav"));
-        control_speaker_correction_filter(&state, 0, None);
-        let sent = sent();
-        assert!(sent.contains("replacesMeasured"), "{sent}");
-        assert!(sent.contains("0123456789abcdef"), "{sent}");
+        // Refused: the same state again, with the filter it did not know of.
+        let (file, shown) = receive(MEASURED);
+        assert_eq!(file.as_deref(), Some("/f/L.wav"));
+        clear_speaker_correction_filter(&state, 0, shown);
+        let edit = sent().replace('\\', "");
+        assert!(
+            edit.contains(r#""replacesMeasured":{"hash":"0123456789abcdef","sourceRate":44100}"#),
+            "{edit}"
+        );
     }
 }
