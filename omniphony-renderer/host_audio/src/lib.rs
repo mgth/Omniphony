@@ -500,7 +500,11 @@ impl HostControlHandler for HostAudio {
     }
 
     fn apply_options(&self, items: &[(&str, RawOptionValue)]) -> HostBatchApplied {
-        let batch = renderer::options::host_apply_batch(&self.io, self.rows(), items);
+        let cleared = self.audio.requested_snapshot().output_cleared;
+        let mut batch = renderer::options::host_apply_batch(&self.io, self.rows(), items);
+        // An empty file name over the one launched on is an edit, though no
+        // name is requested before or after it.
+        batch.changed |= self.audio.requested_snapshot().output_cleared != cleared;
         let staged = items.iter().zip(&batch.results).any(|((key, _), result)| {
             result.as_ref().is_some_and(|applied| applied.changed)
                 && renderer::options::find_host(self.rows(), key)
@@ -1092,6 +1096,43 @@ mod tests {
             host.amend_saved_config(&mut render);
             expected[edited] = Some(value.to_string());
             assert_eq!(stored(&render), expected, "{field}: asked for again");
+        }
+    }
+
+    /// An empty name over the file launched on is an edit: Save lights up,
+    /// and drops the name. Sent again, it changes nothing.
+    #[test]
+    fn an_empty_output_file_over_the_launched_one_is_an_edit() {
+        let patch = |host: &HostAudio, value: &str| {
+            host.handle(
+                osc_contract::CONTROL_CONFIG_AUDIO,
+                &msg("", vec![s(&format!(r#"{{"outputFile":{value}}}"#))]),
+            )
+            .expect("a host address")
+            .mark_dirty
+        };
+        let alias = |host: &HostAudio, value: &str| {
+            host.handle(
+                osc_contract::CONTROL_AUDIO_OUTPUT_FILE,
+                &msg(osc_contract::CONTROL_AUDIO_OUTPUT_FILE, vec![s(value)]),
+            )
+            .expect("a host address")
+            .mark_dirty
+        };
+        for (send, empty) in [
+            (&patch as &dyn Fn(&HostAudio, &str) -> bool, r#""""#),
+            (&alias, ""),
+        ] {
+            let host = host();
+            assert!(!patch(&host, "null"), "nothing to take back");
+            assert!(send(&host, empty), "cleared");
+            assert!(!send(&host, empty), "cleared already");
+            let mut render = renderer::config::RenderConfig {
+                output_file: Some("launch.caf".into()),
+                ..Default::default()
+            };
+            host.amend_saved_config(&mut render);
+            assert_eq!(render.output_file, None);
         }
     }
 
