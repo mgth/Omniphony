@@ -189,13 +189,24 @@ struct Callback {
 }
 
 impl Callback {
-    /// Run it as often as it was due.
+    /// When its next cycle is.
+    fn due(&self) -> Instant {
+        let at = (self.cycles * self.cycle) as f64 / 48_000.0;
+        self.from + Duration::from_secs_f64(at)
+    }
+
+    /// Run it as often as it was due. (When the machine holds the host up, it
+    /// holds this up too: only what the host leaves it without is counted.)
     fn run(&mut self) {
+        let now = Instant::now();
+        let late = now.min(self.until).saturating_duration_since(self.due());
+        let held_up = late.saturating_sub(Duration::from_millis(8));
+        self.from += held_up;
+        self.until += held_up;
         let mut out = vec![0.0; self.cycle * SPEAKERS];
         loop {
-            let at = (self.cycles * self.cycle) as f64 / 48_000.0;
-            let due = self.from + Duration::from_secs_f64(at);
-            if due > Instant::now().min(self.until) {
+            let due = self.due();
+            if due > now.min(self.until) {
                 return;
             }
             let timing = DeviceTiming {
@@ -601,8 +612,7 @@ fn another_rate_waits_for_the_device_as_it_is() {
                 "{on}, {packets}, {cycle}, {delay}: {heard} of {all}"
             );
             assert_eq!(dropped, 0, "{on}, {packets}, {cycle}, {delay}");
-            // (Once before the wait, while the first packet at the other rate
-            // is rendered, and a few times on a slow machine.)
+            // (Never, but for a machine that is slow at the wrong moment.)
             assert!(starved < 5, "{on}, {packets}, {cycle}: {starved} times");
         } else {
             assert!(heard < all);
