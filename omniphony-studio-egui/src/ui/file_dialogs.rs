@@ -30,6 +30,8 @@ pub enum Purpose {
         speaker: usize,
         /// The names of all the speakers, as listed then.
         rows: Vec<String>,
+        /// The unsaved measured filter shown then.
+        replaces: Option<crate::model::app_state::MeasuredFilterId>,
     },
 }
 pub struct PendingPicker {
@@ -118,9 +120,14 @@ impl StudioSpike {
                 let file_use = match purpose {
                     Purpose::ObjectClip => FileUse::ObjectClip,
                     Purpose::Brir => FileUse::Brir,
-                    Purpose::CorrectionFilter { speaker, rows } => FileUse::CorrectionFilter {
+                    Purpose::CorrectionFilter {
+                        speaker,
+                        rows,
+                        replaces,
+                    } => FileUse::CorrectionFilter {
                         speaker: speaker as i32,
                         rows,
+                        replaces,
                     },
                     _ => unreachable!("matched above"),
                 };
