@@ -17,7 +17,7 @@ use crate::host::room_metres::{
 };
 use crate::host::services::speaker_test;
 use crate::i18n::t;
-use crate::model::app_state::RoomRatio;
+use crate::model::app_state::{MeasuredFilterId, RoomRatio};
 use crate::model::layouts::Speaker;
 use crate::ui::asked::Asked;
 use crate::ui::group::Group;
@@ -26,6 +26,41 @@ use crate::ui::{section, theme, widgets};
 use crate::view::gizmos::EditMode;
 
 use super::row_glyphs::Filter;
+
+/// The unsaved measured filter on show when a correction button was pressed.
+/// A click is reported on release, by when a measurement may have come in
+/// that the user had not seen: it is not the one they asked to replace.
+#[derive(Default)]
+pub(crate) struct CorrectionButtons {
+    shown: Option<MeasuredFilterId>,
+}
+
+impl CorrectionButtons {
+    /// The name of the filter with its Choose (0) and Remove (1) buttons: the
+    /// one clicked, and the measured filter it was pressed over.
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        name: Option<&str>,
+        measured: Option<MeasuredFilterId>,
+    ) -> Option<(usize, Option<MeasuredFilterId>)> {
+        let clicked = widgets::label_buttons_help(
+            ui,
+            name.unwrap_or(t("speaker.correction.none")),
+            "help.outputCorrection.enabled",
+            &[
+                (t("speaker.correction.choose"), true),
+                (t("speaker.correction.remove"), name.is_some()),
+            ],
+        );
+        let action = clicked.map(|button| (button, self.shown.clone()));
+        // What this frame draws is what the next press is made over.
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.shown = measured;
+        }
+        action
+    }
+}
 
 /// Which tab of the editor is showing (`body.speaker-tab-test`).
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
@@ -394,7 +429,6 @@ impl StudioSpike {
                     .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
             })
         };
-        let has_filter = measured.is_some() || file.is_some();
         let shown_enabled = enabled;
         let mut toggled = false;
         let mut action = None;
@@ -405,16 +439,8 @@ impl StudioSpike {
                     widgets::switch(ui, &mut enabled, t("outputCorrection.enabled")).changed();
             })
             .show(ui, |ui| {
-                action = widgets::label_buttons_help(
-                    ui,
-                    name.as_deref().unwrap_or(t("speaker.correction.none")),
-                    "help.outputCorrection.enabled",
-                    &[
-                        (t("speaker.correction.choose"), true),
-                        (t("speaker.correction.remove"), has_filter),
-                    ],
-                );
-                if !has_filter {
+                action = self.correction_buttons.show(ui, name.as_deref(), measured);
+                if name.is_none() {
                     return;
                 }
                 match state {
@@ -449,7 +475,7 @@ impl StudioSpike {
             self.set_option("output_correction", serde_json::json!(enabled));
         }
         match action {
-            Some(0) => {
+            Some((0, replaces)) => {
                 let rows: Vec<String> = self
                     .host
                     .read()
@@ -465,18 +491,18 @@ impl StudioSpike {
                         crate::ui::file_dialogs::Purpose::CorrectionFilter {
                             speaker: index,
                             rows,
-                            replaces: measured,
+                            replaces,
                         },
                         &["wav".to_owned()],
                     );
                 }
             }
-            Some(1) => crate::host::commands::speakers::clear_speaker_correction_filter(
+            Some((_, shown)) => crate::host::commands::speakers::clear_speaker_correction_filter(
                 &self.host,
                 index as i32,
-                measured,
+                shown,
             ),
-            _ => {}
+            None => {}
         }
     }
 
@@ -978,6 +1004,79 @@ fn run_delay_tool(host: &SharedState, tool: DelayTool) {
                 })
                 .collect();
             speakers::apply_layout_document(host, serde_json::json!({ "speakerEdits": edits }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A measurement that comes in between the press and the release of
+    /// Choose or Remove is not the filter the button was pressed over.
+    #[test]
+    fn a_correction_button_names_the_filter_it_was_pressed_over() {
+        let filter = |hash: &str| {
+            Some(MeasuredFilterId {
+                hash: hash.into(),
+                source_rate: 48_000,
+            })
+        };
+        for (button, text) in ["speaker.correction.choose", "speaker.correction.remove"]
+            .into_iter()
+            .enumerate()
+        {
+            for before in [None, filter("seen")] {
+                let ctx = egui::Context::default();
+                let mut buttons = CorrectionButtons::default();
+                let mut at = egui::Pos2::ZERO;
+                let mut frame = |measured: &Option<MeasuredFilterId>, pressed: Option<bool>| {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(600.0, 200.0),
+                        )),
+                        ..Default::default()
+                    };
+                    if let Some(pressed) = pressed {
+                        input.events = vec![
+                            egui::Event::PointerMoved(at),
+                            egui::Event::PointerButton {
+                                pos: at,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ];
+                    }
+                    let mut action = None;
+                    let mut output = ctx.run_ui(input, |ui| {
+                        action = buttons.show(ui, Some("filter"), measured.clone());
+                    });
+                    output.textures_delta.clear();
+                    for shape in &output.shapes {
+                        if let egui::Shape::Text(shape) = &shape.shape
+                            && shape.galley.text() == t(text)
+                        {
+                            at = shape.visual_bounding_rect().center();
+                        }
+                    }
+                    action
+                };
+                assert_eq!(frame(&before, None), None);
+                assert_eq!(frame(&before, Some(true)), None);
+                assert_eq!(
+                    frame(&filter("new"), Some(false)),
+                    Some((button, before.clone())),
+                    "came in during the click"
+                );
+                assert_eq!(frame(&filter("new"), Some(true)), None);
+                assert_eq!(
+                    frame(&filter("new"), Some(false)),
+                    Some((button, filter("new"))),
+                    "on show before the press"
+                );
+            }
         }
     }
 }
