@@ -76,7 +76,7 @@ The rule ids:
 | Rule | What it forbids in the UI crate |
 |---|---|
 | `osc-address` | a string literal starting with `/omniphony/` |
-| `raw-send` | `ctl.send*(…)`, `control.send(…)`, `send_control(…)`, `send_json_control(…)` |
+| `raw-send` | `ctl.send*(…)`, `control.send(…)`, `.send(Control::…)` on a queue of any name, `Control` imported under another name |
 | `side-effect` | spawning a thread or process, `thread::sleep`, file or network I/O (`fs::…`, `UdpSocket`, `to_socket_addrs`, `ureq`) |
 | `frame-tick` | defining a `maintain_*` function |
 | `save-config` | saving the renderer's config (`request_save_config(…)`, `SaveAndSwitch`) anywhere but the Save button, the quit prompt and the profile-switch prompt — see [`docs/persistence-policy.md`](../docs/persistence-policy.md) |

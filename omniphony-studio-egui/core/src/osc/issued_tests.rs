@@ -20,7 +20,7 @@ pub(super) fn text(addr: &str, value: String) -> OscPacket {
     message(addr, vec![OscType::String(value)])
 }
 
-fn capabilities() -> OscPacket {
+pub(super) fn capabilities() -> OscPacket {
     text(contract::STATE_CAPABILITIES, "{}".into())
 }
 
@@ -40,19 +40,24 @@ pub(super) struct Bench {
     pub(super) renderer: UdpSocket,
     _tcp: socket2::Socket,
     /// Where the Studio listens.
-    studio: SocketAddr,
+    pub(super) studio: SocketAddr,
     pub(super) live: SharedLive,
     pub(super) stats: Arc<OscStats>,
     pub(super) tx: ControlTx,
-    _worker: Worker,
+    pub(super) worker: Worker,
     /// The datagrams sent to the Studio.
-    said: std::cell::Cell<u64>,
+    pub(super) said: std::cell::Cell<u64>,
     /// The requests for the state that came, by their addresses.
     pub(super) asked: Vec<String>,
 }
 
 impl Bench {
     pub(super) fn new() -> Self {
+        Self::started(false, |_| Arc::new(|| {}))
+    }
+
+    /// With what shows the model, which `waker` makes for it.
+    pub(super) fn started(playout_sync: bool, waker: impl FnOnce(&SharedLive) -> Waker) -> Self {
         let (renderer, tcp) = test_ports::datagram_renderer();
         let live = Arc::new(Mutex::new(Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
@@ -60,13 +65,13 @@ impl Bench {
         let stats = OscStats::new();
         let (port, tx, worker) = spawn_listener(
             live.clone(),
-            Arc::new(|| {}),
+            waker(&live),
             stats.clone(),
             ListenerConfig {
                 listen_port: 0,
                 register: Some(renderer.local_addr().unwrap()),
                 metering: false,
-                playout_sync: false,
+                playout_sync,
             },
         )
         .unwrap();
@@ -77,7 +82,7 @@ impl Bench {
             live,
             stats,
             tx,
-            _worker: worker,
+            worker,
             said: Default::default(),
             asked: Vec::new(),
         }
@@ -103,6 +108,13 @@ impl Bench {
             assert!(Instant::now() < deadline, "never: {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    pub(super) fn until_registered(&self, registered: bool) {
+        let stats = &self.stats;
+        self.until("registered, or not any more", |_| {
+            stats.registered.load(Ordering::Relaxed) == registered
+        });
     }
 
     pub(super) fn until_known(&self) {

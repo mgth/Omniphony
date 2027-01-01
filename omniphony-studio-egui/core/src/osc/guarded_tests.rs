@@ -26,7 +26,7 @@ fn capabilities(revision: Option<u32>) -> OscPacket {
 impl Bench {
     /// The whole state of an engine that checks guards, and so counts its
     /// state too.
-    fn say_guarding(&self, epoch: i32, generation: u32) {
+    pub(super) fn say_guarding(&self, epoch: i32, generation: u32) {
         let count = [1, 1, 0, 1].map(OscType::Int).to_vec();
         self.say(vec![
             message(contract::STATE_GENERATION, count),

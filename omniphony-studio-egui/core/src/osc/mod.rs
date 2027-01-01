@@ -630,31 +630,17 @@ pub enum Control {
     },
     /// Point the client at another renderer: register there, request the
     /// snapshot, restate the metering choice.
-    Reconnect {
-        request: u64,
-        target: SocketAddr,
-    },
+    Reconnect { request: u64, target: SocketAddr },
     /// Toggle the meter streams (sent now and again after every register).
-    SetMetering {
-        enabled: bool,
-    },
+    SetMetering { enabled: bool },
     /// Follow the sound: show each block when it is heard (see `playout`).
-    SetPlayoutSync {
-        enabled: bool,
-    },
-    SubscribeGainTable {
-        have_version: i32,
-        speaker_index: i32,
-    },
-    UnsubscribeGainTable,
+    SetPlayoutSync { enabled: bool },
     /// A pairing was forgotten: lift the holds on `release`. Queued behind
     /// every control the user gave before Forget, so all of them meet the
     /// engine still held (offline, or its revoked stream: nothing goes in
     /// the clear), and only what follows Forget may reach it without
     /// authentication.
-    Forgotten {
-        release: Vec<SocketAddr>,
-    },
+    Forgotten { release: Vec<SocketAddr> },
 }
 
 /// What the listener does with [`Control::Forgotten`]: the holds go.
@@ -723,280 +709,335 @@ pub fn spawn_listener(
         (tx, rx, model.said.shown())
     };
     let worker = Worker::spawn("osc-listener", move |stop| {
-        listener_loop(
-            socket,
-            port,
-            live,
-            waker,
-            stats,
-            cfg.register,
-            cfg.metering,
-            cfg.playout_sync,
-            rx,
-            shown,
-            stop,
-        )
+        Listener::new(socket, port, live, waker, stats, &cfg, rx, shown, stop).run();
     })?;
     Ok((port, tx, worker))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn listener_loop(
-    mut socket: UdpSocket,
-    mut port: u16,
-    live: SharedLive,
-    waker: Waker,
-    stats: Arc<OscStats>,
-    register: Option<SocketAddr>,
-    metering: bool,
-    playout_sync: bool,
+/// The listener thread: what it was given, and what it keeps from one turn of
+/// its loop to the next.
+struct Listener {
     control: Outbox,
+    /// What the renderer there now is known to be.
     shown: Arc<issued::Shown>,
     stop: StopToken,
-) {
-    let mut buf = vec![0u8; RECV_BUF];
-    let mut playout = Playout::new(playout_sync);
-    let mut last_heartbeat = Instant::now();
-    let mut last_ack = Instant::now();
-    let mut last_repaint = Instant::now() - REPAINT_COALESCE;
-    // A change applied to the model but not yet handed to the waker, because
-    // it landed inside the coalescing window. While one is waiting, the socket
-    // waits no longer than the window, so the last packet of a burst still gets
-    // its frame when nothing follows it.
-    let mut repaint_pending = false;
-    let mut read_timeout = READ_TIMEOUT;
-    let mut last_snapshot_request = Instant::now();
-    let mut register = register;
-    let mut metering = metering;
-    *stats.target.lock().unwrap() = register;
-    // The way to the renderer: a stream when it is on this machine and
-    // serves one, datagrams otherwise (see `link`).
-    let mut link = Link::Datagram;
-    let mut backoff = Backoff::default();
-    let mut next_tcp_probe = Instant::now() + TCP_PROBE_INTERVAL;
-    // The upload in progress and where its `begin` went: the transfer, the
-    // link (`Link::id`) and the renderer. See `UploadLink`.
-    let mut upload_on: Option<(u64, u64, SocketAddr)> = None;
-    // An authenticated stream was closed for its forgotten pairing: the
-    // controls queued until the next drain were queued under it (or right
-    // after Forget, before the listener saw it), and none of them is sent,
-    // in the clear or otherwise.
-    let mut drop_queued_sends = false;
-    // Control messages left in the channel by the last turn's burst, and
-    // the turns since one was sent from.
-    let mut control_backlog = false;
-    let mut turns_without_control = 0u32;
-    let mut encoder = Encoder::default();
-    // Something not applied is shown: the state is to be asked for again.
-    let mut refetch = false;
-    // A gain table is being received: only then is the model locked at the end
-    // of a turn, to see whether a chunk is to be asked for again.
-    let mut receiving_table = !live.lock().unwrap().gain_table_transfers.is_empty();
+    stats: Arc<OscStats>,
+    waker: Waker,
+    live: SharedLive,
+    socket: UdpSocket,
+    /// The port of `socket`, the one registered with the renderer.
+    port: u16,
+    /// How long a receive waits, as `socket` was last told.
+    read_timeout: Duration,
+    /// The renderer to register with (`None`: listen only).
+    register: Option<SocketAddr>,
+    metering: bool,
+    /// The way to the renderer: a stream when it is on this machine and
+    /// serves one, datagrams otherwise (see `link`).
+    link: Link,
+    backoff: Backoff,
+    next_tcp_probe: Instant,
+    last_heartbeat: Instant,
+    last_ack: Instant,
+    last_snapshot_request: Instant,
+    playout: Playout,
+    last_repaint: Instant,
+    /// A change applied to the model but not yet handed to the waker, because
+    /// it landed inside the coalescing window. While one is waiting, the socket
+    /// waits no longer than the window, so the last packet of a burst still gets
+    /// its frame when nothing follows it.
+    repaint_pending: bool,
+    encoder: Encoder,
+    /// The upload in progress and where its `begin` went: the transfer, the
+    /// link (`Link::id`) and the renderer. See `UploadLink`.
+    upload_on: Option<(u64, u64, SocketAddr)>,
+    /// An authenticated stream was closed for its forgotten pairing: the
+    /// controls queued until the next drain were queued under it (or right
+    /// after Forget, before the listener saw it), and none of them is sent,
+    /// in the clear or otherwise.
+    drop_queued_sends: bool,
+    /// Control messages left in the channel by the last turn's burst, and
+    /// the turns since one was sent from.
+    control_backlog: bool,
+    turns_without_control: u32,
+    /// Something not applied is shown: the state is to be asked for again.
+    refetch: bool,
+    /// A gain table is being received: only then is the model locked at the end
+    /// of a turn, to see whether a chunk is to be asked for again.
+    receiving_table: bool,
+}
 
-    if let Some(addr) = register {
-        register_with(
-            &mut link,
-            &mut backoff,
-            &stats.remote,
-            &socket,
-            addr,
+impl Listener {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        socket: UdpSocket,
+        port: u16,
+        live: SharedLive,
+        waker: Waker,
+        stats: Arc<OscStats>,
+        cfg: &ListenerConfig,
+        control: Outbox,
+        shown: Arc<issued::Shown>,
+        stop: StopToken,
+    ) -> Self {
+        let now = Instant::now();
+        *stats.target.lock().unwrap() = cfg.register;
+        let receiving_table = !live.lock().unwrap().gain_table_transfers.is_empty();
+        Self {
+            control,
+            shown,
+            stop,
+            stats,
+            waker,
+            live,
+            socket,
             port,
-            metering,
-        );
+            read_timeout: READ_TIMEOUT,
+            register: cfg.register,
+            metering: cfg.metering,
+            link: Link::Datagram,
+            backoff: Backoff::default(),
+            next_tcp_probe: now + TCP_PROBE_INTERVAL,
+            last_heartbeat: now,
+            last_ack: now,
+            last_snapshot_request: now,
+            playout: Playout::new(cfg.playout_sync),
+            last_repaint: now - REPAINT_COALESCE,
+            repaint_pending: false,
+            encoder: Encoder::default(),
+            upload_on: None,
+            drop_queued_sends: false,
+            control_backlog: false,
+            turns_without_control: 0,
+            refetch: false,
+            receiving_table,
+        }
     }
 
-    loop {
+    fn run(mut self) {
+        let mut buf = vec![0u8; RECV_BUF];
+        if let Some(addr) = self.register {
+            self.register_with(addr);
+        }
+
+        loop {
+            let received = self.receive(&mut buf);
+            self.release_heard();
+            self.show_changes();
+            self.choose_wait();
+            self.send_queued(received);
+            self.refetch_state();
+
+            self.stats
+                .stream_link
+                .store(self.link.is_stream(), Ordering::Relaxed);
+            // Closing with messages left by a turn bounded before it knew: one
+            // more turn sends them.
+            if self.stop.cancelled() && !self.control_backlog {
+                self.close();
+                return;
+            }
+            // The turn left to a closing listener only sends what is queued.
+            if let Some(addr) = self.register.filter(|_| !self.stop.cancelled()) {
+                let now = Instant::now();
+                self.keep_session(addr, now);
+                self.ask_for_missing_chunks(addr, now);
+            }
+        }
+    }
+
+    /// Wait for one packet, and take it if it is the engine's. Whether it was:
+    /// only the engine's packets go before the control channel, anyone else's
+    /// (dropped here) must not hold it back.
+    fn receive(&mut self, buf: &mut [u8]) -> bool {
         let stream_packet: Vec<u8>;
-        let incoming = match link.receive(&socket, &mut buf, read_timeout, &mut backoff) {
-            Ok(Received::Datagram(n, from)) => Some((&buf[..n], from)),
-            Ok(Received::Packet(packet, from)) => {
-                stream_packet = packet;
-                Some((&stream_packet[..], from))
-            }
-            Ok(Received::Timeout) => None,
-            Ok(closed @ (Received::StreamClosed | Received::Revoked)) => {
-                if matches!(closed, Received::Revoked) {
-                    drop_queued_sends = true;
-                    // Nor is an upload begun again after it.
-                    stats.upload_link.revoke();
+        let incoming =
+            match self
+                .link
+                .receive(&self.socket, buf, self.read_timeout, &mut self.backoff)
+            {
+                Ok(Received::Datagram(n, from)) => Some((&buf[..n], from)),
+                Ok(Received::Packet(packet, from)) => {
+                    stream_packet = packet;
+                    Some((&stream_packet[..], from))
                 }
-                // The renderer went away, or the port was not an engine's:
-                // register again, which tries the stream again when allowed.
-                stats.registered.store(false, Ordering::Relaxed);
-                link_lost(&mut live.lock().unwrap());
-                repaint_pending = true;
-                if let Some(addr) = register {
-                    register_with(
-                        &mut link,
-                        &mut backoff,
-                        &stats.remote,
-                        &socket,
-                        addr,
-                        port,
-                        metering,
-                    );
+                Ok(Received::Timeout) => None,
+                Ok(closed @ (Received::StreamClosed | Received::Revoked)) => {
+                    self.stream_ended(matches!(closed, Received::Revoked));
+                    None
                 }
-                None
-            }
-            Err(e) => {
-                log::error!("[osc] recv failed: {e}");
-                std::thread::sleep(Duration::from_millis(50));
-                None
-            }
-        };
-        // Only the engine's packets go before the control channel: anyone
-        // else's (dropped below) must not hold it back.
-        let received = incoming.is_some_and(|(_, from)| accepts_sender(register, from));
+                Err(e) => {
+                    log::error!("[osc] recv failed: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                    None
+                }
+            };
         match incoming {
             // Replies use a separate ephemeral socket; reject other IPs
-            // without starving control draining or shutdown below.
-            Some((packet, from)) if accepts_sender(register, from) => {
-                let n = packet.len();
-                stats.packets.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .last_packet_ms
-                    .store(stats.start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                match decode_datagram(packet) {
-                    Ok(packet) => {
-                        let mut outcome = PacketOutcome::default();
-                        {
-                            let mut model = live.lock().unwrap();
-                            handle_packet(
-                                &packet,
-                                &mut model,
-                                &stats,
-                                &mut outcome,
-                                &mut playout,
-                                Instant::now(),
-                            );
-                            if outcome.producer_changed {
-                                playout.reset();
-                            }
-                            model.playout_delay = playout.delay(Instant::now());
-                            // Asked here, where the model is locked anyway:
-                            // packets keep coming (meters, the heartbeat
-                            // acks), so a lost reply is asked again soon.
-                            outcome.refresh = model.refresh_due(Instant::now());
-                            outcome.counted = model.state_sync.is_counted();
-                            receiving_table = !model.gain_table_transfers.is_empty();
-                        }
-                        // A state update went missing: the snapshot again,
-                        // and nothing else.
-                        if outcome.refresh
-                            && let Some(addr) = register
-                        {
-                            log::debug!("[osc] state generation fell behind, asking for a refresh");
-                            ask_for_state(
-                                &mut link,
-                                &socket,
-                                addr,
-                                port,
-                                metering,
-                                outcome.counted,
-                            );
-                        }
-                        if outcome.reregister
-                            && let Some(addr) = register
-                        {
-                            if outcome.lost_registration {
-                                // Once per episode, on the transition: the
-                                // unknown-client reply keeps arriving on the
-                                // renderer's own heartbeat cadence, so logging
-                                // every one of them at `warn` would repeat
-                                // indefinitely.
-                                log::warn!(
-                                    "[osc] renderer does not know this client; re-registering"
-                                );
-                            } else {
-                                log::debug!(
-                                    "[osc] renderer does not know this client; re-registering"
-                                );
-                            }
-                            register_with(
-                                &mut link,
-                                &mut backoff,
-                                &stats.remote,
-                                &socket,
-                                addr,
-                                port,
-                                metering,
-                            );
-                        }
-                        if outcome.ack {
-                            last_ack = Instant::now();
-                        }
-                        if outcome.change != Change::None {
-                            repaint_pending = true;
-                        }
+            // without starving control draining or shutdown.
+            Some((packet, from)) if accepts_sender(self.register, from) => {
+                self.take_packet(packet);
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
+    /// The stream closed, `revoked` if for its forgotten pairing.
+    fn stream_ended(&mut self, revoked: bool) {
+        if revoked {
+            self.drop_queued_sends = true;
+            // Nor is an upload begun again after it.
+            self.stats.upload_link.revoke();
+        }
+        // The renderer went away, or the port was not an engine's:
+        // register again, which tries the stream again when allowed.
+        self.stats.registered.store(false, Ordering::Relaxed);
+        link_lost(&mut self.live.lock().unwrap());
+        self.repaint_pending = true;
+        if let Some(addr) = self.register {
+            self.register_with(addr);
+        }
+    }
+
+    /// Apply a packet of the engine's, and do what it calls for.
+    fn take_packet(&mut self, packet: &[u8]) {
+        let n = packet.len();
+        self.stats.packets.fetch_add(1, Ordering::Relaxed);
+        self.stats.last_packet_ms.store(
+            self.stats.start.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
+        match decode_datagram(packet) {
+            Ok(packet) => {
+                let mut outcome = PacketOutcome::default();
+                {
+                    let mut model = self.live.lock().unwrap();
+                    handle_packet(
+                        &packet,
+                        &mut model,
+                        &self.stats,
+                        &mut outcome,
+                        &mut self.playout,
+                        Instant::now(),
+                    );
+                    if outcome.producer_changed {
+                        self.playout.reset();
                     }
-                    Err(e) => log::debug!("[osc] undecodable packet ({n} bytes): {e:?}"),
+                    model.playout_delay = self.playout.delay(Instant::now());
+                    // Asked here, where the model is locked anyway:
+                    // packets keep coming (meters, the heartbeat
+                    // acks), so a lost reply is asked again soon.
+                    outcome.refresh = model.refresh_due(Instant::now());
+                    outcome.counted = model.state_sync.is_counted();
+                    self.receiving_table = !model.gain_table_transfers.is_empty();
+                }
+                // A state update went missing: the snapshot again,
+                // and nothing else.
+                if outcome.refresh
+                    && let Some(addr) = self.register
+                {
+                    log::debug!("[osc] state generation fell behind, asking for a refresh");
+                    self.ask_for_state(addr, outcome.counted);
+                }
+                if outcome.reregister
+                    && let Some(addr) = self.register
+                {
+                    if outcome.lost_registration {
+                        // Once per episode, on the transition: the
+                        // unknown-client reply keeps arriving on the
+                        // renderer's own heartbeat cadence, so logging
+                        // every one of them at `warn` would repeat
+                        // indefinitely.
+                        log::warn!("[osc] renderer does not know this client; re-registering");
+                    } else {
+                        log::debug!("[osc] renderer does not know this client; re-registering");
+                    }
+                    self.register_with(addr);
+                }
+                if outcome.ack {
+                    self.last_ack = Instant::now();
+                }
+                if outcome.change != Change::None {
+                    self.repaint_pending = true;
                 }
             }
-            Some(_) | None => {}
+            Err(e) => log::debug!("[osc] undecodable packet ({n} bytes): {e:?}"),
         }
+    }
 
-        // What the listener has now reached, out of the queue and into the
-        // model.
+    /// What the listener has now reached, out of the queue and into the
+    /// model.
+    fn release_heard(&mut self) {
         let now = Instant::now();
-        if playout.next_due_in(now) == Some(Duration::ZERO) {
+        if self.playout.next_due_in(now) == Some(Duration::ZERO) {
             let mut outcome = PacketOutcome::default();
             {
-                let mut model = live.lock().unwrap();
-                playout.release_due(now, |m| {
-                    handle_message(&m, &mut model, &stats, &mut outcome);
+                let mut model = self.live.lock().unwrap();
+                self.playout.release_due(now, |m| {
+                    handle_message(&m, &mut model, &self.stats, &mut outcome);
                 });
-                model.playout_delay = playout.delay(now);
+                model.playout_delay = self.playout.delay(now);
             }
             if outcome.change != Change::None {
-                repaint_pending = true;
+                self.repaint_pending = true;
             }
         }
+    }
 
-        if repaint_pending && last_repaint.elapsed() >= REPAINT_COALESCE {
-            repaint_pending = false;
-            last_repaint = Instant::now();
-            waker();
+    /// Hand the changes to the waker, unless it was called just now.
+    fn show_changes(&mut self) {
+        if self.repaint_pending && self.last_repaint.elapsed() >= REPAINT_COALESCE {
+            self.repaint_pending = false;
+            self.last_repaint = Instant::now();
+            (self.waker)();
         }
-        let mut wanted = if repaint_pending {
+    }
+
+    /// How long the next receive waits, by what there is to do meanwhile.
+    fn choose_wait(&mut self) {
+        let mut wanted = if self.repaint_pending {
             REPAINT_COALESCE
         } else {
             READ_TIMEOUT
         };
         // Wake for the held messages, not only for the next packet.
-        if playout.next_due_in(Instant::now()).is_some() {
+        if self.playout.next_due_in(Instant::now()).is_some() {
             wanted = wanted.min(PLAYOUT_TICK);
         }
-        if control_backlog {
+        if self.control_backlog {
             wanted = wanted.min(CONTROL_YIELD);
         }
-        if wanted != read_timeout {
-            match socket.set_read_timeout(Some(wanted)) {
-                Ok(()) => read_timeout = wanted,
+        if wanted != self.read_timeout {
+            match self.socket.set_read_timeout(Some(wanted)) {
+                Ok(()) => self.read_timeout = wanted,
                 Err(e) => log::debug!("[osc] set_read_timeout({wanted:?}): {e}"),
             }
         }
+    }
 
-        // Drain the control channel. `Reconnect` works without a target;
-        // everything else needs one and is dropped otherwise (the host does
-        // the same: no socket target, no send). A burst at a time, so that
-        // what is received and the heartbeat get their turn; but all of it
-        // when it is dropped (a revoked stream's queue), which is quick and
-        // must not reach the next link.
+    /// Drain the control channel. `Reconnect` works without a target;
+    /// everything else needs one and is dropped otherwise (the host does
+    /// the same: no socket target, no send). A burst at a time, so that
+    /// what is received and the heartbeat get their turn; but all of it
+    /// when it is dropped (a revoked stream's queue), which is quick and
+    /// must not reach the next link.
+    fn send_queued(&mut self, received: bool) {
         let turn = Instant::now();
         // Closing: whatever is queued goes first, all of it (a last stop of
         // the test signal among it), as before the turns were bounded.
-        let stopping = stop.cancelled();
-        let send_now = !control_backlog
+        let stopping = self.stop.cancelled();
+        let send_now = !self.control_backlog
             || stopping
-            || drop_queued_sends
+            || self.drop_queued_sends
             || !received
-            || turns_without_control + 1 >= RECEIVE_FIRST;
+            || self.turns_without_control + 1 >= RECEIVE_FIRST;
         let mut next_control = if send_now {
-            turns_without_control = 0;
-            control_backlog = false;
-            control.next()
+            self.turns_without_control = 0;
+            self.control_backlog = false;
+            self.control.next()
         } else {
-            turns_without_control += 1;
+            self.turns_without_control += 1;
             None
         };
         while let Some(Queued {
@@ -1006,120 +1047,22 @@ fn listener_loop(
         {
             match msg {
                 Control::Reconnect { target, request } => {
-                    let same_address = register == Some(target);
-                    // What follows is for the engine now chosen.
-                    drop_queued_sends = false;
-                    // An upload does not go on across a registration.
-                    upload_on = None;
-                    register = Some(target);
-                    *stats.target.lock().unwrap() = register;
-                    stats.registered.store(false, Ordering::Relaxed);
-                    // A goodbye from the old target says nothing of the new.
-                    stats.goodbye.forget();
-                    last_ack = Instant::now();
-                    last_snapshot_request = Instant::now();
-                    playout.reset();
-                    {
-                        let mut model = live.lock().unwrap();
-                        let stops = std::mem::take(&mut model.test_stops);
-                        apply_connection_reset(&mut model, request);
-                        if same_address {
-                            // A test it plays is still ours to stop.
-                            model.test_stops = stops;
-                        }
-                    }
-                    repaint_pending = true;
-                    // Another renderer: its own stream, if it serves one.
-                    link.close();
-                    backoff.reset();
-                    // And its own reach: a renderer on another machine
-                    // cannot answer a socket bound to loopback.
-                    port = rebind_for_target(&mut socket, target, port, read_timeout);
-                    stats.listen_port.store(u64::from(port), Ordering::Relaxed);
-                    register_with(
-                        &mut link,
-                        &mut backoff,
-                        &stats.remote,
-                        &socket,
-                        target,
-                        port,
-                        metering,
-                    );
+                    self.reconnect(target, request);
                 }
                 Control::SetMetering { enabled } => {
-                    metering = enabled;
-                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
-                        send_ints(
-                            &mut link,
-                            &socket,
-                            addr,
-                            "/omniphony/control/metering",
-                            &[i32::from(enabled)],
-                        );
+                    self.metering = enabled;
+                    if let Some(addr) = self.register.filter(|_| !self.drop_queued_sends) {
+                        self.send_ints(addr, "/omniphony/control/metering", &[i32::from(enabled)]);
                     }
                 }
-                Control::SetPlayoutSync { enabled } => playout.set_enabled(enabled),
+                Control::SetPlayoutSync { enabled } => self.playout.set_enabled(enabled),
                 Control::Forgotten { release } => {
-                    forgotten(&stats, &release);
-                    // What follows Forget was given after it: sent.
-                    drop_queued_sends = false;
-                    // Reached as the user now chose: register again, on
-                    // whatever link its pairing (or none) gives it. Until
-                    // that link acknowledges and sends its state, Studio is
-                    // not connected: the stream that answered is gone.
-                    upload_on = None;
-                    if let Some(addr) = register {
-                        stats.registered.store(false, Ordering::Relaxed);
-                        {
-                            let mut model = live.lock().unwrap();
-                            link_lost(&mut model);
-                            model.app.osc_snapshot_ready = false;
-                        }
-                        last_snapshot_request = Instant::now();
-                        repaint_pending = true;
-                        link.close();
-                        backoff.reset();
-                        register_with(
-                            &mut link,
-                            &mut backoff,
-                            &stats.remote,
-                            &socket,
-                            addr,
-                            port,
-                            metering,
-                        );
-                    }
+                    self.forget(&release);
                 }
                 // The queue of a revoked stream (see `drop_queued_sends`).
-                Control::Send { .. } if drop_queued_sends => {}
+                Control::Send { .. } if self.drop_queued_sends => {}
                 Control::Send { address, args } => {
-                    let now = shown.issued();
-                    match (register, issued::route(issued, now, &address)) {
-                        (Some(addr), Some(sending)) => {
-                            send_control(
-                                &mut link,
-                                &socket,
-                                addr,
-                                &mut encoder,
-                                sending,
-                                &address,
-                                args,
-                            );
-                        }
-                        (None, Some(_)) => {}
-                        (_, None) => {
-                            let mut model = live.lock().unwrap();
-                            let ready = model.app.osc_snapshot_ready;
-                            model.state_sync.refetch(ready);
-                            model.test_stops.not_sent(&address, &args);
-                            model.nothing_awaited();
-                            if model.said.first_unsent() {
-                                model.push_log("warn", "control", unsent(issued, now, &address));
-                            }
-                            refetch = true;
-                            repaint_pending = true;
-                        }
-                    }
+                    self.send_command(issued, &address, args);
                 }
                 Control::SendUpload {
                     transfer,
@@ -1128,43 +1071,8 @@ fn listener_loop(
                     args,
                     bytes,
                 } => {
-                    let on_stream = link.is_stream();
-                    let mut refused_by_stream = false;
-                    let now = shown.issued();
-                    let sending = issued::route(issued, now, address);
-                    let sent = match register.filter(|_| !drop_queued_sends).zip(sending) {
-                        // Nothing of a transfer another one has replaced.
-                        Some((addr, sending)) if stats.upload_link.is_current(transfer) => {
-                            let here = (transfer, link.id(), addr);
-                            if first {
-                                upload_on = Some(here);
-                            }
-                            // Not on another link than its `begin`: the
-                            // renderer would take it for another sender's.
-                            let sent = upload_on == Some(here) && {
-                                let taken = send_control(
-                                    &mut link,
-                                    &socket,
-                                    addr,
-                                    &mut encoder,
-                                    sending,
-                                    address,
-                                    args,
-                                );
-                                refused_by_stream = on_stream && !taken;
-                                taken
-                            };
-                            // A transfer with a message missing is over:
-                            // the rest of it is not sent either.
-                            if !sent {
-                                upload_on = None;
-                            }
-                            sent
-                        }
-                        _ => false,
-                    };
-                    stats.send_window.release(bytes);
-                    stats.upload_link.handled(transfer, sent, on_stream);
+                    let refused_by_stream =
+                        self.send_upload(issued, transfer, first, address, args, bytes);
                     // A stream that refused a message is closed, and stays
                     // the link until the next wait on it says so: go and
                     // wait, so the transfer begun again does not go to it.
@@ -1172,162 +1080,249 @@ fn listener_loop(
                         break;
                     }
                 }
-                Control::SubscribeGainTable {
-                    have_version,
-                    speaker_index,
-                } => {
-                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
-                        send_ints(
-                            &mut link,
-                            &socket,
-                            addr,
-                            "/omniphony/control/debug/speaker_gaintable/subscribe",
-                            &[have_version, speaker_index],
-                        );
-                    }
-                }
-                Control::UnsubscribeGainTable => {
-                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
-                        send_ints(
-                            &mut link,
-                            &socket,
-                            addr,
-                            "/omniphony/control/debug/speaker_gaintable/unsubscribe",
-                            &[],
-                        );
-                    }
-                }
             }
-            if turn.elapsed() >= CONTROL_TURN && !drop_queued_sends && !stopping {
-                control_backlog = true;
+            if turn.elapsed() >= CONTROL_TURN && !self.drop_queued_sends && !stopping {
+                self.control_backlog = true;
                 break;
             }
-            next_control = control.next();
+            next_control = self.control.next();
         }
-        if control_backlog && read_timeout > CONTROL_YIELD {
-            match socket.set_read_timeout(Some(CONTROL_YIELD)) {
-                Ok(()) => read_timeout = CONTROL_YIELD,
+        if self.control_backlog && self.read_timeout > CONTROL_YIELD {
+            match self.socket.set_read_timeout(Some(CONTROL_YIELD)) {
+                Ok(()) => self.read_timeout = CONTROL_YIELD,
                 Err(e) => log::debug!("[osc] set_read_timeout({CONTROL_YIELD:?}): {e}"),
             }
         }
         // The queue as it was when the revoked stream closed is gone.
-        drop_queued_sends = false;
+        self.drop_queued_sends = false;
+    }
+
+    /// Point the listener at the renderer of `target`, as one not known yet.
+    fn reconnect(&mut self, target: SocketAddr, request: u64) {
+        let same_address = self.register == Some(target);
+        // What follows is for the engine now chosen.
+        self.drop_queued_sends = false;
+        // An upload does not go on across a registration.
+        self.upload_on = None;
+        self.register = Some(target);
+        *self.stats.target.lock().unwrap() = self.register;
+        self.stats.registered.store(false, Ordering::Relaxed);
+        // A goodbye from the old target says nothing of the new.
+        self.stats.goodbye.forget();
+        self.last_ack = Instant::now();
+        self.last_snapshot_request = Instant::now();
+        self.playout.reset();
+        {
+            let mut model = self.live.lock().unwrap();
+            let stops = std::mem::take(&mut model.test_stops);
+            apply_connection_reset(&mut model, request);
+            if same_address {
+                // A test it plays is still ours to stop.
+                model.test_stops = stops;
+            }
+        }
+        self.repaint_pending = true;
+        // Another renderer: its own stream, if it serves one.
+        self.link.close();
+        self.backoff.reset();
+        // And its own reach: a renderer on another machine
+        // cannot answer a socket bound to loopback.
+        self.port = rebind_for_target(&mut self.socket, target, self.port, self.read_timeout);
+        self.stats
+            .listen_port
+            .store(u64::from(self.port), Ordering::Relaxed);
+        self.register_with(target);
+    }
+
+    /// See [`Control::Forgotten`].
+    fn forget(&mut self, release: &[SocketAddr]) {
+        forgotten(&self.stats, release);
+        // What follows Forget was given after it: sent.
+        self.drop_queued_sends = false;
+        // Reached as the user now chose: register again, on
+        // whatever link its pairing (or none) gives it. Until
+        // that link acknowledges and sends its state, Studio is
+        // not connected: the stream that answered is gone.
+        self.upload_on = None;
+        if let Some(addr) = self.register {
+            self.stats.registered.store(false, Ordering::Relaxed);
+            {
+                let mut model = self.live.lock().unwrap();
+                link_lost(&mut model);
+                model.app.osc_snapshot_ready = false;
+            }
+            self.last_snapshot_request = Instant::now();
+            self.repaint_pending = true;
+            self.link.close();
+            self.backoff.reset();
+            self.register_with(addr);
+        }
+    }
+
+    /// Send a command to the renderer it was issued for, or say that it is not
+    /// sent.
+    fn send_command(&mut self, issued: issued::Issued, address: &str, args: Vec<OscType>) {
+        let now = self.shown.issued();
+        match (self.register, issued::route(issued, now, address)) {
+            (Some(addr), Some(sending)) => {
+                self.send_control(addr, sending, address, args);
+            }
+            (None, Some(_)) => {}
+            (_, None) => {
+                let mut model = self.live.lock().unwrap();
+                let ready = model.app.osc_snapshot_ready;
+                model.state_sync.refetch(ready);
+                model.test_stops.not_sent(address, &args);
+                model.nothing_awaited();
+                if model.said.first_unsent() {
+                    model.push_log("warn", "control", unsent(issued, now, address));
+                }
+                self.refetch = true;
+                self.repaint_pending = true;
+            }
+        }
+    }
+
+    /// Send one message of an upload ([`Control::SendUpload`]), if its transfer
+    /// goes on, and say what became of it. Whether the stream refused it.
+    fn send_upload(
+        &mut self,
+        issued: issued::Issued,
+        transfer: u64,
+        first: bool,
+        address: &str,
+        args: Vec<OscType>,
+        bytes: usize,
+    ) -> bool {
+        let on_stream = self.link.is_stream();
+        let mut refused_by_stream = false;
+        let now = self.shown.issued();
+        let sending = issued::route(issued, now, address);
+        let sent = match self
+            .register
+            .filter(|_| !self.drop_queued_sends)
+            .zip(sending)
+        {
+            // Nothing of a transfer another one has replaced.
+            Some((addr, sending)) if self.stats.upload_link.is_current(transfer) => {
+                let here = (transfer, self.link.id(), addr);
+                if first {
+                    self.upload_on = Some(here);
+                }
+                // Not on another link than its `begin`: the
+                // renderer would take it for another sender's.
+                let sent = self.upload_on == Some(here) && {
+                    let taken = self.send_control(addr, sending, address, args);
+                    refused_by_stream = on_stream && !taken;
+                    taken
+                };
+                // A transfer with a message missing is over:
+                // the rest of it is not sent either.
+                if !sent {
+                    self.upload_on = None;
+                }
+                sent
+            }
+            _ => false,
+        };
+        self.stats.send_window.release(bytes);
+        self.stats.upload_link.handled(transfer, sent, on_stream);
+        refused_by_stream
+    }
+
+    /// Ask for the state again when something not applied is shown.
+    fn refetch_state(&mut self) {
         // Now rather than with the next packet, which may be seconds away.
         // Not while a snapshot is arriving: its end is a packet.
-        if refetch && let Some(addr) = register {
+        if self.refetch
+            && let Some(addr) = self.register
+        {
             let (due, counted) = {
-                let mut model = live.lock().unwrap();
+                let mut model = self.live.lock().unwrap();
                 let due = model.state_sync.refetch_due() && model.refresh_due(Instant::now());
-                refetch = model.state_sync.refetch_due();
+                self.refetch = model.state_sync.refetch_due();
                 (due, model.state_sync.is_counted())
             };
             if due {
-                ask_for_state(&mut link, &socket, addr, port, metering, counted);
+                self.ask_for_state(addr, counted);
             }
         }
+    }
 
-        stats.stream_link.store(link.is_stream(), Ordering::Relaxed);
-        // Closing with messages left by a turn bounded before it knew: one
-        // more turn sends them.
-        if stop.cancelled() && !control_backlog {
-            stats.registered.store(false, Ordering::Relaxed);
-            stats.stream_link.store(false, Ordering::Relaxed);
-            stats.send_window.close();
-            stats.upload_link.close();
-            link.close();
-            return;
-        }
-        // The turn left to a closing listener only sends what is queued.
-        if let Some(addr) = register.filter(|_| !stop.cancelled()) {
-            let now = Instant::now();
-            // On datagrams with a renderer on this machine: try the stream
-            // again on a timer of its own. Nothing else would once the
-            // session is up, since a healthy datagram session never needs to
-            // register again.
-            if !link.is_stream() && now >= next_tcp_probe {
-                next_tcp_probe = now + TCP_PROBE_INTERVAL;
-                if link.prepare(addr, &mut backoff, &stats.remote) {
-                    last_snapshot_request = now;
-                    register_with(
-                        &mut link,
-                        &mut backoff,
-                        &stats.remote,
-                        &socket,
-                        addr,
-                        port,
-                        metering,
-                    );
-                }
-            }
-            // Until the renderer's state bundle has fully arrived, keep asking
-            // for it (the host's `SNAPSHOT_REQUEST_INTERVAL`).
-            if now.duration_since(last_snapshot_request) >= SNAPSHOT_REQUEST_INTERVAL
-                && !live.lock().unwrap().app.osc_snapshot_ready
+    /// Say that nothing more is sent, to whoever waits for it.
+    fn close(&mut self) {
+        self.stats.registered.store(false, Ordering::Relaxed);
+        self.stats.stream_link.store(false, Ordering::Relaxed);
+        self.stats.send_window.close();
+        self.stats.upload_link.close();
+        self.link.close();
+    }
+
+    /// What the session with the renderer at `addr` needs over time: the
+    /// stream tried again, its state asked for until it is here, the heartbeat,
+    /// and another registration once that goes unanswered.
+    fn keep_session(&mut self, addr: SocketAddr, now: Instant) {
+        // On datagrams with a renderer on this machine: try the stream
+        // again on a timer of its own. Nothing else would once the
+        // session is up, since a healthy datagram session never needs to
+        // register again.
+        if !self.link.is_stream() && now >= self.next_tcp_probe {
+            self.next_tcp_probe = now + TCP_PROBE_INTERVAL;
+            if self
+                .link
+                .prepare(addr, &mut self.backoff, &self.stats.remote)
             {
-                last_snapshot_request = now;
-                log::debug!("[osc] snapshot not ready yet, re-requesting the live state bundle");
-                register_with(
-                    &mut link,
-                    &mut backoff,
-                    &stats.remote,
-                    &socket,
-                    addr,
-                    port,
-                    metering,
-                );
+                self.last_snapshot_request = now;
+                self.register_with(addr);
             }
-            if now.duration_since(last_heartbeat) >= HEARTBEAT_INTERVAL {
-                last_heartbeat = now;
-                send_int(
-                    &mut link,
-                    &socket,
-                    addr,
-                    "/omniphony/heartbeat",
-                    i32::from(port),
-                );
-                if stats.registered.load(Ordering::Relaxed)
-                    && now.duration_since(last_ack) >= HEARTBEAT_TIMEOUT
-                {
-                    log::warn!("[osc] heartbeat timeout, re-registering");
-                    stats.registered.store(false, Ordering::Relaxed);
-                    link_lost(&mut live.lock().unwrap());
-                    repaint_pending = true;
-                    // A stream that stopped answering is dead too.
-                    link.close();
-                    register_with(
-                        &mut link,
-                        &mut backoff,
-                        &stats.remote,
-                        &socket,
-                        addr,
-                        port,
-                        metering,
-                    );
-                }
+        }
+        // Until the renderer's state bundle has fully arrived, keep asking
+        // for it (the host's `SNAPSHOT_REQUEST_INTERVAL`).
+        if now.duration_since(self.last_snapshot_request) >= SNAPSHOT_REQUEST_INTERVAL
+            && !self.live.lock().unwrap().app.osc_snapshot_ready
+        {
+            self.last_snapshot_request = now;
+            log::debug!("[osc] snapshot not ready yet, re-requesting the live state bundle");
+            self.register_with(addr);
+        }
+        if now.duration_since(self.last_heartbeat) >= HEARTBEAT_INTERVAL {
+            self.last_heartbeat = now;
+            self.send_int(addr, "/omniphony/heartbeat", i32::from(self.port));
+            if self.stats.registered.load(Ordering::Relaxed)
+                && now.duration_since(self.last_ack) >= HEARTBEAT_TIMEOUT
+            {
+                log::warn!("[osc] heartbeat timeout, re-registering");
+                self.stats.registered.store(false, Ordering::Relaxed);
+                link_lost(&mut self.live.lock().unwrap());
+                self.repaint_pending = true;
+                // A stream that stopped answering is dead too.
+                self.link.close();
+                self.register_with(addr);
             }
-            // Recover lost gain-table chunks (remote renderer case).
-            let stalled = if receiving_table {
-                let transfers = &mut live.lock().unwrap().gain_table_transfers;
-                let stalled = transfers.check_nack(now);
-                receiving_table = !transfers.is_empty();
-                stalled
-            } else {
-                Vec::new()
-            };
-            for (version, missing) in stalled {
-                log::debug!(
-                    "[osc] gaintable {version}: re-requesting {} chunks",
-                    missing.len()
+        }
+    }
+
+    /// Recover lost gain-table chunks (remote renderer case).
+    fn ask_for_missing_chunks(&mut self, addr: SocketAddr, now: Instant) {
+        let stalled = if self.receiving_table {
+            let transfers = &mut self.live.lock().unwrap().gain_table_transfers;
+            let stalled = transfers.check_nack(now);
+            self.receiving_table = !transfers.is_empty();
+            stalled
+        } else {
+            Vec::new()
+        };
+        for (version, missing) in stalled {
+            log::debug!(
+                "[osc] gaintable {version}: re-requesting {} chunks",
+                missing.len()
+            );
+            for args in gain_table::gaintable_nack_messages(version, &missing) {
+                self.send_args(
+                    addr,
+                    "/omniphony/control/debug/speaker_gaintable/nack",
+                    args,
                 );
-                for args in gain_table::gaintable_nack_messages(version, &missing) {
-                    send_args(
-                        &mut link,
-                        &socket,
-                        addr,
-                        "/omniphony/control/debug/speaker_gaintable/nack",
-                        args,
-                    );
-                }
             }
         }
     }
@@ -1613,145 +1608,93 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
     }
 }
 
-/// Register with a renderer: `/omniphony/register <listen_port>` followed by
-/// the metering choice, exactly like the host's `send_register` +
-/// `send_metering_enabled` pair.
-/// (Re)register with `to`, over a stream when one can be opened (see
-/// [`Link::prepare`]). On a stream, a heartbeat follows at once: its ack is
-/// what marks the client connected, and a stream has no reason to wait the
-/// heartbeat interval for it.
-fn register_with(
-    link: &mut Link,
-    backoff: &mut Backoff,
-    remote: &secure::Remote,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    listen_port: u16,
-    metering: bool,
-) {
-    link.prepare(to, backoff, remote);
-    send_register(link, socket, to, listen_port, metering);
-    if link.is_stream() {
-        send_int(
-            link,
-            socket,
-            to,
-            "/omniphony/heartbeat",
-            i32::from(listen_port),
-        );
-    }
-}
-
-fn send_register(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    listen_port: u16,
-    metering: bool,
-) {
-    send_int(
-        link,
-        socket,
-        to,
-        "/omniphony/register",
-        i32::from(listen_port),
-    );
-    send_int(
-        link,
-        socket,
-        to,
-        "/omniphony/control/metering",
-        i32::from(metering),
-    );
-    // `debug`, not `info`: the snapshot-retry timer re-registers every
-    // SNAPSHOT_REQUEST_INTERVAL until the state bundle has arrived, so at
-    // `info` this line alone streams for as long as no renderer answers - the
-    // normal standalone state.
-    log::debug!("[osc] register sent to {to} (listen_port={listen_port}, metering={metering})");
-}
-
-/// Ask for the whole state again. `counted`: the engine counts its state, and
-/// so knows a refresh; an older one sends its state on a registration only.
-fn ask_for_state(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    listen_port: u16,
-    metering: bool,
-    counted: bool,
-) {
-    if counted {
-        send_int(
-            link,
-            socket,
-            to,
-            crate::osc_contract::CONTROL_STATE_REFRESH,
-            i32::from(listen_port),
-        );
-    } else {
-        send_register(link, socket, to, listen_port, metering);
-    }
-}
-
-fn send_int(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, value: i32) {
-    send_ints(link, socket, to, addr, &[value]);
-}
-
-fn send_ints(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, values: &[i32]) {
-    send_args(
-        link,
-        socket,
-        to,
-        addr,
-        values.iter().map(|v| OscType::Int(*v)).collect(),
-    );
-}
-
-/// Send one command as `sending` says, and say whether the link took it, as
-/// [`send_args`] does for the listener's own requests.
-fn send_control(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    encoder: &mut Encoder,
-    sending: Sending,
-    address: &str,
-    args: Vec<OscType>,
-) -> bool {
-    let bytes = encoder.encode_message(sending, address, args);
-    match link.send(socket, to, bytes) {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("[osc] send {address} to {to} failed: {e}");
-            false
+impl Listener {
+    /// Register with a renderer: `/omniphony/register <listen_port>` followed by
+    /// the metering choice, exactly like the host's `send_register` +
+    /// `send_metering_enabled` pair.
+    /// (Re)register with `to`, over a stream when one can be opened (see
+    /// [`Link::prepare`]). On a stream, a heartbeat follows at once: its ack is
+    /// what marks the client connected, and a stream has no reason to wait the
+    /// heartbeat interval for it.
+    fn register_with(&mut self, to: SocketAddr) {
+        self.link.prepare(to, &mut self.backoff, &self.stats.remote);
+        self.send_register(to);
+        if self.link.is_stream() {
+            self.send_int(to, "/omniphony/heartbeat", i32::from(self.port));
         }
     }
-}
 
-/// Send one message, and say whether the link took it (which, for a
-/// datagram, is not whether it arrived).
-fn send_args(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    addr: &str,
-    args: Vec<OscType>,
-) -> bool {
-    let msg = OscPacket::Message(OscMessage {
-        addr: addr.to_owned(),
-        args,
-    });
-    match encoder::encode(&msg) {
-        Ok(bytes) => match link.send(socket, to, &bytes) {
+    fn send_register(&mut self, to: SocketAddr) {
+        let (listen_port, metering) = (self.port, self.metering);
+        self.send_int(to, "/omniphony/register", i32::from(listen_port));
+        self.send_int(to, "/omniphony/control/metering", i32::from(metering));
+        // `debug`, not `info`: the snapshot-retry timer re-registers every
+        // SNAPSHOT_REQUEST_INTERVAL until the state bundle has arrived, so at
+        // `info` this line alone streams for as long as no renderer answers - the
+        // normal standalone state.
+        log::debug!("[osc] register sent to {to} (listen_port={listen_port}, metering={metering})");
+    }
+
+    /// Ask for the whole state again. `counted`: the engine counts its state, and
+    /// so knows a refresh; an older one sends its state on a registration only.
+    fn ask_for_state(&mut self, to: SocketAddr, counted: bool) {
+        if counted {
+            self.send_int(
+                to,
+                crate::osc_contract::CONTROL_STATE_REFRESH,
+                i32::from(self.port),
+            );
+        } else {
+            self.send_register(to);
+        }
+    }
+
+    fn send_int(&mut self, to: SocketAddr, addr: &str, value: i32) {
+        self.send_ints(to, addr, &[value]);
+    }
+
+    fn send_ints(&mut self, to: SocketAddr, addr: &str, values: &[i32]) {
+        self.send_args(to, addr, values.iter().map(|v| OscType::Int(*v)).collect());
+    }
+
+    /// Send one command as `sending` says, and say whether the link took it, as
+    /// [`Self::send_args`] does for the listener's own requests.
+    fn send_control(
+        &mut self,
+        to: SocketAddr,
+        sending: Sending,
+        address: &str,
+        args: Vec<OscType>,
+    ) -> bool {
+        let bytes = self.encoder.encode_message(sending, address, args);
+        match self.link.send(&self.socket, to, bytes) {
             Ok(()) => true,
             Err(e) => {
-                log::warn!("[osc] send {addr} to {to} failed: {e}");
+                log::warn!("[osc] send {address} to {to} failed: {e}");
                 false
             }
-        },
-        Err(e) => {
-            log::warn!("[osc] encode {addr} failed: {e:?}");
-            false
+        }
+    }
+
+    /// Send one message, and say whether the link took it (which, for a
+    /// datagram, is not whether it arrived).
+    fn send_args(&mut self, to: SocketAddr, addr: &str, args: Vec<OscType>) -> bool {
+        let msg = OscPacket::Message(OscMessage {
+            addr: addr.to_owned(),
+            args,
+        });
+        match encoder::encode(&msg) {
+            Ok(bytes) => match self.link.send(&self.socket, to, &bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("[osc] send {addr} to {to} failed: {e}");
+                    false
+                }
+            },
+            Err(e) => {
+                log::warn!("[osc] encode {addr} failed: {e:?}");
+                false
+            }
         }
     }
 }
@@ -1891,6 +1834,8 @@ mod connection_tests;
 mod guarded_tests;
 #[cfg(test)]
 mod issued_tests;
+#[cfg(test)]
+mod listener_tests;
 #[cfg(test)]
 mod nesting_tests;
 #[cfg(test)]
