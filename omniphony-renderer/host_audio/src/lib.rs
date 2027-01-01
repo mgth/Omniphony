@@ -500,11 +500,18 @@ impl HostControlHandler for HostAudio {
     }
 
     fn apply_options(&self, items: &[(&str, RawOptionValue)]) -> HostBatchApplied {
-        let cleared = self.audio.requested_snapshot().output_cleared;
+        let cleared = self.audio.requested_snapshot().output_cleared.file;
         let mut batch = renderer::options::host_apply_batch(&self.io, self.rows(), items);
         // An empty file name over the one launched on is an edit, though no
         // name is requested before or after it.
-        batch.changed |= self.audio.requested_snapshot().output_cleared != cleared;
+        if self.audio.requested_snapshot().output_cleared.file != cleared {
+            batch.changed = true;
+            for ((key, _), result) in items.iter().zip(&mut batch.results) {
+                if let (&"output_file", Some(applied)) = (key, result) {
+                    applied.changed = true;
+                }
+            }
+        }
         let staged = items.iter().zip(&batch.results).any(|((key, _), result)| {
             result.as_ref().is_some_and(|applied| applied.changed)
                 && renderer::options::find_host(self.rows(), key)
@@ -1119,9 +1126,18 @@ mod tests {
             .expect("a host address")
             .mark_dirty
         };
+        // The generic options command names in its log what each result says
+        // changed.
+        let option = |host: &HostAudio, value: &str| {
+            let batch = host.apply_options(&[("output_file", RawOptionValue::Str(value))]);
+            let applied = batch.results[0].as_ref().expect("accepted");
+            assert_eq!(applied.changed, batch.changed);
+            applied.changed
+        };
         for (send, empty) in [
             (&patch as &dyn Fn(&HostAudio, &str) -> bool, r#""""#),
             (&alias, ""),
+            (&option, ""),
         ] {
             let host = host();
             assert!(!patch(&host, "null"), "nothing to take back");
