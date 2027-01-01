@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder, encoder};
 
 use crate::host::runtime::{StopToken, Worker};
+use crate::model::engine_files::{BackendFileError, BackendFileFailure};
 use dispatch::{Change, Live, apply_event};
 pub use issued::{ControlTx, Outbox, control_queue};
 use issued::{Encoder, Queued, Sending};
@@ -1459,10 +1460,10 @@ fn reset_connection_model(model: &mut Live) {
             model
                 .backend_file_content
                 .take()
-                .map(|file| dispatch::BackendFileError {
+                .map(|file| BackendFileError {
                     backend: file.backend,
                     key: file.key,
-                    failure: dispatch::BackendFileFailure::ConnectionChanged,
+                    failure: BackendFileFailure::ConnectionChanged,
                 })
         });
     fresh.overlay_prefs = model.overlay_prefs.take();
