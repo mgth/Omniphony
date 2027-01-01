@@ -346,11 +346,32 @@ pub(super) struct Encoder {
     /// A bundle's head and guard, for the owner last sent for.
     opening: Vec<u8>,
     opening_for: Option<Owner>,
+    /// The last address, for its room: an `OscMessage` owns its address, and
+    /// a command's is most often a constant.
+    addr: String,
 }
 
 impl Encoder {
+    /// `args` to `address`, as `sending` says ([`Self::encode`]).
+    pub(super) fn encode_message(
+        &mut self,
+        sending: Sending,
+        address: &str,
+        args: Vec<OscType>,
+    ) -> &[u8] {
+        let mut addr = std::mem::take(&mut self.addr);
+        addr.clear();
+        addr.push_str(address);
+        let message = OscPacket::Message(OscMessage { addr, args });
+        self.encode(sending, &message);
+        if let OscPacket::Message(message) = message {
+            self.addr = message.addr;
+        }
+        &self.out
+    }
+
     /// `message` as `sending` says: alone, or the one control of a bundle.
-    pub(super) fn encode(&mut self, sending: Sending, message: &OscPacket) -> &[u8] {
+    fn encode(&mut self, sending: Sending, message: &OscPacket) -> &[u8] {
         self.out.clear();
         match sending {
             Sending::Plain => {
@@ -571,5 +592,26 @@ mod tests {
             encoder.encode(Sending::Plain, &message(0.5)),
             encoder::encode(&message(0.5)).unwrap()
         );
+    }
+
+    /// Whatever was sent before, and with no more than that room.
+    #[test]
+    fn an_address_is_encoded_from_a_buffer_that_is_kept() {
+        let mut encoder = Encoder::default();
+        let args = || vec![OscType::Float(0.5)];
+        encoder.encode_message(Sending::Plain, osc_contract::CONTROL_CONFIG_LAYOUT, args());
+        assert_eq!(encoder.addr, osc_contract::CONTROL_CONFIG_LAYOUT);
+        let kept = encoder.addr.as_ptr();
+        for address in [GAIN, "/a", "", osc_contract::CONTROL_QUIT] {
+            let message = OscPacket::Message(OscMessage {
+                addr: address.to_owned(),
+                args: args(),
+            });
+            for sending in [Sending::Plain, Sending::Guarded(owner(7, -1))] {
+                let expected = Encoder::default().encode(sending, &message).to_vec();
+                assert_eq!(encoder.encode_message(sending, address, args()), expected);
+            }
+            assert_eq!(encoder.addr.as_ptr(), kept, "{address}");
+        }
     }
 }

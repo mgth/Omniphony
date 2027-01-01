@@ -265,7 +265,7 @@ fn controls_queued_before_forget_are_not_sent_in_the_clear() {
         },
     )
     .unwrap();
-    let send = |address: &str| Control::Send {
+    let send = |address: &'static str| Control::Send {
         address: address.into(),
         args: Vec::new(),
     };
@@ -351,10 +351,10 @@ fn a_superseded_legacy_transfer_sends_nothing_more() {
     .unwrap();
     let ticket = stats.upload_link.ticket(Setting::Hrir);
     let transfer = stats.upload_link.begin_as(ticket).unwrap();
-    let upload = |first: bool, address: &str, args: Vec<OscType>| Control::SendUpload {
+    let upload = |first: bool, address: &'static str, args: Vec<OscType>| Control::SendUpload {
         transfer,
         first,
-        address: address.into(),
+        address,
         args,
         bytes: 0,
     };
@@ -830,5 +830,119 @@ fn a_file_chosen_for_one_profile_or_engine_is_not_used_in_another() {
         assert!(!uploaded.select_if_latest(&state, used));
         assert!(!downloaded.enact(&state, used));
         assert!(downloaded.renew(&state).is_none());
+    }
+}
+
+/// The part of a gain table received stays when the link is lost, when another
+/// renderer answers and when Studio is pointed at one: the rest completes it.
+#[test]
+fn a_gain_table_on_its_way_outlives_a_reconnection() {
+    use super::gain_table::transfer_tests::in_two_chunks;
+    let stats = OscStats::new();
+    let ack = |epoch| message("/omniphony/heartbeat/ack", OscType::Int(epoch));
+    for (version, event) in (0x5eed_0100..).zip(["lost", "another", "reconnect"]) {
+        let mut live = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        let receive = |live: &mut Live, m: OscMessage| {
+            handle_message(&m, live, &stats, &mut PacketOutcome::default());
+        };
+        let (meta, [first, second]) = in_two_chunks(version);
+        receive(&mut live, ack(1));
+        receive(&mut live, message(GAIN_TABLE_META, OscType::String(meta)));
+        receive(&mut live, message(GAIN_TABLE_CHUNK, OscType::Blob(first)));
+        assert!(live.gain_tables.is_empty());
+        match event {
+            "lost" => link_lost(&mut live),
+            "another" => receive(&mut live, ack(2)),
+            _ => apply_connection_reset(&mut live, 1),
+        }
+        receive(&mut live, message(GAIN_TABLE_CHUNK, OscType::Blob(second)));
+        let table = live.gain_tables.get(&-1);
+        assert_eq!(table.map(|t| t.version()), Some(version), "{event}");
+    }
+}
+
+/// The listener asks for the chunks a stalled transfer misses with no packet to
+/// wake it, whether the transfer began on its link or before it was started.
+#[test]
+fn the_listener_asks_for_the_missing_chunks_of_a_gain_table() {
+    use super::gain_table::transfer_tests::in_two_chunks;
+    use crate::osc_contract::CONTROL_DEBUG_SPEAKER_GAINTABLE_NACK as NACK;
+    for (version, before) in [(0x5eed_0110, false), (0x5eed_0111, true)] {
+        let (renderer, _tcp) = super::test_ports::datagram_renderer();
+        renderer
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let (meta, [first, second]) = in_two_chunks(version);
+        let begin = [
+            message(GAIN_TABLE_META, OscType::String(meta)),
+            message(GAIN_TABLE_CHUNK, OscType::Blob(first)),
+        ];
+        let mut model = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        let stats = OscStats::new();
+        if before {
+            for m in &begin {
+                handle_message(m, &mut model, &stats, &mut PacketOutcome::default());
+            }
+        }
+        let live = Arc::new(Mutex::new(model));
+        let (port, _tx, mut worker) = spawn_listener(
+            live.clone(),
+            Arc::new(|| {}),
+            stats,
+            ListenerConfig {
+                listen_port: 0,
+                register: Some(renderer.local_addr().unwrap()),
+                metering: false,
+                playout_sync: true,
+            },
+        )
+        .unwrap();
+        let send = |packet: OscPacket| {
+            let bytes = rosc::encoder::encode(&packet).unwrap();
+            renderer.send_to(&bytes, ("127.0.0.1", port)).unwrap();
+        };
+        if !before {
+            // Together: the first request is then for the second chunk alone.
+            send(OscPacket::Bundle(OscBundle {
+                timetag: OscTime {
+                    seconds: 0,
+                    fractional: 1,
+                },
+                content: begin.into_iter().map(OscPacket::Message).collect(),
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut buf = [0; 4096];
+        let asked = loop {
+            assert!(Instant::now() < deadline, "not asked for");
+            let Ok((n, _)) = renderer.recv_from(&mut buf) else {
+                continue;
+            };
+            if let Ok((_, OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n])
+                && m.addr == NACK
+            {
+                break m.args;
+            }
+        };
+        assert_eq!(asked, [OscType::Int(version as i32), OscType::Int(1)]);
+        let last = message(GAIN_TABLE_CHUNK, OscType::Blob(second));
+        send(OscPacket::Message(last));
+        while live.lock().unwrap().gain_tables.is_empty() {
+            assert!(Instant::now() < deadline, "not completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.shutdown();
+    }
+}
+
+use crate::osc_contract::{
+    STATE_DEBUG_SPEAKER_GAINTABLE_CHUNK as GAIN_TABLE_CHUNK,
+    STATE_DEBUG_SPEAKER_GAINTABLE_META as GAIN_TABLE_META,
+};
+
+fn message(address: &str, arg: OscType) -> OscMessage {
+    OscMessage {
+        addr: address.into(),
+        args: vec![arg],
     }
 }

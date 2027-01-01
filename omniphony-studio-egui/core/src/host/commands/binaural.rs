@@ -442,7 +442,7 @@ mod tests {
                     let [OscType::String(value)] = args.as_slice() else {
                         panic!("one string expected on {address}: {args:?}");
                     };
-                    (address, value.clone())
+                    (address.into_owned(), value.clone())
                 }
                 other => panic!("{other:?}"),
             })
@@ -542,7 +542,7 @@ mod tests {
         let ports: Vec<_> = rx
             .try_iter()
             .map(|control| match control {
-                Control::Send { address, args } => (address, args),
+                Control::Send { address, args } => (address.into_owned(), args),
                 other => panic!("{other:?}"),
             })
             .collect();
