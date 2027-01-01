@@ -82,6 +82,14 @@ cd ../omniphony-studio && makepkg -si
 
 The bridges, optional but recommended, come from the AUR: `paru -S harletty-bridge`.
 
+The experimental [OPY bridge](../../README.md#the-opy-bridge-experimental) has no
+package. Once built, it goes beside the packaged ones, where pacman does not
+track it:
+
+```sh
+sudo install -Dm755 target/release/libopy_bridge.so /usr/lib/orender/libopy_bridge.so
+```
+
 Then the mpv package from the separate `mpv-omniphony` repo (depends on
 `orender>=0.4.1`).
 
