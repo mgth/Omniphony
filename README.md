@@ -150,8 +150,11 @@ such a list replaces the search of the folders. Or copy it into the folder that
 holds your other bridges, since the engine only takes those of the first folder
 where it finds one.
 
-`orender` plays `.opy` files. For a track in a Matroska file, no released player
-does yet: see [how to build one](https://github.com/mgth/opy/blob/main/mpv/README.md).
+`orender` plays `.opy` files. Up to 0.8.0 it may stop before the end of some of
+them, such as one that ends in a long silence or holds two programmes: build it
+from `main` (#1131 or later) to hear them whole. For a track in a Matroska file, no
+released player does yet: see
+[how to build one](https://github.com/mgth/opy/blob/main/mpv/README.md).
 
 ## Components
 
