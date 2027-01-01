@@ -2,8 +2,10 @@
 use super::Tick;
 use crate::{
     host::commands::SharedState,
-    model::engine_files::{BackendFileError, BackendFileFailure},
-    osc::dispatch::Live,
+    model::{
+        engine_files::{BackendFileError, BackendFileFailure},
+        live::Live,
+    },
 };
 use std::time::{Duration, Instant};
 pub const TIMEOUT: Duration = Duration::from_secs(15);

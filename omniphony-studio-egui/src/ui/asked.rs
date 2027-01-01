@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn a_question_is_withdrawn_with_the_profile_it_is_about() {
-        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+        let live = Arc::new(Mutex::new(crate::model::live::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
         let (tx, _rx) = crate::osc::control_queue(&live.lock().unwrap());

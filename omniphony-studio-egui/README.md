@@ -21,7 +21,7 @@ records current acceptance gaps; the phase reports above are historical.
 |---|---|
 | `core/` | `omniphony-studio-core`, the crate with no UI dependency: |
 | `core/src/osc/` | UDP listener, register/heartbeat, control channel; `dispatch.rs` applies events to the model |
-| `core/src/model/` | `AppState`, `RoomRatio`, layouts (first copied from the Tauri host) |
+| `core/src/model/` | `live.rs`, the whole live model, around `AppState`, `RoomRatio` and layouts (first copied from the Tauri host) |
 | `core/src/host/` | Everything outside the listener: the command handlers (ported from the Tauri host), the OSC config, the preferences file, peak hold, timing stats |
 | `core/src/i18n.rs` | Strings, resolved against the catalogues in `i18n/` |
 | `src/main.rs` | CLI, fonts (system CJK fallback face), eframe launch |
