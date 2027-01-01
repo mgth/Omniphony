@@ -1,6 +1,6 @@
-//! Layout selection and import/export, and what the file dialogs need from the
-//! core: where they start, what they remember, the names they propose. The
-//! dialogs themselves are UI (`ui::file_dialogs`).
+//! Layout import/export, and what the file dialogs need from the core: where
+//! they start, what they remember, the names they propose. The dialogs
+//! themselves are UI (`ui::file_dialogs`).
 //!
 //! Unlike most command modules these touch the shared [`AppState`] layout list
 //! and the local filesystem rather than only forwarding over OSC.
