@@ -129,6 +129,33 @@ The reference bridge in `omniphony-renderer/reference_bridge/` (used by the demo
 is the smallest example of how to add your own decoder. See
 [`omniphony-renderer/BRIDGE_API.md`](omniphony-renderer/BRIDGE_API.md).
 
+### The OPY bridge (experimental)
+
+[OPY](https://github.com/mgth/opy) (Omniphony Spatial Stream) is a free, openly
+specified, lossless format for objects and channels, with several languages in
+one file. It is a draft: a later version may not read the files made today, so
+keep the originals.
+
+Its bridge comes with no release and has to be built, with Rust 1.89 or later:
+
+```sh
+git clone https://github.com/mgth/opy
+cd opy/bridge
+cargo build --release
+orender check-bridges --bridge-path "$PWD/target/release/libopy_bridge.so"
+```
+
+Then name that file in `render.bridge_paths`, with every other bridge you use:
+such a list replaces the search of the folders. Or copy it into the folder that
+holds your other bridges, since the engine only takes those of the first folder
+where it finds one.
+
+`orender` plays `.opy` files. Up to 0.8.0 it may stop before the end of some of
+them, such as one that ends in a long silence or holds two programmes: build it
+from `main` (#1131 or later) to hear them whole. For a track in a Matroska file, no
+released player does yet: see
+[how to build one](https://github.com/mgth/opy/blob/main/mpv/README.md).
+
 ## Components
 
 ### `omniphony-renderer` — the engine
