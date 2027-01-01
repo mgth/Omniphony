@@ -6,7 +6,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::audio;
 use crate::i18n::{t, tf};
 use crate::ui::section::Section;
@@ -20,7 +20,7 @@ const FILE_FORMATS: &[(&str, &str)] = &[
     ("caf", "audio.formatCaf"),
 ];
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn audio_output_section(&mut self, ui: &mut Ui) {
         let policy = crate::host::capabilities::ActionPolicy::of(&self.host);
         if !policy.audio_output {

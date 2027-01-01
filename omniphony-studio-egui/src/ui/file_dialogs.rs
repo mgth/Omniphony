@@ -1,6 +1,6 @@
 //! Native dialogs are futures polled by the composition root. No thread,
 //! filesystem access, renderer command or timer belongs in this UI helper.
-use crate::{app::StudioSpike, host::commands::layout_io::SessionToken};
+use crate::{app::StudioApp, host::commands::layout_io::SessionToken};
 use std::{
     future::Future,
     path::PathBuf,
@@ -46,7 +46,7 @@ impl Wake for Repaint {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn pick_files(
         &mut self,
         ctx: &egui::Context,

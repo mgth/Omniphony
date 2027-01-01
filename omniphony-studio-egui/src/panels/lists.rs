@@ -4,7 +4,7 @@
 
 use egui::{Color32, RichText, Sense, Ui, vec2};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::gain;
 use crate::host::peak_hold::METER_DB_MIN;
 use crate::i18n::t;
@@ -118,7 +118,7 @@ struct RowDetails {
     target_hover: Option<String>,
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn objects_section(&mut self, ui: &mut Ui) {
         let rows = self.object_rows();
         let cutoffs = self.crossover_cutoffs();

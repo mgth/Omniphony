@@ -34,7 +34,7 @@ fn layout_eq(a: &OverlayLayout, b: &OverlayLayout) -> bool {
         && a.right.collapsed == b.right.collapsed
 }
 
-pub struct StudioSpike {
+pub struct StudioApp {
     pub(crate) args: Args,
     /// Rebuilt for each UI language (`ui::fonts`).
     pub(crate) fonts: crate::ui::fonts::Fonts,
@@ -238,7 +238,7 @@ pub struct StudioSpike {
     pub(crate) host_operations: crate::host::services::operations::Operations,
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         args: Args,
@@ -1036,7 +1036,7 @@ impl StudioSpike {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// [`eframe::App::logic`].
     fn before_ui(&mut self, ctx: &egui::Context) {
         if self.profile_edits.follow(&self.host, ctx) {
@@ -1100,7 +1100,7 @@ impl StudioSpike {
     }
 }
 
-impl eframe::App for StudioSpike {
+impl eframe::App for StudioApp {
     /// Opaque, the page's own colour. eframe's default is 70 % opaque, and
     /// KWin then shows stale frames or the wallpaper wherever only the clear
     /// colour is drawn (egui#8761).

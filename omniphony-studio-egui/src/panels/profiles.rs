@@ -9,7 +9,7 @@
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::layout_io::SessionToken;
 use crate::host::commands::profiles as cmd;
 use crate::i18n::{t, tf};
@@ -30,7 +30,7 @@ pub struct ProfilePanel {
     withdrawn: bool,
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn profiles_row(&mut self, ui: &mut Ui) {
         let snapshot = cmd::Snapshot::read(&self.host);
         if let Some(action) = self.profiles.show(ui, &snapshot) {

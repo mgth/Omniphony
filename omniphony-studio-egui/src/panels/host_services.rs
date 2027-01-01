@@ -1,11 +1,11 @@
 //! Host operation controls. Slow work and its pending/error state are core-owned.
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::services::operations::Action;
 use crate::i18n::t;
 use crate::ui::{theme, widgets};
 use egui::Ui;
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn renderer_controls(&mut self, ui: &mut Ui) {
         if !crate::host::capabilities::ActionPolicy::of(&self.host).manage_process {
             return;

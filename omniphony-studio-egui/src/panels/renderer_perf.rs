@@ -13,7 +13,7 @@
 
 use egui::{Color32, RichText, Ui, vec2};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::tf;
 use crate::model::live::Stage;
 use crate::ui::theme;
@@ -43,7 +43,7 @@ struct StageTime {
 }
 
 /// The whole gauge's numbers, already untangled. Taken once per frame by
-/// [`StudioSpike::perf_snapshot`] and drawn twice: the bar in the section's
+/// [`StudioApp::perf_snapshot`] and drawn twice: the bar in the section's
 /// header, the readouts at the top of its body.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Perf {
@@ -64,7 +64,7 @@ impl Perf {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The gauge's numbers, or `None` while metering is off: with it off the
     /// renderer stops sending the timings, and a gauge frozen on its last
     /// values is worse than no gauge.

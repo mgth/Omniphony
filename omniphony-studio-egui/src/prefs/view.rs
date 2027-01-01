@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::channels::CoordMode;
 use crate::panels::renderer::RendererTab;
 use crate::panels::speaker_editor::SpeakerTab;
@@ -105,7 +105,7 @@ pub struct SpeakerTestPrefs {
 /// unusable sliver.
 const MIN_WINDOW: [f32; 2] = [640.0, 400.0];
 
-impl StudioSpike {
+impl StudioApp {
     /// Put the saved view back, before the first frame.
     pub(crate) fn restore_view(&mut self, ctx: &egui::Context) {
         let view = self.prefs.view.clone();

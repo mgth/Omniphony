@@ -150,7 +150,7 @@ form: it takes a closure, runs it on a named thread, and hands back a
 
 Application and session state (what a test is doing, what was last sent, when
 something expires) belongs to the core. View state (camera, selection, the open
-tab, the text being typed) belongs to the UI, in `StudioSpike` or in a
+tab, the text being typed) belongs to the UI, in `StudioApp` or in a
 per-panel struct. For an independent panel, follow `panels/profiles.rs`:
 `ProfilePanel::show` takes a core `Snapshot` and returns an optional typed
 `Action`. Only the small application adapter needs `SharedState`; the core

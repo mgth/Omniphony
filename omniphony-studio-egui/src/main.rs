@@ -169,7 +169,7 @@ fn main() -> eframe::Result {
             ui::theme::install(&cc.egui_ctx);
             let fonts =
                 ui::fonts::Fonts::new(&cc.egui_ctx, read_explicit_font(args.cjk_font.as_deref()));
-            Ok(Box::new(app::StudioSpike::new(cc, args, fonts)?))
+            Ok(Box::new(app::StudioApp::new(cc, args, fonts)?))
         }),
     )
 }

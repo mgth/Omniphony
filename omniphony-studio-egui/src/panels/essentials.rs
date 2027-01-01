@@ -11,14 +11,14 @@
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::channels::{Family, ModeSource, family_label, family_placement, playing_family};
 use crate::i18n::t;
 use crate::model::binaural::OutputMode;
 use crate::ui::section::Section;
 use crate::ui::widgets;
 
-impl StudioSpike {
+impl StudioApp {
     /// The Advanced switch, with the application's other settings at the
     /// head of the left overlay: above every section it shows or hides, so
     /// flipping it never moves the switch itself.

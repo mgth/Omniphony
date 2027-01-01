@@ -11,7 +11,7 @@
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::gain;
 use crate::i18n::{t, tf};
 use crate::model::app_state::{RoomRatio, SourceBounds};
@@ -188,7 +188,7 @@ struct Dot {
     heard: bool,
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn source_bounds_section(&mut self, ui: &mut Ui) {
         let (bounds, room, dots, ready) = {
             let live = self.host.read();

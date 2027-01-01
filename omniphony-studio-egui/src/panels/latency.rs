@@ -7,7 +7,7 @@
 
 use egui::{Color32, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::SharedState;
 use crate::host::commands::resampling::{self, SyncSetting};
 use crate::i18n::{t, tf};
@@ -16,7 +16,7 @@ use crate::ui::profile_edits::ProfileEdits;
 use crate::ui::section::Section;
 use crate::ui::{theme, widgets};
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn latency_section(&mut self, ui: &mut Ui) {
         let policy = crate::host::capabilities::ActionPolicy::of(&self.host);
         if !policy.audio_output {

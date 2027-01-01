@@ -5,7 +5,7 @@
 
 use egui::{Color32, RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::gain;
 use crate::host::peak_hold::{METER_DB_MIN, db_to_meter_percent};
 use crate::i18n::t;
@@ -36,7 +36,7 @@ pub fn meter_fraction(db: f64) -> f32 {
     (db_to_meter_percent(db) / 100.0) as f32
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn master_section(&mut self, ui: &mut egui::Ui) {
         let (meter, hold, gain, auto_gain, ceiling, ready, realtime, clipping) = {
             let live = self.host.read();

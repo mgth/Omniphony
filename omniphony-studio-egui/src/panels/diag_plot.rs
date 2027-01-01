@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, VecDeque};
 use egui::{Color32, Pos2, RichText, Stroke, Ui, vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::diag;
 use crate::host::services::interests;
 use crate::ui::section::Section;
@@ -456,7 +456,7 @@ fn freq_lines(spectrum: &Spectrum, f_start: f64, f_end: f64, unit: &str) -> Vec<
     lines
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The section. Its disclosure *is* the web's plot toggle: the web needs a
     /// separate button because its header is not one, and here opening the
     /// section is exactly the gesture that says "I am looking at this".

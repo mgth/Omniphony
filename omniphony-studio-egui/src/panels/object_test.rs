@@ -10,7 +10,7 @@
 use egui::{RichText, Ui};
 use serde::{Deserialize, Serialize};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::gain::{self, TestAsk};
 use crate::host::services::object_test::{ObjectTestMarker, set_object_test_marker};
 use crate::i18n::t;
@@ -195,7 +195,7 @@ impl Default for Rotation {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// `#objectTestFeatureRow`, shown at the top of the objects section.
     pub(crate) fn object_test_feature_row(&mut self, ui: &mut Ui) {
         let mut on = self.prefs.object_test.feature;

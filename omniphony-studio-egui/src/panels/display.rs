@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::t;
 use crate::ui::group::Group;
 use crate::ui::section::Section;
@@ -12,7 +12,7 @@ use crate::view::objects::ObjectDisplayMode;
 use crate::view::trails::TrailMode;
 use crate::view::volumes::{Colormap, DiscontinuityMode};
 
-impl StudioSpike {
+impl StudioApp {
     /// The language select. The web heads its Display section with it; here
     /// the Display settings moved to the scene's own panel, and the language
     /// is not a setting of the scene, so it stays in the main panel with the

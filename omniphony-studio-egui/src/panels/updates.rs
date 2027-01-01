@@ -8,7 +8,7 @@
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::services::updates as check;
 use crate::i18n::{t, tf};
 use crate::ui::widgets;
@@ -29,7 +29,7 @@ pub struct UpdatePrefs {
     pub html_url: Option<String>,
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The switch and, when there is one, the banner.
     pub(crate) fn updates_panel(&mut self, ui: &mut Ui) {
         self.absorb_update_check();

@@ -10,7 +10,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::t;
 use crate::ui::{theme, widgets};
 
@@ -30,7 +30,7 @@ struct RendererFacts {
     connected: bool,
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The brand row. Clicking it — or the `?` beside the connection line —
     /// opens the About box, as in the web.
     pub(crate) fn brand_row(&mut self, ui: &mut Ui) {

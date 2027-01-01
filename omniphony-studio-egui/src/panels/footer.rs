@@ -8,7 +8,7 @@
 
 use egui::{Align2, Color32, Ui, vec2};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::t;
 use crate::panels::row_glyphs::{band_colour, band_labels};
 use crate::ui::layout::{OverlayLayout, Side};
@@ -27,7 +27,7 @@ const SEG_ALL: egui::Vec2 = egui::vec2(14.0, 16.0);
 /// two is 2.6rem − 1rem.
 const CURSOR_GAP: f32 = 25.6;
 
-impl StudioSpike {
+impl StudioApp {
     /// Save and Reload, with what the renderer last said about the file.
     ///
     /// The indicator is the point of the footer: a renderer whose live state

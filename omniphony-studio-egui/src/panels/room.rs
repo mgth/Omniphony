@@ -6,7 +6,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::speakers;
 use crate::i18n::t;
 use crate::model::app_state::RoomRatio;
@@ -79,7 +79,7 @@ impl RoomDimensions {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn room_geometry_section(&mut self, ui: &mut Ui) {
         let (ratio, frozen, measured) = {
             let live = self.host.read();

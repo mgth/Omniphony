@@ -15,12 +15,12 @@
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::engine;
 use crate::i18n::{t, tf};
 use crate::ui::widgets;
 
-impl StudioSpike {
+impl StudioApp {
     /// The pending-apply row of staged group `key`, or nothing while it has
     /// nothing waiting (or the renderer does not stage it). Drawn at the end
     /// of its section, so appearing never moves a control under the pointer.

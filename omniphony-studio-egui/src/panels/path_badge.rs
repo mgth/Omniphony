@@ -6,7 +6,7 @@
 
 use egui::{Align2, RichText, Sense};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::t;
 use crate::model::binaural::path_badge;
 use crate::panels::renderer::RendererTab;
@@ -16,7 +16,7 @@ use crate::ui::{section, theme};
 /// Room between the left overlay and the badge.
 const SIDE_GAP: f32 = 16.0;
 
-impl StudioSpike {
+impl StudioApp {
     /// `layout` is the frame's working copy of the side panels, written
     /// back by the caller: the click uncollapses the right overlay through
     /// it, since a request to open a section goes nowhere while the panel

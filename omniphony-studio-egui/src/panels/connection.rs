@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use egui::Color32;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::app as app_cmd;
 use crate::host::commands::mpv_config::MpvOrenderState;
 use crate::host::commands::orender::RendererMismatch;
@@ -44,7 +44,7 @@ impl ConnectionPresentation for OscState {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn osc_state(&self) -> OscState {
         self.osc_stats.connection_state()
     }
@@ -353,7 +353,7 @@ impl StudioSpike {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The OSC configuration form (`#oscConfigForm`, `controls/osc.js`): the
     /// renderer's host and port, this client's listen port and the metering
     /// switch, with a Connect button that re-registers.

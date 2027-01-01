@@ -5,7 +5,7 @@
 
 use egui::{Color32, RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::{engine, gain};
 use crate::i18n::t;
 use crate::ui::group::Group;
@@ -25,7 +25,7 @@ fn gauge_colour(db: f64) -> Color32 {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn drc_section(&mut self, ui: &mut Ui) {
         let (dialogue_db, dialogue) = {
             let live = self.host.read();

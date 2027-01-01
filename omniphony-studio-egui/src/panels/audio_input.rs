@@ -7,7 +7,7 @@
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::bridges::{self, Action, RowStatus};
 use crate::host::commands::input;
 use crate::host::commands::layout_io::SessionToken;
@@ -30,7 +30,7 @@ const MODES: &[(&str, &str)] = &[
     ("pipewire", "input.mode.pipewire"),
 ];
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn audio_input_section(&mut self, ui: &mut Ui) {
         let policy = crate::host::capabilities::ActionPolicy::of(&self.host);
         let bridges = bridges::Snapshot::read(&self.host);
@@ -248,7 +248,7 @@ impl StudioSpike {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The decoder bridges, in load order: each with its families or why it
     /// failed, moved, removed, or added with the file picker (a renderer on
     /// this machine) or by its path (one on another). With none asked for,
