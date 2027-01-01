@@ -190,6 +190,10 @@ runners (prefer `auto`), and any step that only runs on a tag push. Never cap
   `## Known limitations`, and the macOS quarantine/Gatekeeper install note
   (still needed until the app is notarized — #201).
 - Notes span everything since the last **public** tag.
+- The first release after 0.8.0 says, among its behaviour changes: the `file`
+  output backend with no `output_file` named writes nothing, where a launch
+  wrote to standard output; ask for that with `--output-file -`, or
+  `output_file: "-"` in `config.yaml`. Drop this line once it is published.
 - Every release's notes (`v*`, `mpv-v*`, and the bridge's) open with the
   install line, so a user who lands on a release page finds the path to a
   film playing:
