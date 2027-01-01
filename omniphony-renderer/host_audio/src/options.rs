@@ -223,24 +223,22 @@ pub static HOST_OPTIONS: &[HostOptionSpec<HostIo>] = &[
         set: |host, raw| {
             let value = raw_opt_string(raw)?;
             host.audio.set_requested_output_file(value.clone());
+            // An empty name asks for no file, where a null only takes back
+            // what a client had asked for.
+            if value.is_none() && matches!(raw, RawOptionValue::Str(_)) {
+                host.audio
+                    .update_requested(|requested| requested.output_cleared.file = true);
+            }
             Some(value.unwrap_or_default())
         },
         get_json: |host| opt_string_json(&host.audio.requested_snapshot().output_file),
         applied_json: None,
-        // `-` (stdout) is the default and leaves the file. One taken back is
-        // no destination at all, and what plays writes nothing: a `file`
-        // backend (stored by the row above) then says so with an empty name,
-        // where no name would have the next launch write to stdout.
+        // No name is no destination: nothing is written, now or on the next
+        // launch. `-` (stdout) is asked for, and kept, like any other.
         config_store: |render, host| {
             let requested = host.audio.requested_snapshot();
-            if requested.output_file.is_some() {
-                render.output_file = requested.output_file.filter(|file| file != "-");
-            } else if requested.output_cleared.file {
-                let to_file = render
-                    .output_backend
-                    .as_deref()
-                    .is_some_and(|backend| backend.trim().eq_ignore_ascii_case("file"));
-                render.output_file = to_file.then(String::new);
+            if requested.output_file.is_some() || requested.output_cleared.file {
+                render.output_file = requested.output_file;
             }
         },
     },

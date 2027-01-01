@@ -603,8 +603,8 @@ pub struct ListenerConfig {
     pub playout_sync: bool,
 }
 
-/// Messages the UI sends to the renderer through the listener's socket: the
-/// control messages of the Tauri host's `OscControlMsg`.
+/// What the listener is asked for: a message or an upload's part for the
+/// renderer, sent through its socket, or something of its own to do.
 #[derive(Debug, Clone)]
 pub enum Control {
     /// One OSC message to the registered renderer, sent for the owner it was

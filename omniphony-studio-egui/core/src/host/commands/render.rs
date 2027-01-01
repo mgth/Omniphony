@@ -6,8 +6,9 @@
 
 use omniphony_geometry::f64 as geometry;
 
-use super::OscControlMsg;
-use super::{SharedState, send_control, send_distance_metric};
+use rosc::OscType;
+
+use super::{SharedState, send, send_distance_metric};
 use crate::model::app_state::MirrorAxes;
 use crate::osc_contract;
 
@@ -21,12 +22,10 @@ pub fn control_distance_model(state: &SharedState, value: String) {
     }
     state.inner.lock().unwrap().app.distance_model.value = Some(normalized.clone());
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_DISTANCE_MODEL.to_string(),
-            value: normalized,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_DISTANCE_MODEL,
+        [OscType::String(normalized)],
     );
 }
 
@@ -45,7 +44,7 @@ pub fn control_distance_model_metric(state: &SharedState, value: String) {
 pub fn control_distance_diffuse_metric(state: &SharedState, value: String) {
     if let Some(sent) = send_distance_metric(
         state,
-        &format!("{}metric", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
+        format!("{}metric", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
         value,
     ) {
         state.inner.lock().unwrap().app.distance_diffuse.metric = Some(sent);
@@ -60,15 +59,13 @@ pub fn control_distance_diffuse_metric(state: &SharedState, value: String) {
 pub fn control_distance_diffuse_mirror_axes(state: &SharedState, axes: MirrorAxes) {
     state.inner.lock().unwrap().app.distance_diffuse.mirror_axes = Some(axes);
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: format!(
-                "{}mirror_axes",
-                osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX
-            ),
-            value: axes.to_arg(),
-        },
+    send(
+        state,
+        format!(
+            "{}mirror_axes",
+            osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX
+        ),
+        [OscType::String(axes.to_arg())],
     );
 }
 
@@ -117,12 +114,10 @@ pub fn control_hybrid_external_backend(state: &SharedState, value: String) {
             .hybrid
             .external_backend = Some(normalized.clone());
         mark_recompute_pending(state);
-        send_control(
-            &state.osc_tx,
-            OscControlMsg::SendString {
-                address: format!("{}external_backend", osc_contract::CONTROL_HYBRID_PREFIX),
-                value: normalized,
-            },
+        send(
+            state,
+            format!("{}external_backend", osc_contract::CONTROL_HYBRID_PREFIX),
+            [OscType::String(normalized)],
         );
     }
 }
@@ -138,12 +133,10 @@ pub fn control_hybrid_internal_backend(state: &SharedState, value: String) {
             .hybrid
             .internal_backend = Some(normalized.clone());
         mark_recompute_pending(state);
-        send_control(
-            &state.osc_tx,
-            OscControlMsg::SendString {
-                address: format!("{}internal_backend", osc_contract::CONTROL_HYBRID_PREFIX),
-                value: normalized,
-            },
+        send(
+            state,
+            format!("{}internal_backend", osc_contract::CONTROL_HYBRID_PREFIX),
+            [OscType::String(normalized)],
         );
     }
 }
@@ -172,7 +165,7 @@ pub fn control_hybrid_metric(state: &SharedState, value: String) {
     mark_recompute_pending(state);
     send_distance_metric(
         state,
-        &format!("{}metric", osc_contract::CONTROL_HYBRID_PREFIX),
+        format!("{}metric", osc_contract::CONTROL_HYBRID_PREFIX),
         normalized,
     );
 }
@@ -188,12 +181,10 @@ pub fn control_hybrid_curve_smoothing(state: &SharedState, value: f32) {
         .hybrid
         .curve_smoothing = Some(f64::from(clamped));
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: format!("{}curve_smoothing", osc_contract::CONTROL_HYBRID_PREFIX),
-            value: clamped,
-        },
+    send(
+        state,
+        format!("{}curve_smoothing", osc_contract::CONTROL_HYBRID_PREFIX),
+        [OscType::Float(clamped)],
     );
 }
 
@@ -220,89 +211,77 @@ pub fn set_hybrid_curve(state: &SharedState, points: Vec<[f64; 2]>) {
 
 pub fn control_hybrid_curve(state: &SharedState, points: Vec<[f32; 2]>) {
     // Flatten (x, y) control points into a single float list, clamped to [0, 1].
-    let args = points
+    let args: Vec<OscType> = points
         .iter()
         .flat_map(|point| {
             [
-                rosc::OscType::Float(point[0].clamp(0.0, 1.0)),
-                rosc::OscType::Float(point[1].clamp(0.0, 1.0)),
+                OscType::Float(point[0].clamp(0.0, 1.0)),
+                OscType::Float(point[1].clamp(0.0, 1.0)),
             ]
         })
         .collect();
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: format!("{}curve", osc_contract::CONTROL_HYBRID_PREFIX),
-            args,
-        },
+    send(
+        state,
+        format!("{}curve", osc_contract::CONTROL_HYBRID_PREFIX),
+        args,
     );
 }
 
 pub fn control_render_evaluation_object_size_intervals(state: &SharedState, value: i32) {
     state.inner.lock().unwrap().app.object_size_intervals = value.max(0) as u32;
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS.to_string(),
-            value: value.max(0),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS,
+        [OscType::Int(value.max(0))],
     );
 }
 
 pub fn control_render_evaluation_cartesian_x_size(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}x_size",
-                osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
-            ),
-            value: value.max(1),
-        },
+    send(
+        state,
+        format!(
+            "{}x_size",
+            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
+        ),
+        [OscType::Int(value.max(1))],
     );
 }
 
 pub fn control_render_evaluation_cartesian_y_size(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}y_size",
-                osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
-            ),
-            value: value.max(1),
-        },
+    send(
+        state,
+        format!(
+            "{}y_size",
+            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
+        ),
+        [OscType::Int(value.max(1))],
     );
 }
 
 pub fn control_render_evaluation_cartesian_z_size(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}z_size",
-                osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
-            ),
-            value: value.max(1),
-        },
+    send(
+        state,
+        format!(
+            "{}z_size",
+            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
+        ),
+        [OscType::Int(value.max(1))],
     );
 }
 
 pub fn control_render_evaluation_cartesian_z_neg_size(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}z_neg_size",
-                osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
-            ),
-            value: value.max(0),
-        },
+    send(
+        state,
+        format!(
+            "{}z_neg_size",
+            osc_contract::CONTROL_RENDER_EVALUATION_CARTESIAN_PREFIX
+        ),
+        [OscType::Int(value.max(0))],
     );
 }
 
@@ -322,12 +301,10 @@ pub fn control_render_backend(state: &SharedState, value: String) {
         .render_backend_state
         .selection = Some(normalized.clone());
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_RENDER_BACKEND.to_string(),
-            value: normalized,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_BACKEND,
+        [OscType::String(normalized)],
     );
 }
 
@@ -335,14 +312,14 @@ pub fn control_render_backend(state: &SharedState, value: String) {
 /// type follows the JSON value (bool / number / string), which the renderer
 /// reads in the type the parameter's schema declares. `None` for anything
 /// else, or a number that is not finite.
-pub(crate) fn param_value_arg(value: &serde_json::Value) -> Option<rosc::OscType> {
+pub(crate) fn param_value_arg(value: &serde_json::Value) -> Option<OscType> {
     match value {
-        serde_json::Value::Bool(b) => Some(rosc::OscType::Bool(*b)),
+        serde_json::Value::Bool(b) => Some(OscType::Bool(*b)),
         serde_json::Value::Number(n) => n
             .as_f64()
             .filter(|v| v.is_finite())
-            .map(|v| rosc::OscType::Float(v as f32)),
-        serde_json::Value::String(s) => Some(rosc::OscType::String(s.clone())),
+            .map(|v| OscType::Float(v as f32)),
+        serde_json::Value::String(s) => Some(OscType::String(s.clone())),
         _ => None,
     }
 }
@@ -361,20 +338,10 @@ pub fn control_backend_param(
         return;
     };
     let args = match backend {
-        Some(backend) => vec![
-            rosc::OscType::String(backend),
-            rosc::OscType::String(key),
-            arg,
-        ],
-        None => vec![rosc::OscType::String(key), arg],
+        Some(backend) => vec![OscType::String(backend), OscType::String(key), arg],
+        None => vec![OscType::String(key), arg],
     };
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BACKEND_PARAM.to_string(),
-            args,
-        },
-    );
+    send(state, osc_contract::CONTROL_BACKEND_PARAM, args);
 }
 
 /// Request the current content of an editable backend file from the renderer.
@@ -383,29 +350,21 @@ pub fn control_backend_param(
 pub fn backend_file_get(state: &SharedState, backend: String, key: String, name: Option<String>) {
     let request_id = crate::host::services::backend_files::begin(state, &backend, &key);
     let args = vec![
-        rosc::OscType::String(backend),
-        rosc::OscType::String(key),
-        rosc::OscType::String(name.unwrap_or_default()),
-        rosc::OscType::String(request_id),
+        OscType::String(backend),
+        OscType::String(key),
+        OscType::String(name.unwrap_or_default()),
+        OscType::String(request_id),
     ];
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BACKEND_FILE_GET.to_string(),
-            args,
-        },
-    );
+    send(state, osc_contract::CONTROL_BACKEND_FILE_GET, args);
 }
 
 /// Ask the renderer for the names of its managed files for `backend`. The reply
 /// arrives on `/omniphony/state/backend/file/list` as a `backend-file-list` event.
 pub fn backend_file_list(state: &SharedState, backend: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BACKEND_FILE_LIST.to_string(),
-            args: vec![rosc::OscType::String(backend)],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_BACKEND_FILE_LIST,
+        [OscType::String(backend)],
     );
 }
 
@@ -420,18 +379,16 @@ pub fn backend_file_put(
     content: String,
 ) {
     let request_id = crate::host::services::backend_files::begin(state, &backend, &key);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_BACKEND_FILE_PUT.to_string(),
-            args: vec![
-                rosc::OscType::String(backend),
-                rosc::OscType::String(key),
-                rosc::OscType::String(name),
-                rosc::OscType::String(content),
-                rosc::OscType::String(request_id),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_BACKEND_FILE_PUT,
+        [
+            OscType::String(backend),
+            OscType::String(key),
+            OscType::String(name),
+            OscType::String(content),
+            OscType::String(request_id),
+        ],
     );
 }
 
@@ -451,12 +408,10 @@ pub fn control_render_evaluation_mode(state: &SharedState, value: String) {
         .render_evaluation_mode_state
         .selection = Some(normalized.clone());
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_RENDER_EVALUATION_MODE.to_string(),
-            value: normalized,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_EVALUATION_MODE,
+        [OscType::String(normalized)],
     );
 }
 
@@ -488,58 +443,50 @@ pub fn set_vbap_allow_negative_z(state: &SharedState, on: bool) {
 
 pub fn control_render_evaluation_polar_azimuth_resolution(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}azimuth_resolution",
-                osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
-            ),
-            value: value.max(1),
-        },
+    send(
+        state,
+        format!(
+            "{}azimuth_resolution",
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
+        ),
+        [OscType::Int(value.max(1))],
     );
 }
 
 pub fn control_render_evaluation_polar_elevation_resolution(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}elevation_resolution",
-                osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
-            ),
-            value: value.max(1),
-        },
+    send(
+        state,
+        format!(
+            "{}elevation_resolution",
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
+        ),
+        [OscType::Int(value.max(1))],
     );
 }
 
 pub fn control_render_evaluation_polar_distance_res(state: &SharedState, value: i32) {
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!(
-                "{}distance_res",
-                osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
-            ),
-            value: value.max(1),
-        },
+    send(
+        state,
+        format!(
+            "{}distance_res",
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
+        ),
+        [OscType::Int(value.max(1))],
     );
 }
 
 pub fn control_render_evaluation_polar_distance_max(state: &SharedState, value: f32) {
     state.inner.lock().unwrap().app.vbap_polar.distance_max = Some(f64::from(value.max(0.01)));
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: format!(
-                "{}distance_max",
-                osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
-            ),
-            value: value.max(0.01),
-        },
+    send(
+        state,
+        format!(
+            "{}distance_max",
+            osc_contract::CONTROL_RENDER_EVALUATION_POLAR_PREFIX
+        ),
+        [OscType::Float(value.max(0.01))],
     );
 }
 
@@ -552,67 +499,55 @@ pub fn control_render_evaluation_position_interpolation(state: &SharedState, ena
         .vbap_polar
         .position_interpolation = Some(enable != 0);
     mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION.to_string(),
-            value: if enable != 0 { 1 } else { 0 },
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_EVALUATION_POSITION_INTERPOLATION,
+        [OscType::Int(if enable != 0 { 1 } else { 0 })],
     );
 }
 
 pub fn control_distance_diffuse_enabled(state: &SharedState, enable: i32) {
     state.inner.lock().unwrap().app.distance_diffuse.enabled = Some(enable != 0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!("{}enabled", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
-            value: if enable != 0 { 1 } else { 0 },
-        },
+    send(
+        state,
+        format!("{}enabled", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
+        [OscType::Int(if enable != 0 { 1 } else { 0 })],
     );
 }
 
 pub fn control_distance_diffuse_threshold(state: &SharedState, value: f32) {
     let v = value.max(0.01);
     state.inner.lock().unwrap().app.distance_diffuse.threshold = Some(v as f64);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: format!("{}threshold", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
-            value: v,
-        },
+    send(
+        state,
+        format!("{}threshold", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
+        [OscType::Float(v)],
     );
 }
 
 pub fn control_distance_diffuse_curve(state: &SharedState, value: f32) {
     let v = value.max(0.0);
     state.inner.lock().unwrap().app.distance_diffuse.curve = Some(v as f64);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: format!("{}curve", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
-            value: v,
-        },
+    send(
+        state,
+        format!("{}curve", osc_contract::CONTROL_DISTANCE_DIFFUSE_PREFIX),
+        [OscType::Float(v)],
     );
 }
 
 pub fn control_render_bridge_path(state: &SharedState, value: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_RENDER_BRIDGE_PATH.to_string(),
-            value: value.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_BRIDGE_PATH,
+        [OscType::String(value.trim().to_string())],
     );
 }
 
 pub fn control_render_input_pipe(state: &SharedState, value: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_RENDER_INPUT_PIPE.to_string(),
-            value: value.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_INPUT_PIPE,
+        [OscType::String(value.trim().to_string())],
     );
 }
 

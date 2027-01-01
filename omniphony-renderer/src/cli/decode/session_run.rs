@@ -588,12 +588,12 @@ live_input:
         assert!(!live.offline && live.continuous);
     }
 
-    /// What plays once a client has taken back an output setting is what the
-    /// next launch on the config then saved plays, "no file" included: neither
-    /// writes to standard output unasked. A `file` backend launched with no
-    /// file named still does, as a command line piping it expects.
+    /// What plays once a client has set an output setting, or taken it back,
+    /// is what the next launch on the config then saved plays. No file named
+    /// is none written, live and on a launch: standard output is asked for,
+    /// with `-`.
     #[test]
-    fn a_cleared_output_plays_what_the_saved_config_relaunches() {
+    fn an_output_edit_plays_what_the_saved_config_relaunches() {
         use crate::cli::sync_host::{Controls, OutputKind};
         use renderer::config::{Config, RenderConfig};
         use renderer::options::RawOptionValue::{Null, Str};
@@ -612,21 +612,34 @@ live_input:
         };
         use audio_output::FileSinkFormat::{Caf, RawF32};
         let named = "{output_backend: file, output_file: a.caf, output_file_format: caf}";
+        let unnamed = "{output_backend: file}";
         let cases = [
             (
                 named,
-                vec![("output_backend", Str("device"))],
+                vec![("output_backend", Str("device")), ("output_backend", Null)],
                 OutputKind::Device,
             ),
-            (named, vec![("output_file", Str("b.caf"))], file("", Caf)),
             (
                 named,
-                vec![("output_file_format", Str("raw_f32"))],
+                vec![("output_file", Str("b.caf")), ("output_file", Null)],
+                file("", Caf),
+            ),
+            (named, vec![("output_file", Str(""))], file("", Caf)),
+            (named, vec![("output_file", Str("-"))], file("-", Caf)),
+            (
+                named,
+                vec![
+                    ("output_file_format", Str("raw_f32")),
+                    ("output_file_format", Null),
+                ],
                 file("a.caf", RawF32),
             ),
+            (unnamed, vec![], file("", RawF32)),
+            (unnamed, vec![("output_file", Str("-"))], file("-", RawF32)),
+            // The device, then a file nobody has named yet.
             (
-                "{output_backend: file}",
-                vec![("output_file", Str("b.f32"))],
+                "{}",
+                vec![("output_backend", Str("file"))],
                 file("", RawF32),
             ),
         ];
@@ -635,8 +648,9 @@ live_input:
             let controls =
                 Controls::new(&launch(&render), renderer::test_support::fixture_control());
             let handler = controls.handler();
-            handler.apply_options(&set);
-            handler.apply_options(&[(set[0].0, Null)]);
+            for write in &set {
+                handler.apply_options(std::slice::from_ref(write));
+            }
             assert_eq!(
                 controls.settings().output,
                 expected,
@@ -648,9 +662,6 @@ live_input:
             let read: RenderConfig = serde_yaml_ng::from_str(&saved).expect("read back");
             assert_eq!(launch(&read).output, expected, "{yaml}, {set:?}: {saved}");
         }
-
-        let piped: RenderConfig = serde_yaml_ng::from_str("{output_backend: file}").unwrap();
-        assert_eq!(launch(&piped).output, file("-", RawF32));
     }
 
     /// `--save-config` runs nothing, so it reads no table: it writes the flag's
