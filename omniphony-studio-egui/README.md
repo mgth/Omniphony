@@ -73,7 +73,7 @@ the same commit, the layouts and the head model (`.github/workflows/release.yml`
 Arch users have `packaging/arch/omniphony-studio`, which depends on the
 `orender` package (renderer and helper) instead of bundling them.
 
-![phase 2, the panels over the phase 1 viewport](phase2-screenshot.png)
+![phase 2, the panels over the phase 1 viewport](../assets/studio-phase2-screenshot.png)
 
 `scripts/measure.sh [objects] [rate] [feed_secs]` reproduces the phase 0
 gate measurements (frame rate under load, idle CPU, RSS).
