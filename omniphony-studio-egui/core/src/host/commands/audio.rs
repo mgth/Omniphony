@@ -108,7 +108,7 @@ mod tests {
     fn sent(rx: &crate::osc::Outbox) -> Vec<(String, Vec<rosc::OscType>)> {
         rx.try_iter()
             .filter_map(|control| match control {
-                Control::Send { address, args } => Some((address, args)),
+                Control::Send { address, args } => Some((address.into_owned(), args)),
                 _ => None,
             })
             .collect()

@@ -26,6 +26,7 @@ pub mod resampling;
 pub mod sofa;
 pub mod speakers;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ use rosc::OscType;
 
 use crate::osc::{Control, ControlTx, SharedLive};
 
-/// The host's `OscControlMsg`, kept so the command bodies read unchanged.
+/// The host's `OscControlMsg`, for the command files not on [`send`] yet.
 pub enum OscControlMsg {
     SendFloat {
         address: String,
@@ -60,28 +61,6 @@ pub enum OscControlMsg {
     SendArgs {
         address: String,
         args: Vec<OscType>,
-    },
-    /// One message of the chunked upload `transfer`, its `begin` the `first`
-    /// (see `crate::osc::Control::SendUpload`); `bytes` of it reserved in
-    /// the listener's send window (see `crate::osc::SendWindow`).
-    SendUpload {
-        transfer: u64,
-        first: bool,
-        address: String,
-        args: Vec<OscType>,
-        bytes: usize,
-    },
-    Reconnect {
-        request: u64,
-        host: String,
-        rx_port: u16,
-        listen_port: u16,
-    },
-    SetMeteringEnabled {
-        enabled: bool,
-    },
-    SetPlayoutSync {
-        enabled: bool,
     },
 }
 
@@ -270,64 +249,37 @@ impl WatchdogControl {
     }
 }
 
+/// Give the renderer one message: `args` to `address`, stamped on its way into
+/// the queue ([`ControlTx::send`]). Called with the model held as well as not:
+/// it takes no lock of it.
+///
+/// An address the contract names goes as it is; only one put together here (an
+/// object's, a family's) is a `String`.
+pub(crate) fn send(
+    state: &SharedState,
+    address: impl Into<Cow<'static, str>>,
+    args: impl Into<Vec<OscType>>,
+) {
+    // It fails once the listener is gone: nobody is left to tell.
+    let _ = state.osc_tx.send(Control::Send {
+        address: address.into(),
+        args: args.into(),
+    });
+}
+
 pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
-    let control = match msg {
-        OscControlMsg::SendFloat { address, value } => Control::Send {
-            address,
-            args: vec![OscType::Float(value)],
-        },
-        OscControlMsg::SendInt { address, value } => Control::Send {
-            address,
-            args: vec![OscType::Int(value)],
-        },
-        OscControlMsg::SendNoArgs { address } => Control::Send {
-            address,
-            args: Vec::new(),
-        },
-        OscControlMsg::SendString { address, value } => Control::Send {
-            address,
-            args: vec![OscType::String(value)],
-        },
-        OscControlMsg::SendFloats3 { address, a, b, c } => Control::Send {
-            address,
-            args: vec![OscType::Float(a), OscType::Float(b), OscType::Float(c)],
-        },
-        OscControlMsg::SendArgs { address, args } => Control::Send { address, args },
-        OscControlMsg::SendUpload {
-            transfer,
-            first,
-            address,
-            args,
-            bytes,
-        } => Control::SendUpload {
-            transfer,
-            first,
-            address,
-            args,
-            bytes,
-        },
-        OscControlMsg::Reconnect {
-            host,
-            rx_port,
-            request,
-            ..
-        } => {
-            match host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .map(|ip| std::net::SocketAddr::new(ip, rx_port))
-            {
-                Ok(target) => Control::Reconnect { target, request },
-                Err(e) => {
-                    log::warn!("[control] reconnect target {host}:{rx_port}: {e}");
-                    return;
-                }
-            }
+    let (address, args) = match msg {
+        OscControlMsg::SendFloat { address, value } => (address, vec![OscType::Float(value)]),
+        OscControlMsg::SendInt { address, value } => (address, vec![OscType::Int(value)]),
+        OscControlMsg::SendNoArgs { address } => (address, Vec::new()),
+        OscControlMsg::SendString { address, value } => (address, vec![OscType::String(value)]),
+        OscControlMsg::SendFloats3 { address, a, b, c } => {
+            (address, [a, b, c].map(OscType::Float).to_vec())
         }
-        OscControlMsg::SetMeteringEnabled { enabled } => Control::SetMetering { enabled },
-        OscControlMsg::SetPlayoutSync { enabled } => Control::SetPlayoutSync { enabled },
+        OscControlMsg::SendArgs { address, args } => (address, args),
     };
-    let _ = tx.send(control);
+    let address = address.into();
+    let _ = tx.send(Control::Send { address, args });
 }
 
 pub fn send_json_control(tx: &ControlTx, address: &str, payload: serde_json::Value) {
@@ -359,6 +311,9 @@ pub fn send_distance_metric(state: &SharedState, address: &str, value: String) -
     );
     Some(normalized)
 }
+
+#[cfg(test)]
+mod sent_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -465,9 +420,25 @@ pub(crate) mod tests {
     pub(crate) fn sent_addresses(rx: &crate::osc::Outbox) -> Vec<String> {
         rx.try_iter()
             .filter_map(|control| match control {
-                crate::osc::Control::Send { address, .. } => Some(address),
+                crate::osc::Control::Send { address, .. } => Some(address.into_owned()),
                 _ => None,
             })
             .collect()
+    }
+
+    /// An address that is a constant is not copied on its way to the
+    /// listener; one put together for an object goes all the same.
+    #[test]
+    fn a_constant_address_is_sent_as_it_is() {
+        let (state, rx) = state_with_outbox(Arc::new(|| {}));
+        send(&state, crate::osc_contract::CONTROL_GAIN, []);
+        send(&state, format!("/object/{}", 3), []);
+        let mut addresses = rx.try_iter().map(|control| match control {
+            Control::Send { address, .. } => address,
+            other => panic!("{other:?}"),
+        });
+        assert!(matches!(addresses.next(), Some(Cow::Borrowed(address))
+            if address == crate::osc_contract::CONTROL_GAIN));
+        assert!(matches!(addresses.next(), Some(Cow::Owned(address)) if address == "/object/3"));
     }
 }

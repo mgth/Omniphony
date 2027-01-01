@@ -24,6 +24,7 @@ mod playout;
 pub mod secure;
 pub mod state_sync;
 
+use std::borrow::Cow;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -608,9 +609,10 @@ pub struct ListenerConfig {
 pub enum Control {
     /// One OSC message to the registered renderer, sent for the owner it was
     /// issued under (see [`issued`]), or not sent. Every `control_*` command of
-    /// the host ends up here.
+    /// the host ends up here. The address is a constant of the contract, taken
+    /// as it is, or one put together for an object or a family.
     Send {
-        address: String,
+        address: Cow<'static, str>,
         args: Vec<OscType>,
     },
     /// [`Control::Send`] for one message of the chunked upload `transfer`
@@ -623,7 +625,7 @@ pub enum Control {
     SendUpload {
         transfer: u64,
         first: bool,
-        address: String,
+        address: &'static str,
         args: Vec<OscType>,
         bytes: usize,
     },
@@ -1095,11 +1097,15 @@ fn listener_loop(
                     let now = shown.issued();
                     match (register, issued::route(issued, now, &address)) {
                         (Some(addr), Some(sending)) => {
-                            let message = OscPacket::Message(OscMessage {
-                                addr: address,
+                            send_control(
+                                &mut link,
+                                &socket,
+                                addr,
+                                &mut encoder,
+                                sending,
+                                &address,
                                 args,
-                            });
-                            send_control(&mut link, &socket, addr, &mut encoder, sending, &message);
+                            );
                         }
                         (None, Some(_)) => {}
                         (_, None) => {
@@ -1126,7 +1132,7 @@ fn listener_loop(
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
                     let now = shown.issued();
-                    let sending = issued::route(issued, now, &address);
+                    let sending = issued::route(issued, now, address);
                     let sent = match register.filter(|_| !drop_queued_sends).zip(sending) {
                         // Nothing of a transfer another one has replaced.
                         Some((addr, sending)) if stats.upload_link.is_current(transfer) => {
@@ -1137,17 +1143,14 @@ fn listener_loop(
                             // Not on another link than its `begin`: the
                             // renderer would take it for another sender's.
                             let sent = upload_on == Some(here) && {
-                                let message = OscPacket::Message(OscMessage {
-                                    addr: address,
-                                    args,
-                                });
                                 let taken = send_control(
                                     &mut link,
                                     &socket,
                                     addr,
                                     &mut encoder,
                                     sending,
-                                    &message,
+                                    address,
+                                    args,
                                 );
                                 refused_by_stream = on_stream && !taken;
                                 taken
@@ -1713,16 +1716,14 @@ fn send_control(
     to: SocketAddr,
     encoder: &mut Encoder,
     sending: Sending,
-    message: &OscPacket,
+    address: &str,
+    args: Vec<OscType>,
 ) -> bool {
-    match link.send(socket, to, encoder.encode(sending, message)) {
+    let bytes = encoder.encode_message(sending, address, args);
+    match link.send(socket, to, bytes) {
         Ok(()) => true,
         Err(e) => {
-            let addr = match message {
-                OscPacket::Message(message) => message.addr.as_str(),
-                OscPacket::Bundle(_) => "a bundle",
-            };
-            log::warn!("[osc] send {addr} to {to} failed: {e}");
+            log::warn!("[osc] send {address} to {to} failed: {e}");
             false
         }
     }

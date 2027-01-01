@@ -21,7 +21,7 @@ use rosc::OscType;
 
 use super::Tick;
 use crate::host::commands::gain::TestAsk;
-use crate::host::commands::{OscControlMsg, SharedState, send_control};
+use crate::host::commands::{SharedState, send};
 use crate::model::live::Live;
 use crate::osc::issued::Mark;
 use crate::osc_contract;
@@ -132,19 +132,9 @@ pub(crate) fn give(
     }
     // A start that is not sent goes to the listener all the same, which says so.
     if known || start {
-        send(state, test, args);
+        send(state, test.address(), args);
     }
     known
-}
-
-fn send(state: &SharedState, test: Test, args: Vec<OscType>) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: test.address().to_owned(),
-            args,
-        },
-    );
 }
 
 /// Woken by what it waits for: the renderer's state, or a refusal.
@@ -164,7 +154,7 @@ pub(crate) fn tick(state: &SharedState, now: Instant) -> Tick {
             _ => {}
         }
         kept.sent = Some((state.osc_tx.mark(), now));
-        send(state, test, kept.args.clone());
+        send(state, test.address(), kept.args.clone());
     }
     Tick::idle()
 }
@@ -204,7 +194,9 @@ mod tests {
     fn sent(rx: &Outbox) -> Vec<(String, OscType)> {
         rx.try_iter()
             .map(|control| match control {
-                crate::osc::Control::Send { address, args } => (address, args[0].clone()),
+                crate::osc::Control::Send { address, args } => {
+                    (address.into_owned(), args[0].clone())
+                }
                 other => panic!("{other:?}"),
             })
             .collect()

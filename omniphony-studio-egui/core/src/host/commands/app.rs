@@ -6,9 +6,9 @@
 //!
 //! [`AppState`]: crate::model::app_state::AppState
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use super::SharedState;
 use crate::host::config::OscConfig;
+use crate::osc::Control;
 
 /// Return type for [`get_about_info`]. Public so the UI crate can name it; its
 /// fields stay private, and the About box reads it serialised, as the web did.
@@ -25,7 +25,7 @@ pub struct AboutInfo {
 /// file, which the next launch reads. The log line is the caller's.
 pub fn set_metering_enabled(state: &SharedState, enabled: bool) {
     state.inner.lock().unwrap().app.osc_metering_enabled = Some(u8::from(enabled));
-    send_control(&state.osc_tx, OscControlMsg::SetMeteringEnabled { enabled });
+    let _ = state.osc_tx.send(Control::SetMetering { enabled });
     if let Err(e) = state
         .config
         .update(|config| config.osc_metering_enabled = enabled)
@@ -38,7 +38,7 @@ pub fn set_metering_enabled(state: &SharedState, enabled: bool) {
 /// rather than when it was rendered (`osc::playout`). View state: the caller
 /// keeps it in the Studio's prefs; nothing here is written.
 pub fn set_playout_sync(state: &SharedState, enabled: bool) {
-    send_control(&state.osc_tx, OscControlMsg::SetPlayoutSync { enabled });
+    let _ = state.osc_tx.send(Control::SetPlayoutSync { enabled });
 }
 
 /// The meter publish rate, applied and sent.
@@ -146,15 +146,10 @@ fn connect_resolved(
         live.pending_connection_request = None;
         live.queued_connection_request = Some(request);
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::Reconnect {
-            request,
-            host: addr.ip().to_string(),
-            rx_port: addr.port(),
-            listen_port: *state.listen_port.lock().unwrap(),
-        },
-    );
+    let _ = state.osc_tx.send(Control::Reconnect {
+        request,
+        target: addr,
+    });
     state
         .inner
         .lock()
@@ -284,12 +279,9 @@ pub fn save_osc_config(state: &SharedState, mut config: OscConfig) -> Result<(),
     state.watchdog.lock().unwrap().rearm();
     state.inner.lock().unwrap().osc_metering_enabled =
         Some(if config.osc_metering_enabled { 1 } else { 0 });
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SetMeteringEnabled {
-            enabled: config.osc_metering_enabled,
-        },
-    );
+    let _ = state.osc_tx.send(Control::SetMetering {
+        enabled: config.osc_metering_enabled,
+    });
     connect_to(state, &config.host, config.osc_rx_port)?;
     Ok(())
 }
@@ -300,7 +292,7 @@ pub fn control_osc_metering(state: &SharedState, enable: i32) -> Result<(), Stri
         .config
         .update(|cfg| cfg.osc_metering_enabled = enabled)?;
     state.inner.lock().unwrap().osc_metering_enabled = Some(if enabled { 1 } else { 0 });
-    send_control(&state.osc_tx, OscControlMsg::SetMeteringEnabled { enabled });
+    let _ = state.osc_tx.send(Control::SetMetering { enabled });
     Ok(())
 }
 

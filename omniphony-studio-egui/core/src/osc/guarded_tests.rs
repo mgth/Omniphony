@@ -262,7 +262,7 @@ fn an_upload_is_guarded_and_never_restamped() {
     let begin = Control::SendUpload {
         transfer,
         first: true,
-        address: contract::CONTROL_FILE_UPLOAD_BEGIN.into(),
+        address: contract::CONTROL_FILE_UPLOAD_BEGIN,
         args: Vec::new(),
         bytes: 0,
     };

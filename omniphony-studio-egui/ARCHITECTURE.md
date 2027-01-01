@@ -106,7 +106,7 @@ Not machine-checked, same rule:
 1. In `core/src/host/commands/<area>.rs`, write — or first look for — a typed
    function, such as `pub fn control_master_gain(state: &SharedState, gain: f32)`
    in `gain.rs`. It clamps, applies the optimistic value to the model through
-   `state.inner`, and sends with `send_control`. Apply what it *sent*, not
+   `state.inner`, and sends with `send`, in `mod.rs`. Apply what it *sent*, not
    what it was given: a value the command rejected and the panel applied
    anyway reads as accepted. A realtime control stamps its message from
    `state.realtime_seq` inside the command, as the gain commands do: the

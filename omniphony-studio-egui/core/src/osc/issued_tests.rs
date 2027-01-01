@@ -114,7 +114,7 @@ impl Bench {
     pub(super) fn send(&self, addr: &str, args: Vec<OscType>) {
         self.tx
             .send(Control::Send {
-                address: addr.into(),
+                address: addr.to_owned().into(),
                 args,
             })
             .unwrap();
@@ -459,7 +459,7 @@ fn a_stop_that_went_nowhere_is_given_again() {
     test_stops::tick(&state, Instant::now());
     bench.nothing_comes("it was sent");
 
-    let address = address.to_string();
+    let address = address.into();
     let queued = Control::Send { address, args };
     bench.tx.send_issued(Issued::Unknown, queued);
     bench.until("not sent", |live| !live.log.is_empty());
@@ -538,7 +538,7 @@ fn an_upload_message_that_is_not_sent_ends_the_attempt() {
             .send(Control::SendUpload {
                 transfer,
                 first: true,
-                address: contract::CONTROL_FILE_UPLOAD_BEGIN.into(),
+                address: contract::CONTROL_FILE_UPLOAD_BEGIN,
                 args: Vec::new(),
                 bytes: 0,
             })
