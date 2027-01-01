@@ -87,11 +87,15 @@ const RULES: &[Rule] = &[
     Rule {
         id: "raw-send",
         why: "UI code pushes a raw message down the control channel",
-        fix: "call a typed function in core/src/host/commands/ rather than ctl.send*/control.send",
+        fix: "call a typed function in core/src/host/commands/ rather than the queue's `send`",
         matchers: &[Matcher::Code(&[
             r"\bctl\s*\.\s*send\w*\s*\(",
             r"\bcontrol\s*\.\s*send\s*\(",
-            r"\bsend_(?:json_)?control\s*\(",
+            // Whatever the queue is called, when the message is written in the
+            // call. One built before it, or given by a variant imported on its
+            // own, by a type alias or to `ControlTx::send`, goes unseen.
+            r"\.\s*send\s*\(\s*(?:::\s*)?(?:\w+\s*::\s*)*Control\s*::",
+            r"\bControl\s+as\s+\w+",
         ])],
         exempt: &[],
     },
@@ -513,4 +517,41 @@ fn the_scanner_skips_comments_and_sets_strings_apart() {
     assert!(s.code.contains("live.app.y = 2;"));
     assert!(s.code.contains("fn f<'a>(x: &'a str)"));
     assert_eq!(s.code.lines().count(), src.lines().count());
+}
+
+/// Whether a pattern of the rule `id` matches the code of `src`.
+fn caught(id: &str, src: &str) -> bool {
+    let code = scan(src).code;
+    let matchers = rule(id).expect("a rule").matchers;
+    matchers.iter().any(|m| match m {
+        Matcher::Code(patterns) => patterns
+            .iter()
+            .any(|p| Regex::new(p).expect("rule pattern").is_match(&code)),
+        Matcher::LiteralPrefix(_) | Matcher::CodeExcept(..) => false,
+    })
+}
+
+#[test]
+fn a_raw_message_is_caught_whatever_the_queue_is_called() {
+    for src in [
+        "ctl.send_now(message);",
+        "control.send(message);",
+        "tx.send(Control::SetMetering { enabled });",
+        "self.queue.send(crate::osc::Control::Send { address, args });",
+        "queue().send(::omniphony_studio_core::osc::Control::Send { address, args });",
+        "tx\n    .send(\n        // why\n        Control::Send { address, args },\n    );",
+        "use crate::osc::Control as Message;",
+        "use crate::osc::{Control as Message, ControlTx};",
+    ] {
+        assert!(caught("raw-send", src), "{src}");
+    }
+    for src in [
+        "events.send(Event::Closed);",
+        "tx.send(MyControl::Send);",
+        "// tx.send(Control::Send { address, args });",
+        "match control { Control::Send { address, args } => {} }",
+        "use crate::osc::{Control, ControlTx};",
+    ] {
+        assert!(!caught("raw-send", src), "{src}");
+    }
 }

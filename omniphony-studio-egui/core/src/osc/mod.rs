@@ -631,31 +631,17 @@ pub enum Control {
     },
     /// Point the client at another renderer: register there, request the
     /// snapshot, restate the metering choice.
-    Reconnect {
-        request: u64,
-        target: SocketAddr,
-    },
+    Reconnect { request: u64, target: SocketAddr },
     /// Toggle the meter streams (sent now and again after every register).
-    SetMetering {
-        enabled: bool,
-    },
+    SetMetering { enabled: bool },
     /// Follow the sound: show each block when it is heard (see `playout`).
-    SetPlayoutSync {
-        enabled: bool,
-    },
-    SubscribeGainTable {
-        have_version: i32,
-        speaker_index: i32,
-    },
-    UnsubscribeGainTable,
+    SetPlayoutSync { enabled: bool },
     /// A pairing was forgotten: lift the holds on `release`. Queued behind
     /// every control the user gave before Forget, so all of them meet the
     /// engine still held (offline, or its revoked stream: nothing goes in
     /// the clear), and only what follows Forget may reach it without
     /// authentication.
-    Forgotten {
-        release: Vec<SocketAddr>,
-    },
+    Forgotten { release: Vec<SocketAddr> },
 }
 
 /// What the listener does with [`Control::Forgotten`]: the holds go.
@@ -1171,31 +1157,6 @@ fn listener_loop(
                     // wait, so the transfer begun again does not go to it.
                     if refused_by_stream {
                         break;
-                    }
-                }
-                Control::SubscribeGainTable {
-                    have_version,
-                    speaker_index,
-                } => {
-                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
-                        send_ints(
-                            &mut link,
-                            &socket,
-                            addr,
-                            "/omniphony/control/debug/speaker_gaintable/subscribe",
-                            &[have_version, speaker_index],
-                        );
-                    }
-                }
-                Control::UnsubscribeGainTable => {
-                    if let Some(addr) = register.filter(|_| !drop_queued_sends) {
-                        send_ints(
-                            &mut link,
-                            &socket,
-                            addr,
-                            "/omniphony/control/debug/speaker_gaintable/unsubscribe",
-                            &[],
-                        );
                     }
                 }
             }
@@ -1892,6 +1853,8 @@ mod connection_tests;
 mod guarded_tests;
 #[cfg(test)]
 mod issued_tests;
+#[cfg(test)]
+mod listener_tests;
 #[cfg(test)]
 mod nesting_tests;
 #[cfg(test)]
