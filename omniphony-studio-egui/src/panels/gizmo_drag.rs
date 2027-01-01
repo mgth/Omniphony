@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use egui::{Pos2, Rect};
 use glam::Vec3;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::model::app_state::{AppState, RoomRatio};
 use crate::model::layouts::Speaker;
 use crate::view::gizmos::{
@@ -63,7 +63,7 @@ pub struct GizmoDrag {
     pub distance: f32,
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// Try to grab a gizmo. Returns true when one was taken, which is also
     /// what tells the viewport not to orbit.
     pub(crate) fn begin_gizmo_drag(&mut self, pointer: Pos2, rect: Rect, aspect: f32) -> bool {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::pairing_desk as cmd;
 use crate::i18n::{t, tf};
 use crate::ui::group::Group;
@@ -79,7 +79,7 @@ impl PairingPanel {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn pairing_section(&mut self, ui: &mut Ui) {
         let now = Instant::now();
         let snapshot = cmd::Snapshot::read(&self.host, now);

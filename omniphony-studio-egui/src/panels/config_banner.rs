@@ -11,7 +11,7 @@
 
 use egui::{Align2, Id, RichText};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::{t, tf};
 use crate::model::app_state::{ConfigRefusal, ContractMismatch};
 use crate::ui::layout::{OverlayLayout, Side};
@@ -54,7 +54,7 @@ fn contract_title(mismatch: ContractMismatch) -> &'static str {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn config_banner(&mut self, ctx: &egui::Context, layout: &OverlayLayout) {
         // What a renderer said stops meaning anything once it is gone.
         let connected = self.osc_stats.connection_state() == crate::osc::ConnectionState::Connected;
@@ -126,7 +126,7 @@ impl StudioSpike {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     fn contract_banner(&self, ui: &mut egui::Ui, mismatch: ContractMismatch) {
         let engine = mismatch.engine.to_string();
         let studio = mismatch.studio.to_string();

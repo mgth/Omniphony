@@ -8,7 +8,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::SharedState;
 use crate::host::commands::{gain, speakers};
 use crate::host::room_metres::{
@@ -132,7 +132,7 @@ impl DelayTool {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// Shown only while a speaker is selected, like the web editor.
     pub(crate) fn speaker_editor(&mut self, ui: &mut Ui) {
         let Some(index) = self.selection.speaker else {

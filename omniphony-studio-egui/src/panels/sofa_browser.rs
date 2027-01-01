@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Color32, RichText, Sense, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::engine_files;
 use crate::host::commands::sofa::{self, LicenseClass, LocalSofa, SofaEntry, SofaMeta};
 use crate::ui::{theme, widgets};
@@ -155,7 +155,7 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// The cache directory: `<config dir>/hrtf`, beside the rest of this
     /// host's state. The path is what goes to the renderer, so a renderer
     /// sharing the filesystem reads the file from here.

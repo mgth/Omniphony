@@ -10,12 +10,12 @@
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::speakers;
 use crate::i18n::t;
 use crate::model::layouts::Speaker;
 
-impl StudioSpike {
+impl StudioApp {
     /// Presets, Import, Export, Add — right of the Speakers header.
     ///
     /// All four are refused while the backend has the speakers frozen: the

@@ -80,7 +80,7 @@ Known differences and limits:
   namespaces for simultaneous sessions.
 - ProfilePanel is the tested extraction pattern; the remaining panels and
   context-backed help/section state still need gradual extraction. This work
-  does not claim that every panel is independent of StudioSpike.
+  does not claim that every panel is independent of StudioApp.
 
 ## Test layers
 

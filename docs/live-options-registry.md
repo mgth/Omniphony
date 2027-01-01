@@ -33,7 +33,7 @@ Progress:
   (`Live::option`),
   and writes it through the generic setter
   (`commands::engine::control_option`; from a panel,
-  `StudioSpike::set_option`). Its controls are drawn by hand in the panel that
+  `StudioApp::set_option`). Its controls are drawn by hand in the panel that
   owns them, most with their ranges written there; some still write the
   option's legacy alias. Both are counted by the ratchets below.
 - **Phase 3 (in progress)**: remaining `LiveParams` scalars fold in
@@ -506,7 +506,7 @@ Why these are not options:
    fails in CI when they drift).
 2. Draw its control in the Studio panel that owns it
    (`omniphony-studio-egui/src/panels/`): read the value with `Live::option`
-   and write it through the generic setter (`StudioSpike::set_option`).
+   and write it through the generic setter (`StudioApp::set_option`).
    That setter sends a string, a boolean or a number, and lowercases a
    string: an array value (`room_ratio`) or a case-sensitive one
    (`hrir_source`, which can hold a path) goes through a typed command of

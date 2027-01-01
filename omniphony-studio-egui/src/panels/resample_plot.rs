@@ -1,5 +1,5 @@
 //! The latency panel's reception-timed latency and rate plot.
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::ui::theme;
 use egui::{Color32, Pos2, RichText, Stroke, Ui, vec2};
 use std::collections::VecDeque;
@@ -10,7 +10,7 @@ const TARGET: Color32 = Color32::from_rgba_premultiplied(153, 128, 44, 153);
 const RATE: Color32 = Color32::from_rgb(0xd6, 0xff, 0x8c);
 const GRID: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn resample_plot(&mut self, ui: &mut Ui) {
         if ui
             .selectable_label(

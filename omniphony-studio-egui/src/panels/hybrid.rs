@@ -9,7 +9,7 @@
 
 use egui::{Color32, Pos2, RichText, Stroke, Ui, vec2};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::render;
 use crate::i18n::t;
 use crate::ui::{help, theme, widgets};
@@ -32,7 +32,7 @@ const CURVE_EDGE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
 /// inner backends' own parameters.
 pub type HybridTab = String;
 
-impl StudioSpike {
+impl StudioApp {
     /// The tab row, then either the mix panel or an inner backend's params.
     ///
     /// The inner backends are tuned through the same schema-generated controls

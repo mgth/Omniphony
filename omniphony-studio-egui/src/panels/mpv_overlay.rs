@@ -5,7 +5,7 @@
 //! mirrored is the view's business and lives here; pushing them, and pushing
 //! them again on a fresh connection, is the core's (`services::overlay`).
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::services::overlay::{OverlayPrefs, set_overlay_prefs};
 use crate::view::trails::TrailMode;
 use crate::view::volumes::GradientStop;
@@ -18,7 +18,7 @@ fn stops_flat(stops: &[GradientStop]) -> Vec<f32> {
         .collect()
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// What Studio is showing, in the overlay's terms.
     pub(crate) fn declare_overlay_prefs(&mut self) {
         let trails = &self.settings.trails;

@@ -15,7 +15,7 @@
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, RichText, TextFormat, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::SharedState;
 use crate::host::commands::layout_io::SessionToken;
 use crate::i18n::{t, tf};
@@ -375,7 +375,7 @@ fn guard_quit_request(
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// eframe also calls logic while hidden; quit guards must not depend on UI.
     pub(crate) fn guard_unsaved_quit(&mut self, ctx: &egui::Context) {
         self.advance_unsaved_quit(ctx);

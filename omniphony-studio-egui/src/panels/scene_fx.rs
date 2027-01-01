@@ -18,7 +18,7 @@
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, pos2, vec2};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::t;
 use crate::ui::icons::{self, Icon};
 use crate::view::objects::ObjectDisplayMode;
@@ -82,7 +82,7 @@ enum Press {
     Menu,
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn scene_fx_bar(&mut self, ctx: &egui::Context) {
         let mut anchors = (Rect::NOTHING, Rect::NOTHING);
         let bar = egui::Area::new(egui::Id::unique("scene-fx-bar"))

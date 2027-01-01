@@ -4,7 +4,7 @@
 
 use egui::{Align2, Color32, Id, RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::i18n::t;
 use crate::model::log_lines::{LogLevel, LogLine};
 use crate::ui::{layout::OverlayLayout, theme};
@@ -47,7 +47,7 @@ fn level_colours(level: LogLevel) -> (Color32, Color32) {
 /// Levels `control_log_level` accepts, in the select's order.
 pub const LOG_LEVELS: &[&str] = &["off", "error", "warn", "info", "debug", "trace"];
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn log_overlay(&mut self, ctx: &egui::Context, layout: &OverlayLayout) {
         let screen = ctx.content_rect();
         let left = layout.effective_width(crate::ui::layout::Side::Left) + SIDE_GAP;

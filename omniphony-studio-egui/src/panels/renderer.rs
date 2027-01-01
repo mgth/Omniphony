@@ -10,7 +10,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::SharedState;
 use crate::host::commands::{binaural, engine, render};
 use crate::i18n::{t, tf};
@@ -127,7 +127,7 @@ const METRICS: &[(&str, &str)] = &[
     ("chebyshev", "distance.metric.chebyshev"),
 ];
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn renderer_section(&mut self, ui: &mut Ui) {
         let (summary, embedded, decode_thread, path) = {
             let live = self.host.read();

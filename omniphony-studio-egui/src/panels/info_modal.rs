@@ -10,10 +10,10 @@
 //! anywhere outside, or Escape, closes it, and the absence of a button is what
 //! says so.
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::ui::{help, markup, theme, widgets};
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn info_modal(&mut self, ctx: &egui::Context) {
         let requested = ctx.data_mut(|d| {
             let overlay = d.get_temp::<help::Overlay>(help::overlay_request_id());

@@ -15,7 +15,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::channels::{
     Channel, CoordMode, PlacementMode, adm_polar_distance_m, adm_to_meters, adm_to_polar,
     build_layout_payload, effective_channels_for, family_label, family_placement, meters_to_adm,
@@ -33,7 +33,7 @@ use crate::view::gizmos::EditMode;
 // The panel
 // ---------------------------------------------------------------------------
 
-impl StudioSpike {
+impl StudioApp {
     /// The canonical channel the selection names, if it names one.
     pub(crate) fn selected_channel(&self) -> Option<String> {
         let id = self.selection.object.as_deref()?;

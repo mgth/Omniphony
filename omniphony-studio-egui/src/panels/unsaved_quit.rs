@@ -8,7 +8,7 @@
 
 use egui::RichText;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::engine::{self, SaveOutcome};
 use crate::i18n::t;
 use crate::ui::asked::Asked;
@@ -53,7 +53,7 @@ fn after_save(outcome: SaveOutcome, connected: bool) -> AfterSave {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     /// Logic-pass half of the prompt: finish a "save and quit" once the
     /// renderer answers. It runs from `App::logic`, which eframe calls even
     /// while the window is hidden, so a save confirmed behind a minimised

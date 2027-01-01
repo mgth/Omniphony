@@ -11,7 +11,7 @@
 
 use egui::Ui;
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::channels::{
     Family, LayoutSource, ModeSource, PlacementMode, families, family_label, family_placement,
     playing_family,
@@ -38,7 +38,7 @@ fn reason_text(reason: &str) -> &'static str {
     }
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn sources_2d_section(&mut self, ui: &mut Ui) {
         let (placement, synthetic, generator, phantom, processing, generators, phantom_listing) = {
             let live = self.host.read();

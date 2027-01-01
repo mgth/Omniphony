@@ -9,7 +9,7 @@
 
 use egui::{RichText, Ui};
 
-use crate::app::StudioSpike;
+use crate::app::StudioApp;
 use crate::host::commands::SharedState;
 use crate::host::commands::binaural as cmd;
 use crate::i18n::{t, tf};
@@ -184,7 +184,7 @@ fn text(doc: Option<&serde_json::Value>, path: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-impl StudioSpike {
+impl StudioApp {
     pub(crate) fn binaural_tab(&mut self, ui: &mut Ui) {
         let doc = {
             let live = self.host.read();
