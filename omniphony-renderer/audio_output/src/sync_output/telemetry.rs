@@ -85,20 +85,19 @@ impl SyncTelemetry {
     ///
     /// Kept as one number, the ring frame heard at time 0 of the reference
     /// clock, so that a reader never pairs one cycle's time with another's
-    /// position.
+    /// position. It is released: who reads it also sees what came before the
+    /// cycle, that the output had started for one.
     pub fn publish_heard(&self, t_s: f64, play_position: f64, heard_delay_s: f64, rate: f64) {
         put(&self.heard_rate, rate);
-        put(
-            &self.heard_origin,
-            play_position - (t_s + heard_delay_s) * rate,
-        );
+        let origin = play_position - (t_s + heard_delay_s) * rate;
+        self.heard_origin.store(origin.to_bits(), Ordering::Release);
     }
 
     /// The ring frame the listener hears at `now_s` on the reference clock
     /// (fractional, and negative before the first frame is out); `None`
     /// before the first cycle.
     pub fn heard_frame(&self, now_s: f64) -> Option<f64> {
-        let origin = get(&self.heard_origin);
+        let origin = f64::from_bits(self.heard_origin.load(Ordering::Acquire));
         (!origin.is_nan()).then(|| origin + now_s * get(&self.heard_rate))
     }
 

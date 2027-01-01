@@ -168,6 +168,30 @@ impl OutputStream for Playing {
     }
 }
 
+/// One that starts just after it has first said that it does not play.
+struct Starting(Playing, Cell<bool>);
+
+impl OutputStream for Starting {
+    fn is_streaming(&self) -> bool {
+        let streams = self.1.replace(true);
+        if !streams {
+            let mut given = self.0.0.borrow_mut();
+            given.pace = given.pace.map(|(rate, _)| (rate, Instant::now()));
+            given.play();
+        }
+        streams
+    }
+    fn refusal(&self) -> Option<String> {
+        None
+    }
+    fn holds_device(&self) -> bool {
+        false
+    }
+    fn invalidated(&self) -> bool {
+        self.1.get() && self.0.invalidated()
+    }
+}
+
 /// The part of a device's output that plays: its callback, run when the host
 /// asks for its state.
 struct Callback {
@@ -271,6 +295,8 @@ struct Host {
     open_output: Box<OpenOutput>,
     /// Whether the outputs opened from here on play at their rate.
     paced: Rc<Cell<bool>>,
+    /// Whether the next one opened is yet to start.
+    starting: Rc<Cell<bool>>,
     /// What each output opened was given, in order.
     outputs: Rc<RefCell<Vec<Rc<RefCell<Given>>>>>,
 }
@@ -316,6 +342,8 @@ impl Host {
         let opened = Rc::clone(&outputs);
         let paced = Rc::<Cell<bool>>::default();
         let pace = Rc::clone(&paced);
+        let starting = Rc::<Cell<bool>>::default();
+        let starts = Rc::clone(&starting);
         Self {
             engine,
             epoch: None,
@@ -334,11 +362,17 @@ impl Host {
                 };
                 let given = Rc::new(RefCell::new(given));
                 opened.borrow_mut().push(Rc::clone(&given));
+                let output: Box<dyn OutputStream> = if starts.take() {
+                    Box::new(Starting(Playing(given), Cell::default()))
+                } else {
+                    Box::new(Playing(given))
+                };
                 let mapping = engine.output_channel_mapping();
-                let device = Device::playing(Box::new(Playing(given)), producer, format, mapping);
+                let device = Device::playing(output, producer, format, mapping);
                 Ok((device, Some(AHEAD)))
             }),
             paced,
+            starting,
             outputs,
         }
     }
@@ -629,6 +663,25 @@ fn another_rate_waits_for_the_device_as_it_is() {
             // (It is asked twice before each sleep of the wait.)
             assert!(asked.get() < 10, "{} times", asked.get());
         }
+    }
+}
+
+/// One that starts between two looks at it is not taken for one that has
+/// stopped: all of it plays.
+#[test]
+fn another_rate_waits_for_an_output_that_is_starting() {
+    let whole = straight(1..=6);
+    for on in [true, false] {
+        let mut host = Host::new(on);
+        host.paced.set(true);
+        host.starting.set(true);
+        host.packets(1..=6);
+        host.packets(OTHER_RATE..=OTHER_RATE + 1);
+        host.end();
+        let (played, all) = (host.played(), 6 * PACKET);
+        assert_eq!(played.len(), 2, "{on}");
+        assert!(played[0].len() >= all, "{on}: {}", played[0].len());
+        assert!(played[0][..all] == whole[..all], "{on}");
     }
 }
 

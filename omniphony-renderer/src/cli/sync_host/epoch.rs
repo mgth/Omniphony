@@ -484,8 +484,10 @@ impl Epoch {
         // has played and stopped is not waited for.)
         let playing = |ep: &Self| {
             ep.device.as_ref().is_some_and(|d| {
-                let (gone, streams) = (d.output.invalidated(), d.output.is_streaming());
+                let gone = d.output.invalidated();
+                // (Read first: an output that starts in between has not stopped.)
                 let heard = ep.telemetry.heard_frame(reference_now_s());
+                let streams = d.output.is_streaming();
                 // (Or a cycle more, for one of long cycles.)
                 let holds = ep
                     .telemetry
