@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Domain-state appliers, copied from the Tauri host
 //! (`src-tauri/src/osc_listener.rs`). These are pure functions over `AppState`;
 //! keep them in sync with the host.
@@ -348,13 +347,6 @@ fn normalized_layout_domain_speaker(raw: LayoutDomainSpeakerState) -> Speaker {
         freq_high,
         correction_filter,
     }
-}
-
-pub fn layout_update_payload(s: &AppState) -> serde_json::Value {
-    serde_json::json!({
-        "layouts": s.layouts,
-        "selectedLayoutKey": s.selected_layout_key
-    })
 }
 
 pub fn apply_layout_domain_state(s: &mut AppState, value: &str) -> bool {
