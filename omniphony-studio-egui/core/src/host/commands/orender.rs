@@ -14,6 +14,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const ORENDER_SERVICE_NAME: &str = "omniphony-renderer";
 
 struct OrenderLaunchSpec {
@@ -414,6 +415,7 @@ pub fn renderer_mismatch(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn run_command(mut cmd: ProcessCommand, action: &str) -> Result<String, String> {
     // Actions can include an interactive elevation prompt; timing out its
     // parent does not cancel the elevated action. Short limits apply only to
@@ -424,6 +426,7 @@ fn run_command(mut cmd: ProcessCommand, action: &str) -> Result<String, String> 
 }
 
 /// What a finished command printed, or why it failed.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn command_result(output: &std::process::Output, action: &str) -> Result<String, String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -1043,6 +1046,7 @@ pub fn get_orender_service_status() -> Result<OrenderServiceStatus, String> {
 /// Installing the service makes it the owner of the renderer, so turn off the
 /// auto-start watchdog — otherwise it would spawn a competing CLI standby — and
 /// suppress any in-flight check. The user can re-enable auto-start afterwards.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn disable_autostart_for_service(state: &SharedState) {
     if let Err(error) = state.config.update(|cfg| cfg.auto_start_renderer = false) {
         log::warn!("[osc] {error}");
@@ -1355,7 +1359,7 @@ pub fn launch_orender(
 pub fn stop_orender(state: &SharedState) {
     // A manual stop is deliberate: suppress the auto-start watchdog so it does
     // not immediately respawn the renderer the user just asked to stop. Cleared
-    // on the next manual launch or settings save (both re-arm the watchdog).
+    // by the next manual launch, or by turning auto-start back on.
     state.watchdog.lock().unwrap().suppressed = true;
     send(state, osc_contract::CONTROL_QUIT, []);
 }
