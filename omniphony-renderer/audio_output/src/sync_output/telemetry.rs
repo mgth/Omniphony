@@ -1,7 +1,9 @@
 //! What the output core publishes for display and diagnostics.
 //!
 //! One relaxed store per field per callback; readers (OSC, Studio, the diag
-//! plot) poll whenever they like. Floats are stored as bits.
+//! plot) poll whenever they like. Floats are stored as bits. The exceptions
+//! are the heard origin and the next cycle, which the host acts on: they are
+//! stored with `Release` and read with `Acquire`, and must stay so.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
