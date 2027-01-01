@@ -6,8 +6,7 @@
 
 use rosc::OscType;
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use super::{SharedState, send};
 use crate::host::services::profile_steps::{Pending, Step};
 use crate::osc_contract;
 
@@ -17,19 +16,18 @@ type Session<'a> = std::sync::MutexGuard<'a, u64>;
 
 /// Queue a profile operation. It ends the editing context, and whatever step
 /// an earlier action still had to come.
-fn send_operation(state: &SharedState, _session: &Session, address: &str, args: Vec<OscType>) {
+fn send_operation(
+    state: &SharedState,
+    _session: &Session,
+    address: &'static str,
+    args: Vec<OscType>,
+) {
     {
         let mut live = state.inner.lock().unwrap();
         live.layout_context_generation = live.layout_context_generation.wrapping_add(1);
         live.profile_step = None;
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: address.to_string(),
-            args,
-        },
-    );
+    send(state, address, args);
 }
 
 /// Switch profiles. The renderer discards the outgoing profile's unsaved
@@ -324,10 +322,7 @@ mod tests {
         assert_eq!(address, osc_contract::CONTROL_PROFILE_SWITCH);
         assert_eq!(
             args,
-            &vec![
-                rosc::OscType::String("B".into()),
-                rosc::OscType::String("save".into())
-            ]
+            &vec![OscType::String("B".into()), OscType::String("save".into())]
         );
         assert!(state.inner.lock().unwrap().save_requested);
 
@@ -335,7 +330,7 @@ mod tests {
         let crate::osc::Control::Send { args, .. } = rx.try_recv().unwrap() else {
             panic!();
         };
-        assert_eq!(args, vec![rosc::OscType::String("B".into())]);
+        assert_eq!(args, vec![OscType::String("B".into())]);
 
         // Another client switched before the answer came.
         state.inner.lock().unwrap().app.active_profile = Some("B".into());

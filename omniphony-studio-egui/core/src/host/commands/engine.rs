@@ -3,39 +3,25 @@
 //!
 //! Each command forwards a value to the renderer over OSC.
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use rosc::OscType;
+
+use super::{SharedState, send};
 use crate::host::channels::{CoordMode, Family, PlacementMode};
 use crate::osc_contract;
 
 fn control_save_config(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_SAVE_CONFIG.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_SAVE_CONFIG, []);
 }
 
 pub fn control_reload_config(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_RELOAD_CONFIG.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_RELOAD_CONFIG, []);
 }
 
 /// Restart the renderer's pipeline, keeping the unsaved edits: they come
 /// back unsaved. For a change only a restart applies (a new bridge), which
 /// must not save everything else behind the user's back.
 pub fn control_restart(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_RESTART.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_RESTART, []);
 }
 
 /// The Save button: the model remembers that a save was asked for — the
@@ -102,12 +88,10 @@ pub fn control_log_level(state: &SharedState, value: String) {
         return;
     }
     state.inner.lock().unwrap().app.log_level = Some(trimmed.clone());
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_LOG_LEVEL.to_string(),
-            value: trimmed,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_LOG_LEVEL,
+        [OscType::String(trimmed)],
     );
 }
 
@@ -117,12 +101,10 @@ pub fn control_ramp_mode(state: &SharedState, value: String) {
         return;
     }
     state.inner.lock().unwrap().app.audio.ramp_mode = Some(trimmed.clone());
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_RAMP_MODE.to_string(),
-            value: trimmed,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RAMP_MODE,
+        [OscType::String(trimmed)],
     );
 }
 
@@ -148,10 +130,10 @@ pub fn control_option(state: &SharedState, key: String, value: serde_json::Value
         return;
     }
     let arg = match &value {
-        serde_json::Value::String(s) => rosc::OscType::String(s.trim().to_ascii_lowercase()),
-        serde_json::Value::Bool(b) => rosc::OscType::Int(if *b { 1 } else { 0 }),
+        serde_json::Value::String(s) => OscType::String(s.trim().to_ascii_lowercase()),
+        serde_json::Value::Bool(b) => OscType::Int(if *b { 1 } else { 0 }),
         serde_json::Value::Number(n) => match n.as_f64() {
-            Some(f) if f.is_finite() => rosc::OscType::Float(f as f32),
+            Some(f) if f.is_finite() => OscType::Float(f as f32),
             _ => return,
         },
         _ => return,
@@ -160,12 +142,10 @@ pub fn control_option(state: &SharedState, key: String, value: serde_json::Value
     // registry showing a value the renderer never heard about is the failure
     // this command exists to avoid.
     state.inner.lock().unwrap().set_option(&k, value);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OPTION.to_string(),
-            args: vec![rosc::OscType::String(k), arg],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OPTION,
+        [OscType::String(k), arg],
     );
 }
 
@@ -178,12 +158,10 @@ pub fn apply_option_group(state: &SharedState, group: &str) {
         return;
     }
     state.inner.lock().unwrap().clear_group_pending(group);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OPTIONS_APPLY.to_string(),
-            args: vec![rosc::OscType::String(group.to_owned())],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OPTIONS_APPLY,
+        [OscType::String(group.to_owned())],
     );
 }
 
@@ -230,16 +208,14 @@ pub fn set_object_generator_param(
             }
         }
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OBJECT_GENERATOR_PARAM.to_string(),
-            args: vec![
-                rosc::OscType::String(generator.to_owned()),
-                rosc::OscType::String(key),
-                arg,
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OBJECT_GENERATOR_PARAM,
+        [
+            OscType::String(generator.to_owned()),
+            OscType::String(key),
+            arg,
+        ],
     );
 }
 
@@ -264,12 +240,10 @@ pub fn set_phantom_extract_param(state: &SharedState, key: &str, value: serde_js
         &key,
         &value,
     );
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_PHANTOM_EXTRACT_PARAM.to_string(),
-            args: vec![rosc::OscType::String(key), arg],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_PHANTOM_EXTRACT_PARAM,
+        [OscType::String(key), arg],
     );
 }
 
@@ -302,15 +276,13 @@ pub fn set_placement_mode(state: &SharedState, family: Family, mode: Option<Plac
         );
     }
     (state.waker)();
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_PLACEMENT_MODE.to_string(),
-            args: vec![
-                rosc::OscType::String(family.as_str().to_owned()),
-                rosc::OscType::String(mode.map_or("inherit", PlacementMode::as_str).to_owned()),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_PLACEMENT_MODE,
+        [
+            OscType::String(family.as_str().to_owned()),
+            OscType::String(mode.map_or("inherit", PlacementMode::as_str).to_owned()),
+        ],
     );
 }
 
@@ -400,15 +372,13 @@ pub fn preview_placement_layout(state: &SharedState, family: Family, payload: se
 }
 
 fn control_placement_layout(state: &SharedState, family: Family, value: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_PLACEMENT_LAYOUT.to_string(),
-            args: vec![
-                rosc::OscType::String(family.as_str().to_owned()),
-                rosc::OscType::String(value),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_PLACEMENT_LAYOUT,
+        [
+            OscType::String(family.as_str().to_owned()),
+            OscType::String(value),
+        ],
     );
 }
 
@@ -440,24 +410,20 @@ pub fn control_drc_mode(state: &SharedState, value: String) {
     // one that tells the renderer, so a view never writes it (ARCHITECTURE.md).
     // The renderer's echo replaces it a moment later.
     state.inner.lock().unwrap().app.drc_mode = Some(value.clone());
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_INPUT_DRC_MODE.to_string(),
-            value,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_INPUT_DRC_MODE,
+        [OscType::String(value)],
     );
 }
 
 pub fn control_drc_weight(state: &SharedState, value: f32) {
     let clamped = value.clamp(0.0, 1.0);
     state.inner.lock().unwrap().app.drc_weight = Some(clamped);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_INPUT_DRC_WEIGHT.to_string(),
-            value: clamped,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_INPUT_DRC_WEIGHT,
+        [OscType::Float(clamped)],
     );
 }
 
@@ -465,22 +431,15 @@ pub fn control_export_layout(state: &SharedState, name: Option<String>) {
     if let Some(raw) = name {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            send_control(
-                &state.osc_tx,
-                OscControlMsg::SendString {
-                    address: osc_contract::CONTROL_LAYOUT_EXPORT.to_string(),
-                    value: trimmed.to_string(),
-                },
+            send(
+                state,
+                osc_contract::CONTROL_LAYOUT_EXPORT,
+                [OscType::String(trimmed.to_string())],
             );
             return;
         }
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_LAYOUT_EXPORT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_LAYOUT_EXPORT, []);
 }
 
 #[cfg(test)]
