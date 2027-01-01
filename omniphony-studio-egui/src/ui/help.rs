@@ -179,8 +179,6 @@ pub enum Trigger<'a> {
     /// The centred overlay, for a `<prefix>.infoTitle` / `.infoBody` pair: the
     /// label heads a whole block, and its help is about the block.
     Info(&'a str),
-    /// The centred overlay, for a title key and a body key.
-    InfoKeys(&'a str, &'a str),
 }
 
 /// Make `text_rect` — a label already painted — open what `what` names.
@@ -191,10 +189,6 @@ pub fn trigger_any(ui: &Ui, text_rect: egui::Rect, what: Trigger<'_>) {
             let response =
                 ui.interact(text_rect, Id::unique(("help-info", prefix)), Sense::click());
             overlay_trigger(ui, &response, || Overlay::info(prefix));
-        }
-        Trigger::InfoKeys(title, body) => {
-            let response = ui.interact(text_rect, Id::unique(("help-info", title)), Sense::click());
-            overlay_trigger(ui, &response, || Overlay::keys(title, body));
         }
     }
 }
@@ -414,15 +408,7 @@ mod tests {
                 // A panel's width, so the card has to wrap to a few lines.
                 ui.set_max_width(400.0);
                 let mut on = false;
-                crate::ui::widgets::switch_row_help_leading(
-                    ui,
-                    |ui| {
-                        ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
-                    },
-                    "Auto-gain (anti-clip)",
-                    help,
-                    &mut on,
-                );
+                crate::ui::widgets::switch_row_help(ui, "Auto-gain (anti-clip)", help, &mut on);
                 block = ui.min_rect();
             });
         });

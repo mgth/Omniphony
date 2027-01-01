@@ -64,6 +64,8 @@ pub fn control_binaural_mode(state: &SharedState, value: String) {
     );
 }
 
+/// Called by no panel yet: the ears' rows have a mute and no gain. Studio's
+/// only sender of this address.
 pub fn control_ear_gain(state: &SharedState, ear: u32, value: f32) {
     // Headphone L/R output gain: dedicated ear params (the ears no longer
     // ride the first two per-speaker slots).

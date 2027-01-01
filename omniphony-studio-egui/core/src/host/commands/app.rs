@@ -1,5 +1,6 @@
-//! App-level commands: the full UI state snapshot, OSC connection config
-//! (load/save + metering toggle) and the About box.
+//! App-level commands: connecting to a renderer, the metering and
+//! playout-sync switches, the host's own switches (auto-start, keep-alive),
+//! the log and the About box.
 //!
 //! These touch the shared [`AppState`] and the on-disk OSC config rather than
 //! only forwarding over OSC.
@@ -7,7 +8,6 @@
 //! [`AppState`]: crate::model::app_state::AppState
 
 use super::SharedState;
-use crate::host::config::OscConfig;
 use crate::osc::Control;
 
 /// Return type for [`get_about_info`]. Public so the UI crate can name it; its
@@ -213,24 +213,6 @@ pub fn take_backend_file_error(
     }
 }
 
-pub fn get_state(state: &SharedState) -> serde_json::Value {
-    let s = state.inner.lock().unwrap();
-    serde_json::to_value(&s.app).unwrap_or(serde_json::Value::Null)
-}
-
-pub fn get_osc_config(state: &SharedState) -> OscConfig {
-    state.config.snapshot()
-}
-
-/// Hostname loopback test used by the auto-start watchdog.
-pub fn host_is_local(host: &str) -> bool {
-    let host = host.trim().trim_matches(['[', ']']);
-    host.is_empty()
-        || host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host.starts_with("127.")
-}
-
 /// Whether the renderer shares this machine's file system, as every path
 /// picker decides it ([`engine_files::engine_shares_files_now`]): its local
 /// role, and its locality proof when it gives one. A loopback address alone
@@ -266,34 +248,6 @@ pub fn get_about_info() -> AboutInfo {
         repository_url: "https://github.com/mgth/Omniphony",
         description: "Omniphony is an open spatial-audio project built around realtime rendering, transport, control, and monitoring tools for object-based audio workflows. Omniphony Studio is the visual control surface of that ecosystem.",
     }
-}
-
-pub fn save_osc_config(state: &SharedState, mut config: OscConfig) -> Result<(), String> {
-    state.config.update(|persisted| {
-        config.last_layout_import_dir = persisted.last_layout_import_dir.clone();
-        // Only pairing and Forget change which engines were paired.
-        config.paired_targets = persisted.paired_targets.clone();
-        *persisted = config.clone();
-    })?;
-    // A config change re-arms the auto-start watchdog after a failure streak.
-    state.watchdog.lock().unwrap().rearm();
-    state.inner.lock().unwrap().osc_metering_enabled =
-        Some(if config.osc_metering_enabled { 1 } else { 0 });
-    let _ = state.osc_tx.send(Control::SetMetering {
-        enabled: config.osc_metering_enabled,
-    });
-    connect_to(state, &config.host, config.osc_rx_port)?;
-    Ok(())
-}
-
-pub fn control_osc_metering(state: &SharedState, enable: i32) -> Result<(), String> {
-    let enabled = enable != 0;
-    state
-        .config
-        .update(|cfg| cfg.osc_metering_enabled = enabled)?;
-    state.inner.lock().unwrap().osc_metering_enabled = Some(if enabled { 1 } else { 0 });
-    let _ = state.osc_tx.send(Control::SetMetering { enabled });
-    Ok(())
 }
 
 #[cfg(test)]

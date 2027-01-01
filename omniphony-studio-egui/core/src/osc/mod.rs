@@ -18,7 +18,6 @@ pub(crate) mod issued;
 mod link;
 pub mod pairing_desk;
 pub(crate) use link::LOST_PAIRING;
-#[allow(dead_code)]
 pub mod parser;
 mod playout;
 pub mod secure;

@@ -360,7 +360,7 @@ impl DisplayPrefs {
 /// not kept, with the reason. The destructuring lists every field, so a new
 /// setting does not compile until someone decides which it is
 /// (docs/persistence-policy.md: view state is kept unless there is a reason).
-#[allow(dead_code)]
+#[allow(dead_code)] // never called: that it compiles is the check
 fn every_display_setting_is_classified(settings: &ViewSettings, volume: &VolumeSettings) {
     let ViewSettings {
         // Kept.

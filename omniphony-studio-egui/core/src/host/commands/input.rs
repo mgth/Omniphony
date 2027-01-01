@@ -163,6 +163,8 @@ pub fn apply_input(state: &SharedState) {
     control_input_config_apply(state);
 }
 
+/// An alias of the apply above (docs/osc-control-contract.md). Called by no
+/// panel: Studio's only sender of this address.
 pub fn control_input_apply(state: &SharedState) {
     send(state, osc_contract::CONTROL_INPUT_APPLY, []);
 }

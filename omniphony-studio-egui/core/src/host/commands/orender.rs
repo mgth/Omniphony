@@ -1,6 +1,6 @@
 //! orender launch + service management: resolving the launch spec (bundled vs
 //! configured paths), spawning/stopping the renderer directly, and install /
-//! uninstall / start / stop of the OS service (systemd user unit on Linux, SC on
+//! uninstall / restart of the OS service (systemd user unit on Linux, SC on
 //! Windows), plus a PipeWire restart helper.
 //!
 //! The private helpers below are platform glue used only by these commands.
@@ -14,6 +14,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const ORENDER_SERVICE_NAME: &str = "omniphony-renderer";
 
 struct OrenderLaunchSpec {
@@ -414,6 +415,7 @@ pub fn renderer_mismatch(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn run_command(mut cmd: ProcessCommand, action: &str) -> Result<String, String> {
     // Actions can include an interactive elevation prompt; timing out its
     // parent does not cancel the elevated action. Short limits apply only to
@@ -424,6 +426,7 @@ fn run_command(mut cmd: ProcessCommand, action: &str) -> Result<String, String> 
 }
 
 /// What a finished command printed, or why it failed.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn command_result(output: &std::process::Output, action: &str) -> Result<String, String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -791,29 +794,6 @@ fn windows_service_config_dir() -> String {
     PathBuf::from(base).join("omniphony").display().to_string()
 }
 
-#[cfg(target_os = "windows")]
-fn run_elevated_windows(program: &str, args: &[String], action: &str) -> Result<String, String> {
-    let arg_list = if args.is_empty() {
-        "@()".to_string()
-    } else {
-        format!(
-            "@({})",
-            args.iter()
-                .map(|arg| powershell_single_quote(arg))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    let command = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        powershell_single_quote(program),
-        arg_list
-    );
-    let mut cmd = ProcessCommand::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
-    run_command(cmd, action)
-}
-
 /// Which word of an `ExecStart=` line is being written: systemd substitutes
 /// `$NAME` in the arguments, and not in the path of the executable.
 #[cfg(any(target_os = "linux", test))]
@@ -1066,6 +1046,7 @@ pub fn get_orender_service_status() -> Result<OrenderServiceStatus, String> {
 /// Installing the service makes it the owner of the renderer, so turn off the
 /// auto-start watchdog — otherwise it would spawn a competing CLI standby — and
 /// suppress any in-flight check. The user can re-enable auto-start afterwards.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn disable_autostart_for_service(state: &SharedState) {
     if let Err(error) = state.config.update(|cfg| cfg.auto_start_renderer = false) {
         log::warn!("[osc] {error}");
@@ -1205,50 +1186,6 @@ pub fn uninstall_orender_service(app: &HostPaths) -> Result<(), String> {
                 &windows_service_config_dir(),
             ));
         }
-        return Ok(());
-    }
-
-    #[allow(unreachable_code)]
-    Err("service management is not supported on this platform".to_string())
-}
-
-pub fn start_orender_service() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let service_name = linux_user_service_name();
-        run_user_systemctl(&["start", &service_name], "start service")?;
-        return Ok(());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        run_elevated_windows(
-            "sc.exe",
-            &["start".to_string(), ORENDER_SERVICE_NAME.to_string()],
-            "start service",
-        )?;
-        return Ok(());
-    }
-
-    #[allow(unreachable_code)]
-    Err("service management is not supported on this platform".to_string())
-}
-
-pub fn stop_orender_service() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let service_name = linux_user_service_name();
-        run_user_systemctl(&["stop", &service_name], "stop service")?;
-        return Ok(());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        run_elevated_windows(
-            "sc.exe",
-            &["stop".to_string(), ORENDER_SERVICE_NAME.to_string()],
-            "stop service",
-        )?;
         return Ok(());
     }
 
@@ -1422,7 +1359,7 @@ pub fn launch_orender(
 pub fn stop_orender(state: &SharedState) {
     // A manual stop is deliberate: suppress the auto-start watchdog so it does
     // not immediately respawn the renderer the user just asked to stop. Cleared
-    // on the next manual launch or settings save (both re-arm the watchdog).
+    // by the next manual launch, or by turning auto-start back on.
     state.watchdog.lock().unwrap().suppressed = true;
     send(state, osc_contract::CONTROL_QUIT, []);
 }

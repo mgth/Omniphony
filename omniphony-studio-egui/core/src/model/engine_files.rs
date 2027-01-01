@@ -3,7 +3,6 @@
 
 /// A backend script file fetched for the editor.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // read by the script editor, a later panel
 pub struct BackendFile {
     pub backend: String,
     pub key: String,

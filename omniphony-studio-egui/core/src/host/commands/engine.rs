@@ -20,6 +20,9 @@ pub fn control_reload_config(state: &SharedState) {
 /// Restart the renderer's pipeline, keeping the unsaved edits: they come
 /// back unsaved. For a change only a restart applies (a new bridge), which
 /// must not save everything else behind the user's back.
+///
+/// Called by no panel yet: the bridge list waits for it
+/// (docs/persistence-policy.md, `input.bridges.applyNote`).
 pub fn control_restart(state: &SharedState) {
     send(state, osc_contract::CONTROL_RESTART, []);
 }
@@ -427,6 +430,9 @@ pub fn control_drc_weight(state: &SharedState, value: f32) {
     );
 }
 
+/// The renderer writes its layout to a file of its own, where Studio's Export
+/// writes one here. Called by no panel yet: Studio's only sender of this
+/// address.
 pub fn control_export_layout(state: &SharedState, name: Option<String>) {
     if let Some(raw) = name {
         let trimmed = raw.trim();

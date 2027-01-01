@@ -9,7 +9,7 @@ The spike answers the phase 0 questions with numbers measured on one machine.
 It is not a Studio replacement: no energy volumes, no trails, no option
 round-trips to the renderer, no Windows or macOS build.
 
-![egui spike, 64 synthetic objects at 100 Hz](../../omniphony-studio-egui/spike-screenshot.png)
+![egui spike, 64 synthetic objects at 100 Hz](studio-native-ui-spike.png)
 
 ## What was built
 

@@ -25,7 +25,6 @@ use super::gain::TestAsk;
 use super::tests::{announce_guarding, announce_nothing, refuse_as_stale, state_with_outbox};
 use super::*;
 use crate::host::channels::{Family, PlacementMode};
-use crate::host::config::OscConfig;
 use crate::host::services::{speaker_test, test_stops};
 use crate::model::app_state::{MirrorAxes, RenderBridges, RoomRatio, SourceBounds};
 use crate::model::binaural::{OutputMode, TrackingSource};
@@ -99,17 +98,11 @@ fn app() {
             app::set_playout_sync(s, true);
             app::set_playout_sync(s, false);
             app::set_meter_rate_hz(s, 30.0);
-            app::control_osc_metering(s, 0).unwrap();
+            app::set_metering_enabled(s, false);
             // A test still playing is stopped where it plays.
             speaker_test::start(s, 1, 0.0, "test_only".into(), "hold");
             app::connect_to(s, "192.0.2.10", 9001).unwrap();
-            let config = OscConfig {
-                host: "[192.0.2.11]".into(),
-                osc_rx_port: 9002,
-                osc_metering_enabled: true,
-                ..app::get_osc_config(s)
-            };
-            app::save_osc_config(s, config).unwrap();
+            app::connect_to(s, "[192.0.2.11]", 9002).unwrap();
         },
         r#"
             [metering true]
@@ -120,7 +113,6 @@ fn app() {
             speaker_test Int(1) Float(1.0) String("test_only")
             speaker_test Int(-1) Float(0.0) String("test_only")
             [reconnect 1] 192.0.2.10:9001
-            [metering true]
             [reconnect 2] 192.0.2.11:9002
         "#,
     );
@@ -794,14 +786,6 @@ fn speakers() {
             speakers::control_layout_config_apply(s);
             speakers::apply_layout_document(s, json!({}));
             speakers::control_speakers_config(s, json!({ "b": null }));
-            speakers::control_speaker_az(s, -1, 30.0);
-            speakers::control_speaker_el(s, 1, 15.0);
-            speakers::control_speaker_distance(s, 1, 0.0);
-            speakers::control_speaker_x(s, 1, 2.0);
-            speakers::control_speaker_y(s, 1, -2.0);
-            speakers::control_speaker_z(s, 1, 0.5);
-            speakers::control_speaker_coord_mode(s, 1, " Cartesian ".into());
-            speakers::control_speaker_coord_mode(s, 1, "other".into());
             speakers::control_speaker_delay(s, 1, -1.0);
             speakers::control_speaker_correction_filter(s, 1, Some(" /f.wav ".into()), None);
             speakers::clear_speaker_correction_filter(s, 1, None);
@@ -812,14 +796,7 @@ fn speakers() {
             let file = Some("/f.wav".into());
             speakers::control_speaker_correction_filter(s, 1, file, Some(shown.clone()));
             speakers::clear_speaker_correction_filter(s, 1, Some(shown));
-            speakers::control_speaker_spatialize(s, 1, 0);
-            speakers::control_speaker_name(s, 1, " Ls ".into());
-            speakers::control_speaker_name(s, 1, " ".into());
-            speakers::control_speaker_freq_low(s, 1, 80.0);
-            speakers::control_speaker_freq_low(s, 1, 0.0);
-            speakers::control_speaker_freq_high(s, 1, 120.0);
             speakers::control_speakers_apply(s);
-            speakers::control_speakers_add(s, " ".into(), 1.0, 2.0, 0.0, 1, -1.0);
             speakers::control_speakers_remove(s, -1);
             speakers::control_speakers_move(s, 2, -1);
         },
@@ -835,26 +812,11 @@ fn speakers() {
             config/layout String("{}")
             config/layout/apply
             config/speakers String("{\"b\":null}")
-            config/layout String("{\"speakerEdits\":[{\"azimuth\":30.0,\"id\":0}]}")
-            config/layout String("{\"speakerEdits\":[{\"elevation\":15.0,\"id\":1}]}")
-            config/layout String("{\"speakerEdits\":[{\"distance\":0.009999999776482582,\"id\":1}]}")
-            config/layout String("{\"speakerEdits\":[{\"id\":1,\"x\":1.0}]}")
-            config/layout String("{\"speakerEdits\":[{\"id\":1,\"y\":-1.0}]}")
-            config/layout String("{\"speakerEdits\":[{\"id\":1,\"z\":0.5}]}")
-            config/layout String("{\"speakerEdits\":[{\"coordMode\":\"cartesian\",\"id\":1}]}")
-            config/layout String("{\"speakerEdits\":[{\"coordMode\":\"polar\",\"id\":1}]}")
             config/speakers String("{\"speakerEdits\":[{\"delayMs\":0.0,\"id\":1}]}")
             config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":\"/f.wav\",\"id\":1,\"replacesMeasured\":null}]}")
             config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":null,\"id\":1,\"replacesMeasured\":null}]}")
             config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":\"/f.wav\",\"id\":1,\"replacesMeasured\":{\"hash\":\"0123456789abcdef\",\"sourceRate\":44100}}]}")
             config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":null,\"id\":1,\"replacesMeasured\":{\"hash\":\"0123456789abcdef\",\"sourceRate\":44100}}]}")
-            config/layout String("{\"speakerEdits\":[{\"id\":1,\"spatialize\":false}]}")
-            config/layout String("{\"speakerEdits\":[{\"id\":1,\"name\":\"Ls\"}]}")
-            config/layout String("{\"speakerEdits\":[{\"freqLow\":80.0,\"id\":1}]}")
-            config/layout String("{\"speakerEdits\":[{\"freqLow\":null,\"id\":1}]}")
-            config/layout String("{\"speakerEdits\":[{\"freqHigh\":120.0,\"id\":1}]}")
-            config/layout/apply
-            config/layout String("{\"addSpeaker\":{\"azimuth\":1.0,\"delayMs\":0.0,\"distance\":0.009999999776482582,\"elevation\":2.0,\"name\":\"speaker\",\"spatialize\":true}}")
             config/layout/apply
             config/layout String("{\"removeSpeaker\":0}")
             config/layout/apply

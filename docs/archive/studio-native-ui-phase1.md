@@ -9,7 +9,7 @@ written specification of each visual element (geometry, material, blending,
 render order, state rules, data source) extracted from the sources first; those
 specifications are in [`studio-native-ui-specs/`](studio-native-ui-specs/).
 
-![phase 1, 24 synthetic objects at 100 Hz with the object energy field](../../omniphony-studio-egui/phase1-screenshot.png)
+![phase 1, 24 synthetic objects at 100 Hz with the object energy field](studio-native-ui-phase1.png)
 
 ## Architecture
 

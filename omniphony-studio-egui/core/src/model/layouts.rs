@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use omniphony_geometry::f64 as geometry;
 use serde::{Deserialize, Serialize};
 use std::path::Path;

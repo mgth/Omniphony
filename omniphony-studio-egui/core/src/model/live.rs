@@ -14,7 +14,6 @@ use crate::model::trails::{TRAIL_MAX_POINTS, TRAIL_MIN_POINT_INTERVAL, Trail, Tr
 use crate::osc::gain_table::{GainTable, GainTableTransfers};
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // read by the object-test editor, a later panel
 pub struct ObjectTestPosition {
     pub x: f64,
     pub y: f64,
@@ -347,7 +346,6 @@ impl Live {
         self.option(key).and_then(|v| v.as_f64())
     }
 
-    #[allow(dead_code)] // used by the bool options of panels not ported yet
     /// Whether the connected renderer declares `key` in its options schema,
     /// so a write to it is taken. `false` before the schema arrives and for
     /// an option the renderer does not know.

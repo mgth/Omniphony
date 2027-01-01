@@ -417,7 +417,6 @@ mod tests {
             live.clone(),
             tx,
             "/nonexistent/omniphony-studio-test".into(),
-            0,
             crate::host::commands::HostPaths::default(),
             stats.clone(),
             Arc::new(|| {}),
