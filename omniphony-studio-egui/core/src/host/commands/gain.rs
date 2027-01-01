@@ -4,8 +4,9 @@
 //!
 //! Each command forwards a value to the renderer over OSC.
 
-use super::OscControlMsg;
-use super::{SharedState, send_control, send_json_control};
+use rosc::OscType;
+
+use super::{SharedState, send, send_json};
 use crate::host::services::test_stops::{self, Test};
 use crate::model::live::Live;
 use crate::osc_contract;
@@ -21,27 +22,19 @@ pub fn control_speaker_gain(state: &SharedState, id: i32, gain: f32) {
         .speaker_gains
         .insert(id.max(0).to_string(), f64::from(clamped));
     let seq = state.realtime_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_REALTIME_SPEAKER_GAIN.to_string(),
-            args: vec![
-                rosc::OscType::Int(id),
-                rosc::OscType::Float(clamped),
-                rosc::OscType::Int(seq),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_REALTIME_SPEAKER_GAIN,
+        [OscType::Int(id), OscType::Float(clamped), OscType::Int(seq)],
     );
 }
 
 pub fn control_object_mute(state: &SharedState, id: i32, muted: i32) {
     set_object_mute_local(state, &id.to_string(), muted != 0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: format!("{}{id}/mute", osc_contract::CONTROL_OBJECT_PREFIX),
-            value: if muted != 0 { 1 } else { 0 },
-        },
+    send(
+        state,
+        format!("{}{id}/mute", osc_contract::CONTROL_OBJECT_PREFIX),
+        [OscType::Int(if muted != 0 { 1 } else { 0 })],
     );
 }
 
@@ -72,8 +65,8 @@ pub fn control_speaker_mutes(state: &SharedState, mutes: &[(i32, bool)]) {
         .iter()
         .map(|&(id, muted)| serde_json::json!({ "id": id.max(0), "muted": muted }))
         .collect();
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_SPEAKERS,
         serde_json::json!({ "speakerEdits": edits }),
     );
@@ -83,12 +76,10 @@ pub fn control_master_gain(state: &SharedState, gain: f32) {
     let clamped = gain.max(0.0).min(2.0);
     state.inner.lock().unwrap().app.master_gain = Some(f64::from(clamped));
     let seq = state.realtime_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_REALTIME_MASTER_GAIN.to_string(),
-            args: vec![rosc::OscType::Float(clamped), rosc::OscType::Int(seq)],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_REALTIME_MASTER_GAIN,
+        [OscType::Float(clamped), OscType::Int(seq)],
     );
 }
 
@@ -108,35 +99,29 @@ pub fn set_object_mute_local(state: &SharedState, id: &str, muted: bool) {
 
 pub fn control_loudness(state: &SharedState, enable: i32) {
     state.inner.lock().unwrap().app.loudness = Some(u8::from(enable != 0));
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_LOUDNESS.to_string(),
-            value: if enable != 0 { 1 } else { 0 },
-        },
+    send(
+        state,
+        osc_contract::CONTROL_LOUDNESS,
+        [OscType::Int(if enable != 0 { 1 } else { 0 })],
     );
 }
 
 pub fn control_auto_gain(state: &SharedState, enable: i32) {
     state.inner.lock().unwrap().app.auto_gain = Some(enable != 0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_AUTO_GAIN.to_string(),
-            value: if enable != 0 { 1 } else { 0 },
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUTO_GAIN,
+        [OscType::Int(if enable != 0 { 1 } else { 0 })],
     );
 }
 
 pub fn control_auto_gain_ceiling(state: &SharedState, db: f32) {
     let clamped = db.clamp(-12.0, 0.0);
     state.inner.lock().unwrap().app.auto_gain_ceiling_db = Some(f64::from(clamped));
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_AUTO_GAIN_CEILING.to_string(),
-            value: clamped,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUTO_GAIN_CEILING,
+        [OscType::Float(clamped)],
     );
 }
 
@@ -151,12 +136,10 @@ pub fn control_auto_gain_ceiling(state: &SharedState, db: f32) {
 /// keepalive window; the UI re-sends it periodically while the Test pane is
 /// open.
 pub fn control_speaker_test_idle_feed(state: &SharedState, enable: bool) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_SPEAKER_TEST_IDLE_FEED.to_string(),
-            value: if enable { 1 } else { 0 },
-        },
+    send(
+        state,
+        osc_contract::CONTROL_SPEAKER_TEST_IDLE_FEED,
+        [OscType::Int(if enable { 1 } else { 0 })],
     );
 }
 
@@ -180,16 +163,16 @@ pub fn control_object_test(
     signal: String,
 ) -> bool {
     let args = vec![
-        rosc::OscType::Int(i32::from(ask != TestAsk::Stop)),
+        OscType::Int(i32::from(ask != TestAsk::Stop)),
         // Clamped here as well as renderer-side, same reasoning as the
         // speaker test: a stray UI value must not reach the audio path.
-        rosc::OscType::Float(x.clamp(-1.0, 1.0)),
-        rosc::OscType::Float(y.clamp(-1.0, 1.0)),
-        rosc::OscType::Float(z.clamp(-1.0, 1.0)),
-        rosc::OscType::Float(level.clamp(0.0, 1.0)),
-        rosc::OscType::Float(size.clamp(0.0, 1.0)),
-        rosc::OscType::String(isolation),
-        rosc::OscType::String(signal),
+        OscType::Float(x.clamp(-1.0, 1.0)),
+        OscType::Float(y.clamp(-1.0, 1.0)),
+        OscType::Float(z.clamp(-1.0, 1.0)),
+        OscType::Float(level.clamp(0.0, 1.0)),
+        OscType::Float(size.clamp(0.0, 1.0)),
+        OscType::String(isolation),
+        OscType::String(signal),
     ];
     control_test(state, Test::Object, ask, args)
 }
@@ -208,11 +191,11 @@ pub fn control_object_test_rotation(
     elevation: f32,
 ) {
     let args = vec![
-        rosc::OscType::String(axis),
-        rosc::OscType::Float(radius.clamp(0.0, 4.0)),
-        rosc::OscType::Float(period.clamp(0.05, 600.0)),
-        rosc::OscType::Float(azimuth),
-        rosc::OscType::Float(elevation),
+        OscType::String(axis),
+        OscType::Float(radius.clamp(0.0, 4.0)),
+        OscType::Float(period.clamp(0.05, 600.0)),
+        OscType::Float(azimuth),
+        OscType::Float(elevation),
     ];
     control_test(state, Test::Orbit, TestAsk::Change, args);
 }
@@ -224,12 +207,10 @@ pub fn control_object_test_rotation(
 /// The renderer answers on `/omniphony/state/object_test/clip`, including when
 /// it refuses the file.
 pub fn control_object_test_clip(state: &SharedState, path: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_OBJECT_TEST_CLIP.to_string(),
-            value: path,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OBJECT_TEST_CLIP,
+        [OscType::String(path)],
     );
 }
 
@@ -256,11 +237,11 @@ pub(crate) fn give_speaker_test(
     isolation: String,
 ) -> bool {
     let args = vec![
-        rosc::OscType::Int(id),
+        OscType::Int(id),
         // Clamped here as well as renderer-side: this drives a speaker,
         // and a stray value from the UI must not reach the audio path.
-        rosc::OscType::Float(level.clamp(0.0, 1.0)),
-        rosc::OscType::String(isolation),
+        OscType::Float(level.clamp(0.0, 1.0)),
+        OscType::String(isolation),
     ];
     let ask = if id >= 0 {
         TestAsk::Start
@@ -281,7 +262,7 @@ pub enum TestAsk {
 
 /// Give a test's message, which waits for a renderer that is not known unless
 /// it starts the test. Whether it is sent now.
-fn control_test(state: &SharedState, test: Test, ask: TestAsk, args: Vec<rosc::OscType>) -> bool {
+fn control_test(state: &SharedState, test: Test, ask: TestAsk, args: Vec<OscType>) -> bool {
     let given = test_stops::give(state, &mut state.inner.lock().unwrap(), test, ask, args);
     if !given {
         (state.waker)();
@@ -309,7 +290,7 @@ mod tests {
             panic!("not a control message");
         };
         assert_eq!(address, osc_contract::CONTROL_CONFIG_SPEAKERS);
-        let [rosc::OscType::String(json)] = args.as_slice() else {
+        let [OscType::String(json)] = args.as_slice() else {
             panic!("not a JSON document: {args:?}");
         };
         let document: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -343,7 +324,7 @@ mod tests {
         }));
         control_mute_static_objects(&state, true, Some(10.0));
         control_mute_static_objects(&state, false, None);
-        let args: Vec<Vec<rosc::OscType>> = rx
+        let args: Vec<Vec<OscType>> = rx
             .try_iter()
             .map(|control| match control {
                 crate::osc::Control::Send { address, args } => {
@@ -356,11 +337,8 @@ mod tests {
         assert_eq!(
             args,
             [
-                vec![
-                    rosc::OscType::Int(1),
-                    rosc::OscType::Float(STATIC_HOLD_MS_MIN)
-                ],
-                vec![rosc::OscType::Int(0)],
+                vec![OscType::Int(1), OscType::Float(STATIC_HOLD_MS_MIN)],
+                vec![OscType::Int(0)],
             ]
         );
         let live = state.inner.lock().unwrap();
@@ -391,20 +369,18 @@ pub fn control_source_bounds(state: &SharedState, bounds: crate::model::app_stat
         bounds.max[axis] = lo.max(hi);
     }
     state.inner.lock().unwrap().app.source_bounds = bounds;
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_SOURCE_BOUNDS.to_string(),
-            args: vec![
-                rosc::OscType::Int(i32::from(bounds.enabled)),
-                rosc::OscType::Float(bounds.min[0]),
-                rosc::OscType::Float(bounds.max[0]),
-                rosc::OscType::Float(bounds.min[1]),
-                rosc::OscType::Float(bounds.max[1]),
-                rosc::OscType::Float(bounds.min[2]),
-                rosc::OscType::Float(bounds.max[2]),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_SOURCE_BOUNDS,
+        [
+            OscType::Int(i32::from(bounds.enabled)),
+            OscType::Float(bounds.min[0]),
+            OscType::Float(bounds.max[0]),
+            OscType::Float(bounds.min[1]),
+            OscType::Float(bounds.max[1]),
+            OscType::Float(bounds.min[2]),
+            OscType::Float(bounds.max[2]),
+        ],
     );
 }
 
@@ -437,15 +413,9 @@ pub fn control_mute_static_objects(state: &SharedState, on: bool, hold_ms: Optio
             inner.app.static_objects_hold_ms = hold_ms;
         }
     }
-    let mut args = vec![rosc::OscType::Int(i32::from(on))];
-    args.extend(hold_ms.map(rosc::OscType::Float));
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_MUTE_STATIC_OBJECTS.to_string(),
-            args,
-        },
-    );
+    let mut args = vec![OscType::Int(i32::from(on))];
+    args.extend(hold_ms.map(OscType::Float));
+    send(state, osc_contract::CONTROL_MUTE_STATIC_OBJECTS, args);
 }
 
 /// The range of the static-object hold, in ms: the renderer's

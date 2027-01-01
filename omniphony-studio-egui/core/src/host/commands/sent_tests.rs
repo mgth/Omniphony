@@ -803,8 +803,8 @@ fn speakers() {
             speakers::control_speaker_coord_mode(s, 1, " Cartesian ".into());
             speakers::control_speaker_coord_mode(s, 1, "other".into());
             speakers::control_speaker_delay(s, 1, -1.0);
-            speakers::control_speaker_correction_filter(s, 1, Some(" /f.wav ".into()));
-            speakers::clear_speaker_correction_filter(s, 1);
+            speakers::control_speaker_correction_filter(s, 1, Some(" /f.wav ".into()), None);
+            speakers::clear_speaker_correction_filter(s, 1, None);
             speakers::control_speaker_spatialize(s, 1, 0);
             speakers::control_speaker_name(s, 1, " Ls ".into());
             speakers::control_speaker_name(s, 1, " ".into());
@@ -837,8 +837,8 @@ fn speakers() {
             config/layout String("{\"speakerEdits\":[{\"coordMode\":\"cartesian\",\"id\":1}]}")
             config/layout String("{\"speakerEdits\":[{\"coordMode\":\"polar\",\"id\":1}]}")
             config/speakers String("{\"speakerEdits\":[{\"delayMs\":0.0,\"id\":1}]}")
-            config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":\"/f.wav\",\"id\":1}]}")
-            config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":null,\"id\":1}]}")
+            config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":\"/f.wav\",\"id\":1,\"replacesMeasured\":null}]}")
+            config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":null,\"id\":1,\"replacesMeasured\":null}]}")
             config/layout String("{\"speakerEdits\":[{\"id\":1,\"spatialize\":false}]}")
             config/layout String("{\"speakerEdits\":[{\"id\":1,\"name\":\"Ls\"}]}")
             config/layout String("{\"speakerEdits\":[{\"freqLow\":80.0,\"id\":1}]}")

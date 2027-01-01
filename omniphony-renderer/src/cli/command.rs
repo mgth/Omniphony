@@ -221,8 +221,9 @@ pub struct RenderArgs {
     /// the config (a `--output-backend` flag is folded in first).
     #[arg(skip)]
     pub output_backend: Option<OutputBackend>,
-    /// Destination of the `file` backend (`-` = stdout): option `output_file`.
-    #[arg(skip = String::from("-"))]
+    /// Destination of the `file` backend (`-` = stdout, empty = none named,
+    /// nothing is written): option `output_file`.
+    #[arg(skip)]
     pub output_file: String,
     /// Format of the `file` backend: option `output_file_format`.
     #[arg(skip = OutputFileFormatArg::RawF32)]

@@ -139,9 +139,9 @@ pub struct RenderConfig {
     pub live_input: Option<LiveInputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_backend: Option<String>,
-    /// Destination for the `file` output backend: `-` (stdout, as when the key
-    /// is absent) or a path to a regular file or named pipe (FIFO). Empty for
-    /// none: nothing is written until a client names one.
+    /// Destination for the `file` output backend: `-` (stdout) or a path to a
+    /// regular file or named pipe (FIFO). Absent or empty for none: nothing is
+    /// written until a client names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_file: Option<String>,
     /// Format for the `file` output backend: `raw_f32` or `caf`.
