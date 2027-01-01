@@ -803,6 +803,12 @@ pub(super) mod tests {
                             let _ = tls.flush();
                         }
                     }
+                    (osc_contract::AUTH, "kept-token") => {
+                        say(osc_contract::AUTH_OK, &["admin", "studio"]);
+                        // The session: up until the client ends it.
+                        say(osc_contract::HEARTBEAT_ACK, &[]);
+                        while let Ok(Some(_)) = stream::read_frame(&mut tls, ANSWER_MAX) {}
+                    }
                     (osc_contract::AUTH, "big-token") => {
                         say(osc_contract::AUTH_OK, &["admin", "studio"]);
                         // A reply far larger than a TLS record.

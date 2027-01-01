@@ -1854,6 +1854,8 @@ mod guarded_tests;
 #[cfg(test)]
 mod issued_tests;
 #[cfg(test)]
+mod listener_tests;
+#[cfg(test)]
 mod nesting_tests;
 #[cfg(test)]
 mod send_size_tests;

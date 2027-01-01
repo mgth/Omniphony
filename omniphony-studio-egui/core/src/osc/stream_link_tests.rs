@@ -2,6 +2,9 @@
 //! engine: a UDP socket and, when the test wants one, a TCP listener on the
 //! same port number.
 
+use super::issued::Issued;
+use super::issued_tests::PATIENCE;
+use super::listener_tests::{until_shown, watching};
 use super::*;
 use crate::osc_contract::stream::{MAX_PACKET, frame, read_frame};
 use std::net::{TcpListener, TcpStream};
@@ -92,13 +95,26 @@ fn start(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker) {
 }
 
 fn start_with_model(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker, SharedLive) {
-    let stats = OscStats::new();
-    let live: SharedLive = Arc::new(Mutex::new(Live::new(
+    let live = model();
+    let (stats, tx, worker) = start_showing(engine, &live, Arc::new(|| {}));
+    (stats, tx, worker, live)
+}
+
+fn model() -> SharedLive {
+    Arc::new(Mutex::new(Live::new(
         crate::model::app_state::AppState::new(Vec::new()),
-    )));
+    )))
+}
+
+fn start_showing(
+    engine: &FakeEngine,
+    live: &SharedLive,
+    waker: Waker,
+) -> (Arc<OscStats>, ControlTx, Worker) {
+    let stats = OscStats::new();
     let (_, tx, worker) = spawn_listener(
         live.clone(),
-        Arc::new(|| {}),
+        waker,
         stats.clone(),
         ListenerConfig {
             listen_port: 0,
@@ -108,7 +124,7 @@ fn start_with_model(engine: &FakeEngine) -> (Arc<OscStats>, ControlTx, Worker, S
         },
     )
     .unwrap();
-    (stats, tx, worker, live)
+    (stats, tx, worker)
 }
 
 fn wait_for(what: &str, done: impl Fn() -> bool) {
@@ -119,7 +135,7 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 /// An engine on this machine that serves the stream gets the
 /// registration, the heartbeat and the controls over TCP, and nothing
@@ -338,6 +354,68 @@ fn a_closed_stream_is_opened_again() {
         read_message(&mut again).map(|m| m.addr).as_deref(),
         Some(crate::osc_contract::REGISTER)
     );
+    worker.shutdown();
+}
+
+/// Pointed at another engine, Studio leaves the stream it is on and opens that
+/// one's at once, whatever became of the stream before.
+#[test]
+fn a_reconnection_goes_to_the_next_engines_stream() {
+    let (one, other) = (FakeEngine::new(true), FakeEngine::new(true));
+    let (stats, tx, mut worker) = start(&one);
+    // Closed before it said a thing: datagrams only there, for a while.
+    drop(one.accept(PATIENCE).unwrap());
+    let register = Some(crate::osc_contract::REGISTER);
+    assert_eq!(one.datagram(PATIENCE).as_deref(), register);
+    let mut left: Option<TcpStream> = None;
+    for (request, engine) in (1..).zip([&other, &one, &other]) {
+        let target = engine.addr();
+        tx.send(Control::Reconnect { target, request }).unwrap();
+        let mut stream = engine.accept(PATIENCE).expect("its stream");
+        let first = read_message(&mut stream).map(|m| m.addr);
+        assert_eq!(first.as_deref(), register);
+        assert_eq!(*stats.target.lock().unwrap(), Some(target));
+        if let Some(mut left) = left.replace(stream) {
+            let deadline = Instant::now() + PATIENCE;
+            while let Ok(Some(_)) = read_frame(&mut left, MAX_PACKET) {
+                assert!(Instant::now() < deadline, "still used");
+            }
+            assert_eq!(left.read(&mut [0]).unwrap(), 0, "closed");
+        }
+    }
+    worker.shutdown();
+}
+
+/// Told to forget its pairing with the engine, or left by it, Studio shows at
+/// once that it no longer knows what answers next; told to forget, it opens
+/// another stream at once, whatever became of the one before.
+#[test]
+fn an_engine_forgotten_or_gone_is_not_known_any_more() {
+    let engine = FakeEngine::new(true);
+    let live = model();
+    let (waker, frames) = watching(&live, |live| live.said.issued());
+    let (_stats, tx, mut worker) = start_showing(&engine, &live, waker);
+    // Closed before it said a thing: datagrams only there, for a while.
+    drop(engine.accept(PATIENCE).unwrap());
+    let register = Some(crate::osc_contract::REGISTER);
+    assert_eq!(engine.datagram(PATIENCE).as_deref(), register);
+    let forget = || {
+        let release = Vec::new();
+        tx.send(Control::Forgotten { release }).unwrap();
+        engine.accept(PATIENCE).expect("another stream, at once")
+    };
+    let known = |stream: &mut TcpStream| {
+        let complete = crate::osc_contract::STATE_SNAPSHOT_COMPLETE;
+        send_message(stream, complete, vec![OscType::Int(1)]);
+        until_shown(&frames, Issued::Plain);
+    };
+    let mut first = forget();
+    known(&mut first);
+    let mut second = forget();
+    until_shown(&frames, Issued::Unknown);
+    known(&mut second);
+    drop(second);
+    until_shown(&frames, Issued::Unknown);
     worker.shutdown();
 }
 
