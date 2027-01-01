@@ -126,6 +126,9 @@ pub struct HostAudio {
     /// write that changes one, cleared by the apply. The `pending` flag of
     /// the `live_input` group in `/state/host_options`.
     input_staged: std::sync::atomic::AtomicBool,
+    /// Whether an output file was named at launch: an empty name then takes
+    /// it away, where it changes nothing if there was none.
+    launch_file_named: bool,
 }
 
 /// The audio output and live input a host drives: all its option rows
@@ -166,12 +169,14 @@ impl HostAudio {
         renderer: Arc<RendererControl>,
         audio: Arc<AudioControl>,
         input: Arc<InputControl>,
+        launch_file_named: bool,
     ) -> Self {
         Self {
             renderer,
             io: HostIo { audio, input },
             output_generation: std::sync::atomic::AtomicU64::new(0),
             input_staged: std::sync::atomic::AtomicBool::new(false),
+            launch_file_named,
         }
     }
 
@@ -504,7 +509,8 @@ impl HostControlHandler for HostAudio {
         let mut batch = renderer::options::host_apply_batch(&self.io, self.rows(), items);
         // An empty file name over the one launched on is an edit, though no
         // name is requested before or after it.
-        if self.audio.requested_snapshot().output_cleared.file != cleared {
+        if self.launch_file_named && self.audio.requested_snapshot().output_cleared.file != cleared
+        {
             batch.changed = true;
             for ((key, _), result) in items.iter().zip(&mut batch.results) {
                 if let (&"output_file", Some(applied)) = (key, result) {
@@ -642,10 +648,15 @@ mod tests {
     }
 
     fn host() -> HostAudio {
+        host_launched(true)
+    }
+
+    fn host_launched(file_named: bool) -> HostAudio {
         HostAudio::new(
             fixture_control(),
             Arc::new(AudioControl::default()),
             Arc::new(InputControl::default()),
+            file_named,
         )
     }
 
@@ -1139,6 +1150,8 @@ mod tests {
             (&alias, ""),
             (&option, ""),
         ] {
+            let unnamed = host_launched(false);
+            assert!(!send(&unnamed, empty), "no file to take away");
             let host = host();
             assert!(!patch(&host, "null"), "nothing to take back");
             assert!(send(&host, empty), "cleared");

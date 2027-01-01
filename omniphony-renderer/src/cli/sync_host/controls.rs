@@ -171,6 +171,10 @@ impl Controls {
             renderer,
             Arc::clone(&audio),
             Arc::clone(&input),
+            config
+                .output_file
+                .as_deref()
+                .is_some_and(|name| !name.is_empty()),
         ));
         // Launch values come from config.yaml, which is edited by hand:
         // bound them as an OSC write would be.
@@ -447,6 +451,18 @@ pub(super) mod tests {
         handler.apply_options(&[("output_file", RawOptionValue::Str("b.f32"))]);
         handler.apply_options(&[("output_file", RawOptionValue::Null)]);
         assert_eq!(controls.settings().output, file("", FileSinkFormat::RawF32));
+    }
+
+    /// An empty file name is an edit when it takes away the one launched on.
+    #[test]
+    fn an_empty_file_name_is_an_edit_over_a_named_launch_alone() {
+        for (named, edit) in [(Some("launch.caf"), true), (Some(""), false), (None, false)] {
+            let mut config = config();
+            config.output_file = named.map(str::to_string);
+            let handler = Controls::new(&config, fixture_control()).handler();
+            let applied = handler.apply_options(&[("output_file", RawOptionValue::Str(""))]);
+            assert_eq!(applied.changed, edit, "{named:?}");
+        }
     }
 
     /// The host declares its own rows and none of the adaptive resampler's
