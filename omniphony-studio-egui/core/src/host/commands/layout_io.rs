@@ -886,7 +886,7 @@ mod tests {
     /// layout names that exists here stays unread). No list, no import.
     #[test]
     fn an_imported_layout_is_checked_whole_against_the_engines_store() {
-        use crate::osc::dispatch::EngineFile;
+        use crate::model::engine_files::EngineFile;
         let state = std::sync::Arc::new(super::super::tests::state());
         state.inner.lock().unwrap().app.producer_capabilities =
             Some(serde_json::json!({ "contractRevision": 13 }));
