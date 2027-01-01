@@ -13,6 +13,7 @@
 
 pub mod apply;
 pub mod dispatch;
+pub mod gain_table;
 pub(crate) mod issued;
 mod link;
 pub mod pairing_desk;
@@ -23,6 +24,7 @@ mod playout;
 pub mod secure;
 pub mod state_sync;
 
+use std::borrow::Cow;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +33,7 @@ use std::time::{Duration, Instant};
 use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder, encoder};
 
 use crate::host::runtime::{StopToken, Worker};
+use crate::model::engine_files::{BackendFileError, BackendFileFailure};
 use dispatch::{Change, Live, apply_event};
 pub use issued::{ControlTx, Outbox, control_queue};
 use issued::{Encoder, Queued, Sending};
@@ -605,9 +608,10 @@ pub struct ListenerConfig {
 pub enum Control {
     /// One OSC message to the registered renderer, sent for the owner it was
     /// issued under (see [`issued`]), or not sent. Every `control_*` command of
-    /// the host ends up here.
+    /// the host ends up here. The address is a constant of the contract, taken
+    /// as it is, or one put together for an object or a family.
     Send {
-        address: String,
+        address: Cow<'static, str>,
         args: Vec<OscType>,
     },
     /// [`Control::Send`] for one message of the chunked upload `transfer`
@@ -620,7 +624,7 @@ pub enum Control {
     SendUpload {
         transfer: u64,
         first: bool,
-        address: String,
+        address: &'static str,
         args: Vec<OscType>,
         bytes: usize,
     },
@@ -785,6 +789,9 @@ fn listener_loop(
     let mut encoder = Encoder::default();
     // Something not applied is shown: the state is to be asked for again.
     let mut refetch = false;
+    // A gain table is being received: only then is the model locked at the end
+    // of a turn, to see whether a chunk is to be asked for again.
+    let mut receiving_table = !live.lock().unwrap().gain_table_transfers.is_empty();
 
     if let Some(addr) = register {
         register_with(
@@ -871,6 +878,7 @@ fn listener_loop(
                             // acks), so a lost reply is asked again soon.
                             outcome.refresh = model.refresh_due(Instant::now());
                             outcome.counted = model.state_sync.is_counted();
+                            receiving_table = !model.gain_table_transfers.is_empty();
                         }
                         // A state update went missing: the snapshot again,
                         // and nothing else.
@@ -1088,11 +1096,15 @@ fn listener_loop(
                     let now = shown.issued();
                     match (register, issued::route(issued, now, &address)) {
                         (Some(addr), Some(sending)) => {
-                            let message = OscPacket::Message(OscMessage {
-                                addr: address,
+                            send_control(
+                                &mut link,
+                                &socket,
+                                addr,
+                                &mut encoder,
+                                sending,
+                                &address,
                                 args,
-                            });
-                            send_control(&mut link, &socket, addr, &mut encoder, sending, &message);
+                            );
                         }
                         (None, Some(_)) => {}
                         (_, None) => {
@@ -1119,7 +1131,7 @@ fn listener_loop(
                     let on_stream = link.is_stream();
                     let mut refused_by_stream = false;
                     let now = shown.issued();
-                    let sending = issued::route(issued, now, &address);
+                    let sending = issued::route(issued, now, address);
                     let sent = match register.filter(|_| !drop_queued_sends).zip(sending) {
                         // Nothing of a transfer another one has replaced.
                         Some((addr, sending)) if stats.upload_link.is_current(transfer) => {
@@ -1130,17 +1142,14 @@ fn listener_loop(
                             // Not on another link than its `begin`: the
                             // renderer would take it for another sender's.
                             let sent = upload_on == Some(here) && {
-                                let message = OscPacket::Message(OscMessage {
-                                    addr: address,
-                                    args,
-                                });
                                 let taken = send_control(
                                     &mut link,
                                     &socket,
                                     addr,
                                     &mut encoder,
                                     sending,
-                                    &message,
+                                    address,
+                                    args,
                                 );
                                 refused_by_stream = on_stream && !taken;
                                 taken
@@ -1297,12 +1306,20 @@ fn listener_loop(
                 }
             }
             // Recover lost gain-table chunks (remote renderer case).
-            for (version, missing) in apply::gaintable_check_nack(now) {
+            let stalled = if receiving_table {
+                let transfers = &mut live.lock().unwrap().gain_table_transfers;
+                let stalled = transfers.check_nack(now);
+                receiving_table = !transfers.is_empty();
+                stalled
+            } else {
+                Vec::new()
+            };
+            for (version, missing) in stalled {
                 log::debug!(
                     "[osc] gaintable {version}: re-requesting {} chunks",
                     missing.len()
                 );
-                for args in apply::gaintable_nack_messages(version, &missing) {
+                for args in gain_table::gaintable_nack_messages(version, &missing) {
                     send_args(
                         &mut link,
                         &socket,
@@ -1443,10 +1460,10 @@ fn reset_connection_model(model: &mut Live) {
             model
                 .backend_file_content
                 .take()
-                .map(|file| dispatch::BackendFileError {
+                .map(|file| BackendFileError {
                     backend: file.backend,
                     key: file.key,
-                    failure: dispatch::BackendFileFailure::ConnectionChanged,
+                    failure: BackendFileFailure::ConnectionChanged,
                 })
         });
     fresh.overlay_prefs = model.overlay_prefs.take();
@@ -1456,6 +1473,7 @@ fn reset_connection_model(model: &mut Live) {
     fresh.resampling = std::mem::take(&mut model.resampling);
     fresh.resampling.restart();
     fresh.resample_wanted = model.resample_wanted;
+    fresh.gain_table_transfers = std::mem::take(&mut model.gain_table_transfers);
     fresh.log = std::mem::take(&mut model.log);
     if let Some(step) = model.profile_step.take() {
         let message = step.given_up("another renderer answers, or the same one started again");
@@ -1697,16 +1715,14 @@ fn send_control(
     to: SocketAddr,
     encoder: &mut Encoder,
     sending: Sending,
-    message: &OscPacket,
+    address: &str,
+    args: Vec<OscType>,
 ) -> bool {
-    match link.send(socket, to, encoder.encode(sending, message)) {
+    let bytes = encoder.encode_message(sending, address, args);
+    match link.send(socket, to, bytes) {
         Ok(()) => true,
         Err(e) => {
-            let addr = match message {
-                OscPacket::Message(message) => message.addr.as_str(),
-                OscPacket::Bundle(_) => "a bundle",
-            };
-            log::warn!("[osc] send {addr} to {to} failed: {e}");
+            log::warn!("[osc] send {address} to {to} failed: {e}");
             false
         }
     }

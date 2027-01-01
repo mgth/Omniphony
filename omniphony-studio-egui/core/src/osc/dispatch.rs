@@ -13,13 +13,19 @@ use std::time::{Duration, Instant};
 use crate::host::peak_hold::PeakHolds;
 use crate::host::timing_stats::{TimeWindow, WindowStats};
 use crate::model::app_state::{AppState, Meter};
-use crate::model::layouts::Speaker;
-use crate::osc::apply::{
-    GainTable, apply_audio_domain_state, apply_input_domain_state, apply_layout_domain_state,
-    apply_loudness_domain_state, apply_monitoring_domain_state, apply_profiles_domain_state,
-    apply_renderer_domain_state, apply_speakers_domain_state, gaintable_on_chunk,
-    gaintable_on_meta,
+use crate::model::engine_files::{
+    BackendFile, BackendFileError, BackendFileFailure, EngineFile, FileUploadOutcome,
+    RECENT_FILE_UPLOADS,
 };
+use crate::model::layouts::Speaker;
+use crate::model::log_lines::{LOG_ENTRY_LIMIT, LogLevel, LogLine};
+use crate::model::trails::{TRAIL_MAX_POINTS, TRAIL_MIN_POINT_INTERVAL, Trail, TrailPoint};
+use crate::osc::apply::{
+    apply_audio_domain_state, apply_input_domain_state, apply_layout_domain_state,
+    apply_loudness_domain_state, apply_monitoring_domain_state, apply_profiles_domain_state,
+    apply_renderer_domain_state, apply_speakers_domain_state,
+};
+use crate::osc::gain_table::{GainTable, GainTableTransfers};
 use crate::osc::parser::OscEvent;
 
 #[derive(Debug, Clone, Copy)]
@@ -53,28 +59,6 @@ pub struct MeasurementNoise {
     pub gain_bypassed: bool,
 }
 
-/// One recorded trail sample (`trails.js` point record).
-#[derive(Clone, Debug)]
-pub struct TrailPoint {
-    /// Normalised ADM position.
-    pub adm: [f64; 3],
-    pub t: Instant,
-    pub rms_dbfs: Option<f64>,
-    pub gain_db: Option<i32>,
-    pub direct_speaker_index: Option<u32>,
-}
-
-/// Per-object trail ring (`sourceTrails`): at most 240 points, one every
-/// 70 ms at most; the TTL is applied when drawing.
-#[derive(Default, Debug)]
-pub struct Trail {
-    pub points: VecDeque<TrailPoint>,
-    pub last_point_at: Option<Instant>,
-}
-
-pub const TRAIL_MIN_POINT_INTERVAL: Duration = Duration::from_millis(70);
-pub const TRAIL_MAX_POINTS: usize = 240;
-
 /// The whole live model: the host's `AppState` plus the UI-only mirrors.
 /// How long the same control refusal stays one log line.
 const CONTROL_ERROR_REPEAT: Duration = Duration::from_secs(10);
@@ -106,6 +90,8 @@ pub struct Live {
     /// all-speaker energy field.
     pub gain_tables: HashMap<i64, std::sync::Arc<GainTable>>,
     pub gaintable_unavailable: Option<serde_json::Value>,
+    /// The gain tables being received. They outlive a change of renderer.
+    pub(crate) gain_table_transfers: GainTableTransfers,
     pub overlay: Option<serde_json::Value>,
     pub object_test_position: Option<ObjectTestPosition>,
     pub options_schema: Option<serde_json::Value>,
@@ -242,84 +228,6 @@ pub struct Live {
     pub backend_file_error: Option<BackendFileError>,
 }
 
-/// One rendered log line. `src/log.js` keeps the newest 120 and prefixes the
-/// target in brackets unless the message already carries one.
-#[derive(Clone, Debug)]
-pub struct LogLine {
-    pub level: LogLevel,
-    pub target: String,
-    pub message: String,
-    pub at: Instant,
-}
-
-impl LogLine {
-    /// `buildRenderedMessage`: `[target] message`, unless the message already
-    /// starts with a bracket or there is no target.
-    pub fn rendered(&self) -> String {
-        if self.message.starts_with('[') || self.target.is_empty() {
-            self.message.clone()
-        } else {
-            format!("[{}] {}", self.target, self.message)
-        }
-    }
-}
-
-/// The levels `log.js` renders. Anything else it receives becomes `Info`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
-impl LogLevel {
-    pub fn parse(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "error" => LogLevel::Error,
-            "warn" => LogLevel::Warn,
-            "debug" => LogLevel::Debug,
-            "trace" => LogLevel::Trace,
-            _ => LogLevel::Info,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            LogLevel::Error => "error",
-            LogLevel::Warn => "warn",
-            LogLevel::Info => "info",
-            LogLevel::Debug => "debug",
-            LogLevel::Trace => "trace",
-        }
-    }
-}
-
-/// A backend script file fetched for the editor.
-#[derive(Clone, Debug)]
-#[allow(dead_code)] // read by the script editor, a later panel
-pub struct BackendFile {
-    pub backend: String,
-    pub key: String,
-    pub name: String,
-    pub content: String,
-}
-
-/// Failure returned by the renderer for an editable backend file.
-#[derive(Clone, Debug)]
-pub struct BackendFileError {
-    pub backend: String,
-    pub key: String,
-    pub failure: BackendFileFailure,
-}
-#[derive(Clone, Debug)]
-pub enum BackendFileFailure {
-    Renderer(String),
-    TimedOut,
-    ConnectionChanged,
-}
-
 /// The host's `LATENCY_RAW_WINDOW_MS`.
 const LATENCY_RAW_WINDOW_MS: u64 = 4000;
 /// The host's `RENDER_TIME_WINDOW_MS`: how far back a stage's worst case is
@@ -347,9 +255,6 @@ impl Stage {
         }
     }
 }
-
-/// `LOG_ENTRY_LIMIT` of `src/log.js`.
-const LOG_ENTRY_LIMIT: usize = 120;
 
 impl std::ops::Deref for Live {
     type Target = AppState;
@@ -657,6 +562,7 @@ impl Live {
             object_band_rms: HashMap::new(),
             gain_tables: HashMap::new(),
             gaintable_unavailable: None,
+            gain_table_transfers: Default::default(),
             overlay: None,
             object_test_position: None,
             last_spatial_frame_at: None,
@@ -1206,18 +1112,20 @@ fn apply_event_inner(live: &mut Live, ev: OscEvent) -> Change {
             snapshot_if(applied)
         }
         OscEvent::StateDebugSpeakerGaintableMeta { value } => {
-            gaintable_on_meta(&value);
+            live.gain_table_transfers.on_meta(&value);
             Change::None
         }
-        OscEvent::StateDebugSpeakerGaintableChunk { bytes } => match gaintable_on_chunk(&bytes) {
-            Some(table) => {
-                live.gaintable_unavailable = None;
-                live.gain_tables
-                    .insert(table.speaker_index(), std::sync::Arc::new(table));
-                Change::Scene
+        OscEvent::StateDebugSpeakerGaintableChunk { bytes } => {
+            match live.gain_table_transfers.on_chunk(&bytes) {
+                Some(table) => {
+                    live.gaintable_unavailable = None;
+                    live.gain_tables
+                        .insert(table.speaker_index(), std::sync::Arc::new(table));
+                    Change::Scene
+                }
+                None => Change::None,
             }
-            None => Change::None,
-        },
+        }
         OscEvent::StateDebugSpeakerGaintableUnavailable { value } => {
             live.gaintable_unavailable = serde_json::from_str(&value).ok();
             Change::Scene
@@ -1651,28 +1559,6 @@ fn snapshot_if(changed: bool) -> Change {
     } else {
         Change::None
     }
-}
-
-/// A file of one of the engine's stores (`/state/file/list`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct EngineFile {
-    pub name: String,
-    #[serde(default)]
-    pub bytes: u64,
-}
-
-/// How many upload outcomes are kept ([`Live::file_uploads`]).
-pub const RECENT_FILE_UPLOADS: usize = 16;
-
-/// How an upload into one of the engine's stores ended (`/state/file/upload`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileUploadOutcome {
-    pub store: String,
-    pub name: String,
-    pub stored: bool,
-    pub message: String,
-    /// The uploader's id for it, empty from an engine that echoes none.
-    pub id: String,
 }
 
 #[cfg(test)]

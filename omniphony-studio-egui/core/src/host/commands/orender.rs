@@ -6,8 +6,7 @@
 //! The private helpers below are platform glue used only by these commands.
 
 use super::HostPaths;
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use super::{SharedState, send};
 use crate::host::mpv_bridge;
 use crate::osc_contract;
 use std::env;
@@ -332,12 +331,7 @@ fn quit_launched_renderer(state: &SharedState) {
     if state.renderer_child.lock().unwrap().is_none() {
         return;
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_QUIT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_QUIT, []);
     let deadline = std::time::Instant::now() + QUIT_GRACE;
     loop {
         let mut guard = state.renderer_child.lock().unwrap();
@@ -463,12 +457,7 @@ fn stop_non_service_orender_if_running(state: &SharedState) -> Result<(), String
     if !is_connected {
         return Ok(());
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_QUIT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_QUIT, []);
     // A lost goodbye is detected by the 10s ack timeout on a 5s heartbeat
     // cadence. Allow that full bound plus queue/scheduler slack.
     wait_for_orender_disconnect(state, 20_000)
@@ -1435,12 +1424,7 @@ pub fn stop_orender(state: &SharedState) {
     // not immediately respawn the renderer the user just asked to stop. Cleared
     // on the next manual launch or settings save (both re-arm the watchdog).
     state.watchdog.lock().unwrap().suppressed = true;
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_QUIT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_QUIT, []);
 }
 
 #[cfg(test)]
@@ -1491,6 +1475,33 @@ mod tests {
         assert_eq!(renderer_mismatch(true, replaced, ours), None);
     }
 
+    fn is_quit(control: &crate::osc::Control) -> bool {
+        matches!(control, crate::osc::Control::Send { address, args }
+            if address == osc_contract::CONTROL_QUIT && args.is_empty())
+    }
+
+    /// A renderer that is not the service is told to quit, and waited for;
+    /// with none connected there is nobody to tell.
+    #[test]
+    fn a_renderer_that_is_not_the_service_is_told_to_quit() {
+        use std::sync::atomic::Ordering;
+        let (state, outbox) =
+            crate::host::commands::tests::state_with_outbox(std::sync::Arc::new(|| {}));
+        stop_non_service_orender_if_running(&state).unwrap();
+        assert!(outbox.try_recv().is_err());
+        state.stats.registered.store(true, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| stop_non_service_orender_if_running(&state));
+            let quit = outbox.recv_timeout(std::time::Duration::from_secs(5));
+            // It goes, whatever it was told: the wait must end.
+            state.stats.registered.store(false, Ordering::Relaxed);
+            stopping.join().unwrap().unwrap();
+            let quit = quit.unwrap();
+            assert!(is_quit(&quit), "{quit:?}");
+        });
+        assert!(outbox.try_recv().is_err(), "once");
+    }
+
     /// The restart banner's question, asked every frame, must come back at
     /// once while the worker is quitting the renderer: a renderer that does
     /// not answer the quit keeps the worker in its grace loop for two seconds,
@@ -1519,9 +1530,10 @@ mod tests {
         };
         // The quit message goes out before the grace loop starts: once it is
         // here, the worker is in the loop.
-        outbox
+        let quit = outbox
             .recv_timeout(Duration::from_secs(1))
             .expect("the quit is sent before the grace loop");
+        assert!(is_quit(&quit), "{quit:?}");
 
         let asked = Instant::now();
         let action = Operations::default().restart_action(&state);

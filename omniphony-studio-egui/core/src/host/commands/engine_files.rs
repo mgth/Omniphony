@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use rosc::OscType;
 
-use super::{OscControlMsg, SharedState, send_control};
+use super::{SharedState, send};
 use crate::osc::issued::Mark;
-use crate::osc::{Setting, Ticket, UploadFate};
+use crate::osc::{Control, Setting, Ticket, UploadFate};
 use crate::osc_contract;
 
 /// One of the engine's stores, by its name on the wire.
@@ -253,8 +253,13 @@ pub enum FileUse {
     /// A speaker's room correction filter.
     /// The speaker it was picked for, and the names of all of them then: rows
     /// can be moved or removed while the file dialog is open or the file is
-    /// sent.
-    CorrectionFilter { speaker: i32, rows: Vec<String> },
+    /// sent. So can its filter: `replaces` is the unsaved measured one shown
+    /// then.
+    CorrectionFilter {
+        speaker: i32,
+        rows: Vec<String>,
+        replaces: Option<crate::model::app_state::MeasuredFilterId>,
+    },
     /// A room response set (BRIR).
     Brir,
 }
@@ -281,9 +286,17 @@ impl FileUse {
     /// no longer there, or the speakers can no longer be edited.
     fn located(self, state: &SharedState) -> Option<Self> {
         match self {
-            FileUse::CorrectionFilter { speaker, rows } => {
+            FileUse::CorrectionFilter {
+                speaker,
+                rows,
+                replaces,
+            } => {
                 let (speaker, rows) = super::speakers::locate_speaker(state, speaker, &rows)?;
-                Some(FileUse::CorrectionFilter { speaker, rows })
+                Some(FileUse::CorrectionFilter {
+                    speaker,
+                    rows,
+                    replaces,
+                })
             }
             other => Some(other),
         }
@@ -297,9 +310,14 @@ impl FileUse {
         };
         match &purpose {
             FileUse::ObjectClip => super::gain::control_object_test_clip(state, file),
-            FileUse::CorrectionFilter { speaker, .. } => {
-                super::speakers::control_speaker_correction_filter(state, *speaker, Some(file))
-            }
+            FileUse::CorrectionFilter {
+                speaker, replaces, ..
+            } => super::speakers::control_speaker_correction_filter(
+                state,
+                *speaker,
+                Some(file),
+                replaces.clone(),
+            ),
             FileUse::Brir => super::binaural::control_brir_file(state, &file),
         }
     }
@@ -603,17 +621,14 @@ pub fn upload(
         // every outcome, and another may upload the same name meanwhile.
         let id = upload_id(ticket.number(), attempt);
         let queued = std::cell::Cell::new(0u32);
-        let queue = |first: bool, address: &str, args: Vec<OscType>, bytes: usize| {
-            send_control(
-                tx,
-                OscControlMsg::SendUpload {
-                    transfer,
-                    first,
-                    address: address.to_string(),
-                    args,
-                    bytes,
-                },
-            );
+        let queue = |first: bool, address: &'static str, args: Vec<OscType>, bytes: usize| {
+            let _ = tx.send(Control::SendUpload {
+                transfer,
+                first,
+                address,
+                args,
+                bytes,
+            });
             queued.set(queued.get() + 1);
         };
         // The engine's outcomes so far: its answer to this attempt comes
@@ -1038,12 +1053,10 @@ fn send_chunks(
 
 /// Ask the engine for the files of `store` (`/state/file/list`).
 pub fn request_list(state: &SharedState, store: &str) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_FILE_LIST.to_string(),
-            value: store.to_owned(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_FILE_LIST,
+        [OscType::String(store.to_owned())],
     );
 }
 
@@ -1119,7 +1132,7 @@ mod tests {
         let seq = inner.file_upload_seq;
         inner.file_uploads.push_back((
             seq,
-            crate::osc::dispatch::FileUploadOutcome {
+            crate::model::engine_files::FileUploadOutcome {
                 store: STORE_FILTERS.into(),
                 name: name.into(),
                 stored,
@@ -1405,6 +1418,7 @@ mod tests {
             let picked = FileUse::CorrectionFilter {
                 speaker: 1,
                 rows: rows.iter().map(|name| name.to_string()).collect(),
+                replaces: None,
             };
             picked.select(&state, "filter.wav".into());
             rx.try_iter()
@@ -1438,6 +1452,43 @@ mod tests {
             .render_backend_state
             .frozen_speakers = true;
         assert_eq!(sent_for(&["L", "R"]), None, "no longer editable");
+    }
+
+    /// A file picked for a speaker replaces the measured filter shown when
+    /// the choice began, not one a measurement put there while the file was
+    /// picked or sent.
+    #[test]
+    fn a_picked_file_replaces_the_measured_filter_it_was_picked_over() {
+        use crate::model::app_state::MeasuredFilterId;
+        let (state, rx) = crate::host::commands::tests::state_with_outbox(Arc::new(|| {}));
+        let filter = |hash: &str| MeasuredFilterId {
+            hash: hash.into(),
+            source_rate: 48_000,
+        };
+        for replaces in [None, Some(filter("aaaa"))] {
+            {
+                let mut live = state.inner.lock().unwrap();
+                crate::osc::apply::apply_layout_domain_state(
+                    &mut live.app,
+                    r#"{"speakers":[{"name":"L","azimuth":-30,"elevation":0,"distance":1}]}"#,
+                );
+                live.app.selected_layout_key = Some("omniphony-live".into());
+                live.app
+                    .speaker_live_corrections
+                    .insert("0".into(), filter("bbbb"));
+            }
+            let picked = FileUse::CorrectionFilter {
+                speaker: 0,
+                rows: vec!["L".into()],
+                replaces: replaces.clone(),
+            };
+            let ticket = upload_ticket(&state, picked.setting());
+            assert!(ticket.select_if_latest(&state, || picked.select(&state, "new.wav".into())));
+            let sent = format!("{:?}", rx.try_iter().last().expect("an edit"));
+            assert!(sent.contains("new.wav"), "{sent}");
+            assert!(!sent.contains("bbbb"), "{sent}");
+            assert_eq!(sent.contains("aaaa"), replaces.is_some(), "{sent}");
+        }
     }
 
     /// A newer upload asked for wins over an older one beginning again:

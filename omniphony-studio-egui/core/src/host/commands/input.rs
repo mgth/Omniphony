@@ -6,17 +6,13 @@
 //! the rest of the form: a value this model holds stale, or never received,
 //! would be written over the renderer's.
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use rosc::OscType;
+
+use super::{SharedState, send};
 use crate::osc_contract;
 
 pub fn control_input_config_apply(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_CONFIG_INPUT_APPLY.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_CONFIG_INPUT_APPLY, []);
 }
 
 /// Canonical spelling of an input mode, or `None` if it is not one.
@@ -39,32 +35,26 @@ pub fn control_input_mode(state: &SharedState, value: String) {
     let Some(normalized) = normalize_input_mode(&value) else {
         return;
     };
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_INPUT_MODE.to_string(),
-            value: normalized.to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_INPUT_MODE,
+        [OscType::String(normalized.to_string())],
     );
 }
 
 pub fn control_input_live_node(state: &SharedState, value: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_INPUT_LIVE_NODE.to_string(),
-            value: value.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_INPUT_LIVE_NODE,
+        [OscType::String(value.trim().to_string())],
     );
 }
 
 pub fn control_input_live_description(state: &SharedState, value: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_INPUT_LIVE_DESCRIPTION.to_string(),
-            value: value.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_INPUT_LIVE_DESCRIPTION,
+        [OscType::String(value.trim().to_string())],
     );
 }
 
@@ -141,18 +131,14 @@ pub fn set_carrier_channels(state: &SharedState, channels: Option<u16>) {
             serde_json::json!(channels)
         }),
     );
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OPTION.to_string(),
-            args: vec![
-                rosc::OscType::String(CARRIER_CHANNELS_OPTION.to_owned()),
-                // (No value unsets an optional option.)
-                channels.map_or(rosc::OscType::Nil, |channels| {
-                    rosc::OscType::Int(i32::from(channels))
-                }),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OPTION,
+        [
+            OscType::String(CARRIER_CHANNELS_OPTION.to_owned()),
+            // (No value unsets an optional option.)
+            channels.map_or(OscType::Nil, |channels| OscType::Int(i32::from(channels))),
+        ],
     );
 }
 
@@ -178,12 +164,7 @@ pub fn apply_input(state: &SharedState) {
 }
 
 pub fn control_input_apply(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_INPUT_APPLY.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_INPUT_APPLY, []);
 }
 
 #[cfg(test)]
@@ -236,8 +217,8 @@ mod apply_tests {
         assert_eq!(
             sent(&rx),
             [
-                rosc::OscType::String(CARRIER_CHANNELS_OPTION.into()),
-                rosc::OscType::Int(16)
+                OscType::String(CARRIER_CHANNELS_OPTION.into()),
+                OscType::Int(16)
             ]
         );
         set_carrier_channels(&state, Some(500));
@@ -249,8 +230,8 @@ mod apply_tests {
         assert_eq!(
             sent(&rx),
             [
-                rosc::OscType::String(CARRIER_CHANNELS_OPTION.into()),
-                rosc::OscType::Nil
+                OscType::String(CARRIER_CHANNELS_OPTION.into()),
+                OscType::Nil
             ]
         );
     }
@@ -294,16 +275,15 @@ mod apply_tests {
         let sent = || {
             rx.try_iter()
                 .filter_map(|control| match control {
-                    crate::osc::Control::Send { address, args } => Some((address, args)),
+                    crate::osc::Control::Send { address, args } => {
+                        Some((address.into_owned(), args))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
         let one = |address: &str, value: &str| {
-            [(
-                address.to_owned(),
-                vec![rosc::OscType::String(value.to_owned())],
-            )]
+            [(address.to_owned(), vec![OscType::String(value.to_owned())])]
         };
         set_input_mode(&state, "pipewire".into());
         assert_eq!(sent(), one(osc_contract::CONTROL_INPUT_MODE, "pipewire"));

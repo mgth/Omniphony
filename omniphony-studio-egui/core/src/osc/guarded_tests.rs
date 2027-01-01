@@ -262,7 +262,7 @@ fn an_upload_is_guarded_and_never_restamped() {
     let begin = Control::SendUpload {
         transfer,
         first: true,
-        address: contract::CONTROL_FILE_UPLOAD_BEGIN.into(),
+        address: contract::CONTROL_FILE_UPLOAD_BEGIN,
         args: Vec::new(),
         bytes: 0,
     };
@@ -317,7 +317,9 @@ fn a_real_engine_applies_a_guarded_command_and_refuses_a_stale_one() {
         bench.set_gain(0.75);
     });
     let log = |live: &Live| {
-        let stale = |line: &dispatch::LogLine| line.message.contains("a change was not applied");
+        let stale = |line: &crate::model::log_lines::LogLine| {
+            line.message.contains("a change was not applied")
+        };
         live.log.iter().any(stale)
     };
     bench.until("the refusal", log);

@@ -19,7 +19,7 @@ use orender_engine::engine::{Engine, RenderedAudio};
 
 use super::cycle_wait::{self, paced_level};
 use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputReport};
-use super::feed::{Coverage, Feed, push_fill, push_last_cycle, transport};
+use super::feed::{Coverage, Feed, push_fill, transport};
 use super::reader;
 use super::telemetry::HostTelemetry;
 use super::{Controls, HostConfig, OutputKind, OutputSettings, Source};
@@ -34,7 +34,8 @@ const AUDIT_TOLERANCE_FRAMES: f64 = 8.0;
 /// timeline.
 pub(super) const FILL_POS: u64 = u64::MAX;
 
-/// What a device may still have to play of what it took from the ring (s).
+/// What a device may still have to play once it says that all is heard (s): not
+/// every backend knows the whole of its delay.
 const DEVICE_HOLDS_S: f64 = 0.1;
 
 /// What an epoch plays.
@@ -474,46 +475,57 @@ impl Epoch {
         }
     }
 
-    /// What was rendered for an output is heard on it before it is closed for
-    /// one at another rate: the look-ahead comes out at once at a gap and at
-    /// the end, with the change in it. No longer than it lasts, and what an
-    /// output may take to start.
+    /// What was rendered for a paced output is heard on it before it is closed
+    /// for one at another rate. No longer than it lasts, and what an output may
+    /// take to start.
     fn play_out(&mut self, engine: &mut Engine, ctx: &PlayCtx<'_>) {
-        let Some(rate) = self.device.as_ref().map(|d| d.format.rate) else {
+        let Some(device) = self.device.as_ref().filter(|_| self.paced) else {
             return;
         };
-        // Silence behind it: once that is being taken, what came before has
-        // left the ring, then the device.
-        let held = DEVICE_HOLDS_S * f64::from(rate);
-        let mut cycle = push_last_cycle(engine, self, ctx, held as usize);
-        let left = |ep: &Self| {
-            let playing = ep.device.as_ref().filter(|d| !d.output.invalidated())?;
-            let ring = playing.producer.capacity() - playing.producer.free();
-            let waiting = ep.pending.iter().map(|(b, from)| b.n_frames - from);
-            Some(ring + waiting.sum::<usize>())
+        let taken = |ep: &Self, d: &Device| {
+            let ring = d.producer.capacity() - d.producer.free();
+            ep.pushed_frames.saturating_sub(ring as u64)
         };
-        // (Known once the device plays: with less, it takes nothing.)
-        let demand = |ep: &Self| ep.telemetry.paced_demand_frames().ceil() as usize;
-        let stopped = |ep: &Self| {
-            let device = ep.device.as_ref();
-            demand(ep) > 0 && device.is_some_and(|d| !d.output.is_streaming())
-        };
-        let lasts = left(self).unwrap_or(0) as f64 / f64::from(rate.max(1));
+        let waiting = self.pending.iter().map(|(b, from)| b.n_frames - from);
+        let end = self.pushed_frames + waiting.sum::<usize>() as u64;
+        let rate = f64::from(device.format.rate.max(1));
+        let lasts = (end - taken(self, device)) as f64 / rate;
         let until = Instant::now() + Duration::from_secs_f64(lasts) + OUTPUT_WAIT;
-        while left(self).is_some_and(|left| left > cycle)
-            && !stopped(self)
+        // What comes before `end` is yet to be taken, or heard. (An output that
+        // has played and stopped is not waited for.)
+        let playing = |ep: &Self| {
+            ep.device.as_ref().is_some_and(|d| {
+                let gone = d.output.invalidated();
+                // (Read first: an output that starts in between has not stopped.)
+                let heard = ep.telemetry.heard_frame(reference_now_s());
+                let streams = d.output.is_streaming();
+                // (Or a cycle more, for one of long cycles.)
+                let holds = ep
+                    .telemetry
+                    .paced_demand_frames()
+                    .max(DEVICE_HOLDS_S * rate);
+                let late = |heard| taken(ep, d) < end || heard < end as f64 + holds;
+                !gone && heard.is_none_or(|heard| streams && late(heard))
+            })
+        };
+        let mut fed = 0;
+        while playing(self)
             && !self.output_lost()
             && !sys::ShutdownHandle::is_requested()
             && Instant::now() < until
         {
-            let demand = demand(self);
-            if demand > cycle {
-                push_fill(engine, self, ctx, demand - cycle);
-                cycle = demand;
+            // Silence behind it, always some to spare: the device goes on
+            // taking whole cycles, however short, and is never left without.
+            if self.pending.len() < 2 {
+                fed += 1;
+                push_fill(engine, self, ctx, (DEVICE_HOLDS_S * rate) as usize);
             }
             std::thread::sleep(Duration::from_millis(2));
             self.pump_pending(engine);
         }
+        // What is left of that silence, behind all the rest, is not a loss.
+        let left = self.pending.len().saturating_sub(fed);
+        self.pending.truncate(left);
     }
 
     /// Once the stream is over and everything rendered is in the ring (or
@@ -664,7 +676,8 @@ pub(super) fn push_blocks(
             continue;
         }
         if ep.device.as_ref().is_none_or(|d| d.format != format) && !ep.device_failed {
-            if ep.held_back {
+            let rate = ep.device.as_ref().map(|d| d.format.rate);
+            if ep.held_back || rate.is_some_and(|rate| rate != format.rate) {
                 ep.play_out(engine, ctx);
             }
             ep.open_device(engine, ctx, format);
