@@ -344,3 +344,228 @@ fn a_listener_that_stops_keeps_nobody_waiting() {
     assert_eq!(stats.send_window.queued(), 0, "nothing is waited for");
     assert!(!stats.upload_link.steady(transfer));
 }
+
+/// The listener itself, known to its renderer, its phases run by hand.
+struct ByHand {
+    listener: Listener,
+    tx: ControlTx,
+    renderer: UdpSocket,
+    tcp: socket2::Socket,
+    addr: SocketAddr,
+}
+
+impl ByHand {
+    fn new() -> Self {
+        let (renderer, tcp) = test_ports::datagram_renderer();
+        renderer.set_read_timeout(Some(PATIENCE)).unwrap();
+        let addr = renderer.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let mut model = Live::new(crate::model::app_state::AppState::new(Vec::new()));
+        model.said.capabilities(Some(0));
+        model.app.osc_snapshot_ready = true;
+        let (tx, rx) = control_queue(&model);
+        let shown = model.said.shown();
+        let cfg = ListenerConfig {
+            listen_port: port,
+            register: Some(addr),
+            metering: false,
+            playout_sync: true,
+        };
+        let stats = OscStats::new();
+        stats.registered.store(true, Ordering::Relaxed);
+        let listener = Listener::new(
+            socket,
+            port,
+            Arc::new(Mutex::new(model)),
+            Arc::new(|| {}),
+            stats,
+            &cfg,
+            rx,
+            shown,
+            StopToken::cancelled_for_test(),
+        );
+        Self {
+            listener,
+            tx,
+            renderer,
+            tcp,
+            addr,
+        }
+    }
+
+    /// The addresses of what was sent since the last time.
+    fn sent(&mut self) -> Vec<String> {
+        self.listener.send_int(self.addr, "/test/end", 0);
+        let mut buf = [0; 4096];
+        std::iter::from_fn(|| {
+            let n = self.renderer.recv(&mut buf).expect("the end");
+            let message = plain(Some(decoder::decode_udp(&buf[..n]).unwrap().1));
+            (message.addr != "/test/end").then_some(message.addr)
+        })
+        .collect()
+    }
+}
+
+#[test]
+fn a_session_lasts_until_its_heartbeats_go_unanswered() {
+    let mut bench = ByHand::new();
+    let begun = bench.listener.last_ack;
+    let at = |bench: &mut ByHand, time: Duration| {
+        bench.listener.keep_session(bench.addr, begun + time);
+        let registered = bench.listener.stats.registered.load(Ordering::Relaxed);
+        (bench.sent(), registered)
+    };
+    let (nothing, heartbeat) = (Vec::new(), vec![contract::HEARTBEAT.to_owned()]);
+    let moment = Duration::from_millis(1);
+    let early = at(&mut bench, HEARTBEAT_INTERVAL - moment);
+    assert_eq!(early, (nothing.clone(), true));
+    let first = at(&mut bench, HEARTBEAT_INTERVAL);
+    assert_eq!(first, (heartbeat.clone(), true));
+    bench.listener.last_ack = begun + moment;
+    assert_eq!(at(&mut bench, HEARTBEAT_TIMEOUT), (heartbeat, true));
+    let again = at(&mut bench, HEARTBEAT_TIMEOUT + moment);
+    assert_eq!(again, (nothing, true), "looked at with a heartbeat");
+    assert!(!bench.listener.repaint_pending);
+    let lost = at(&mut bench, HEARTBEAT_TIMEOUT + HEARTBEAT_INTERVAL);
+    let registration = [
+        contract::HEARTBEAT,
+        contract::REGISTER,
+        contract::CONTROL_METERING,
+    ];
+    assert_eq!(lost, (registration.map(str::to_owned).to_vec(), false));
+    assert!(bench.listener.repaint_pending);
+    assert_eq!(
+        bench.listener.shown.issued(),
+        issued::Issued::Unknown,
+        "what answers next may be another one"
+    );
+}
+
+/// Once an interval, not at every turn.
+#[test]
+fn the_state_is_asked_for_again_after_an_interval() {
+    let mut bench = ByHand::new();
+    bench.listener.live.lock().unwrap().app.osc_snapshot_ready = false;
+    let begun = bench.listener.last_snapshot_request;
+    let registration = [contract::REGISTER, contract::CONTROL_METERING];
+    let moment = Duration::from_millis(1);
+    for (time, asked) in [
+        (SNAPSHOT_REQUEST_INTERVAL - moment, false),
+        (SNAPSHOT_REQUEST_INTERVAL, true),
+        (SNAPSHOT_REQUEST_INTERVAL + moment, false),
+        (SNAPSHOT_REQUEST_INTERVAL * 2, true),
+    ] {
+        bench.listener.keep_session(bench.addr, begun + time);
+        let expected: &[&str] = if asked { &registration } else { &[] };
+        assert_eq!(bench.sent(), expected, "after {time:?}");
+    }
+}
+
+/// A stream that refuses a message of an upload is waited on before anything
+/// else is sent, and one that answers no heartbeat is left.
+#[test]
+fn a_stream_that_fails_is_not_gone_on_with() {
+    let mut bench = ByHand::new();
+    bench.tcp.listen(8).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    // A loaded machine can take longer than a connection is given.
+    while !bench.listener.link.is_stream() {
+        assert!(Instant::now() < deadline, "no stream");
+        bench.listener.register_with(bench.addr);
+    }
+    let transfer = bench.listener.stats.upload_link.begin();
+    let too_large = vec![0; contract::stream::MAX_PACKET];
+    let begin = Control::SendUpload {
+        transfer,
+        first: true,
+        address: contract::CONTROL_FILE_UPLOAD_BEGIN,
+        args: vec![OscType::Blob(too_large)],
+        bytes: 0,
+    };
+    bench.tx.send(begin).unwrap();
+    bench.tx.send(send("/test/next")).unwrap();
+    bench.listener.send_queued(false);
+    assert!(!bench.listener.stats.upload_link.steady(transfer));
+    assert!(!bench.listener.control_backlog, "not for want of time");
+    assert!(bench.listener.control.next().is_some(), "still queued");
+
+    let refused = bench.listener.link.id();
+    let late = bench.listener.last_ack + HEARTBEAT_TIMEOUT;
+    bench.listener.keep_session(bench.addr, late);
+    assert_ne!(bench.listener.link.id(), refused, "not this one any more");
+}
+
+fn send(address: &'static str) -> Control {
+    Control::Send {
+        address: address.into(),
+        args: Vec::new(),
+    }
+}
+
+/// Nothing queued under it reaches the engine in the clear, and what is given
+/// after does: after Forget, after an engine is chosen, or on a later turn.
+#[test]
+fn what_was_queued_under_a_revoked_stream_is_dropped() {
+    for after in ["Forget", "an engine chosen", "a turn"] {
+        let mut bench = ByHand::new();
+        let (target, request, release) = (bench.addr, 1, Vec::new());
+        let between = match after {
+            "Forget" => Some(Control::Forgotten { release }),
+            "an engine chosen" => Some(Control::Reconnect { target, request }),
+            _ => None,
+        };
+        // As `stream_ended` leaves it.
+        bench.listener.drop_queued_sends = true;
+        let stats = bench.listener.stats.clone();
+        let transfer = stats.upload_link.begin();
+        let begin = Control::SendUpload {
+            transfer,
+            first: true,
+            address: contract::CONTROL_FILE_UPLOAD_BEGIN,
+            args: Vec::new(),
+            bytes: 0,
+        };
+        let enabled = true;
+        for control in [send("/test/a"), Control::SetMetering { enabled }, begin] {
+            bench.tx.send(control).unwrap();
+        }
+        let given = Instant::now();
+        let mut expected = vec!["/test/b"];
+        if let Some(between) = between {
+            bench.tx.send(between).unwrap();
+            expected = vec![contract::REGISTER, contract::CONTROL_METERING, "/test/b"];
+        } else {
+            bench.listener.send_queued(false);
+        }
+        bench.tx.send(send("/test/b")).unwrap();
+        bench.listener.send_queued(false);
+        assert_eq!(bench.sent(), expected, "{after}");
+        assert!(bench.listener.metering, "the choice is kept");
+        assert!(!stats.upload_link.steady(transfer));
+        if after == "an engine chosen" {
+            assert!(bench.listener.last_ack >= given, "its own time to answer");
+        }
+    }
+}
+
+#[test]
+fn the_listener_waits_no_longer_than_what_there_is_to_do() {
+    let mut listener = ByHand::new().listener;
+    let wait = |listener: &mut Listener| {
+        listener.choose_wait();
+        listener.read_timeout
+    };
+    assert_eq!(wait(&mut listener), READ_TIMEOUT);
+    for held in [heard(0), block(RATE), level()] {
+        listener.playout.offer(&plain(Some(held)), Instant::now());
+    }
+    assert_eq!(wait(&mut listener), PLAYOUT_TICK);
+    listener.repaint_pending = true;
+    assert_eq!(wait(&mut listener), REPAINT_COALESCE);
+    listener.control_backlog = true;
+    assert_eq!(wait(&mut listener), CONTROL_YIELD);
+    (listener.repaint_pending, listener.control_backlog) = (false, false);
+    listener.playout.reset();
+    assert_eq!(wait(&mut listener), READ_TIMEOUT);
+}
