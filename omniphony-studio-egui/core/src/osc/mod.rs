@@ -818,15 +818,7 @@ impl Listener {
     fn run(mut self) {
         let mut buf = vec![0u8; RECV_BUF];
         if let Some(addr) = self.register {
-            register_with(
-                &mut self.link,
-                &mut self.backoff,
-                &self.stats.remote,
-                &self.socket,
-                addr,
-                self.port,
-                self.metering,
-            );
+            self.register_with(addr);
         }
 
         loop {
@@ -855,15 +847,7 @@ impl Listener {
                     link_lost(&mut self.live.lock().unwrap());
                     self.repaint_pending = true;
                     if let Some(addr) = self.register {
-                        register_with(
-                            &mut self.link,
-                            &mut self.backoff,
-                            &self.stats.remote,
-                            &self.socket,
-                            addr,
-                            self.port,
-                            self.metering,
-                        );
+                        self.register_with(addr);
                     }
                     None
                 }
@@ -918,14 +902,7 @@ impl Listener {
                                 log::debug!(
                                     "[osc] state generation fell behind, asking for a refresh"
                                 );
-                                ask_for_state(
-                                    &mut self.link,
-                                    &self.socket,
-                                    addr,
-                                    self.port,
-                                    self.metering,
-                                    outcome.counted,
-                                );
+                                self.ask_for_state(addr, outcome.counted);
                             }
                             if outcome.reregister
                                 && let Some(addr) = self.register
@@ -944,15 +921,7 @@ impl Listener {
                                         "[osc] renderer does not know this client; re-registering"
                                     );
                                 }
-                                register_with(
-                                    &mut self.link,
-                                    &mut self.backoff,
-                                    &self.stats.remote,
-                                    &self.socket,
-                                    addr,
-                                    self.port,
-                                    self.metering,
-                                );
+                                self.register_with(addr);
                             }
                             if outcome.ack {
                                 self.last_ack = Instant::now();
@@ -1075,22 +1044,12 @@ impl Listener {
                         self.stats
                             .listen_port
                             .store(u64::from(self.port), Ordering::Relaxed);
-                        register_with(
-                            &mut self.link,
-                            &mut self.backoff,
-                            &self.stats.remote,
-                            &self.socket,
-                            target,
-                            self.port,
-                            self.metering,
-                        );
+                        self.register_with(target);
                     }
                     Control::SetMetering { enabled } => {
                         self.metering = enabled;
                         if let Some(addr) = self.register.filter(|_| !self.drop_queued_sends) {
-                            send_ints(
-                                &mut self.link,
-                                &self.socket,
+                            self.send_ints(
                                 addr,
                                 "/omniphony/control/metering",
                                 &[i32::from(enabled)],
@@ -1118,15 +1077,7 @@ impl Listener {
                             self.repaint_pending = true;
                             self.link.close();
                             self.backoff.reset();
-                            register_with(
-                                &mut self.link,
-                                &mut self.backoff,
-                                &self.stats.remote,
-                                &self.socket,
-                                addr,
-                                self.port,
-                                self.metering,
-                            );
+                            self.register_with(addr);
                         }
                     }
                     // The queue of a revoked stream (see `drop_queued_sends`).
@@ -1135,15 +1086,7 @@ impl Listener {
                         let now = self.shown.issued();
                         match (self.register, issued::route(issued, now, &address)) {
                             (Some(addr), Some(sending)) => {
-                                send_control(
-                                    &mut self.link,
-                                    &self.socket,
-                                    addr,
-                                    &mut self.encoder,
-                                    sending,
-                                    &address,
-                                    args,
-                                );
+                                self.send_control(addr, sending, &address, args);
                             }
                             (None, Some(_)) => {}
                             (_, None) => {
@@ -1191,15 +1134,7 @@ impl Listener {
                                 // Not on another link than its `begin`: the
                                 // renderer would take it for another sender's.
                                 let sent = self.upload_on == Some(here) && {
-                                    let taken = send_control(
-                                        &mut self.link,
-                                        &self.socket,
-                                        addr,
-                                        &mut self.encoder,
-                                        sending,
-                                        address,
-                                        args,
-                                    );
+                                    let taken = self.send_control(addr, sending, address, args);
                                     refused_by_stream = on_stream && !taken;
                                     taken
                                 };
@@ -1248,14 +1183,7 @@ impl Listener {
                     (due, model.state_sync.is_counted())
                 };
                 if due {
-                    ask_for_state(
-                        &mut self.link,
-                        &self.socket,
-                        addr,
-                        self.port,
-                        self.metering,
-                        counted,
-                    );
+                    self.ask_for_state(addr, counted);
                 }
             }
 
@@ -1286,15 +1214,7 @@ impl Listener {
                         .prepare(addr, &mut self.backoff, &self.stats.remote)
                     {
                         self.last_snapshot_request = now;
-                        register_with(
-                            &mut self.link,
-                            &mut self.backoff,
-                            &self.stats.remote,
-                            &self.socket,
-                            addr,
-                            self.port,
-                            self.metering,
-                        );
+                        self.register_with(addr);
                     }
                 }
                 // Until the renderer's state bundle has fully arrived, keep asking
@@ -1306,25 +1226,11 @@ impl Listener {
                     log::debug!(
                         "[osc] snapshot not ready yet, re-requesting the live state bundle"
                     );
-                    register_with(
-                        &mut self.link,
-                        &mut self.backoff,
-                        &self.stats.remote,
-                        &self.socket,
-                        addr,
-                        self.port,
-                        self.metering,
-                    );
+                    self.register_with(addr);
                 }
                 if now.duration_since(self.last_heartbeat) >= HEARTBEAT_INTERVAL {
                     self.last_heartbeat = now;
-                    send_int(
-                        &mut self.link,
-                        &self.socket,
-                        addr,
-                        "/omniphony/heartbeat",
-                        i32::from(self.port),
-                    );
+                    self.send_int(addr, "/omniphony/heartbeat", i32::from(self.port));
                     if self.stats.registered.load(Ordering::Relaxed)
                         && now.duration_since(self.last_ack) >= HEARTBEAT_TIMEOUT
                     {
@@ -1334,15 +1240,7 @@ impl Listener {
                         self.repaint_pending = true;
                         // A stream that stopped answering is dead too.
                         self.link.close();
-                        register_with(
-                            &mut self.link,
-                            &mut self.backoff,
-                            &self.stats.remote,
-                            &self.socket,
-                            addr,
-                            self.port,
-                            self.metering,
-                        );
+                        self.register_with(addr);
                     }
                 }
                 // Recover lost gain-table chunks (remote renderer case).
@@ -1360,9 +1258,7 @@ impl Listener {
                         missing.len()
                     );
                     for args in gain_table::gaintable_nack_messages(version, &missing) {
-                        send_args(
-                            &mut self.link,
-                            &self.socket,
+                        self.send_args(
                             addr,
                             "/omniphony/control/debug/speaker_gaintable/nack",
                             args,
@@ -1654,145 +1550,93 @@ fn handle_message(m: &OscMessage, live: &mut Live, stats: &OscStats, out: &mut P
     }
 }
 
-/// Register with a renderer: `/omniphony/register <listen_port>` followed by
-/// the metering choice, exactly like the host's `send_register` +
-/// `send_metering_enabled` pair.
-/// (Re)register with `to`, over a stream when one can be opened (see
-/// [`Link::prepare`]). On a stream, a heartbeat follows at once: its ack is
-/// what marks the client connected, and a stream has no reason to wait the
-/// heartbeat interval for it.
-fn register_with(
-    link: &mut Link,
-    backoff: &mut Backoff,
-    remote: &secure::Remote,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    listen_port: u16,
-    metering: bool,
-) {
-    link.prepare(to, backoff, remote);
-    send_register(link, socket, to, listen_port, metering);
-    if link.is_stream() {
-        send_int(
-            link,
-            socket,
-            to,
-            "/omniphony/heartbeat",
-            i32::from(listen_port),
-        );
-    }
-}
-
-fn send_register(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    listen_port: u16,
-    metering: bool,
-) {
-    send_int(
-        link,
-        socket,
-        to,
-        "/omniphony/register",
-        i32::from(listen_port),
-    );
-    send_int(
-        link,
-        socket,
-        to,
-        "/omniphony/control/metering",
-        i32::from(metering),
-    );
-    // `debug`, not `info`: the snapshot-retry timer re-registers every
-    // SNAPSHOT_REQUEST_INTERVAL until the state bundle has arrived, so at
-    // `info` this line alone streams for as long as no renderer answers - the
-    // normal standalone state.
-    log::debug!("[osc] register sent to {to} (listen_port={listen_port}, metering={metering})");
-}
-
-/// Ask for the whole state again. `counted`: the engine counts its state, and
-/// so knows a refresh; an older one sends its state on a registration only.
-fn ask_for_state(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    listen_port: u16,
-    metering: bool,
-    counted: bool,
-) {
-    if counted {
-        send_int(
-            link,
-            socket,
-            to,
-            crate::osc_contract::CONTROL_STATE_REFRESH,
-            i32::from(listen_port),
-        );
-    } else {
-        send_register(link, socket, to, listen_port, metering);
-    }
-}
-
-fn send_int(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, value: i32) {
-    send_ints(link, socket, to, addr, &[value]);
-}
-
-fn send_ints(link: &mut Link, socket: &UdpSocket, to: SocketAddr, addr: &str, values: &[i32]) {
-    send_args(
-        link,
-        socket,
-        to,
-        addr,
-        values.iter().map(|v| OscType::Int(*v)).collect(),
-    );
-}
-
-/// Send one command as `sending` says, and say whether the link took it, as
-/// [`send_args`] does for the listener's own requests.
-fn send_control(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    encoder: &mut Encoder,
-    sending: Sending,
-    address: &str,
-    args: Vec<OscType>,
-) -> bool {
-    let bytes = encoder.encode_message(sending, address, args);
-    match link.send(socket, to, bytes) {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("[osc] send {address} to {to} failed: {e}");
-            false
+impl Listener {
+    /// Register with a renderer: `/omniphony/register <listen_port>` followed by
+    /// the metering choice, exactly like the host's `send_register` +
+    /// `send_metering_enabled` pair.
+    /// (Re)register with `to`, over a stream when one can be opened (see
+    /// [`Link::prepare`]). On a stream, a heartbeat follows at once: its ack is
+    /// what marks the client connected, and a stream has no reason to wait the
+    /// heartbeat interval for it.
+    fn register_with(&mut self, to: SocketAddr) {
+        self.link.prepare(to, &mut self.backoff, &self.stats.remote);
+        self.send_register(to);
+        if self.link.is_stream() {
+            self.send_int(to, "/omniphony/heartbeat", i32::from(self.port));
         }
     }
-}
 
-/// Send one message, and say whether the link took it (which, for a
-/// datagram, is not whether it arrived).
-fn send_args(
-    link: &mut Link,
-    socket: &UdpSocket,
-    to: SocketAddr,
-    addr: &str,
-    args: Vec<OscType>,
-) -> bool {
-    let msg = OscPacket::Message(OscMessage {
-        addr: addr.to_owned(),
-        args,
-    });
-    match encoder::encode(&msg) {
-        Ok(bytes) => match link.send(socket, to, &bytes) {
+    fn send_register(&mut self, to: SocketAddr) {
+        let (listen_port, metering) = (self.port, self.metering);
+        self.send_int(to, "/omniphony/register", i32::from(listen_port));
+        self.send_int(to, "/omniphony/control/metering", i32::from(metering));
+        // `debug`, not `info`: the snapshot-retry timer re-registers every
+        // SNAPSHOT_REQUEST_INTERVAL until the state bundle has arrived, so at
+        // `info` this line alone streams for as long as no renderer answers - the
+        // normal standalone state.
+        log::debug!("[osc] register sent to {to} (listen_port={listen_port}, metering={metering})");
+    }
+
+    /// Ask for the whole state again. `counted`: the engine counts its state, and
+    /// so knows a refresh; an older one sends its state on a registration only.
+    fn ask_for_state(&mut self, to: SocketAddr, counted: bool) {
+        if counted {
+            self.send_int(
+                to,
+                crate::osc_contract::CONTROL_STATE_REFRESH,
+                i32::from(self.port),
+            );
+        } else {
+            self.send_register(to);
+        }
+    }
+
+    fn send_int(&mut self, to: SocketAddr, addr: &str, value: i32) {
+        self.send_ints(to, addr, &[value]);
+    }
+
+    fn send_ints(&mut self, to: SocketAddr, addr: &str, values: &[i32]) {
+        self.send_args(to, addr, values.iter().map(|v| OscType::Int(*v)).collect());
+    }
+
+    /// Send one command as `sending` says, and say whether the link took it, as
+    /// [`Self::send_args`] does for the listener's own requests.
+    fn send_control(
+        &mut self,
+        to: SocketAddr,
+        sending: Sending,
+        address: &str,
+        args: Vec<OscType>,
+    ) -> bool {
+        let bytes = self.encoder.encode_message(sending, address, args);
+        match self.link.send(&self.socket, to, bytes) {
             Ok(()) => true,
             Err(e) => {
-                log::warn!("[osc] send {addr} to {to} failed: {e}");
+                log::warn!("[osc] send {address} to {to} failed: {e}");
                 false
             }
-        },
-        Err(e) => {
-            log::warn!("[osc] encode {addr} failed: {e:?}");
-            false
+        }
+    }
+
+    /// Send one message, and say whether the link took it (which, for a
+    /// datagram, is not whether it arrived).
+    fn send_args(&mut self, to: SocketAddr, addr: &str, args: Vec<OscType>) -> bool {
+        let msg = OscPacket::Message(OscMessage {
+            addr: addr.to_owned(),
+            args,
+        });
+        match encoder::encode(&msg) {
+            Ok(bytes) => match self.link.send(&self.socket, to, &bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("[osc] send {addr} to {to} failed: {e}");
+                    false
+                }
+            },
+            Err(e) => {
+                log::warn!("[osc] encode {addr} failed: {e:?}");
+                false
+            }
         }
     }
 }
