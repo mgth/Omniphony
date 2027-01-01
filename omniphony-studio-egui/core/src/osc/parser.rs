@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use crate::osc::dispatch::Change;
+use crate::osc::state_leaf::{Leaf, Write, json, non_empty, positive};
 use crate::osc_contract;
 use omniphony_geometry::f64 as geometry;
 use rosc::OscType;
@@ -159,6 +161,10 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone)]
 pub enum OscEvent {
+    /// One value for one field of the model, which its row of `SCALAR_STATE`
+    /// names.
+    StateLeaf(Leaf),
+
     SpatialFrame {
         sample_pos: i64,
         generation: u64,
@@ -356,9 +362,6 @@ pub enum OscEvent {
         value: f64,
         seq: i32,
     },
-    StateLatency {
-        value: f64,
-    },
     StateLatencyInstant {
         value: f64,
     },
@@ -368,22 +371,7 @@ pub enum OscEvent {
     StateLatencyTargetRequested {
         value: f64,
     },
-    StateDiagSchema {
-        value: String,
-    },
     StateDiagValues {
-        value: String,
-    },
-    StateObjectGenerators {
-        value: String,
-    },
-    StatePhantom {
-        value: String,
-    },
-    StateOptionsSchema {
-        value: String,
-    },
-    StateHostOptions {
         value: String,
     },
     StateDecodeTimeMs {
@@ -421,51 +409,11 @@ pub enum OscEvent {
     StateWriteTimeMs {
         value: f64,
     },
-    StateFrameDurationMs {
-        value: f64,
-    },
     StateResampleRatio {
         value: f64,
     },
-    StateRenderBridgePath {
-        value: String,
-    },
-    StateRenderConfigPath {
-        value: String,
-    },
-    StateRenderConfigStatus {
-        value: String,
-    },
-    StateRenderVersion {
-        value: String,
-    },
-    StateRenderExecutable {
-        value: String,
-    },
-    StateRenderAbi {
-        value: String,
-    },
-    StateRenderBridgeApi {
-        value: String,
-    },
-    StateRenderBridgeError {
-        value: String,
-    },
-    /// JSON: the bridges asked for, then each one loaded or failed.
-    StateRenderBridges {
-        value: String,
-    },
     StateInputPipe {
         value: String,
-    },
-    /// JSON describing the object test's clip, or its refusal. Passed straight
-    /// through: the shape belongs to the renderer, and re-modelling it here
-    /// would be one more place to update when a field is added.
-    StateObjectTestClip {
-        value: String,
-    },
-    StateOscMetering {
-        enabled: bool,
     },
     StateOscDiag {
         enabled: bool,
@@ -473,41 +421,8 @@ pub enum OscEvent {
     StateRenderEvaluationObjectSizeIntervals {
         value: u32,
     },
-    StateLogLevel {
-        value: String,
-    },
     Log {
         entry: LogEntry,
-    },
-    StateRenderEvaluationCartesianXSize {
-        value: u32,
-    },
-    StateRenderEvaluationCartesianYSize {
-        value: u32,
-    },
-    StateRenderEvaluationCartesianZSize {
-        value: u32,
-    },
-    StateRenderEvaluationCartesianZNegSize {
-        value: u32,
-    },
-    StateRenderEvaluationPolarAzimuthResolution {
-        value: u32,
-    },
-    StateRenderEvaluationPolarElevationResolution {
-        value: u32,
-    },
-    StateRenderEvaluationPolarDistanceRes {
-        value: u32,
-    },
-    StateRenderEvaluationPolarDistanceMax {
-        value: f64,
-    },
-    StateRenderEvaluationPositionInterpolation {
-        enabled: bool,
-    },
-    StateVbapAllowNegativeZ {
-        enabled: bool,
     },
     StateSpeakersRecomputing {
         enabled: bool,
@@ -794,8 +709,6 @@ fn parse_omniphony_log(parts: &[&str], raw_args: &[OscType]) -> Option<OscEvent>
 /// under [`Scalar::TextOrEmpty`].
 enum Scalar {
     Number(fn(f64) -> OscEvent),
-    /// A negative number reads as 0.
-    NonNegative(fn(f64) -> OscEvent),
     /// Any number but zero is `true`.
     Flag(fn(bool) -> OscEvent),
     /// Truncated; a negative one reads as 0.
@@ -811,7 +724,6 @@ impl Scalar {
         let text = || raw_args.first().and_then(unwrap_string);
         Some(match self {
             Scalar::Number(event) => event(number()?),
-            Scalar::NonNegative(event) => event(number()?.max(0.0)),
             Scalar::Flag(event) => event(number()? != 0.0),
             Scalar::Count(event) => event(number()?.max(0.0) as u32),
             Scalar::Text(event) => event(text()?),
@@ -820,13 +732,27 @@ impl Scalar {
     }
 }
 
-/// [`SCALAR_STATE`], one line per address: how its argument is read, then the
-/// event's variant and field.
+/// [`SCALAR_STATE`], one line per address: how its argument is read, then
+/// what becomes of the value. Either the variant and field of its event, which
+/// the dispatcher applies, or, for a value that is only stored, the [`Change`]
+/// it makes and the assignment.
 macro_rules! scalar_state {
-    ($($address:ident => $kind:ident($event:ident.$field:ident),)*) => {
+    (@$address:ident $kind:ident $event:ident.$field:ident) => {
+        |$field| OscEvent::$event { $field }
+    };
+    (@$address:ident $kind:ident $change:expr, |$live:ident, $value:ident| $set:expr) => {
+        |value| {
+            OscEvent::StateLeaf(Leaf {
+                address: osc_contract::$address,
+                change: $change,
+                write: Write::$kind(value, |$live, $value| $set),
+            })
+        }
+    };
+    ($($address:ident => $kind:ident($($to:tt)*),)*) => {
         &[$((
             osc_contract::$address,
-            Scalar::$kind(|$field| OscEvent::$event { $field }),
+            Scalar::$kind(scalar_state!(@$address $kind $($to)*)),
         ),)*]
     };
 }
@@ -835,22 +761,22 @@ macro_rules! scalar_state {
 /// arguments, an id in the address, a rule of their own or no constant in the
 /// contract are arms of [`parse_omniphony_state`].
 const SCALAR_STATE: &[(&str, Scalar)] = scalar_state! {
-    STATE_LATENCY => Number(StateLatency.value),
+    STATE_LATENCY => Number(Change::None, |live, ms| { live.app.set_latency_value(ms); }),
     STATE_LATENCY_INSTANT => Number(StateLatencyInstant.value),
     STATE_LATENCY_TARGET => Number(StateLatencyTarget.value),
-    STATE_DIAG_SCHEMA => Text(StateDiagSchema.value),
-    STATE_OBJECT_GENERATORS => Text(StateObjectGenerators.value),
-    STATE_PHANTOM => Text(StatePhantom.value),
-    STATE_OPTIONS_SCHEMA => Text(StateOptionsSchema.value),
-    STATE_HOST_OPTIONS => Text(StateHostOptions.value),
+    STATE_DIAG_SCHEMA => Text(Change::Scene, |live, text| live.app.latency.diag_schema = json(text)),
+    STATE_OBJECT_GENERATORS => Text(Change::None, |live, text| live.object_generator_listings = json(text)),
+    STATE_PHANTOM => Text(Change::None, |live, text| live.phantom_listing = json(text)),
+    STATE_OPTIONS_SCHEMA => Text(Change::None, |live, text| live.options_schema = json(text)),
+    STATE_HOST_OPTIONS => Text(Change::Snapshot, |live, text| live.host_options = json(text)),
     STATE_DIAG_VALUES => Text(StateDiagValues.value),
     STATE_DECODE_TIME_MS => Number(StateDecodeTimeMs.value),
     STATE_RENDER_TIME_MS => Number(StateRenderTimeMs.value),
     STATE_CROSSOVER_TIME_MS => Number(StateCrossoverTimeMs.value),
     STATE_WRITE_TIME_MS => Number(StateWriteTimeMs.value),
-    STATE_FRAME_DURATION_MS => Number(StateFrameDurationMs.value),
+    STATE_FRAME_DURATION_MS => Number(Change::None, |live, ms| live.app.frame_duration_ms = Some(ms)),
     STATE_RESAMPLE_RATIO => Number(StateResampleRatio.value),
-    STATE_LOG_LEVEL => Text(StateLogLevel.value),
+    STATE_LOG_LEVEL => Text(Change::Snapshot, |live, text| live.app.log_level = non_empty(text)),
     STATE_CAPABILITIES => Text(StateCapabilities.value),
     STATE_RENDERER => Text(StateRenderer.value),
     STATE_OVERLAY => Text(StateOverlay.json),
@@ -862,42 +788,50 @@ const SCALAR_STATE: &[(&str, Scalar)] = scalar_state! {
     STATE_MONITORING => Text(StateMonitoring.value),
     STATE_PROFILES => Text(StateProfiles.value),
     STATE_RENDER_EVALUATION_OBJECT_SIZE_INTERVALS => Count(StateRenderEvaluationObjectSizeIntervals.value),
-    STATE_RENDER_EVALUATION_POSITION_INTERPOLATION => Flag(StateRenderEvaluationPositionInterpolation.enabled),
-    STATE_VBAP_ALLOW_NEGATIVE_Z => Flag(StateVbapAllowNegativeZ.enabled),
+    STATE_RENDER_EVALUATION_POSITION_INTERPOLATION => Flag(Change::Snapshot, |live, on| live.app.vbap_polar.position_interpolation = Some(on)),
+    STATE_VBAP_ALLOW_NEGATIVE_Z => Flag(Change::Snapshot, |live, on| live.app.vbap_allow_negative_z = Some(on)),
     STATE_SPEAKERS_RECOMPUTING => Flag(StateSpeakersRecomputing.enabled),
     STATE_SPEAKERS_RECOMPUTE_ERROR => TextOrEmpty(StateSpeakersRecomputeError.message),
     STATE_CONFIG_SAVE_ERROR => TextOrEmpty(StateConfigSaveError.message),
     STATE_CONFIG_SAVED => Flag(StateConfigSaved.saved),
-    STATE_RENDER_BRIDGE_PATH => Text(StateRenderBridgePath.value),
-    STATE_RENDER_CONFIG_PATH => Text(StateRenderConfigPath.value),
-    STATE_RENDER_CONFIG_STATUS => Text(StateRenderConfigStatus.value),
-    STATE_RENDER_VERSION => Text(StateRenderVersion.value),
+    STATE_RENDER_BRIDGE_PATH => Text(Change::None, |live, text| live.app.render_bridge_path = non_empty(text)),
+    STATE_RENDER_CONFIG_PATH => Text(Change::None, |live, text| live.app.render_config_path = non_empty(text)),
+    STATE_RENDER_CONFIG_STATUS => Text(Change::None, |live, text| live.app.render_config_status = non_empty(text)),
+    STATE_RENDER_VERSION => Text(Change::None, |live, text| live.app.render_version = non_empty(text)),
     // Path of the process serving the engine. Two checkouts of the same
     // commit share a build fingerprint, so only this tells Studio whether
     // the renderer answering is the one it would have launched.
-    STATE_RENDER_EXECUTABLE => Text(StateRenderExecutable.value),
+    STATE_RENDER_EXECUTABLE => Text(Change::None, |live, text| live.app.render_executable = non_empty(text)),
     // C-ABI version of the liborender shim hosting the engine
     // ("major.minor"); empty when the engine is linked as a Rust crate.
-    STATE_RENDER_ABI => Text(StateRenderAbi.value),
+    STATE_RENDER_ABI => Text(Change::None, |live, text| live.app.render_abi = non_empty(text)),
     // The bridge_api version the engine was built against: a decoder
     // bridge loads only if it was built against the same minor.
-    STATE_RENDER_BRIDGE_API => Text(StateRenderBridgeApi.value),
-    STATE_RENDER_BRIDGE_ERROR => Text(StateRenderBridgeError.value),
-    STATE_RENDER_BRIDGES => Text(StateRenderBridges.value),
-    STATE_OBJECT_TEST_CLIP => Text(StateObjectTestClip.value),
-    STATE_OSC_METERING => Flag(StateOscMetering.enabled),
+    STATE_RENDER_BRIDGE_API => Text(Change::None, |live, text| live.app.render_bridge_api = non_empty(text)),
+    STATE_RENDER_BRIDGE_ERROR => Text(Change::None, |live, text| live.app.render_bridge_error = non_empty(text)),
+    // JSON: the bridges asked for, then each one loaded or failed. The Input
+    // panel draws the list: a change another client made, or the restart's
+    // new status, must show without other traffic.
+    STATE_RENDER_BRIDGES => Text(Change::Snapshot, |live, text| live.app.render_bridges = json(text)),
+    // JSON describing the object test's clip, or its refusal. Kept as it
+    // comes: the shape belongs to the renderer, and re-modelling it here
+    // would be one more place to update when a field is added.
+    STATE_OBJECT_TEST_CLIP => Text(Change::Snapshot, |live, text| live.object_test_clip = json(text)),
+    STATE_OSC_METERING => Flag(Change::None, |live, on| live.app.osc_metering_enabled = Some(u8::from(on))),
     STATE_OSC_DIAG => Flag(StateOscDiag.enabled),
-    STATE_RENDER_EVALUATION_CARTESIAN_X_SIZE => Count(StateRenderEvaluationCartesianXSize.value),
-    STATE_RENDER_EVALUATION_CARTESIAN_Y_SIZE => Count(StateRenderEvaluationCartesianYSize.value),
-    STATE_RENDER_EVALUATION_CARTESIAN_Z_SIZE => Count(StateRenderEvaluationCartesianZSize.value),
-    STATE_RENDER_EVALUATION_CARTESIAN_Z_NEG_SIZE => Count(StateRenderEvaluationCartesianZNegSize.value),
-    STATE_RENDER_EVALUATION_POLAR_AZIMUTH_RESOLUTION => Count(StateRenderEvaluationPolarAzimuthResolution.value),
-    STATE_RENDER_EVALUATION_POLAR_ELEVATION_RESOLUTION => Count(StateRenderEvaluationPolarElevationResolution.value),
-    STATE_RENDER_EVALUATION_POLAR_DISTANCE_RES => Count(StateRenderEvaluationPolarDistanceRes.value),
+    // `0` means "not set" for every size but `z_neg_size`, where the
+    // renderer's zero is a real value (`tauri-bridge.js`).
+    STATE_RENDER_EVALUATION_CARTESIAN_X_SIZE => Count(Change::Snapshot, |live, size| live.app.vbap_cartesian.x_size = positive(size)),
+    STATE_RENDER_EVALUATION_CARTESIAN_Y_SIZE => Count(Change::Snapshot, |live, size| live.app.vbap_cartesian.y_size = positive(size)),
+    STATE_RENDER_EVALUATION_CARTESIAN_Z_SIZE => Count(Change::Snapshot, |live, size| live.app.vbap_cartesian.z_size = positive(size)),
+    STATE_RENDER_EVALUATION_CARTESIAN_Z_NEG_SIZE => Count(Change::Snapshot, |live, size| live.app.vbap_cartesian.z_neg_size = Some(size)),
+    STATE_RENDER_EVALUATION_POLAR_AZIMUTH_RESOLUTION => Count(Change::Snapshot, |live, size| live.app.vbap_polar.azimuth_resolution = positive(size)),
+    STATE_RENDER_EVALUATION_POLAR_ELEVATION_RESOLUTION => Count(Change::Snapshot, |live, size| live.app.vbap_polar.elevation_resolution = positive(size)),
+    STATE_RENDER_EVALUATION_POLAR_DISTANCE_RES => Count(Change::Snapshot, |live, size| live.app.vbap_polar.distance_res = positive(size)),
     STATE_INPUT_PIPE => Text(StateInputPipe.value),
     STATE_DEBUG_SPEAKER_GAINTABLE_META => Text(StateDebugSpeakerGaintableMeta.value),
     STATE_DEBUG_SPEAKER_GAINTABLE_UNAVAILABLE => Text(StateDebugSpeakerGaintableUnavailable.value),
-    STATE_RENDER_EVALUATION_POLAR_DISTANCE_MAX => NonNegative(StateRenderEvaluationPolarDistanceMax.value),
+    STATE_RENDER_EVALUATION_POLAR_DISTANCE_MAX => Number(Change::Snapshot, |live, max| live.app.vbap_polar.distance_max = (max > 0.0).then_some(max)),
 };
 
 /// The [`SCALAR_STATE`] row of an address split into lowercase segments.

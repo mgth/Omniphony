@@ -30,7 +30,9 @@ recorded in [`docs/archive/studio-egui-boundary-plan.md`](../docs/archive/studio
 
 The live model is `Live`, in `core/src/model/live.rs`: the reused `AppState` and
 what the Studio keeps beside it. `core/src/osc/dispatch.rs` applies the
-renderer's events to it, and says what each one changed.
+renderer's events to it, and says what each one changed. A state message that
+is one value for one field needs no event: its row of `SCALAR_STATE`, in
+`core/src/osc/parser.rs`, holds the assignment and what it changes.
 
 The UI depends on the core and the scene, never the reverse; the scene depends
 on the core. The app binds both at its root (`use omniphony_studio_core::{model,

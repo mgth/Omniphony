@@ -22,6 +22,7 @@ pub(crate) use link::LOST_PAIRING;
 pub mod parser;
 mod playout;
 pub mod secure;
+mod state_leaf;
 pub mod state_sync;
 
 use std::borrow::Cow;
@@ -1895,6 +1896,8 @@ mod issued_tests;
 mod nesting_tests;
 #[cfg(test)]
 mod send_size_tests;
+#[cfg(test)]
+mod state_leaf_tests;
 #[cfg(test)]
 mod stream_link_tests;
 #[cfg(test)]
