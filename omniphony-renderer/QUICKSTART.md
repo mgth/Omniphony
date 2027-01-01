@@ -239,6 +239,8 @@ Write to a file or pipe instead of a device (non-realtime):
   --output-backend file --output-file out.f32 --output-file-format raw-f32
 ```
 
+`--output-file -` is standard output. Without a file named, nothing is written.
+
 Windows / ASIO (`list-asio-devices` prints the exact device names, the ASIO
 drivers and the WASAPI endpoints, each with its host; FlexASIO or ASIO4ALL work
 when the hardware has no ASIO driver of its own). A WASAPI endpoint named with
