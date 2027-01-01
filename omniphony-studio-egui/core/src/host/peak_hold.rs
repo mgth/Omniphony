@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Peak-hold for the level meters.
 //!
 //! The bar follows the instantaneous peak; a cursor holds the loudest recent

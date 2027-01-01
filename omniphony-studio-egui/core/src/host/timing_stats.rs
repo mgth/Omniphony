@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Sliding-window statistics for the renderer's timing telemetry.
 //!
 //! The renderer reports latency and per-stage frame times as they happen —
@@ -151,14 +150,6 @@ impl TimeWindow {
             count,
         })
     }
-
-    /// Drop every sample. Used when the renderer stops reporting a series, so a
-    /// stale max cannot linger on the gauge.
-    pub fn clear(&mut self) {
-        for bucket in &mut self.buckets {
-            *bucket = Bucket::EMPTY;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -248,14 +239,6 @@ mod tests {
         let s = w.stats(0, 5000).unwrap();
         assert_eq!(s.count, 1);
         assert_eq!(s.max, 5.0);
-    }
-
-    #[test]
-    fn clear_drops_everything() {
-        let mut w = TimeWindow::new(5000);
-        w.record(0, 1.0);
-        w.clear();
-        assert!(w.stats(0, 5000).is_none());
     }
 
     /// A stale slot from an earlier lap of the ring must not be read as current.
