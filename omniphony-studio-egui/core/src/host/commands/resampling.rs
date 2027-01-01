@@ -3,8 +3,9 @@
 //! Each command forwards a single value to the renderer over OSC. See
 //! `docs/latency-regulation.md` for what the renderer does with them.
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use rosc::OscType;
+
+use super::{SharedState, send};
 use crate::osc_contract;
 
 /// The two settings of the sync engine's latency loop
@@ -83,15 +84,13 @@ pub fn set_source_clock(state: &SharedState, clock: &str) {
         .lock()
         .unwrap()
         .set_host_option("source_clock", serde_json::json!(clock));
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OPTION.to_string(),
-            args: vec![
-                rosc::OscType::String("source_clock".to_owned()),
-                rosc::OscType::String(clock.to_owned()),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OPTION,
+        [
+            OscType::String("source_clock".to_owned()),
+            OscType::String(clock.to_owned()),
+        ],
     );
 }
 
@@ -108,15 +107,13 @@ pub fn set_sync_setting(state: &SharedState, setting: SyncSetting, value: f64) {
         .lock()
         .unwrap()
         .set_host_option(setting.key(), serde_json::json!(value));
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_OPTION.to_string(),
-            args: vec![
-                rosc::OscType::String(setting.key().to_owned()),
-                rosc::OscType::Float(value as f32),
-            ],
-        },
+    send(
+        state,
+        osc_contract::CONTROL_OPTION,
+        [
+            OscType::String(setting.key().to_owned()),
+            OscType::Float(value as f32),
+        ],
     );
 }
 
@@ -134,12 +131,10 @@ pub fn set_latency_target(state: &SharedState, ms: i64) {
 }
 
 pub fn control_latency_target(state: &SharedState, value: i32) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_LATENCY_TARGET.to_string(),
-            value: value.max(1),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_LATENCY_TARGET,
+        [OscType::Int(value.max(1))],
     );
 }
 
@@ -163,7 +158,7 @@ mod sync_setting_tests {
         set_sync_setting(&state, SyncSetting::LoopBandwidthHz, f64::NAN);
         assert_eq!(SyncSetting::LoopBandwidthHz.get(&state), 0.01);
 
-        let sent: Vec<(String, Vec<rosc::OscType>)> = rx
+        let sent: Vec<(String, Vec<OscType>)> = rx
             .try_iter()
             .filter_map(|control| match control {
                 Control::Send { address, args } => Some((address.into_owned(), args)),
@@ -178,14 +173,11 @@ mod sync_setting_tests {
         assert_eq!(
             sent[0].1,
             vec![
-                rosc::OscType::String("realign_threshold_ms".into()),
-                rosc::OscType::Float(1000.0)
+                OscType::String("realign_threshold_ms".into()),
+                OscType::Float(1000.0)
             ]
         );
-        assert_eq!(
-            sent[1].1[0],
-            rosc::OscType::String("loop_bandwidth_hz".into())
-        );
+        assert_eq!(sent[1].1[0], OscType::String("loop_bandwidth_hz".into()));
     }
 
     /// On the renderer's sink the clock is the renderer's, whatever was
@@ -212,7 +204,7 @@ mod sync_setting_tests {
         assert_eq!(source_clock(&state), "none");
         set_source_clock(&state, "dac");
         assert_eq!(source_clock(&state), "none");
-        let sent: Vec<Vec<rosc::OscType>> = rx
+        let sent: Vec<Vec<OscType>> = rx
             .try_iter()
             .filter_map(|control| match control {
                 Control::Send { args, .. } => Some(args),
@@ -222,8 +214,8 @@ mod sync_setting_tests {
         assert_eq!(
             sent,
             vec![vec![
-                rosc::OscType::String("source_clock".into()),
-                rosc::OscType::String("none".into())
+                OscType::String("source_clock".into()),
+                OscType::String("none".into())
             ]]
         );
     }

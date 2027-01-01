@@ -6,8 +6,7 @@
 //! The private helpers below are platform glue used only by these commands.
 
 use super::HostPaths;
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use super::{SharedState, send};
 use crate::host::mpv_bridge;
 use crate::osc_contract;
 use std::env;
@@ -332,12 +331,7 @@ fn quit_launched_renderer(state: &SharedState) {
     if state.renderer_child.lock().unwrap().is_none() {
         return;
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_QUIT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_QUIT, []);
     let deadline = std::time::Instant::now() + QUIT_GRACE;
     loop {
         let mut guard = state.renderer_child.lock().unwrap();
@@ -463,12 +457,7 @@ fn stop_non_service_orender_if_running(state: &SharedState) -> Result<(), String
     if !is_connected {
         return Ok(());
     }
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_QUIT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_QUIT, []);
     // A lost goodbye is detected by the 10s ack timeout on a 5s heartbeat
     // cadence. Allow that full bound plus queue/scheduler slack.
     wait_for_orender_disconnect(state, 20_000)
@@ -1435,12 +1424,7 @@ pub fn stop_orender(state: &SharedState) {
     // not immediately respawn the renderer the user just asked to stop. Cleared
     // on the next manual launch or settings save (both re-arm the watchdog).
     state.watchdog.lock().unwrap().suppressed = true;
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_QUIT.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_QUIT, []);
 }
 
 #[cfg(test)]

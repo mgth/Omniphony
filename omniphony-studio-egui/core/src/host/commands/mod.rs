@@ -267,6 +267,14 @@ pub(crate) fn send(
     });
 }
 
+/// [`send`] of a JSON document.
+pub(crate) fn send_json(state: &SharedState, address: &'static str, payload: serde_json::Value) {
+    let Ok(document) = serde_json::to_string(&payload) else {
+        return;
+    };
+    send(state, address, [OscType::String(document)]);
+}
+
 pub fn send_control(tx: &ControlTx, msg: OscControlMsg) {
     let (address, args) = match msg {
         OscControlMsg::SendFloat { address, value } => (address, vec![OscType::Float(value)]),
