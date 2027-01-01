@@ -71,6 +71,8 @@ pub(super) struct FileState {
     destination: String,
     container: FileSinkFormat,
     open: Option<(FileAudioWriter, BlockFormat)>,
+    /// No file is named, and [`Self::write`] has said so.
+    unnamed_said: bool,
 }
 
 impl FileState {
@@ -85,20 +87,28 @@ impl FileState {
                 destination: destination.clone(),
                 container: *format,
                 open: None,
+                unnamed_said: false,
             }))),
         }
     }
 
     /// Write a block. `speakers` gives the speakers' positions (azimuth,
     /// elevation, distance) when the render is one of a speaker array.
+    /// Whether it was written: with no file named, the first block is an
+    /// error and the next ones are let go without making another.
     pub(super) fn write(
         &mut self,
         format: BlockFormat,
         samples: &[f32],
         speakers: impl FnOnce() -> Option<Vec<[f32; 3]>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.destination.is_empty() {
-            anyhow::bail!("the output is a file and none is named (`output_file`)");
+            if std::mem::replace(&mut self.unnamed_said, true) {
+                return Ok(false);
+            }
+            anyhow::bail!(
+                "the output is a file and none is named (`output_file`; `-` is standard output)"
+            );
         }
         if self.open.as_ref().is_none_or(|(_, open)| *open != format) {
             if let Some((mut writer, was)) = self.open.take() {
@@ -143,7 +153,8 @@ impl FileState {
         let (writer, _) = self.open.as_mut().context("the writer just opened")?;
         writer
             .write_samples(samples)
-            .with_context(|| format!("writing '{}'", self.destination))
+            .with_context(|| format!("writing '{}'", self.destination))?;
+        Ok(true)
     }
 
     pub(super) fn flush(&mut self) {
@@ -638,7 +649,8 @@ pub(super) fn push_blocks(
                 .borrow_mut()
                 .write(format, &block.samples, || engine.output_speaker_positions());
             match written {
-                Ok(()) => {
+                Ok(false) => ep.dropped_frames += frames,
+                Ok(true) => {
                     if ep.pushed_frames == 0 {
                         ctx.env.controls.writing(format.rate);
                     }
@@ -1086,6 +1098,7 @@ mod tests {
             destination: path.to_string_lossy().into_owned(),
             container: FileSinkFormat::RawF32,
             open: None,
+            unnamed_said: false,
         };
         let stereo_48 = BlockFormat {
             rate: 48_000,
@@ -1104,5 +1117,24 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 6 * 4);
         drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A live run with no file named goes on for as long as it likes: it
+    /// says so once, and makes no error for each block after.
+    #[test]
+    fn a_file_nobody_named_is_an_error_once() {
+        let file = FileState::for_output(&OutputKind::File {
+            destination: String::new(),
+            format: FileSinkFormat::RawF32,
+        })
+        .expect("a file output");
+        let format = BlockFormat {
+            rate: 48_000,
+            channels: 2,
+        };
+        let write = || file.borrow_mut().write(format, &[1.0; 8], || None);
+        assert!(write().unwrap_err().to_string().contains("none is named"));
+        assert!(!write().expect("said already"));
+        assert!(!write().expect("said already"));
     }
 }
