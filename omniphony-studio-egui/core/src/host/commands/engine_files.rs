@@ -1114,7 +1114,7 @@ mod tests {
         let seq = inner.file_upload_seq;
         inner.file_uploads.push_back((
             seq,
-            crate::osc::dispatch::FileUploadOutcome {
+            crate::model::engine_files::FileUploadOutcome {
                 store: STORE_FILTERS.into(),
                 name: name.into(),
                 stored,

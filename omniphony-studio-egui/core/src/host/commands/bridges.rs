@@ -23,8 +23,7 @@
 
 use rosc::OscType;
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use super::{SharedState, send};
 use crate::host::channels::{Family, playing_family};
 use crate::model::app_state::RenderBridges;
 use crate::osc_contract;
@@ -322,15 +321,13 @@ pub fn resend_for_restart(state: &SharedState) {
 /// `/omniphony/control/render/bridge_paths`: one string per bridge, none for
 /// auto-discovery.
 pub fn control_render_bridge_paths(state: &SharedState, paths: &[String]) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendArgs {
-            address: osc_contract::CONTROL_RENDER_BRIDGE_PATHS.to_string(),
-            args: paths
-                .iter()
-                .map(|path| OscType::String(path.clone()))
-                .collect(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_RENDER_BRIDGE_PATHS,
+        paths
+            .iter()
+            .map(|path| OscType::String(path.clone()))
+            .collect::<Vec<_>>(),
     );
 }
 
