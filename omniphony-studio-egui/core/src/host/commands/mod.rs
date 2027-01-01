@@ -3,7 +3,6 @@
 //! `&SharedState`, the `AppHandle` path lookups became [`HostPaths`]. The
 //! bodies were otherwise the host's, so both hosts sent the same OSC. (The
 //! Tauri host was removed in 0.7.0, #677.)
-#![allow(dead_code)]
 
 pub mod app;
 pub mod audio;
@@ -45,10 +44,6 @@ pub struct HostPaths {
     /// picker opens there. The shipped copy alone would leave a checkout
     /// build, which has no resource directory, with no directory at all.
     pub layouts_dir: Option<PathBuf>,
-    /// Where log dumps go.
-    pub log_dir: Option<PathBuf>,
-    /// The user's downloads directory (memory CSV dumps).
-    pub download_dir: Option<PathBuf>,
 }
 
 impl HostPaths {
@@ -92,7 +87,6 @@ pub struct SharedState {
     /// Where this host keeps its configuration. A path, so reading it is
     /// harmless; the UI names it when asking the core to load a file.
     pub config_dir: PathBuf,
-    pub(crate) listen_port: Arc<Mutex<u16>>,
     pub(crate) realtime_seq: AtomicI32,
     pub(crate) connection_request: Mutex<u64>,
     pub(crate) renderer_child: Arc<Mutex<Option<std::process::Child>>>,
@@ -130,7 +124,6 @@ impl SharedState {
         inner: SharedLive,
         osc_tx: ControlTx,
         config_dir: PathBuf,
-        listen_port: u16,
         paths: HostPaths,
         stats: Arc<crate::osc::OscStats>,
         waker: crate::osc::Waker,
@@ -142,7 +135,6 @@ impl SharedState {
             inner,
             osc_tx,
             config_dir,
-            listen_port: Arc::new(Mutex::new(listen_port)),
             realtime_seq: AtomicI32::new(0),
             connection_request: Mutex::new(0),
             renderer_child: Default::default(),
@@ -297,7 +289,6 @@ pub(crate) mod tests {
             inner: Arc::new(Mutex::new(live)),
             osc_tx: tx,
             config_dir: std::path::PathBuf::from("/nonexistent"),
-            listen_port: Arc::new(Mutex::new(0)),
             realtime_seq: AtomicI32::new(0),
             connection_request: Mutex::new(0),
             renderer_child: Default::default(),

@@ -123,7 +123,6 @@ pub(crate) mod test_host {
             live.clone(),
             tx,
             "/nonexistent/omniphony-studio-test".into(),
-            0,
             HostPaths::default(),
             crate::osc::OscStats::new(),
             Arc::new(|| {}),

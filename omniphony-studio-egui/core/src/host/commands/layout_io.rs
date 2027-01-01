@@ -13,43 +13,6 @@ use super::SharedState;
 use crate::model::layouts::{self, Layout};
 use std::path::Path;
 
-pub fn select_layout(state: &SharedState, key: String) -> bool {
-    let mut s = state.inner.lock().unwrap();
-    let exists = s.layouts.iter().any(|l| l.key == key);
-    if exists {
-        s.selected_layout_key = Some(key);
-    }
-    exists
-}
-
-pub fn import_layout_from_path(
-    state: &SharedState,
-    path: String,
-) -> Result<serde_json::Value, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("empty layout path".to_string());
-    }
-    let mut layout = layouts::load_layout_file(Path::new(trimmed))?;
-
-    let mut s = state.inner.lock().unwrap();
-    let base_key = layout.key.clone();
-    let mut suffix = 1usize;
-    while s.layouts.iter().any(|l| l.key == layout.key) {
-        layout.key = format!("{base_key}-{}", suffix);
-        suffix += 1;
-    }
-    s.selected_layout_key = Some(layout.key.clone());
-    s.layouts.push(layout);
-    s.layouts
-        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-
-    Ok(serde_json::json!({
-        "layouts": s.layouts,
-        "selectedLayoutKey": s.selected_layout_key
-    }))
-}
-
 /// Identity captured when the user starts choosing a layout. A late file read
 /// must not replace a different renderer session or profile. Equal tokens
 /// mean the same editing context, so a view can key a field's identity (and
@@ -465,41 +428,6 @@ pub fn layout_export_file_name(suggested_name: Option<String>) -> String {
         .unwrap_or_else(|| "layout.yaml".to_string())
 }
 
-/// The file name an evaluation-artifact export dialog proposes.
-pub fn evaluation_export_file_name(suggested_name: Option<String>) -> String {
-    suggested_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let lowered = s.to_ascii_lowercase();
-            if lowered.ends_with(".oevl") {
-                s.to_string()
-            } else {
-                format!("{s}.oevl")
-            }
-        })
-        .unwrap_or_else(|| "evaluation.oevl".to_string())
-}
-
-pub fn export_layout_to_path(path: String, layout: Layout) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("empty export path".to_string());
-    }
-
-    // Normalize here rather than trusting the caller. The frontend used to
-    // clamp and derive the missing coordinate representation on its way in,
-    // which put the rules for a valid stored speaker in two places — and left
-    // export following different ones from import.
-    let mut layout = layout;
-    for speaker in &mut layout.speakers {
-        layouts::normalize_for_export(speaker);
-    }
-
-    layouts::save_layout_file(Path::new(trimmed), &layout)
-}
-
 /// Default file name offered for a layout export, e.g. `7.1.4`.
 ///
 /// Both the convention and the file-name sanitizing live in `layouts.rs`, next
@@ -765,7 +693,6 @@ mod tests {
         let paths = HostPaths {
             resource_dir: Some(shipped.clone()),
             layouts_dir: Some(shipped.join("layouts")),
-            ..Default::default()
         };
         assert_eq!(presets_dir(&paths), Some(shipped.join("layouts")));
         // Only the resources known: the shipped copy.
@@ -778,7 +705,6 @@ mod tests {
         let paths = HostPaths {
             resource_dir: Some(shipped.clone()),
             layouts_dir: Some(dir.path().join("gone")),
-            ..Default::default()
         };
         assert_eq!(presets_dir(&paths), Some(shipped.join("layouts")));
         // Nothing known: the picker is left to the platform.
@@ -788,7 +714,6 @@ mod tests {
         let paths = HostPaths {
             resource_dir: Some(shipped.clone()),
             layouts_dir: Some(std::path::PathBuf::from(".")),
-            ..Default::default()
         };
         let here = std::env::current_dir().unwrap();
         assert!(here.is_absolute());

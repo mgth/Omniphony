@@ -791,29 +791,6 @@ fn windows_service_config_dir() -> String {
     PathBuf::from(base).join("omniphony").display().to_string()
 }
 
-#[cfg(target_os = "windows")]
-fn run_elevated_windows(program: &str, args: &[String], action: &str) -> Result<String, String> {
-    let arg_list = if args.is_empty() {
-        "@()".to_string()
-    } else {
-        format!(
-            "@({})",
-            args.iter()
-                .map(|arg| powershell_single_quote(arg))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    let command = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-        powershell_single_quote(program),
-        arg_list
-    );
-    let mut cmd = ProcessCommand::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]);
-    run_command(cmd, action)
-}
-
 /// Which word of an `ExecStart=` line is being written: systemd substitutes
 /// `$NAME` in the arguments, and not in the path of the executable.
 #[cfg(any(target_os = "linux", test))]
@@ -1205,50 +1182,6 @@ pub fn uninstall_orender_service(app: &HostPaths) -> Result<(), String> {
                 &windows_service_config_dir(),
             ));
         }
-        return Ok(());
-    }
-
-    #[allow(unreachable_code)]
-    Err("service management is not supported on this platform".to_string())
-}
-
-pub fn start_orender_service() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let service_name = linux_user_service_name();
-        run_user_systemctl(&["start", &service_name], "start service")?;
-        return Ok(());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        run_elevated_windows(
-            "sc.exe",
-            &["start".to_string(), ORENDER_SERVICE_NAME.to_string()],
-            "start service",
-        )?;
-        return Ok(());
-    }
-
-    #[allow(unreachable_code)]
-    Err("service management is not supported on this platform".to_string())
-}
-
-pub fn stop_orender_service() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let service_name = linux_user_service_name();
-        run_user_systemctl(&["stop", &service_name], "stop service")?;
-        return Ok(());
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        run_elevated_windows(
-            "sc.exe",
-            &["stop".to_string(), ORENDER_SERVICE_NAME.to_string()],
-            "stop service",
-        )?;
         return Ok(());
     }
 

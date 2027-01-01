@@ -300,6 +300,8 @@ pub fn set_render_bridge_paths(state: &SharedState, paths: Vec<String>) {
 
 /// Resend the requested list as the model holds it, before the restart that
 /// loads it (the input panel's Apply).
+///
+/// Called by no panel yet: it goes with `engine::control_restart`.
 pub fn resend_for_restart(state: &SharedState) {
     let (list, single) = {
         let mut live = state.inner.lock().unwrap();

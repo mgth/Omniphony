@@ -102,67 +102,6 @@ pub fn control_speakers_config(state: &SharedState, payload: serde_json::Value) 
     send_json(state, osc_contract::CONTROL_CONFIG_SPEAKERS, payload);
 }
 
-pub fn control_speaker_az(state: &SharedState, id: i32, value: f32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "azimuth": value }] }),
-    );
-}
-
-pub fn control_speaker_el(state: &SharedState, id: i32, value: f32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "elevation": value }] }),
-    );
-}
-
-pub fn control_speaker_distance(state: &SharedState, id: i32, value: f32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "distance": value.max(0.01) }] }),
-    );
-}
-
-pub fn control_speaker_x(state: &SharedState, id: i32, value: f32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "x": value.clamp(-1.0, 1.0) }] }),
-    );
-}
-
-pub fn control_speaker_y(state: &SharedState, id: i32, value: f32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "y": value.clamp(-1.0, 1.0) }] }),
-    );
-}
-
-pub fn control_speaker_z(state: &SharedState, id: i32, value: f32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "z": value.clamp(-1.0, 1.0) }] }),
-    );
-}
-
-pub fn control_speaker_coord_mode(state: &SharedState, id: i32, value: String) {
-    let normalized = if value.trim().eq_ignore_ascii_case("cartesian") {
-        "cartesian"
-    } else {
-        "polar"
-    };
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "coordMode": normalized }] }),
-    );
-}
-
 pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
     let v = delay_ms.max(0.0);
     send_json(
@@ -257,88 +196,11 @@ pub fn control_speaker_correction_filter(
     );
 }
 
-pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32) {
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "spatialize": spatialize != 0 }] }),
-    );
-}
-
-pub fn control_speaker_name(state: &SharedState, id: i32, name: String) {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "name": trimmed }] }),
-    );
-}
-
-pub fn control_speaker_freq_low(state: &SharedState, id: i32, freq_low: f32) {
-    let value = if freq_low > 0.0 {
-        serde_json::Value::from(freq_low)
-    } else {
-        serde_json::Value::Null
-    };
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "freqLow": value }] }),
-    );
-}
-
-pub fn control_speaker_freq_high(state: &SharedState, id: i32, freq_high: f32) {
-    let value = if freq_high > 0.0 {
-        serde_json::Value::from(freq_high)
-    } else {
-        serde_json::Value::Null
-    };
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "freqHigh": value }] }),
-    );
-}
-
 /// Commit the layout. Every apply re-plans it, so the recompute is armed
 /// here rather than by each caller.
 pub fn control_speakers_apply(state: &SharedState) {
     super::render::mark_recompute_pending(state);
     send(state, osc_contract::CONTROL_CONFIG_LAYOUT_APPLY, []);
-}
-
-pub fn control_speakers_add(
-    state: &SharedState,
-    name: String,
-    azimuth: f32,
-    elevation: f32,
-    distance: f32,
-    spatialize: i32,
-    delay_ms: f32,
-) {
-    let n = if name.trim().is_empty() {
-        "speaker"
-    } else {
-        name.trim()
-    };
-    send_json(
-        state,
-        osc_contract::CONTROL_CONFIG_LAYOUT,
-        serde_json::json!({
-            "addSpeaker": {
-                "name": n,
-                "azimuth": azimuth,
-                "elevation": elevation,
-                "distance": distance.max(0.01),
-                "spatialize": spatialize != 0,
-                "delayMs": delay_ms.max(0.0)
-            }
-        }),
-    );
-    control_speakers_apply(state);
 }
 
 pub fn control_speakers_remove(state: &SharedState, index: i32) {

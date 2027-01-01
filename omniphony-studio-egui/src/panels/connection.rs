@@ -674,8 +674,7 @@ impl StudioSpike {
         }
     }
 
-    /// Point the client at the configured renderer and save the choice, like
-    /// `save_osc_config` + the host's `Reconnect`.
+    /// Point the client at the configured renderer and save the choice.
     fn connect(&mut self) {
         self.host_operations.request(
             &self.host,
