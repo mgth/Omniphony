@@ -746,6 +746,15 @@ impl SourceBounds {
     }
 }
 
+/// Which measured filter a speaker plays, as `/omniphony/state/speakers`
+/// tells it: the hash covers the taps alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasuredFilterId {
+    pub hash: String,
+    pub source_rate: u64,
+}
+
 /// How the renderer loaded a speaker's room correction filter
 /// (`correction` in `/omniphony/state/speakers`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -814,9 +823,9 @@ pub struct AppState {
     pub speaker_corrections: HashMap<String, SpeakerCorrection>,
     /// The speakers (keyed like [`Self::speaker_corrections`]) whose filter
     /// is a measured one a measurement client set, live and not saved yet
-    /// (`origin: "live"`): the Save writes it to a file.
+    /// (`origin: "live"`), and which one: the Save writes it to a file.
     #[serde(rename = "speakerLiveCorrections", default)]
-    pub speaker_live_corrections: std::collections::HashSet<String>,
+    pub speaker_live_corrections: HashMap<String, MeasuredFilterId>,
     /// A measurement session holds every correction filter off
     /// (`correctionBypassed` in `/state/speakers`).
     #[serde(rename = "correctionBypassed", default)]

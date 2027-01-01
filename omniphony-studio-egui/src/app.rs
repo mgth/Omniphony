@@ -108,6 +108,7 @@ pub struct StudioSpike {
     /// Speaker editor: tab, and the test pane's own settings (the web keeps
     /// these in `localStorage`, keyed `speakerTest.*`).
     pub(crate) speaker_tab: crate::panels::speaker_editor::SpeakerTab,
+    pub(crate) correction_buttons: crate::panels::speaker_editor::CorrectionButtons,
     pub(crate) speaker_test_mode: String,
     pub(crate) speaker_test_isolation: String,
     pub(crate) speaker_test_level_db: f32,
@@ -473,6 +474,7 @@ impl StudioSpike {
             head_address_edit: Default::default(),
             tracker_port_edit: Default::default(),
             speaker_tab: Default::default(),
+            correction_buttons: Default::default(),
             speaker_test_mode: "toggle".to_owned(),
             speaker_test_isolation: "test_only".to_owned(),
             speaker_test_level_db: -8.0,
