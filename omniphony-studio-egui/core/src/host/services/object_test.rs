@@ -120,7 +120,7 @@ impl ObjectTestSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osc::dispatch::ObjectTestPosition;
+    use crate::model::live::ObjectTestPosition;
 
     #[test]
     fn the_marker_follows_the_renderer_only_while_it_plays() {

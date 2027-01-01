@@ -225,7 +225,7 @@ impl StudioSpike {
     /// informative while offline.
     fn direct_target(
         &self,
-        live: &crate::osc::dispatch::Live,
+        live: &crate::model::live::Live,
         name: &str,
     ) -> Option<(usize, String)> {
         let reported = self

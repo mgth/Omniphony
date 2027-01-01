@@ -34,7 +34,8 @@ use rosc::{OscBundle, OscError, OscMessage, OscPacket, OscTime, OscType, decoder
 
 use crate::host::runtime::{StopToken, Worker};
 use crate::model::engine_files::{BackendFileError, BackendFileFailure};
-use dispatch::{Change, Live, apply_event};
+use crate::model::live::Live;
+use dispatch::{Change, apply_event};
 pub use issued::{ControlTx, Outbox, control_queue};
 use issued::{Encoder, Queued, Sending};
 use link::{Backoff, Link, Received};

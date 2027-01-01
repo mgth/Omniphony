@@ -18,7 +18,7 @@ use super::Tick;
 use crate::host::channels::{Channel, Family, effective_channels_for};
 use crate::host::commands::SharedState;
 use crate::model::app_state::SourcePosition;
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 
 /// How long after the last spatial frame the session still counts as playing.
 /// It covers the brief gap after a seek, so the markers do not flash back in

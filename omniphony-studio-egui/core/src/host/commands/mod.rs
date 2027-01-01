@@ -113,10 +113,10 @@ pub struct SharedState {
 /// model — which is the whole of what the old `model-write` rule watched for.
 /// This hands out the same lock without that half, and there is no way from
 /// here to the other one.
-pub struct ModelRead<'a>(std::sync::MutexGuard<'a, crate::osc::dispatch::Live>);
+pub struct ModelRead<'a>(std::sync::MutexGuard<'a, crate::model::live::Live>);
 
 impl std::ops::Deref for ModelRead<'_> {
-    type Target = crate::osc::dispatch::Live;
+    type Target = crate::model::live::Live;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -287,7 +287,7 @@ pub(crate) mod tests {
     /// whose contract is what gets sent.
     pub(crate) fn state_with_outbox(waker: crate::osc::Waker) -> (SharedState, crate::osc::Outbox) {
         let mut live =
-            crate::osc::dispatch::Live::new(crate::model::app_state::AppState::new(Vec::new()));
+            crate::model::live::Live::new(crate::model::app_state::AppState::new(Vec::new()));
         // An older engine, unless the test says otherwise.
         live.said.capabilities(Some(0));
         let (tx, rx) = crate::osc::control_queue(&live);

@@ -15,7 +15,7 @@ use egui::{Color32, RichText, Ui, vec2};
 
 use crate::app::StudioSpike;
 use crate::i18n::tf;
-use crate::osc::dispatch::Stage;
+use crate::model::live::Stage;
 use crate::ui::theme;
 
 /// The four segment colours, in the order the bar draws them.

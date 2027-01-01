@@ -7,7 +7,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::model::app_state::RoomRatio;
 use crate::model::binaural::RenderPath;
 use crate::model::layouts::crossover_cutoffs;
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 use crate::render::{
     FrameData, LineVertex, MeshInstance, MeshItem, MeshKind, hex_linear, lerp_rgb, with_alpha,
 };

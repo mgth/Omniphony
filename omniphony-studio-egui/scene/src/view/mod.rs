@@ -19,7 +19,7 @@ use screen::{Color, ScreenPos, ScreenRect, Shape};
 
 use crate::model::app_state::RoomRatio;
 use crate::model::binaural::RenderPath;
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 use crate::render::camera::OrbitCamera;
 use crate::render::{FrameData, MeshInstance, MeshItem, MeshKind, hex_linear, with_alpha};
 

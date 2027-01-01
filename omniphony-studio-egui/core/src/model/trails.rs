@@ -22,5 +22,5 @@ pub struct Trail {
     pub last_point_at: Option<Instant>,
 }
 
-pub(crate) const TRAIL_MIN_POINT_INTERVAL: Duration = Duration::from_millis(70);
-pub(crate) const TRAIL_MAX_POINTS: usize = 240;
+pub(super) const TRAIL_MIN_POINT_INTERVAL: Duration = Duration::from_millis(70);
+pub(super) const TRAIL_MAX_POINTS: usize = 240;

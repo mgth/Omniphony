@@ -6,8 +6,8 @@ use glam::Vec3;
 
 use crate::model::app_state::{ChannelTag, RoomRatio};
 use crate::model::layouts::crossover_bands;
+use crate::model::live::Live;
 use crate::model::perceived::{self, Band, Head};
-use crate::osc::dispatch::Live;
 use glam::{Mat4, Quat};
 
 use crate::render::{
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn a_source_the_render_leaves_out_is_grey() {
         use crate::model::app_state::{AppState, SourceBounds, SourcePosition};
-        let mut live = crate::osc::dispatch::Live::new(AppState::new(Vec::new()));
+        let mut live = crate::model::live::Live::new(AppState::new(Vec::new()));
         for (id, z) in [("1", 1.0), ("2", -1.0), ("3", 1.0)] {
             live.app.sources.insert(
                 id.to_owned(),

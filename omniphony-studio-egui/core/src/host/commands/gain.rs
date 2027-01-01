@@ -8,7 +8,7 @@ use rosc::OscType;
 
 use super::{SharedState, send, send_json};
 use crate::host::services::test_stops::{self, Test};
-use crate::osc::dispatch::Live;
+use crate::model::live::Live;
 use crate::osc_contract;
 use std::sync::atomic::Ordering;
 

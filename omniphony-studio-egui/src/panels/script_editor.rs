@@ -928,7 +928,7 @@ mod tests {
 
     fn test_host() -> (SharedState, crate::osc::SharedLive, crate::osc::Outbox) {
         use std::sync::{Arc, Mutex};
-        let live = Arc::new(Mutex::new(crate::osc::dispatch::Live::new(
+        let live = Arc::new(Mutex::new(crate::model::live::Live::new(
             crate::model::app_state::AppState::new(Vec::new()),
         )));
         let (tx, rx) = crate::osc::control_queue(&live.lock().unwrap());
