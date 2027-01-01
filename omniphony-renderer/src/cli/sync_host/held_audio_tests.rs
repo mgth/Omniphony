@@ -11,7 +11,7 @@ use std::sync::Arc;
 use abi_stable::prefix_type::PrefixTypeTrait;
 use abi_stable::sabi_trait::prelude::TD_Opaque;
 use abi_stable::std_types::{ROption, RSlice, RStr, RString, RVec};
-use audio_output::sync_output::{DeviceTiming, OutputCore, OutputCoreConfig};
+use audio_output::sync_output::{DeviceTiming, OutputCore, OutputCoreConfig, SyncTelemetry};
 use audio_rt::{Consumer, frame_ring};
 use bridge_api::*;
 use orender_engine::bridge_loader::{BridgeLibs, LoadedBridge};
@@ -20,7 +20,7 @@ use orender_engine::decode_step::LogLevelSync;
 use orender_engine::renderer_build::{HostBuildOptions, build_spatial_renderer};
 use renderer::speaker_layout::SpeakerLayout;
 
-use super::device::{Device, OUTPUT_WAIT, OpenOutput, OutputStream};
+use super::device::{Device, OpenOutput, OutputStream};
 use super::*;
 
 /// The samples of a packet, and the bytes of its burst's period.
@@ -117,6 +117,7 @@ struct Given {
     played: Vec<f32>,
     /// By whole cycles at this rate, and since when: else all it has at once.
     pace: Option<(u32, Instant)>,
+    telemetry: Arc<SyncTelemetry>,
     closed: bool,
 }
 
@@ -133,6 +134,9 @@ impl Given {
         }
         self.played.resize(from + frames * SPEAKERS, 0.0);
         assert!(self.ring.read_exact(&mut self.played[from..]));
+        let played = (self.played.len() / SPEAKERS) as f64;
+        self.telemetry
+            .publish_heard(reference_now_s(), played, 0.0, 0.0);
     }
 }
 
@@ -164,39 +168,97 @@ impl OutputStream for Playing {
     }
 }
 
+/// One that starts just after it has first said that it does not play.
+struct Starting(Playing, Cell<bool>);
+
+impl OutputStream for Starting {
+    fn is_streaming(&self) -> bool {
+        let streams = self.1.replace(true);
+        if !streams {
+            let mut given = self.0.0.borrow_mut();
+            given.pace = given.pace.map(|(rate, _)| (rate, Instant::now()));
+            given.play();
+        }
+        streams
+    }
+    fn refusal(&self) -> Option<String> {
+        None
+    }
+    fn holds_device(&self) -> bool {
+        false
+    }
+    fn invalidated(&self) -> bool {
+        self.1.get() && self.0.invalidated()
+    }
+}
+
 /// The part of a device's output that plays: its callback, run when the host
 /// asks for its state.
 struct Callback {
     core: OutputCore,
     cycle: usize,
+    /// How much later it says a cycle is heard, and how much later it is, in
+    /// frames.
+    said: usize,
+    delay: usize,
     /// When it starts, and stops for good.
     from: Instant,
     until: Instant,
     cycles: usize,
-    /// The frames of the first output that are not silence.
+    /// All it was given to play.
+    out: Vec<f32>,
+    /// The frames of the first output that are not silence, of those played
+    /// when it was closed.
     heard: Rc<Cell<usize>>,
+    /// How many times it was asked for something once it had stopped.
+    asked: Rc<Cell<usize>>,
 }
 
 impl Callback {
-    /// Run it as often as it was due.
+    /// When its next cycle is.
+    fn due(&self) -> Instant {
+        let at = (self.cycles * self.cycle) as f64 / 48_000.0;
+        self.from + Duration::from_secs_f64(at)
+    }
+
+    /// Run it as often as it was due. (When the machine holds the host up, it
+    /// holds this up too: whatever the clock says, it takes 8 ms at most each
+    /// time, or a cycle, and only the host can leave it without.)
     fn run(&mut self) {
+        let now = Instant::now();
+        if now >= self.until {
+            self.asked.set(self.asked.get() + 1);
+        }
+        let late = now.min(self.until).saturating_duration_since(self.due());
+        let held_up = late.saturating_sub(Duration::from_millis(8));
+        self.from += held_up;
+        self.until += held_up;
         let mut out = vec![0.0; self.cycle * SPEAKERS];
         loop {
-            let at = (self.cycles * self.cycle) as f64 / 48_000.0;
-            let due = self.from + Duration::from_secs_f64(at);
-            if due > Instant::now().min(self.until) {
+            let due = self.due();
+            if due > now.min(self.until) {
                 return;
             }
             let timing = DeviceTiming {
-                t_s: at,
+                t_s: reference_now_s() - due.elapsed().as_secs_f64(),
                 position_frames: (self.cycles * self.cycle) as f64,
-                heard_delay_s: 0.0,
+                heard_delay_s: self.said as f64 / 48_000.0,
             };
             self.core.process(timing, &mut out, SPEAKERS);
-            let sounds = out.iter().step_by(SPEAKERS).filter(|s| s.abs() > 1e-6);
-            self.heard.set(self.heard.get() + sounds.count());
+            self.out.extend(out.iter().step_by(SPEAKERS));
             self.cycles += 1;
         }
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        self.run();
+        let since = Instant::now().min(self.until) - self.from;
+        let played = (since.as_secs_f64() * 48_000.0) as usize;
+        let played = played.saturating_sub(self.delay).min(self.out.len());
+        let sounds = self.out[..played].iter().filter(|s| s.abs() > 1e-6);
+        self.heard.set(sounds.count());
     }
 }
 
@@ -233,6 +295,8 @@ struct Host {
     open_output: Box<OpenOutput>,
     /// Whether the outputs opened from here on play at their rate.
     paced: Rc<Cell<bool>>,
+    /// Whether the next one opened is yet to start.
+    starting: Rc<Cell<bool>>,
     /// What each output opened was given, in order.
     outputs: Rc<RefCell<Vec<Rc<RefCell<Given>>>>>,
 }
@@ -278,28 +342,37 @@ impl Host {
         let opened = Rc::clone(&outputs);
         let paced = Rc::<Cell<bool>>::default();
         let pace = Rc::clone(&paced);
+        let starting = Rc::<Cell<bool>>::default();
+        let starts = Rc::clone(&starting);
         Self {
             engine,
             epoch: None,
             telemetry: HostTelemetry::new(config.target_latency_ms),
             controls: Controls::new(&config, control),
             config,
-            open_output: Box::new(move |_, engine, _, format, _, _| {
+            open_output: Box::new(move |_, engine, _, format, _, telemetry| {
                 assert_eq!(format.channels, SPEAKERS);
                 let (producer, ring) = frame_ring(format.channels, 48_000);
                 let given = Given {
                     ring,
                     played: Vec::new(),
                     pace: pace.get().then(|| (format.rate, Instant::now())),
+                    telemetry: Arc::clone(telemetry),
                     closed: false,
                 };
                 let given = Rc::new(RefCell::new(given));
                 opened.borrow_mut().push(Rc::clone(&given));
+                let output: Box<dyn OutputStream> = if starts.take() {
+                    Box::new(Starting(Playing(given), Cell::default()))
+                } else {
+                    Box::new(Playing(given))
+                };
                 let mapping = engine.output_channel_mapping();
-                let device = Device::playing(Box::new(Playing(given)), producer, format, mapping);
+                let device = Device::playing(output, producer, format, mapping);
                 Ok((device, Some(AHEAD)))
             }),
             paced,
+            starting,
             outputs,
         }
     }
@@ -475,16 +548,18 @@ fn another_rate_in_what_is_held_takes_nothing_away() {
         let gap = 30 + usize::from(others);
         [with_a_gap(levels, usize::MAX), with_a_gap(on, gap)]
     };
-    // (The packet at the other rate may be the last one held.)
-    for (others, off) in [(7, usize::MAX), (1, usize::MAX), (1, 25)] {
+    // (The packet at the other rate may be the last one held; and nothing is
+    // with the option off.)
+    for (others, off) in [(7, usize::MAX), (1, usize::MAX), (1, 25), (7, 0), (1, 0)] {
         for stream in streams(others) {
             // Outputs that play all they are given as soon as they have it.
             // (With nothing held back, a gap one packet after the change is
             // not filled: the count has only just started over.)
-            let whole = given(&stream, if others == 1 { usize::MAX } else { 0 });
+            let held = others == 1 && off > 0;
+            let whole = given(&stream, if held { usize::MAX } else { 0 });
             assert_eq!(whole.len(), 2, "one output for each rate");
             // Outputs that play at their rate, until they are closed.
-            let host = Host::new(true);
+            let host = Host::new(off > 0);
             host.paced.set(true);
             let played = play(host, &stream, off);
             assert_eq!(played.len(), 2, "{others}, {off}");
@@ -504,21 +579,36 @@ fn another_rate_in_what_is_held_takes_nothing_away() {
 fn another_rate_waits_for_the_device_as_it_is() {
     let ms = Duration::from_millis;
     let ever = ms(60_000);
-    // The packets at the first rate, the cycle, when it starts and stops.
-    for (packets, cycle, starts, stops) in [
-        (22, 1024, ms(0), ever),
-        (22, 8192, ms(0), ever),
-        (1, 8192, ms(0), ever),
-        (3, 1024, ms(1300), ever),
-        (12, 1024, ms(0), ms(150)),
+    // With the option or not: the packets at the first rate, the cycle, how
+    // much later it says it is heard and is, when it starts and stops.
+    for (on, packets, cycle, [said, delay], starts, stops) in [
+        // (Not every output knows the whole of its delay.)
+        (true, 22, 1024, [1024, 4096], ms(0), ever),
+        (true, 22, 4096, [4096, 4096], ms(0), ever),
+        (true, 22, 8192, [8192, 16384], ms(0), ever),
+        (true, 1, 8192, [8192, 8192], ms(0), ever),
+        (true, 1, 4096, [4096, 4096], ms(0), ever),
+        (true, 1, 8192, [1024, 1024], ms(0), ever),
+        (true, 12, 64, [64, 64], ms(0), ever),
+        (true, 3, 1024, [1024, 1024], ms(1300), ever),
+        (true, 12, 1024, [1024, 1024], ms(0), ms(150)),
+        (true, 7, 1024, [1024, 1024], ms(1000), ms(10)),
+        (false, 22, 1024, [1024, 4096], ms(0), ever),
+        (false, 12, 64, [64, 64], ms(0), ever),
+        (false, 22, 8192, [8192, 8192], ms(0), ever),
+        (false, 1, 8192, [8192, 16384], ms(0), ever),
     ] {
-        let heard = Rc::<Cell<usize>>::default();
-        let first = Cell::new(Some(Rc::clone(&heard)));
-        let mut host = Host::new(true);
+        let [heard, asked] = [(); 2].map(|()| Rc::<Cell<usize>>::default());
+        let first = Cell::new(Some([&heard, &asked].map(Rc::clone)));
+        let mut host = Host::new(on);
+        // (Short cycles come with little ahead of them, and short blocks. It is
+        // still more than they take in a turn of the wait, which asks twice.)
+        let ahead = if cycle < CYCLE { 960 } else { AHEAD };
+        host.config.quantum = cycle.min(CYCLE) as u32 / 4;
         host.open_output = Box::new(move |_, engine, _, format, tap, telemetry| {
             let (producer, ring) = frame_ring(format.channels, 48_000);
             let output: Box<dyn OutputStream> = match first.take() {
-                Some(heard) => {
+                Some([heard, asked]) => {
                     let (channels, rate) = (format.channels, format.rate);
                     let mut config = OutputCoreConfig::new(channels, rate, rate, cycle);
                     config.servo.pacing = audio_sync::Pacing::Device;
@@ -526,40 +616,72 @@ fn another_rate_waits_for_the_device_as_it_is() {
                     Box::new(Core(RefCell::new(Callback {
                         core: OutputCore::new(config, ring, tap.clone(), telemetry.clone()),
                         cycle,
+                        said,
+                        delay,
                         from,
                         until: from + stops,
                         cycles: 0,
+                        out: Vec::new(),
                         heard,
+                        asked,
                     })))
                 }
                 None => Box::new(Playing(Rc::new(RefCell::new(Given {
                     ring,
                     played: Vec::new(),
                     pace: None,
+                    telemetry: Arc::clone(telemetry),
                     closed: false,
                 })))),
             };
             let mapping = engine.output_channel_mapping();
             let device = Device::playing(output, producer, format, mapping);
-            Ok((device, Some(AHEAD)))
+            Ok((device, Some(ahead)))
         });
         host.packets(1..=packets);
         host.packets(OTHER_RATE..=OTHER_RATE + 1);
-        assert!(host.engine.holds_back());
-        let ended = Instant::now();
+        assert_eq!(host.engine.holds_back(), on);
         host.end();
+        let ep = host.epoch.as_ref().unwrap();
+        let (dropped, starved) = (ep.dropped_frames, ep.closed[0].underruns);
         let (heard, all) = (heard.get(), usize::from(packets) * PACKET);
         if stops == ever {
             // (The first few are next to nothing each time it fades in, which
             // a slow machine makes it do again.)
             assert!(
                 heard + CYCLE / 2 >= all,
-                "{packets}, {cycle}: {heard} of {all}"
+                "{on}, {packets}, {cycle}, {delay}: {heard} of {all}"
             );
+            assert_eq!(dropped, 0, "{on}, {packets}, {cycle}, {delay}");
+            // (Never, but for a machine that is slow just as the wait starts or
+            // ends.)
+            assert!(starved < 5, "{on}, {packets}, {cycle}: {starved} times");
         } else {
             assert!(heard < all);
-            assert!(ended.elapsed() < OUTPUT_WAIT, "{:?}", ended.elapsed());
+            // What the ring had no room for, and none of the silence behind it.
+            assert!(dropped > 0 && dropped <= (all - ahead) as u64, "{dropped}");
+            // (It is asked twice before each sleep of the wait.)
+            assert!(asked.get() < 10, "{} times", asked.get());
         }
+    }
+}
+
+/// One that starts between two looks at it is not taken for one that has
+/// stopped: all of it plays.
+#[test]
+fn another_rate_waits_for_an_output_that_is_starting() {
+    let whole = straight(1..=6);
+    for on in [true, false] {
+        let mut host = Host::new(on);
+        host.paced.set(true);
+        host.starting.set(true);
+        host.packets(1..=6);
+        host.packets(OTHER_RATE..=OTHER_RATE + 1);
+        host.end();
+        let (played, all) = (host.played(), 6 * PACKET);
+        assert_eq!(played.len(), 2, "{on}");
+        assert!(played[0].len() >= all, "{on}: {}", played[0].len());
+        assert!(played[0][..all] == whole[..all], "{on}");
     }
 }
 

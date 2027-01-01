@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 
 use crate::model::app_state::RoomRatio;
-use crate::osc::dispatch::Trail;
+use crate::model::trails::Trail;
 use crate::render::{FrameData, LineVertex, PointInstance};
 
 use super::objects::SpeakerRef;
@@ -74,12 +74,12 @@ pub fn emit(
     now: Instant,
     frame: &mut FrameData,
 ) {
-    let alive: Vec<&crate::osc::dispatch::TrailPoint> = trail
+    let alive: Vec<&crate::model::trails::TrailPoint> = trail
         .points
         .iter()
         .filter(|p| now.duration_since(p.t) < settings.ttl)
         .collect();
-    let map = |p: &crate::osc::dispatch::TrailPoint| -> Vec3 {
+    let map = |p: &crate::model::trails::TrailPoint| -> Vec3 {
         match p
             .direct_speaker_index
             .and_then(|i| speakers.get(i as usize))

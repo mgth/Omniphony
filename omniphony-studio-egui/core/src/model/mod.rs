@@ -5,5 +5,8 @@
 pub mod app_state;
 pub mod backends;
 pub mod binaural;
+pub mod engine_files;
 pub mod layouts;
+pub mod log_lines;
 pub mod perceived;
+pub mod trails;

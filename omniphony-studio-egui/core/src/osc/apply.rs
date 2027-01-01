@@ -3,6 +3,7 @@
 //! (`src-tauri/src/osc_listener.rs`). These are pure functions over `AppState`;
 //! keep them in sync with the host.
 
+use crate::host::commands::input::normalize_input_mode;
 use crate::model::app_state::*;
 use crate::model::layouts::{Layout, Speaker};
 use omniphony_geometry::f64 as geometry;
@@ -678,15 +679,6 @@ pub fn apply_monitoring_domain_state(s: &mut AppState, value: &str) -> bool {
         s.diag_rate_hz = parsed.diag_rate_hz;
     }
     true
-}
-
-/// Copied from the host's `commands/input.rs`.
-pub fn normalize_input_mode(value: &str) -> Option<&'static str> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "bridge" | "pipe_bridge" => Some("pipe_bridge"),
-        "live" | "pipewire" | "pipewire_bridge" => Some("pipewire"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
