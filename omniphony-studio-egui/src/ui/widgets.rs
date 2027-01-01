@@ -4,7 +4,6 @@
 //! the banners. They are plain functions over `Ui`, so a panel reads like the
 //! markup it replaces.
 
-#![allow(dead_code)] // the toolkit is complete before every panel using it
 use egui::{Color32, Response, Sense, Ui, Widget, vec2};
 
 pub use super::help::Help;
@@ -73,7 +72,7 @@ pub fn label_row<R>(
     label: impl Into<egui::WidgetText>,
     add_right: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    labelled(ui, label.into(), None, None, add_right)
+    labelled(ui, label.into(), None, add_right)
 }
 
 /// `label_row` whose label opens `help` in a card under the row (see
@@ -85,27 +84,9 @@ pub fn label_row_help<'h, R>(
     add_right: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let help = help.into();
-    let out = labelled(ui, label.into(), None, Some(Trigger::Card(help)), add_right);
+    let out = labelled(ui, label.into(), Some(Trigger::Card(help)), add_right);
     super::help::card(ui, help);
     out
-}
-
-/// `label_row_info` for a title key and a body key that do not share a
-/// prefix.
-pub fn label_row_info_keys<R>(
-    ui: &mut Ui,
-    label: impl Into<egui::WidgetText>,
-    title_key: &str,
-    body_key: &str,
-    add_right: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    labelled(
-        ui,
-        label.into(),
-        None,
-        Some(Trigger::InfoKeys(title_key, body_key)),
-        add_right,
-    )
 }
 
 /// `label_row` whose label heads a whole block and opens the centred overlay
@@ -119,7 +100,6 @@ pub fn label_row_info<R>(
     labelled(
         ui,
         label.into(),
-        None,
         Some(Trigger::Info(info_prefix)),
         add_right,
     )
@@ -128,16 +108,10 @@ pub fn label_row_info<R>(
 fn labelled<R>(
     ui: &mut Ui,
     label: egui::WidgetText,
-    leading: Option<&mut dyn FnMut(&mut Ui)>,
     help: Option<Trigger<'_>>,
     add_right: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     ui.horizontal(|ui| {
-        // Drawn in the row itself, before the label, rather than beside the
-        // row in a horizontal of the caller's own: see `switch_row_help_leading`.
-        if let Some(draw) = leading {
-            draw(ui);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let out = add_right(ui);
             // What the controls left, from the row's own left edge. The label
@@ -359,7 +333,7 @@ pub fn label_buttons_help<'h>(
             .sum::<f32>();
     let mut clicked = None;
     if needed <= ui.available_width() {
-        labelled(ui, label.into(), None, Some(Trigger::Card(help)), |ui| {
+        labelled(ui, label.into(), Some(Trigger::Card(help)), |ui| {
             // Right to left: the last button is placed first.
             for (index, (text, enabled)) in buttons.iter().enumerate().rev() {
                 if ui.add_enabled(*enabled, egui::Button::new(*text)).clicked() {
@@ -370,7 +344,7 @@ pub fn label_buttons_help<'h>(
         super::help::card(ui, help);
         return clicked;
     }
-    labelled(ui, label.into(), None, Some(Trigger::Card(help)), |_| {});
+    labelled(ui, label.into(), Some(Trigger::Card(help)), |_| {});
     super::help::card(ui, help);
     ui.columns(buttons.len().max(1), |columns| {
         for (index, (column, (text, enabled))) in columns.iter_mut().zip(buttons).enumerate() {
@@ -388,38 +362,8 @@ pub fn label_buttons_help<'h>(
     clicked
 }
 
-/// The width each of `fields` equal inputs can take on a line that also
-/// holds `texts` (small labels): what is left once the labels and the gaps
-/// are paid for, shared out, and never wider than `max` nor narrower than
-/// `min` — past `min` the line does overflow, but only on a panel narrower
-/// than any the layout allows.
-pub fn fitted_field_width(ui: &Ui, texts: &[&str], fields: usize, min: f32, max: f32) -> f32 {
-    let spacing = ui.spacing().item_spacing.x;
-    let labels: f32 = texts
-        .iter()
-        .map(|text| {
-            egui::WidgetText::from(egui::RichText::new(*text).size(theme::FONT_SIZE_SMALL))
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Body,
-                )
-                .size()
-                .x
-        })
-        .sum();
-    let gaps = spacing * (texts.len() + fields).saturating_sub(1) as f32;
-    let fields = fields.max(1) as f32;
-    ((ui.available_width() - labels - gaps) / fields).clamp(min, max)
-}
-
-/// Label left, switch right (`.inline-toggle`). Returns true when toggled.
-pub fn switch_row(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
-    label_row(ui, label, |ui| switch(ui, on, label).changed())
-}
-
-/// `switch_row` whose label opens `help`.
+/// Label left, switch right (`.inline-toggle`), the label opening `help`.
+/// Returns true when toggled.
 pub fn switch_row_help<'h>(
     ui: &mut Ui,
     label: &str,
@@ -427,32 +371,6 @@ pub fn switch_row_help<'h>(
     on: &mut bool,
 ) -> bool {
     label_row_help(ui, label, help, |ui| switch(ui, on, label).changed())
-}
-
-/// `switch_row_help` with a glyph of its own before the label — the web draws
-/// the clip dot inside the auto-gain label's span, not beside its row.
-///
-/// It is a variant rather than a `ui.horizontal` at the call site because the
-/// help card cannot live in a horizontal: the row takes the whole width it is
-/// offered, so a card drawn after it there is allocated nothing, and an opened
-/// card becomes a tall sliver of nothing instead of a paragraph.
-pub fn switch_row_help_leading<'h>(
-    ui: &mut Ui,
-    mut leading: impl FnMut(&mut Ui),
-    label: &str,
-    help: impl Into<Help<'h>>,
-    on: &mut bool,
-) -> bool {
-    let help = help.into();
-    let out = labelled(
-        ui,
-        label.into(),
-        Some(&mut leading),
-        Some(Trigger::Card(help)),
-        |ui| switch(ui, on, label).changed(),
-    );
-    super::help::card(ui, help);
-    out
 }
 
 /// A `.toggle-btn` group: one active value out of a list of (value, label).
@@ -501,6 +419,9 @@ pub fn stepped<'a>(slider: egui::Slider<'a>, step: f64) -> egui::Slider<'a> {
 /// Narrowing the panel takes room from the track first, down to `MIN_TRACK`,
 /// and only then from the label: a slider that is merely shorter still works,
 /// a label cut to three letters says nothing.
+// Every panel's slider has a help by now: kept for the renderer's
+// `option_registry_ratchets`, which reads this function.
+#[allow(dead_code)]
 pub fn value_slider(
     ui: &mut Ui,
     label: &str,
@@ -604,7 +525,7 @@ fn slider_row(
         .size()
         .x;
     let full_track = ui.spacing().slider_width;
-    labelled(ui, label.into(), None, help, |ui| {
+    labelled(ui, label.into(), help, |ui| {
         let mut readout = egui::RichText::new(format(*value)).monospace();
         readout = if inactive.is_some() {
             readout.strikethrough().color(theme::TEXT_MUTED)
@@ -809,18 +730,7 @@ const MIN_TRACK: f32 = 48.0;
 /// so every such row ran past a panel at its minimum width — "Object sphere
 /// size" alone does. Here the track is the part that gives, as the web's `1fr`
 /// column does, and past a short track the label truncates and shows itself
-/// whole on hover.
-pub fn slider_line(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f64,
-) -> Response {
-    slider_line_with(ui, label, None, value, range, step)
-}
-
-/// `slider_line` whose label opens `help`.
+/// whole on hover. The label opens `help`.
 pub fn slider_line_help<'h>(
     ui: &mut Ui,
     label: &str,
@@ -1080,42 +990,6 @@ mod choice_card_tests {
             // The one in force.
             assert_eq!(click(cards[0].center()), None);
         }
-    }
-}
-
-#[cfg(test)]
-mod row_tests {
-    use super::{Sense, switch_row_help_leading};
-
-    /// A help row must stay a child of the vertical flow it is given: the row
-    /// takes the whole width offered, so whatever follows it inside a
-    /// horizontal gets nothing — and what follows it is its own help card.
-    /// That is why the clip dot is the row's leading glyph and not a sibling
-    /// in a `ui.horizontal` around it.
-    #[test]
-    fn a_row_with_a_leading_glyph_leaves_its_card_the_whole_width() {
-        let ctx = egui::Context::default();
-        let (mut before, mut after) = (0.0, 0.0);
-        let mut output = ctx.run_ui(Default::default(), |ui| {
-            ui.vertical(|ui| {
-                before = ui.available_width();
-                let mut on = false;
-                switch_row_help_leading(
-                    ui,
-                    |ui| {
-                        ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
-                    },
-                    "Auto-gain (anti-clip)",
-                    "help.master.autoGain",
-                    &mut on,
-                );
-                after = ui.available_width();
-            });
-        });
-        // Nothing paints here; egui still wants its font atlas taken.
-        output.textures_delta.clear();
-        assert!(before > 0.0);
-        assert_eq!(after, before, "the row ate the width its card needs");
     }
 }
 
@@ -1496,9 +1370,9 @@ mod accessibility_tests {
         let mut gain = 0.5;
         let mut radius = 0.2;
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            switch_row(ui, "Mesures audio", &mut on);
+            switch_row_help(ui, "Mesures audio", "", &mut on);
             value_slider(ui, "Gain", &mut gain, 0.0..=1.0, 0.1, |v| v.to_string());
-            slider_line(ui, "Rayon", &mut radius, 0.0..=1.0, 0.1);
+            slider_line_help(ui, "Rayon", "", &mut radius, 0.0..=1.0, 0.1);
             ui.add_enabled_ui(false, |ui| {
                 switch(ui, &mut on, "Indisponible");
             });
