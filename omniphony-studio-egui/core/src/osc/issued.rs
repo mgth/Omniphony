@@ -528,7 +528,7 @@ mod tests {
         live.said.profiles(&profiles(1, 1));
         let (tx, rx) = control_queue(&live);
         let send = || {
-            tx.send(Control::UnsubscribeGainTable).unwrap();
+            tx.send(Control::SetMetering { enabled: true }).unwrap();
             rx.next().unwrap().issued
         };
         tx.pinned(|| {
