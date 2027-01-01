@@ -164,7 +164,7 @@ mod tests {
         rx.try_iter()
             .map(|control| match control {
                 Control::Send { address, args } => match args.first() {
-                    Some(rosc::OscType::String(name)) => (address, name.clone()),
+                    Some(rosc::OscType::String(name)) => (address.into_owned(), name.clone()),
                     other => panic!("{address}: {other:?}"),
                 },
                 other => panic!("{other:?}"),
