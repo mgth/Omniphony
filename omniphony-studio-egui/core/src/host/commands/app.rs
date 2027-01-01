@@ -1,5 +1,6 @@
-//! App-level commands: the full UI state snapshot, OSC connection config
-//! (load/save + metering toggle) and the About box.
+//! App-level commands: connecting to a renderer, the metering and
+//! playout-sync switches, the host's own switches (auto-start, keep-alive),
+//! the log and the About box.
 //!
 //! These touch the shared [`AppState`] and the on-disk OSC config rather than
 //! only forwarding over OSC.

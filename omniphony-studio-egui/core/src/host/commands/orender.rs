@@ -1,6 +1,6 @@
 //! orender launch + service management: resolving the launch spec (bundled vs
 //! configured paths), spawning/stopping the renderer directly, and install /
-//! uninstall / start / stop of the OS service (systemd user unit on Linux, SC on
+//! uninstall / restart of the OS service (systemd user unit on Linux, SC on
 //! Windows), plus a PipeWire restart helper.
 //!
 //! The private helpers below are platform glue used only by these commands.

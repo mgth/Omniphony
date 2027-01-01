@@ -1,6 +1,6 @@
-//! Speaker-layout and room-geometry controls: room ratios, per-speaker geometry
-//! (position, delay, spatialization, crossover, name) and the add/remove/move/
-//! apply operations on the layout.
+//! Speaker-layout and room-geometry controls: room ratios, the layout sent
+//! whole, each speaker's delay and correction filter, and the remove/move/apply
+//! operations on the layout.
 //!
 //! Each command forwards a value to the renderer over OSC.
 
