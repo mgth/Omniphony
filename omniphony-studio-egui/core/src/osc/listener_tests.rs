@@ -80,6 +80,23 @@ pub(super) fn until_shown<T: PartialEq>(frames: &Frames<T>, expected: T) -> usiz
     }
 }
 
+/// Longer than a test waits for anything: who waits with it is told, or the
+/// test fails.
+const WITHOUT_END: Duration = Duration::from_secs(600);
+
+/// What `wait`, which blocks, comes back with. On a thread of its own: one that
+/// is never told is left behind, and the test fails.
+fn waiting<T: Send + 'static>(wait: impl FnOnce() -> T + Send + 'static) -> impl FnOnce() -> T {
+    let (tell, told) = std::sync::mpsc::channel();
+    let (begin, begun) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        begin.send(()).unwrap();
+        let _ = tell.send(wait());
+    });
+    begun.recv().unwrap();
+    move || told.recv_timeout(PATIENCE).expect("told in time")
+}
+
 impl Bench {
     /// A level a second ahead of the sound, which the clock alone never
     /// reaches: held, when the state beside it is shown.
@@ -200,7 +217,7 @@ fn the_metering_choice_is_sent_at_once_and_with_every_registration() {
 }
 
 /// Nobody answers, as when no renderer runs: once as it starts, then no more
-/// often than the interval.
+/// often than the interval. Once it has come, never again.
 #[test]
 fn the_state_is_asked_for_until_it_comes() {
     let begun = Instant::now();
@@ -211,6 +228,12 @@ fn the_state_is_asked_for_until_it_comes() {
         let intervals = begun.elapsed().as_millis() / SNAPSHOT_REQUEST_INTERVAL.as_millis();
         assert!(before as u128 <= intervals, "{intervals} intervals by now");
     }
+    bench.say(vec![capabilities(), complete()]);
+    bench.until("its state", |live| live.app.osc_snapshot_ready);
+    // What was asked before it came is counted, however late it is read.
+    let asked = bench.asked_by_now();
+    assert!(bench.next(SNAPSHOT_REQUEST_INTERVAL).is_none());
+    assert_eq!(bench.asked_by_now(), asked, "asked again once it has come");
 }
 
 /// Another machine's state is not the renderer's. Not on macOS, where 127.0.0.2,
@@ -259,11 +282,14 @@ fn an_upload_does_not_go_on_across_a_registration() {
             let chunk = part(false, contract::CONTROL_FILE_UPLOAD_CHUNK);
             tx.send(chunk).unwrap();
         });
-        let fate = bench.stats.upload_link.settled(transfer, 2, PATIENCE);
-        assert_eq!(fate, UploadFate::LinkLost);
+        let stats = bench.stats.clone();
+        let fate = waiting(move || stats.upload_link.settled(transfer, 2, WITHOUT_END));
+        assert_eq!(fate(), UploadFate::LinkLost);
         assert_eq!(bench.stats.send_window.queued(), 0, "sent or not");
         assert!(bench.next(PATIENCE).is_some(), "its beginning");
+        let asked = bench.asked.len();
         bench.nothing_comes("the rest of it");
+        assert!(bench.asked.len() > asked, "no registration");
     }
 }
 
@@ -321,15 +347,19 @@ fn a_forgotten_pairing_ends_the_session_and_its_upload() {
         }
     };
     until(true);
-    let transfer = stats.upload_link.begin();
+    let ticket = stats.upload_link.ticket(Setting::ObjectClip);
+    let transfer = stats.upload_link.begin_as(ticket).unwrap();
+    let upload = stats.clone();
+    let fate = waiting(move || upload.upload_link.settled(transfer, 1, WITHOUT_END));
     assert!(stats.remote.remove(engine.addr));
-    let fate = stats.upload_link.settled(transfer, 1, PATIENCE);
-    assert_eq!(fate, UploadFate::Superseded);
+    assert_eq!(fate(), UploadFate::Superseded);
+    assert_eq!(stats.upload_link.begin_as(ticket), None);
     until(false);
     worker.shutdown();
 }
 
-/// Whoever waits for the listener is told that it stops.
+/// Whoever waits for the listener is told that it stops: for room to send, or
+/// for what became of an upload.
 #[test]
 fn a_listener_that_stops_keeps_nobody_waiting() {
     let mut bench = Bench::new();
@@ -337,9 +367,18 @@ fn a_listener_that_stops_keeps_nobody_waiting() {
     bench.until_registered(true);
     let stats = bench.stats.clone();
     let transfer = stats.upload_link.begin();
-    assert!(stats.send_window.reserve(1, PATIENCE));
-    assert!(stats.upload_link.steady(transfer));
+    assert!(stats.send_window.reserve(SEND_WINDOW_BYTES, PATIENCE));
+    let (window, upload) = (stats.clone(), stats.clone());
+    let room = waiting(move || window.send_window.reserve(1, WITHOUT_END));
+    let fate = waiting(move || upload.upload_link.settled(transfer, 1, WITHOUT_END));
+    // Nothing tells that a thread has reached its wait, only that it is about
+    // to. One that gets there after the stop is answered at once: this pause
+    // can be too short to show a wake-up that is missing, never fail without
+    // one.
+    std::thread::sleep(Duration::from_millis(100));
     bench.worker.shutdown();
+    assert!(!room(), "no room will come");
+    assert_eq!(fate(), UploadFate::Stalled);
     assert!(!stats.registered.load(Ordering::Relaxed));
     assert_eq!(stats.send_window.queued(), 0, "nothing is waited for");
     assert!(!stats.upload_link.steady(transfer));
