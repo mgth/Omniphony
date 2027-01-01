@@ -407,9 +407,8 @@ impl StudioApp {
     /// `#oscMeteringToggle` and `#oscMeteringRateSelect`, which the web puts
     /// at the head of the Objects section, over the meters they feed: whether
     /// this client receives levels at all, and how often the renderer
-    /// publishes them. The switch is saved to `osc_config.json`, as the
-    /// Tauri host's `control_osc_metering` does, so it holds across
-    /// restarts; the rate is the renderer's own, echoed in its snapshot.
+    /// publishes them. The switch is saved to `osc_config.json`, so it holds
+    /// across restarts; the rate is the renderer's own, echoed in its snapshot.
     pub(crate) fn metering_row(&mut self, ui: &mut egui::Ui) {
         const RATES_HZ: [u32; 5] = [10, 20, 50, 100, 200];
         let (metering_on, rate) = {
