@@ -805,6 +805,13 @@ fn speakers() {
             speakers::control_speaker_delay(s, 1, -1.0);
             speakers::control_speaker_correction_filter(s, 1, Some(" /f.wav ".into()), None);
             speakers::clear_speaker_correction_filter(s, 1, None);
+            let shown = crate::model::app_state::MeasuredFilterId {
+                hash: "0123456789abcdef".into(),
+                source_rate: 44_100,
+            };
+            let file = Some("/f.wav".into());
+            speakers::control_speaker_correction_filter(s, 1, file, Some(shown.clone()));
+            speakers::clear_speaker_correction_filter(s, 1, Some(shown));
             speakers::control_speaker_spatialize(s, 1, 0);
             speakers::control_speaker_name(s, 1, " Ls ".into());
             speakers::control_speaker_name(s, 1, " ".into());
@@ -839,6 +846,8 @@ fn speakers() {
             config/speakers String("{\"speakerEdits\":[{\"delayMs\":0.0,\"id\":1}]}")
             config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":\"/f.wav\",\"id\":1,\"replacesMeasured\":null}]}")
             config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":null,\"id\":1,\"replacesMeasured\":null}]}")
+            config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":\"/f.wav\",\"id\":1,\"replacesMeasured\":{\"hash\":\"0123456789abcdef\",\"sourceRate\":44100}}]}")
+            config/speakers String("{\"speakerEdits\":[{\"correctionFilter\":null,\"id\":1,\"replacesMeasured\":{\"hash\":\"0123456789abcdef\",\"sourceRate\":44100}}]}")
             config/layout String("{\"speakerEdits\":[{\"id\":1,\"spatialize\":false}]}")
             config/layout String("{\"speakerEdits\":[{\"id\":1,\"name\":\"Ls\"}]}")
             config/layout String("{\"speakerEdits\":[{\"freqLow\":80.0,\"id\":1}]}")

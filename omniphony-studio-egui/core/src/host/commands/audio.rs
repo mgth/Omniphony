@@ -5,17 +5,16 @@
 //! the rest of the form: a value this model holds stale, or never received,
 //! would be written over the renderer's.
 
-use super::OscControlMsg;
-use super::{SharedState, send_control};
+use rosc::OscType;
+
+use super::{SharedState, send};
 use crate::osc_contract;
 
 pub fn control_audio_sample_rate(state: &SharedState, sample_rate: i32) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendInt {
-            address: osc_contract::CONTROL_AUDIO_SAMPLE_RATE.to_string(),
-            value: sample_rate.max(0),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUDIO_SAMPLE_RATE,
+        [OscType::Int(sample_rate.max(0))],
     );
 }
 
@@ -42,33 +41,27 @@ pub fn set_output_file(state: &SharedState, path: String) {
 }
 
 pub fn control_audio_output_device(state: &SharedState, output_device: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE.to_string(),
-            value: output_device.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE,
+        [OscType::String(output_device.trim().to_string())],
     );
 }
 
 pub fn control_audio_output_backend(state: &SharedState, backend: String) {
     state.inner.lock().unwrap().app.audio.audio_output_backend = Some(backend.clone());
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_AUDIO_OUTPUT_BACKEND.to_string(),
-            value: backend.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUDIO_OUTPUT_BACKEND,
+        [OscType::String(backend.trim().to_string())],
     );
 }
 
 pub fn control_audio_output_file(state: &SharedState, path: String) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_AUDIO_OUTPUT_FILE.to_string(),
-            value: path.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUDIO_OUTPUT_FILE,
+        [OscType::String(path.trim().to_string())],
     );
 }
 
@@ -80,21 +73,18 @@ pub fn control_audio_output_file_format(state: &SharedState, format: String) {
         .app
         .audio
         .audio_output_file_format = Some(format.clone());
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendString {
-            address: osc_contract::CONTROL_AUDIO_OUTPUT_FILE_FORMAT.to_string(),
-            value: format.trim().to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUDIO_OUTPUT_FILE_FORMAT,
+        [OscType::String(format.trim().to_string())],
     );
 }
 
 pub fn refresh_output_devices(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_AUDIO_OUTPUT_DEVICES_REFRESH.to_string(),
-        },
+    send(
+        state,
+        osc_contract::CONTROL_AUDIO_OUTPUT_DEVICES_REFRESH,
+        [],
     );
 }
 
@@ -105,7 +95,7 @@ mod tests {
     use crate::osc::Control;
     use crate::osc::apply::apply_audio_domain_state;
 
-    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, Vec<rosc::OscType>)> {
+    fn sent(rx: &crate::osc::Outbox) -> Vec<(String, Vec<OscType>)> {
         rx.try_iter()
             .filter_map(|control| match control {
                 Control::Send { address, args } => Some((address.into_owned(), args)),
@@ -122,13 +112,13 @@ mod tests {
         let device = |value: &str| {
             (
                 osc_contract::CONTROL_AUDIO_OUTPUT_DEVICE.to_owned(),
-                vec![rosc::OscType::String(value.to_owned())],
+                vec![OscType::String(value.to_owned())],
             )
         };
         let rate = |value: i32| {
             (
                 osc_contract::CONTROL_AUDIO_SAMPLE_RATE.to_owned(),
-                vec![rosc::OscType::Int(value)],
+                vec![OscType::Int(value)],
             )
         };
         for stated in [

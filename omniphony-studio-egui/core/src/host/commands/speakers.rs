@@ -4,8 +4,9 @@
 //!
 //! Each command forwards a value to the renderer over OSC.
 
-use super::OscControlMsg;
-use super::{SharedState, send_control, send_json_control};
+use rosc::OscType;
+
+use super::{SharedState, send, send_json};
 use crate::model::app_state::{MeasuredFilterId, RoomRatio};
 use crate::osc_contract;
 
@@ -37,70 +38,55 @@ pub fn control_room_ratio(state: &SharedState, width: f32, length: f32, height: 
     let w = width.max(0.01);
     let l = length.max(0.01);
     let h = height.max(0.01);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloats3 {
-            address: osc_contract::CONTROL_ROOM_RATIO.to_string(),
-            a: w,
-            b: l,
-            c: h,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_ROOM_RATIO,
+        [OscType::Float(w), OscType::Float(l), OscType::Float(h)],
     );
 }
 
 pub fn control_room_ratio_rear(state: &SharedState, value: f32) {
     let v = value.max(0.01);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_ROOM_RATIO_REAR.to_string(),
-            value: v,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_ROOM_RATIO_REAR,
+        [OscType::Float(v)],
     );
 }
 
 pub fn control_room_ratio_lower(state: &SharedState, value: f32) {
     let v = value.max(0.01);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_ROOM_RATIO_LOWER.to_string(),
-            value: v,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_ROOM_RATIO_LOWER,
+        [OscType::Float(v)],
     );
 }
 
 pub fn control_room_ratio_center_blend(state: &SharedState, value: f32) {
     let v = value.clamp(0.0, 1.0);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendFloat {
-            address: osc_contract::CONTROL_ROOM_RATIO_CENTER_BLEND.to_string(),
-            value: v,
-        },
+    send(
+        state,
+        osc_contract::CONTROL_ROOM_RATIO_CENTER_BLEND,
+        [OscType::Float(v)],
     );
 }
 
 pub fn control_layout_radius_m(state: &SharedState, value: f32) {
     let v = value.max(0.01);
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "radiusM": v }),
     );
 }
 
 pub fn control_layout_config(state: &SharedState, payload: serde_json::Value) {
-    send_json_control(&state.osc_tx, osc_contract::CONTROL_CONFIG_LAYOUT, payload);
+    send_json(state, osc_contract::CONTROL_CONFIG_LAYOUT, payload);
 }
 
 pub fn control_layout_config_apply(state: &SharedState) {
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_CONFIG_LAYOUT_APPLY.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_CONFIG_LAYOUT_APPLY, []);
 }
 
 /// Send a layout document, arm the recompute and commit it: the three steps
@@ -113,56 +99,52 @@ pub fn apply_layout_document(state: &SharedState, payload: serde_json::Value) {
 }
 
 pub fn control_speakers_config(state: &SharedState, payload: serde_json::Value) {
-    send_json_control(
-        &state.osc_tx,
-        osc_contract::CONTROL_CONFIG_SPEAKERS,
-        payload,
-    );
+    send_json(state, osc_contract::CONTROL_CONFIG_SPEAKERS, payload);
 }
 
 pub fn control_speaker_az(state: &SharedState, id: i32, value: f32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "azimuth": value }] }),
     );
 }
 
 pub fn control_speaker_el(state: &SharedState, id: i32, value: f32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "elevation": value }] }),
     );
 }
 
 pub fn control_speaker_distance(state: &SharedState, id: i32, value: f32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "distance": value.max(0.01) }] }),
     );
 }
 
 pub fn control_speaker_x(state: &SharedState, id: i32, value: f32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "x": value.clamp(-1.0, 1.0) }] }),
     );
 }
 
 pub fn control_speaker_y(state: &SharedState, id: i32, value: f32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "y": value.clamp(-1.0, 1.0) }] }),
     );
 }
 
 pub fn control_speaker_z(state: &SharedState, id: i32, value: f32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "z": value.clamp(-1.0, 1.0) }] }),
     );
@@ -174,8 +156,8 @@ pub fn control_speaker_coord_mode(state: &SharedState, id: i32, value: String) {
     } else {
         "polar"
     };
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "coordMode": normalized }] }),
     );
@@ -183,8 +165,8 @@ pub fn control_speaker_coord_mode(state: &SharedState, id: i32, value: String) {
 
 pub fn control_speaker_delay(state: &SharedState, id: i32, delay_ms: f32) {
     let v = delay_ms.max(0.0);
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_SPEAKERS,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "delayMs": v }] }),
     );
@@ -264,8 +246,8 @@ pub fn control_speaker_correction_filter(
             live.app.speaker_corrections.remove(&key);
         }
     }
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_SPEAKERS,
         serde_json::json!({ "speakerEdits": [{
             "id": id,
@@ -276,8 +258,8 @@ pub fn control_speaker_correction_filter(
 }
 
 pub fn control_speaker_spatialize(state: &SharedState, id: i32, spatialize: i32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "spatialize": spatialize != 0 }] }),
     );
@@ -288,8 +270,8 @@ pub fn control_speaker_name(state: &SharedState, id: i32, name: String) {
     if trimmed.is_empty() {
         return;
     }
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "name": trimmed }] }),
     );
@@ -301,8 +283,8 @@ pub fn control_speaker_freq_low(state: &SharedState, id: i32, freq_low: f32) {
     } else {
         serde_json::Value::Null
     };
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "freqLow": value }] }),
     );
@@ -314,8 +296,8 @@ pub fn control_speaker_freq_high(state: &SharedState, id: i32, freq_high: f32) {
     } else {
         serde_json::Value::Null
     };
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "speakerEdits": [{ "id": id.max(0), "freqHigh": value }] }),
     );
@@ -325,12 +307,7 @@ pub fn control_speaker_freq_high(state: &SharedState, id: i32, freq_high: f32) {
 /// here rather than by each caller.
 pub fn control_speakers_apply(state: &SharedState) {
     super::render::mark_recompute_pending(state);
-    send_control(
-        &state.osc_tx,
-        OscControlMsg::SendNoArgs {
-            address: osc_contract::CONTROL_CONFIG_LAYOUT_APPLY.to_string(),
-        },
-    );
+    send(state, osc_contract::CONTROL_CONFIG_LAYOUT_APPLY, []);
 }
 
 pub fn control_speakers_add(
@@ -347,8 +324,8 @@ pub fn control_speakers_add(
     } else {
         name.trim()
     };
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({
             "addSpeaker": {
@@ -365,8 +342,8 @@ pub fn control_speakers_add(
 }
 
 pub fn control_speakers_remove(state: &SharedState, index: i32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "removeSpeaker": index.max(0) }),
     );
@@ -374,8 +351,8 @@ pub fn control_speakers_remove(state: &SharedState, index: i32) {
 }
 
 pub fn control_speakers_move(state: &SharedState, from: i32, to: i32) {
-    send_json_control(
-        &state.osc_tx,
+    send_json(
+        state,
         osc_contract::CONTROL_CONFIG_LAYOUT,
         serde_json::json!({ "moveSpeaker": { "from": from.max(0), "to": to.max(0) } }),
     );
