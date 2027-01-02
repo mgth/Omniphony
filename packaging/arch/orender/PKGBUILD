@@ -40,6 +40,10 @@ build() {
     cd "$srcdir/$_workspace"
     # Keep $srcdir out of the binary (panic-location paths) for reproducibility.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=src"
+    # aws-lc-sys links a system AWS-LC when it finds one (the libcrypto-awslc
+    # package), which would be a dependency this package does not declare:
+    # always build the copy it bundles.
+    export AWS_LC_SYS_USE_SYSTEM=0
     # CLI (workspace root package, bin `orender`) + the cdylib (orender_ffi).
     cargo build --release -p omniphony-renderer -p orender_ffi
 

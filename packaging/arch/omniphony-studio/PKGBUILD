@@ -52,6 +52,10 @@ build() {
     cd "$srcdir/$_studio"
     # Keep $srcdir out of the binary (panic-location paths) for reproducibility.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=src"
+    # aws-lc-sys links a system AWS-LC when it finds one (the libcrypto-awslc
+    # package), which would be a dependency this package does not declare:
+    # always build the copy it bundles.
+    export AWS_LC_SYS_USE_SYSTEM=0
     # The crate pins a toolchain in rust-toolchain.toml for rustup users; the
     # system rustc builds here and satisfies the crate's rust-version.
     cargo build --release --locked
