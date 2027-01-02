@@ -725,6 +725,27 @@ impl Triangulation {
     }
 }
 
+/// A flat ring with a half-turn gap has antipodal endpoints. Neither
+/// pole can form an invertible triplet across that diameter. Split the
+/// empty arc in two and fold its midpoint onto the two real endpoints.
+/// Work in circular order so the gap can straddle the azimuth seam.
+fn flat_ring_gap(dirs: &[[f32; 2]]) -> Option<([usize; 2], [f32; 2])> {
+    if dirs.len() < 3 || !dirs.iter().all(|d| d[1] == 0.0) {
+        return None;
+    }
+    let mut ring: Vec<usize> = (0..dirs.len()).collect();
+    ring.sort_by(|&a, &b| dirs[a][0].total_cmp(&dirs[b][0]));
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        let gap = (dirs[b][0] - dirs[a][0]).rem_euclid(360.0);
+        if (gap - 180.0).abs() < 1e-3 {
+            let mid = (dirs[a][0] + gap / 2.0 + 180.0).rem_euclid(360.0) - 180.0;
+            return Some(([a, b], [mid, 0.0]));
+        }
+    }
+    None
+}
+
 /// [`prepare_effective_speaker_dirs`] on the directions `listener` pans with
 /// ([`ListenerLayer`]: the listener layer moved, its shadows added before the
 /// poles are checked), triangulated, with every coplanar hull face closed
@@ -741,6 +762,13 @@ pub fn prepare_triangulation(
     listener: &ListenerLayer,
 ) -> Option<Triangulation> {
     let (mut pan_dirs, mut folds) = listener.panning_dirs(ls_dirs_deg);
+    if enable_dummies
+        && matches!(mode, OutOfHullMode::VirtualPoles)
+        && let Some(([a, b], mid)) = flat_ring_gap(&pan_dirs)
+    {
+        pan_dirs.push(mid);
+        folds.push(vec![a, b]);
+    }
     let tri = triangulate(
         &pan_dirs,
         &folds,

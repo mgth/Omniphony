@@ -208,3 +208,66 @@ fn a_position_and_its_mirror_pan_alike_across_planar_faces() {
         }
     }
 }
+
+/// With ±90° sides and no rear speakers, the default 5.1 table used to
+/// contain an entire silent half-plane. Exercise the PCM output, including
+/// the non-spatial LFE slot, for a moving object and elevated rear tones.
+#[test]
+#[cfg(not(feature = "saf_vbap"))]
+fn flat_surround_table_preserves_rear_objects() {
+    let layout = SpeakerLayout::from_yaml_str(
+        r#"
+radius_m: 1.0
+speakers:
+- { name: FL,  coord_mode: cartesian, x: -1, y: 1, z:  0, spatialize: true }
+- { name: FR,  coord_mode: cartesian, x:  1, y: 1, z:  0, spatialize: true }
+- { name: C,   coord_mode: cartesian, x:  0, y: 1, z:  0, spatialize: true }
+- { name: LFE, coord_mode: cartesian, x:  1, y: 1, z: -1, spatialize: false }
+- { name: SL,  coord_mode: cartesian, x: -1, y: 0, z:  0, spatialize: true }
+- { name: SR,  coord_mode: cartesian, x:  1, y: 0, z:  0, spatialize: true }
+"#,
+    )
+    .unwrap();
+    let mut r = SpatialRenderer::new(RendererSpec {
+        distance_model: DistanceModel::None,
+        spread_resolution: 0.25,
+        room_ratio: [1.0; 3],
+        room_ratio_rear: 1.0,
+        ..test_support::spec(layout)
+    })
+    .unwrap();
+    let pcm = [0.25, -0.25].repeat(64);
+    for z in [0.0, 1.0] {
+        for az in (90..=270).step_by(5) {
+            let (x, y) = (az as f64).to_radians().sin_cos();
+            let event = SpatialChannelEvent {
+                channel_idx: 0,
+                is_bed: false,
+                gain_db: Some(0.0),
+                ramp_length: Some(0),
+                size: None,
+                position: Some([x, y, z]),
+                sample_pos: Some(0),
+                object_id: None,
+            };
+            r.render_frame(&pcm, 1, &[event], vec![], false).unwrap();
+            // Let the initial output fade settle before measuring the sweep.
+            if az == 90 {
+                for _ in 0..8 {
+                    r.render_frame(&pcm, 1, &[], vec![], false).unwrap();
+                }
+            }
+            let out = r.render_frame(&pcm, 1, &[], vec![], false).unwrap();
+            assert_eq!(out.samples.len(), pcm.len() * 6);
+            for frame in out.samples.chunks_exact(6) {
+                let power = frame.iter().map(|s| s * s).sum::<f32>() / 0.25_f32.powi(2);
+                assert!(
+                    (0.95..=1.01).contains(&power),
+                    "az={az} z={z} power={power}"
+                );
+                assert_eq!(frame[3], 0.0);
+                assert!(frame[4].abs().max(frame[5].abs()) > 0.12);
+            }
+        }
+    }
+}
