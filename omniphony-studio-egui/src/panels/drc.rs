@@ -34,7 +34,17 @@ impl StudioApp {
                 live.app.dialogue_tag().map(dialogue_note),
             )
         };
-        let (mode, modes, weight, loudness, metering, gain, source) = {
+        // `None` for a renderer that does not know the option.
+        let (assume, assumed_db) = {
+            let live = self.host.read();
+            let on = live.option_bool("assume_dialogue_level").unwrap_or(false);
+            (
+                live.declares_option("assume_dialogue_level").then_some(on),
+                live.option_f64("assumed_dialogue_level_db")
+                    .unwrap_or(-27.0) as f32,
+            )
+        };
+        let (mode, modes, weight, loudness, metering, gain, source, assumed) = {
             let live = self.host.read();
             (
                 live.app
@@ -47,6 +57,7 @@ impl StudioApp {
                 live.app.osc_metering_enabled.unwrap_or(0) != 0,
                 live.drc_gain,
                 live.app.loudness_source,
+                live.app.loudness_assumed,
             )
         };
         let summary = format!(
@@ -110,20 +121,49 @@ impl StudioApp {
                 engine::control_drc_weight(&self.host, (percent / 100.0) as f32);
             }
 
-            // Loudness: the switch in the bar, what it measures in the inset.
+            // Loudness: the switch in the bar, in the inset what it measures
+            // and the level to assume of a stream that states none.
             let mut on = loudness;
+            let (mut assume_on, mut level) = (assume.unwrap_or(false), assumed_db);
             Group::new(t("section.loudness"))
                 .help("help.drc.loudness")
                 .actions(|ui| {
                     widgets::switch(ui, &mut on, t("section.loudness"));
                 })
                 .show(ui, |ui| {
-                    for line in loudness_lines(source, gain) {
+                    for line in loudness_lines(source, assumed, gain) {
                         widgets::note(ui, &line);
                     }
+                    if assume.is_none() {
+                        return;
+                    }
+                    ui.add_enabled_ui(loudness, |ui| {
+                        widgets::switch_row_help(
+                            ui,
+                            t("input.assume_dialogue_level"),
+                            "help.drc.assumeDialogueLevel",
+                            &mut assume_on,
+                        );
+                        ui.add_enabled_ui(assume_on, |ui| {
+                            widgets::value_slider(
+                                ui,
+                                t("input.assumed_dialogue_level"),
+                                &mut level,
+                                -31.0..=-1.0,
+                                1.0,
+                                |v| format!("{v:.0} dBFS"),
+                            );
+                        });
+                    });
                 });
             if on != loudness {
                 gain::control_loudness(&self.host, i32::from(on));
+            }
+            if assume.is_some_and(|assume| assume != assume_on) {
+                self.set_option("assume_dialogue_level", serde_json::json!(assume_on));
+            }
+            if level != assumed_db {
+                self.set_option("assumed_dialogue_level_db", serde_json::json!(level));
             }
 
             // Dialogue level: always laid out, so the section keeps its
@@ -179,12 +219,17 @@ fn format_db(db: f32) -> String {
     }
 }
 
-/// The three lines under the loudness switch: what the source declared, what
-/// it becomes, and the correction applied.
-fn loudness_lines(source: Option<f64>, gain: Option<f64>) -> Vec<String> {
+/// The three lines under the loudness switch: what the source declared, or
+/// that it declared nothing and what is assumed instead, what it becomes, and
+/// the correction applied.
+fn loudness_lines(source: Option<f64>, assumed: Option<f64>, gain: Option<f64>) -> Vec<String> {
     let em_dash = "—".to_owned();
-    let source_text = source.map(|v| format!("{v:.0}")).unwrap_or(em_dash.clone());
-    let target = match (source, gain) {
+    let source_line = match (source, assumed) {
+        (None, Some(v)) => t("loudness.assumed").replace("{level}", &format!("{v:.0}")),
+        (Some(v), _) => format!("source loudness: {v:.0} dBFS"),
+        (None, None) => format!("source loudness: {em_dash} dBFS"),
+    };
+    let target = match (source.or(assumed), gain) {
         (Some(s), Some(g)) if g > 0.0 => format!("{:.0}", s + 20.0 * g.log10()),
         _ => em_dash.clone(),
     };
@@ -193,7 +238,7 @@ fn loudness_lines(source: Option<f64>, gain: Option<f64>) -> Vec<String> {
         _ => em_dash,
     };
     vec![
-        format!("source loudness: {source_text} dBFS"),
+        source_line,
         format!("target loudness: {target} dBFS"),
         format!("correction: {correction}"),
     ]
@@ -246,7 +291,7 @@ fn drc_gauge(ui: &mut Ui, gain: Option<f64>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dialogue_note, format_db, reading_db};
+    use super::{dialogue_note, format_db, loudness_lines, reading_db};
     use crate::model::app_state::ChannelTag;
 
     #[test]
@@ -264,6 +309,21 @@ mod tests {
         assert_eq!(format_db(3.0), "+3.0 dB");
         assert_eq!(format_db(0.0), "0.0 dB");
         assert_eq!(format_db(-4.5), "-4.5 dB");
+    }
+
+    /// An assumed level is never shown as one the source declared.
+    #[test]
+    fn the_loudness_lines_tell_an_assumed_level_from_a_declared_one() {
+        let gain = Some(10f64.powf(-4.0 / 20.0));
+        let declared = loudness_lines(Some(-27.0), None, gain);
+        let assumed = loudness_lines(None, Some(-27.0), gain);
+        assert_eq!(declared[0], "source loudness: -27 dBFS");
+        assert_ne!(assumed[0], declared[0]);
+        assert!(assumed[0].contains("-27 dBFS"), "{}", assumed[0]);
+        assert_eq!(assumed[1..], declared[1..]);
+        assert_eq!(assumed[1], "target loudness: -31 dBFS");
+        let none = loudness_lines(None, None, Some(1.0));
+        assert_eq!(none[0], "source loudness: — dBFS");
     }
 
     /// `linearToDb`: unity is 0 dB, half is -6 dB, silence and nonsense are

@@ -1924,6 +1924,11 @@ const UI_ROWS: &[UiRow] = &[
         "self.set_option(\"dialogue_gain_db\"",
     ),
     widget(
+        "panels/drc.rs",
+        "assumed_dialogue_level_db",
+        "self.set_option(\"assumed_dialogue_level_db\"",
+    ),
+    widget(
         "panels/hybrid.rs",
         "hybrid_curve_smoothing",
         "render::control_hybrid_curve_smoothing(",

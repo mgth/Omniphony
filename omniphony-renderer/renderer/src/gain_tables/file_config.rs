@@ -158,6 +158,7 @@ classify! {
         enable_vbap vbap_spread ;
         surround_placement synthetic_objects_enabled decode_thread output_channel_mapping
         object_generator_id phantom_extract_mode auto_gain auto_gain_ceiling_db use_loudness
+        assume_dialogue_level assumed_dialogue_level_db
         ramp_mode sample_ramp_stride object_curves drc_mode drc_weight output_correction
         dialogue_gain_db
         binaural_lfe_gain_db

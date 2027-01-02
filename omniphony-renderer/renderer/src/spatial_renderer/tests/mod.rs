@@ -22,6 +22,7 @@ mod binaural_virtual_room;
 mod channel_mutes;
 mod distance;
 mod evaluation_tables;
+mod loudness;
 mod panning;
 mod ramps;
 mod render_contract;

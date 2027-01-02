@@ -74,6 +74,7 @@ Status: ✅ OK · 🟡 **justified** gap (do not fix) · 🔴 gap **to fix**.
 |---|:--:|:--:|:--:|:--:|---|
 | `master_gain` | ✅ | ✅ | ✅ | ✅ | — |
 | `use_loudness` | ✅ | ✅ | ✅ | ✅ | — |
+| `assume_dialogue_level`, `assumed_dialogue_level_db` | — | ✅ | ✅ | 🟡 | set from the Studio or in `config.yaml`, which the CLI reads too; no flag of their own. |
 | `auto_gain` | ✅ | ✅ | ✅ | ✅ | **Fixed**: `auto_gain` is now a live parameter (`/omniphony/control/auto_gain`), a Studio switch, saved with the config. Renderer domain, so it works in mpv too. |
 
 ### Room geometry

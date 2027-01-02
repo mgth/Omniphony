@@ -90,6 +90,8 @@ Declared options (`renderer::options::LIVE_OPTIONS`):
 | `auto_gain` | bool | `false` | — | — | `/control/auto_gain` |
 | `auto_gain_ceiling_db` | float [-12, 0], step 0.1 | `-1` | — | — | `/control/auto_gain_ceiling` |
 | `use_loudness` | bool | `false` | — | — | `/control/loudness` |
+| `assume_dialogue_level` | bool | `false` | — | — | — |
+| `assumed_dialogue_level_db` | float [-31, -1], step 1 | `-27` | — | — | — |
 | `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"sample"` | — | — | `/control/ramp_mode` |
 | `sample_ramp_stride` | int [1, 32] | `8` | — | — | — |
 | `object_curves` | bool | `false` | — | — | — |

@@ -120,6 +120,7 @@ struct RendererDomainState {
 struct LoudnessDomainState {
     enabled: Option<bool>,
     source: Option<f64>,
+    assumed: Option<f64>,
     gain: Option<f64>,
 }
 
@@ -643,6 +644,7 @@ pub fn apply_loudness_domain_state(s: &mut AppState, value: &str) -> bool {
         s.loudness = Some(if enabled { 1 } else { 0 });
     }
     s.loudness_source = parsed.source;
+    s.loudness_assumed = parsed.assumed;
     s.loudness_gain = parsed.gain;
     true
 }

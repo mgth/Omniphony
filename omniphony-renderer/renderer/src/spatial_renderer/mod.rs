@@ -75,7 +75,9 @@ struct LiveSnapshot<'a> {
     static_mute: Option<StaticMute>,
     ramp_mode: RampMode,
     sample_ramp_stride: usize,
-    use_loudness: bool,
+    /// The loudness correction: of the level the stream states, or of the one
+    /// assumed when it states none.
+    loudness: f32,
     auto_gain: bool,
     auto_gain_ceiling_db: f32,
     speaker_params: &'a [crate::live_params::SpeakerLiveParams],
@@ -1436,7 +1438,14 @@ impl SpatialRenderer {
                 }),
                 ramp_mode: g.options.ramp_mode,
                 sample_ramp_stride: g.options.sample_ramp_stride,
-                use_loudness: g.options.use_loudness,
+                loudness: match g.assumed_dialogue_level() {
+                    Some(level) => db_to_linear(-31.0 - level),
+                    None if g.options.use_loudness => f32::from_bits(
+                        self.loudness_gain
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    ),
+                    None => 1.0,
+                },
                 auto_gain: g.options.auto_gain,
                 auto_gain_ceiling_db: g.options.auto_gain_ceiling_db,
                 speaker_params: &self.speaker_params_buf[..self.num_speakers],
@@ -1853,15 +1862,7 @@ impl SpatialRenderer {
             }
             // Output gain parity with the speaker path: master gain × dialnorm
             // (auto-gain reductions are already folded into master_gain).
-            let loudness = if live.use_loudness {
-                f32::from_bits(
-                    self.loudness_gain
-                        .load(std::sync::atomic::Ordering::Acquire),
-                )
-            } else {
-                1.0
-            };
-            let total_gain = live.master_gain * loudness;
+            let total_gain = live.master_gain * live.loudness;
             // Ear-channel mute/gain: dedicated live params (the ears used to
             // ride the first two per-speaker slots, which now belong to the
             // virtual FL/FR rows in cascaded mode).
@@ -2007,19 +2008,9 @@ impl SpatialRenderer {
             .frame_counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        // Dialog norm: only apply if the live flag is set.
-        let loudness = if live.use_loudness {
-            f32::from_bits(
-                self.loudness_gain
-                    .load(std::sync::atomic::Ordering::Acquire),
-            )
-        } else {
-            1.0
-        };
-
         // Auto-gain reduction is folded directly into `master_gain` (see the
         // clipping branch below), so it needs no separate factor here.
-        let total_gain = live.master_gain * loudness;
+        let total_gain = live.master_gain * live.loudness;
 
         // Both tests land before finalize, so they go through the same
         // per-speaker gain, delay and mute as programme audio — the point is to

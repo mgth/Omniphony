@@ -228,7 +228,7 @@ if chosen != current {
 | Renderer › Binaural tab (`binaural.rs`) | HRTF, LFE (drawn when the renderer declares `binaural_lfe_gain_db`, on every headphone path), Distance, Listening room, Head tracking; a measured room (BRIR) draws HRTF, LFE and Head tracking only; not drawn while the output is the speakers | follows |
 | Latency (`latency.rs`) | Global far actions, Local resampling controller (its switch in the bar, pause and the wizard in the inset), Stabilization phases | follows |
 | Master (`audio.rs`) | Auto-gain (switch and clip dot in the bar, ceiling in the inset) | follows |
-| DRC / Loudness (`drc.rs`) | DRC (mode; weight), Loudness (switch; readouts) | follows |
+| DRC / Loudness (`drc.rs`) | DRC (mode; weight), Loudness (switch; readouts, the assumed level) | follows |
 | Audio input (`audio_input.rs`) | Bridge input or Live source, after the mode row | follows |
 | Fixed-channel sources (`sources_2d.rs`) | Height generator (choice; reason and parameters), Phantom extraction (likewise) | follows |
 | Display (`display.rs`, the scene panel) | Object appearance, Trails, Speakers — each with its show switch in the bar | follows |

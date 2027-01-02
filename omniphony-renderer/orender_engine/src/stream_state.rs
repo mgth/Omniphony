@@ -452,12 +452,18 @@ impl StreamState {
     /// Apply the frame's dialogue normalisation level to the renderer, once
     /// per segment. True when it was applied by this call, for the host to
     /// publish the loudness state.
+    ///
+    /// While a level is assumed of the streams that state none, a frame of a
+    /// segment that has not stated one drops the previous segment's, which
+    /// would otherwise stand; true then too.
     pub fn latch_dialnorm(&mut self, frame: &RDecodedFrame, renderer: &SpatialRenderer) -> bool {
         if self.dialnorm.is_some() {
             return false;
         }
         let Some(level) = frame.dialogue_level.into_option() else {
-            return false;
+            let control = renderer.renderer_control();
+            let assumes = control.live.read().assumes_dialogue_level();
+            return assumes && renderer.clear_loudness();
         };
         renderer.set_loudness(level);
         self.dialnorm = Some(level);

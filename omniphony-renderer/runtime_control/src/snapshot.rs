@@ -683,6 +683,27 @@ mod capability_tests {
     }
 }
 
+/// `/omniphony/state/loudness`: the switch, the level the stream states
+/// (`source`) and the linear gain applied. `assumed` is there only while the
+/// gain goes by an assumed level, the stream stating none.
+pub fn build_loudness_state_json(live: &renderer::live_params::LiveParams) -> String {
+    let assumed = live.assumed_dialogue_level();
+    let level = live.dialogue_level.map(f32::from).or(assumed);
+    let gain = match level {
+        Some(level) if live.options.use_loudness => 10.0_f32.powf((-31.0 - level) / 20.0),
+        _ => 1.0,
+    };
+    let mut state = json!({
+        "enabled": live.options.use_loudness,
+        "source": live.dialogue_level,
+        "gain": gain
+    });
+    if let Some(level) = assumed {
+        state["assumed"] = json!(level);
+    }
+    state.to_string()
+}
+
 /// `/omniphony/state/speakers`: each speaker's live gain, delay, mute and
 /// correction filter, and whether a measurement session holds the filters
 /// off (`correctionBypassed`).
@@ -826,10 +847,6 @@ pub fn build_live_state_bundle_with_host(
         &control.output_correction_status(),
         control.measurement.filters_bypass_requested(),
     );
-    let loudness_gain: f32 = match (live.options.use_loudness, live.dialogue_level) {
-        (true, Some(dl)) => 10.0_f32.powf((-31 - dl as i32) as f32 / 20.0),
-        _ => 1.0,
-    };
     let renderer_state_json = build_renderer_state_json(
         &live,
         &active_topology,
@@ -899,14 +916,7 @@ pub fn build_live_state_bundle_with_host(
         }),
         OscPacket::Message(OscMessage {
             addr: crate::osc_contract::STATE_LOUDNESS.to_string(),
-            args: vec![OscType::String(
-                json!({
-                    "enabled": live.options.use_loudness,
-                    "source": live.dialogue_level,
-                    "gain": loudness_gain
-                })
-                .to_string(),
-            )],
+            args: vec![OscType::String(build_loudness_state_json(&live))],
         }),
         OscPacket::Message(OscMessage {
             // Monitoring cadences — renderer is the source of truth so studio

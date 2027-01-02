@@ -1662,6 +1662,18 @@ impl LiveParams {
     pub fn requested_evaluation_mode(&self) -> LiveEvaluationMode {
         self.evaluation.mode
     }
+
+    /// Whether the loudness correction assumes a dialogue level of the
+    /// streams that state none.
+    pub fn assumes_dialogue_level(&self) -> bool {
+        self.options.use_loudness && self.options.assume_dialogue_level
+    }
+
+    /// The level it assumes of the one playing; `None` once it states its own.
+    pub fn assumed_dialogue_level(&self) -> Option<f32> {
+        (self.assumes_dialogue_level() && self.dialogue_level.is_none())
+            .then_some(self.options.assumed_dialogue_level_db)
+    }
 }
 
 /// The room warp a position goes through before it is panned: the ratios
