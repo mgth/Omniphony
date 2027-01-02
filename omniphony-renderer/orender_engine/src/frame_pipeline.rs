@@ -592,6 +592,47 @@ mod tests {
         );
     }
 
+    /// The level one segment stated stands over the next, which states none,
+    /// unless a level is assumed of such a segment; the state says which the
+    /// gain goes by, and is as it always was with the option off.
+    #[test]
+    fn an_assumed_level_follows_a_segment_that_stated_one() {
+        let _overlay = overlay_lock();
+        let mut renderer = renderer();
+        let control = renderer.renderer_control();
+        control.live.write().options.use_loudness = true;
+        let mut pipeline = FramePipeline::new(RCoordinateFormat::Cartesian);
+        let mut state_after = |new_segment: bool, level: Option<i8>| {
+            if new_segment {
+                pipeline.stream.reset_segment(None);
+            }
+            let mut frame = frame(&[RChannelLabel::L], &[0]);
+            frame.dialogue_level = level.into();
+            pipeline
+                .prepare(&frame, 0, Some(&mut renderer), None)
+                .unwrap();
+            let live = control.live.read();
+            let json = runtime_control::snapshot::build_loudness_state_json(&live);
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let stated = serde_json::json!({
+            "enabled": true, "source": -21, "gain": 10f32.powf(-10.0 / 20.0)
+        });
+        assert_eq!(state_after(true, Some(-21)), stated);
+        assert_eq!(state_after(true, None), stated);
+
+        control.live.write().options.assume_dialogue_level = true;
+        let assumed = serde_json::json!({
+            "enabled": true, "source": null, "assumed": -27.0,
+            "gain": 10f32.powf(-4.0 / 20.0)
+        });
+        assert_eq!(state_after(false, None), assumed);
+        // A level that comes later in the segment wins, and lasts as long.
+        assert_eq!(state_after(false, Some(-21)), stated);
+        assert_eq!(state_after(false, None), stated);
+        assert_eq!(state_after(true, None), assumed);
+    }
+
     /// The grid a stream's bridge hints is offered to the renderer once per
     /// change, with the frame its declaration came with; content no bridge
     /// declared keeps the one in force.

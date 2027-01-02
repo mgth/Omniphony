@@ -509,6 +509,16 @@ const DEFAULTS: &[Spelled] = &[
     ),
     at(
         DRC,
+        &["assume_dialogue_level"],
+        r#"option_bool("assume_dialogue_level").unwrap_or({})"#,
+    ),
+    at(
+        DRC,
+        &["assumed_dialogue_level_db"],
+        r#"option_f64("assumed_dialogue_level_db").unwrap_or({})"#,
+    ),
+    at(
+        DRC,
         &["drc_mode"],
         "live.app.drc_mode.clone().unwrap_or_else(|| {}.to_owned())",
     ),

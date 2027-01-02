@@ -1029,8 +1029,8 @@ macro_rules! declared_options {
 }
 
 use super::{
-    AUTO_GAIN_CEILING_DB_KIND, BINAURAL_LFE_GAIN_DB_KIND, CROSSOVER,
-    CROSSOVER_FIR_TRANSITION_RATIO_KIND, DIALOGUE_GAIN_DB_KIND, DRC_WEIGHT_KIND,
+    ASSUMED_DIALOGUE_LEVEL_DB_KIND, AUTO_GAIN_CEILING_DB_KIND, BINAURAL_LFE_GAIN_DB_KIND,
+    CROSSOVER, CROSSOVER_FIR_TRANSITION_RATIO_KIND, DIALOGUE_GAIN_DB_KIND, DRC_WEIGHT_KIND,
     SAMPLE_RAMP_STRIDE_KIND,
 };
 
@@ -1231,6 +1231,28 @@ declared_options! {
         i18n: "section.loudness",
         help: Some("help.drc.loudness"),
         alias: LegacyAddr::Exact(osc_contract::CONTROL_LOUDNESS),
+    }
+
+    /// With `use_loudness`, correct a stream that states no dialogue level as
+    /// if it stated `assumed_dialogue_level_db`. A stated level always wins.
+    assume_dialogue_level: Bool = false => {
+        kind: OptionKind::Bool,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "input.assume_dialogue_level",
+        help: Some("help.drc.assumeDialogueLevel"),
+        alias: LegacyAddr::None,
+    }
+
+    /// The dialogue level (dBFS) `assume_dialogue_level` goes by: a guess,
+    /// -27 being a common level for film and television.
+    assumed_dialogue_level_db: Float = -27.0 => {
+        kind: ASSUMED_DIALOGUE_LEVEL_DB_KIND,
+        flags: OptionFlags::NONE,
+        group: None,
+        i18n: "input.assumed_dialogue_level",
+        help: Some("help.drc.assumeDialogueLevel"),
+        alias: LegacyAddr::None,
     }
 
     /// Ramp processing mode for object moves and gain transitions.
@@ -2602,11 +2624,15 @@ mod tests {
         store::surround_placement(&mut render, SurroundPlacement::Back);
         store::drc_weight(&mut render, 0.123_456_78);
         store::dialogue_gain_db(&mut render, defaults::dialogue_gain_db);
+        store::assume_dialogue_level(&mut render, true);
+        store::assumed_dialogue_level_db(&mut render, -24.0);
         let yaml = serde_yaml_ng::to_string(&render).unwrap();
         assert!(yaml.contains("ramp_mode: interp"), "{yaml}");
         assert!(yaml.contains("surround_placement: back"), "{yaml}");
         assert!(yaml.contains("drc_weight: 0.123457"), "{yaml}");
         assert!(!yaml.contains("dialogue_gain_db"), "{yaml}");
+        assert!(yaml.contains("assume_dialogue_level: true"), "{yaml}");
+        assert!(yaml.contains("assumed_dialogue_level_db: -24"), "{yaml}");
         let reread: RenderConfig = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(reread.options, render.options);
     }

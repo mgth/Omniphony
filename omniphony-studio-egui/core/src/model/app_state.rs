@@ -836,6 +836,9 @@ pub struct AppState {
     pub loudness: Option<u8>,
     #[serde(rename = "loudnessSource")]
     pub loudness_source: Option<f64>,
+    /// The level the correction assumes, of a stream that states none.
+    #[serde(rename = "loudnessAssumed")]
+    pub loudness_assumed: Option<f64>,
     #[serde(rename = "loudnessGain")]
     pub loudness_gain: Option<f64>,
     #[serde(rename = "masterGain")]
@@ -1442,6 +1445,7 @@ impl Default for AppState {
             spread: SpreadState::default(),
             loudness: None,
             loudness_source: None,
+            loudness_assumed: None,
             loudness_gain: None,
             master_gain: None,
             auto_gain: None,

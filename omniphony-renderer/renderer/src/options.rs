@@ -703,6 +703,13 @@ const DRC_WEIGHT_KIND: OptionKind = OptionKind::Float {
     max: 1.0,
     step: 0.01,
 };
+/// An assumed dialogue level: the levels a stream can state, -31 (no
+/// correction) to -1 dBFS.
+const ASSUMED_DIALOGUE_LEVEL_DB_KIND: OptionKind = OptionKind::Float {
+    min: -31.0,
+    max: -1.0,
+    step: 1.0,
+};
 /// Dialogue level: the ±12 dB a stream's own dialogue control spans (IAMF's
 /// RANGE element gain offset as harlettizer writes it).
 const DIALOGUE_GAIN_DB_KIND: OptionKind = OptionKind::Float {

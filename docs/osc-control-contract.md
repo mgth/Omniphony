@@ -358,6 +358,8 @@ payload shape.
 | `/control/mute_static_objects` | on int bool, hold_ms f (optional) | "Mute static objects", so that only what moves is heard: while on, every input channel that is not moving is muted through the same gain slew as a mute — the bed, direct or virtualized, and every object at rest. An object moves along a move's ramp and for `hold_ms` after its end, since a movement arrives in steps (30 to 130 ms apart in most streams); `hold_ms` is clamped to 40 – 5000 ms and keeps its value when left out. A move is a stated position more than 0.001 from the last one on an axis; being placed is not moving. Which slots it mutes is the fifth argument of `/omniphony/object/{id}/meta`. Transient, like a mute: never saved, off at start; the hold is the client's to remember. Echoed on `/state/mute_static_objects`. |
 | `/control/config/speakers` | json | Speaker edits: delay and room correction filter (`correctionFilter`, a file path or `null`; both saved; from revision 20, one that replaces an unsaved measured filter names it in `replacesMeasured`, `{"hash", "sourceRate"}` as `/state/speakers` gives them, or is not applied) and mute (transient, never saved). |
 | `/control/loudness` | int bool | Dialogue-norm / loudness correction. Registry option alias (`use_loudness`). |
+| `/control/option assume_dialogue_level <0\|1>` | int bool | With `use_loudness` on, correct a stream that states no dialogue level (DTS, plain PCM, …) as if it stated `assumed_dialogue_level_db`: a guess, off by default. A level the stream states always wins, from the frame that brings it until its segment ends. `/state/loudness` is `{enabled, source, gain}`: `source` stays the stated level (`null` without one), and `assumed`, the level the gain goes by, is added only while the assumption is in use. Registry option, no alias. |
+| `/control/option assumed_dialogue_level_db <f>` | f `[-31,-1]` | The level to assume, in dBFS (default `-27`; the gain is `-31 - level` dB). A change applies from the next block, as one of `use_loudness` does. Registry option, no alias. |
 | `/control/auto_gain` | int bool | Auto gain-reduction on clipping. Registry option alias. |
 | `/control/auto_gain_ceiling` | f `[-12,0]` dB | Auto-gain target ceiling. Registry option alias (`auto_gain_ceiling_db`). |
 
@@ -551,6 +553,8 @@ dedicated address, under `/omniphony`):
 | `auto_gain` | bool | `false` | — | — | `/control/auto_gain` |
 | `auto_gain_ceiling_db` | float [-12, 0], step 0.1 | `-1` | — | — | `/control/auto_gain_ceiling` |
 | `use_loudness` | bool | `false` | — | — | `/control/loudness` |
+| `assume_dialogue_level` | bool | `false` | — | — | — |
+| `assumed_dialogue_level_db` | float [-31, -1], step 1 | `-27` | — | — | — |
 | `ramp_mode` | `off` \| `frame` \| `interp` \| `sample` | `"sample"` | — | — | `/control/ramp_mode` |
 | `sample_ramp_stride` | int [1, 32] | `8` | — | — | — |
 | `object_curves` | bool | `false` | — | — | — |
