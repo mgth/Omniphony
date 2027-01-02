@@ -121,7 +121,7 @@ part to revisit first.
 | Crate | Used for | Notes |
 |---|---|---|
 | `rustls` 0.23 | TLS 1.3, both ends | `aws_lc_rs` provider named explicitly on every configuration; no process-wide default is installed |
-| `aws-lc-rs` 1 (`aws-lc-sys`) | key exchange, AEAD, signatures, digests, random | AWS-LC built from C at compile time: `cc` on the common targets, cmake otherwise; `prebuilt-nasm` so a Windows build needs no NASM |
+| `aws-lc-rs` 1 (`aws-lc-sys`) | key exchange, AEAD, signatures, digests, random | AWS-LC built from C at compile time: `cc` on the common targets, cmake otherwise; `prebuilt-nasm` so a Windows build needs no NASM. The two Arch recipes (`packaging/arch`) always build this bundled copy (`AWS_LC_SYS_USE_SYSTEM=0`): an AWS-LC update reaches those packages only when `aws-lc-sys` is updated in the lockfiles and they are rebuilt. Every other build leaves the choice to the crate, which links a usable AWS-LC installed on the system if it finds one, and builds its own otherwise |
 | `rcgen` 0.14 | the self-signed certificate | engine only (and Studio's tests); 0.14 can also make ML-DSA keys and certificates with the `aws_lc_rs` feature we build it with, which nothing of ours uses (see the P-384 note above) |
 | `ureq` 3 | Studio's outgoing HTTPS client | built with `rustls-no-provider`: takes the `aws-lc-rs` provider `host/https.rs` resolves from the policy, and has none of its own |
 | `webpki-roots` | the Mozilla roots Studio's HTTPS client checks servers against | bundled at build time |
